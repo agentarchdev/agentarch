@@ -1,0 +1,289 @@
+# External board integration
+
+The platform has no board integration. The documents contain one requirement
+line about a task board, and the shipped slice has no card, column, or board at
+all. The user wants the opposite shape: agents working boards a team already
+uses (GitHub Projects, Jira, Linear), moving cards and landing handoffs on
+columns, with each team owning its runtime, agents, skills, and MCP servers.
+
+This note is scoping, not design. It records what the documents do and do not
+contain, isolates the decision that has to be made before any design work,
+lists what the delivered slice already gives, and hands a later `/rpi` research
+pass the external unknowns. It does not propose a schema, a contract change, or
+a chart change. Line numbers were checked against the tree on 2026-12-11.
+
+## What the documents contain
+
+The board vocabulary is absent from the project's documents. Before this note,
+across every `*.md` outside `.factory/`, `kanban`, `jira`, `linear`,
+`github projects`, `backlog`, and `issue tracker` occurred zero times, and
+`board` and `ticket` occurred once each, in the same sentence of FR-4:
+
+> "Support isolated workspaces, private projects, org charts, atomic
+> single-owner task checkouts, and persistent ticket threads."
+> (`product_requirements_document_prd.md:21`)
+
+That is a requirement line. It has no schema, no state machine, no column
+model, and no adapter. The named workspace and task-management inspirations,
+Paperclip and Multica, are platform-hosted components, not adapters to a team's
+external board (`product_requirements_document_prd.md:4`, `:47`,
+`infrastructure_helm_kubernetes_specification.md:19`).
+
+| What the idea needs | What exists today | Citation |
+| --- | --- | --- |
+| A board as the work queue | FR-4 names "task boards" and "persistent ticket threads" once, with no model | `product_requirements_document_prd.md:21` |
+| An external board the team already uses | No mention of any tracker; Paperclip and Multica are platform-owned | `product_requirements_document_prd.md:4`, `:47`, `infrastructure_helm_kubernetes_specification.md:19` |
+| Agents that move cards | No card or column concept; a run is created and watched, nothing else | `api/openapi/control-plane.yaml:243-276`, `docs/run-api.md:10-27` |
+| A handoff that lands on a column | Approval gates and A2A delegation; risk routing to a PR or review gate | `product_requirements_document_prd.md:23`, `meta_agent_evaluation_upgrade_handoff_specification.md:22-28` |
+| A per-team runtime | Isolation is designed: namespace, queue, and database per team | `product_requirements_document_prd.md:41`, `infrastructure_helm_kubernetes_specification.md:30-31`, `architecture_decision_records_adrs.md:6` |
+| Per-team agents, skills, and MCP servers as one unit | Skills are `SKILL.md` diffs the Meta-Agent proposes; MCP is gateway filtering keyed on JWT claims | `product_requirements_document_prd.md:37`, `architecture_decision_records_adrs.md:30`, `infrastructure_helm_kubernetes_specification.md:38-46` |
+
+The shipped slice makes the gap sharper. `RunCreate` requires `workspace_id`,
+`project_id`, `spec_id`, `agent`, and `model`
+(`api/openapi/control-plane.yaml:243-276`). The first four are attribution
+strings copied onto a run and its telemetry; they provision nothing and
+configure nothing. The contract has four paths, all about runs
+(`api/openapi/control-plane.yaml:24-135`). A per-team runtime, a per-team set of
+agents, skills, and MCP servers, and a board connection are new control-plane
+concerns, not a configuration flag on an existing resource.
+
+## The gating decision
+
+Before any adapter, schema, or contract work, one question has to be answered:
+**is the external board the system of record for card state, or does the
+platform own the board?** "System of record" here means the authoritative answer
+to which column an item is in and what transition is legal next. The two
+choices produce different failure handling and different products.
+
+### Option A: the external board is the system of record
+
+The tracker owns the item, its column, and its workflow. The platform stores an
+`external_ref` to the item and owns only the run. An agent moves a card by
+calling the tracker's API, and the platform reads card state from the tracker.
+
+- **Card state.** Authoritative in GitHub, Jira, or Linear. The platform may
+  cache it, but a cache is never the truth.
+- **Transitions.** The tracker's model wins. Jira offers named transitions that
+  depend on the current status (`developer.atlassian.com`, [V6]); the platform
+  may only issue a transition the tracker offers. GitHub Projects exposes
+  status as a single-select field ([V1]); Linear uses team-scoped workflow
+  states ([V8]).
+- **Failure handling.** A move can half-fail: the API call may succeed, time
+  out, or commit without a response. The board is authoritative, so the
+  platform reads the item back, compares the observed column with the intended
+  one, and either confirms the move or retries it. If it cannot establish the
+  outcome, the run ends `failed` while the card stays where the board says it
+  is. The contract has no `unknown` status today, so the `/rpi` pass has to
+  decide whether to add one or record the ambiguity in `error`.
+- **Who is authoritative when the call half-fails.** The board. The platform
+  never assumes a move happened. The run can be failed while the card is still,
+  and the card is never moved by an inference from run state.
+
+This choice forecloses a platform-native board, uniform workflow semantics
+across teams, and operation without a reachable tracker. It also means FR-4's
+"atomic single-owner task checkout" cannot be enforced in the platform database
+alone; it needs a claim or lease recorded where the board can see it.
+
+### Option B: the platform owns the board
+
+The platform stores the item, its column, and its transitions, and pushes a
+projection to the external tracker. Card state is platform state.
+
+- **Card state.** Authoritative in the platform. The tracker is a view.
+- **Transitions.** The platform's state machine wins, and the adapter maps it
+  onto the tracker's statuses or transitions where a mapping exists.
+- **Failure handling.** A failed push is retried; board drift is a projection
+  defect that a reconciler repairs by re-pushing. A half-failed call does not
+  change the platform's truth.
+- **Who is authoritative when the call half-fails.** The platform. It can
+  always retry the push from its own record.
+
+This choice forecloses teams keeping their existing board as the work surface,
+and it forces every team onto the platform board or onto a one-way mirror. It is
+the shape the documents imply through Paperclip, but the slice does not build
+Paperclip, and a bidirectional mirror would create two writers for one fact.
+
+### Recommendation
+
+**Make the external board the system of record for card state, and keep the
+platform as the system of record for the run.** One writer per fact: the
+tracker owns the column, the platform owns execution status. The join is the run
+id stored on the item.
+
+The reasoning is structural rather than stylistic. The board already has a
+workflow, and the platform already has a run lifecycle; mirroring either into
+the other creates a second writer and turns every half-failed call into a
+consistency bug. This option also matches the user's per-team autonomy: a team
+keeps its tracker and adds its runtime, agents, skills, and MCP servers in a
+platform-side workspace config. And it keeps FR-7 intact, because the tracker's
+webhooks, not polling, drive changes
+(`product_requirements_document_prd.md:24`).
+
+The cost is concentrated in the adapter: identity, credentials, concurrency,
+and tracker heterogeneity all have to be solved there. Option B is the better
+choice only if the platform must be the sole authority or if supporting several
+trackers is judged too expensive. That is a product decision the next phase
+should not make by accident.
+
+| Choice | Card state | Half-failed move | Forecloses |
+| --- | --- | --- | --- |
+| External board | Tracker | Board wins; read back, reconcile, fail the run if unresolved | Platform-native board, uniform workflow, offline operation, platform-only checkout |
+| Platform board | Platform | Platform wins; retry the push from its own record | Teams keeping their board as the workflow, adapting Jira transitions, low-friction onboarding |
+
+## What already exists to build on
+
+| Asset | What it gives a board integration | Citation |
+| --- | --- | --- |
+| Per-run identity and four attribution dimensions | `workspace_id`, `project_id`, `spec_id`, and `agent` are required on every run; the claims JWT binds the same values | `api/openapi/control-plane.yaml:243-276`, `architecture_decision_records_adrs.md:54`, `product_requirements_document_prd.md:28` |
+| A per-run key that dies with the run | The workflow revokes on every terminal path and the revoke is idempotent | `docs/run-api.md:44-46`, `:62-78` |
+| One pod per run | The Sandbox and pod are named `run-<id>`, and the template never restarts | `docs/harness-support.md:60-66` |
+| Terminal state from the pod, not a board | `succeeded` and `failed` come from the Sandbox/pod condition; the workflow is the only writer of `Run.status` | `docs/run-api.md:10-27` |
+| FR-7's prohibition on polling loops | Event-driven wakeups are a decision, with khook deduplication | `product_requirements_document_prd.md:24`, `architecture_decision_records_adrs.md:18` |
+| NFR-1's isolation model | Namespace `ws-<workspace_id>` and Kueue queues per team | `product_requirements_document_prd.md:41`, `infrastructure_helm_kubernetes_specification.md:30-31` |
+
+Two of these assets are designed but not exercised by the slice. The run API's
+default `SANDBOX_NAMESPACE` is `control-plane`, not a per-workspace namespace
+(`docs/run-api.md`, Configuration), and the store is in memory with one replica
+(`docs/run-api.md`, Retention, scale, and durability). The per-run key and the
+attribution dimensions are real in the slice; the per-team isolation story is
+still a target.
+
+What is missing is the join and the lease. Nothing maps a board item to a run,
+and nothing holds a claim with an expiry. FR-4 asserts atomic single-owner
+checkouts (`product_requirements_document_prd.md:21`) but no lease exists in the
+contract, the workflow, or the store.
+
+## Research questions for the `/rpi` pass
+
+These are the questions a research phase must answer before a design is chosen.
+Each external claim carries a marker into [Verification status](#verification-status).
+
+1. **What is a column in each tracker?** GitHub Projects exposes status as a
+   single-select field with options [V1]; whether a board column is that field
+   or a view over it is part of what the pass must pin down. Jira issues have a
+   status and named transitions whose availability depends on the current status
+   [V6]; whether a Jira board column is that status or a separate board-level
+   mapping is part of the same question. Linear issues
+   carry a team-scoped workflow state (`stateId`) with categories such as
+   Backlog and Triage [V8]. The pass must produce a canonical mapping and decide
+   whether a team may define arbitrary columns.
+2. **Can a transition be conditional on a version or etag?** This is the
+   concurrency question. GitHub's `updateProjectV2ItemFieldValue` shows no
+   precondition [U1]. Jira's transition endpoint documents 409 but not as a
+   version precondition [U2]. Linear's `issueUpdate` shows no version field
+   [U3]. If no tracker offers compare-and-set, the platform needs a claim
+   protocol that does not depend on the tracker (see the sketch).
+3. **What identity does an agent present?** The options are a GitHub App
+   installation or a personal access token with the `project` scope [V1], a Jira
+   OAuth 2.0 app or token with Jira scopes [V6], and a Linear personal API key or
+   OAuth2 app [V8]. The pass must determine which identity appears in the
+   tracker's audit trail, whether it can be scoped to one board or team, and
+   whether it is a bot account or a borrowed user token [U8].
+4. **How are per-team credentials held?** FR-10 forbids secrets in agent pods,
+   and the control plane already reads its own credentials from a Kubernetes
+   Secret (`product_requirements_document_prd.md:29`,
+   `architecture_decision_records_adrs.md:12`, `docs/secrets.md:56-66`). A board
+   adapter needs a per-workspace Secret or an external secret store, never a
+   value injected into a run pod. Which tracker supports credentials scoped to
+   one team, and what is the rotation path? [U8]
+5. **What do the rate limits do to a fleet?** GitHub GraphQL allows 5,000 points
+   per hour per user and 5,000 per installation (up to 12,500), with secondary
+   limits of 2,000 points per minute and 100 concurrent requests [V3]. Linear
+   allows 2,500 requests per hour per API-key user, or 5,000 per OAuth-app user,
+   plus a complexity budget [V5]. Jira's app and user limits are open [U4]. The
+   pass must model N concurrent runs against those numbers, including burst and
+   backoff, and decide whether a fleet shares one identity or one per run.
+6. **What is the webhook security and replay model?** GitHub uses
+   `X-Hub-Signature-256`, HMAC-SHA256 over the payload [V2]. Linear uses
+   `Linear-Signature`, HMAC-SHA256 over the raw body, with `Linear-Timestamp`
+   and a recommended 60-second replay window [V4]. Jira uses `X-Hub-Signature`
+   as WebSub `method=signature`, with `X-Atlassian-Webhook-Identifier` stable
+   across retries and `X-Atlassian-Webhook-Retry` for the retry count [V7].
+   Linear and Jira document retries; GitHub's redelivery policy and all three
+   ordering guarantees are open [U9]. The pass must choose a dedupe key, a
+   replay window, and an ordering assumption.
+7. **Can an item carry the run id as a queryable field?** GitHub Projects has a
+   text field type usable through `updateProjectV2ItemFieldValue` [V1], but
+   server-side filtering by a field value is open [U5]. Jira custom fields and
+   JQL are open [U6]. Linear custom fields or labels are open [U7]. If the run
+   id is not queryable, the platform stores the item-to-run mapping and queries
+   by item id.
+8. **What is a handoff on a board?** A move to a column, an assignment, a
+   comment, a subtask, or a linked issue? Can the tracker make the move and the
+   comment atomic, and does it accept an idempotency key? [U10] The answer
+   decides whether the adapter needs an outbox.
+9. **What is a team, and what is a board?** One board per team, one board with
+   team views, or one board per project? Is the unit a GitHub org/project, a
+   Jira project/board, or a Linear team? The per-workspace config object needs a
+   key, and the documents currently use workspace, project, and team
+   interchangeably (`product_requirements_document_prd.md:41`,
+   `infrastructure_helm_kubernetes_specification.md:30`).
+10. **What happens when the move returns 5xx or times out?** Does the tracker
+    support read-after-write, an idempotency key, or a delivery identifier that
+    lets the platform distinguish "not applied" from "applied but unacknowledged"?
+    [U10] This is the failure path that decides whether Option A is operable.
+
+## A sketch of the shape, not a design
+
+These four bullets are the smallest shape the research should test. They are
+not a contract, a schema, or a backlog.
+
+- **`external_ref` on the run.** `{board, item, column, version}` on the run
+  record. The card is referenced, not copied; `version` is whatever precondition
+  the tracker can supply, or empty when it supplies none.
+- **A `Board` adapter interface.** Read an item, move it with an optional
+  precondition, comment, claim, and watch. One implementation per tracker, and
+  the adapter owns auth, retries, and signature verification.
+- **A claim or lease with an expiry.** Recorded both on the board (assignee,
+  label, or run-id field) and in the control plane. It is how FR-4's atomic
+  single-owner checkout survives a tracker with no compare-and-set, and how a
+  dead run's card becomes claimable again.
+- **A per-workspace config object.** Agents, skills, MCP servers, quotas, and
+  the board connection, as a control-plane resource. `workspace_id` becomes a
+  key to that object rather than an attribution string.
+
+## Why this is a new phase, not a continuation
+
+The delivered slice is single-tenant in practice. It has one in-memory store,
+one control-plane replica, one `SandboxTemplate`, one harness, and three-day
+Temporal retention (`docs/run-api.md`, Retention, scale, and durability). A
+board integration adds a second state machine, an external credential per team,
+a reconciliation loop, and a configuration resource that does not exist. It
+changes the control plane's concerns from "start and watch a run" to "own a
+team's workstream," and it changes the promise from a run API to a multi-tenant
+workspace service. That is a new phase, not a flag on the current one.
+
+## Verification status
+
+Markers follow the sibling note `docs/harness-support.md`: `[Vn]` is verified
+with a source and a check date, `[Un]` is unverified with what would settle it.
+All checks were made on 2026-12-11. The repository references in this note are
+checked against the tree on the same date and are not repeated in these tables.
+
+### Verified
+
+| Id | Claim | Source | Checked |
+| --- | --- | --- | --- |
+| V1 | GitHub Projects v2 is managed through the GraphQL API. `updateProjectV2ItemFieldValue` sets an item's field value, including a single-select option and a text value; a project exposes a single-select Status field with options. Mutation tokens need the `project` scope (`read:project` for reads) and can be a personal access token or a GitHub App installation token. A `projects_v2_item` webhook event exists. | https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects | 2026-12-11 |
+| V2 | GitHub webhook deliveries carry `X-Hub-Signature-256`, an HMAC-SHA256 hex digest of the payload prefixed with `sha256=`, computed with the webhook secret. | https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries | 2026-12-11 |
+| V3 | The GitHub GraphQL primary rate limit is 5,000 points per hour per user and 5,000 points per hour per GitHub App installation, rising with repositories and users to a cap of 12,500. Secondary limits include 2,000 points per minute for GraphQL and 100 concurrent requests. | https://docs.github.com/en/graphql/overview/rate-limits-and-node-limits-for-the-graphql-api | 2026-12-11 |
+| V4 | Linear sends `Linear-Signature`, a hex HMAC-SHA256 of the raw body signed with the webhook secret; `Linear-Timestamp` is in milliseconds and Linear recommends rejecting deliveries more than 60 seconds off. `Linear-Delivery` is a UUID per delivery. Failed deliveries retry up to three times after 1 minute, 1 hour, and 6 hours. | https://linear.app/developers/webhooks | 2026-12-11 |
+| V5 | Linear API keys are limited to 2,500 requests per hour per user; OAuth apps to 5,000 per hour per user. API-key requests get 3,000,000 complexity points per hour, and one query may not exceed 10,000 points. Over-limit GraphQL responses are HTTP 429 with `RATELIMITED` and `Retry-After`. | https://linear.app/developers/rate-limiting | 2026-12-11 |
+| V6 | Jira Cloud REST v3 exposes `GET` and `POST /rest/api/3/issue/{issueIdOrKey}/transitions`. The POST takes a transition id and optional fields/update, returns 204, and documents 409 Conflict among its responses. The transitions available depend on the issue's current status. | https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/ | 2026-12-11 |
+| V7 | Jira Cloud webhooks can be signed with a secret and carry `X-Hub-Signature` as WebSub `method=signature` (HMAC). `X-Atlassian-Webhook-Identifier` is unique per tenant and stable across retries; `X-Atlassian-Webhook-Retry` counts retries. Delivery retries up to five times with 5-15 minute randomized backoff, and REST-registered webhooks expire after 30 days unless refreshed. | https://developer.atlassian.com/cloud/jira/platform/webhooks/ | 2026-12-11 |
+| V8 | Linear's API is GraphQL at `https://api.linear.app/graphql`, authenticated with a personal API key or OAuth2. `issueUpdate` sets `stateId`; states are team-scoped workflow states, and an issue created without one lands in the team's first Backlog state, or Triage when that feature is on. | https://linear.app/developers/graphql | 2026-12-11 |
+
+### Unverified
+
+| Id | Claim still open | What would settle it |
+| --- | --- | --- |
+| U1 | Whether GitHub Projects v2 exposes a version, etag, or other precondition on `updateProjectV2ItemFieldValue`, and whether two concurrent field updates can both succeed. | The Projects v2 API reference or schema for a precondition input, or two concurrent mutations against one item with the observed result. |
+| U2 | Whether Jira's 409 on `POST /rest/api/3/issue/{issueIdOrKey}/transitions` is a version precondition or a generic conflict, and whether two concurrent transitions can both apply. | The workflow and transition API docs, or two concurrent transitions with different transition ids against one issue. |
+| U3 | Whether Linear's `issueUpdate` accepts a version or etag precondition. | The Linear GraphQL schema for a version input field, or a concurrent-update test. |
+| U4 | Jira Cloud rate limits for OAuth 2.0, Connect, and Forge apps, including per-user burst behavior. | Atlassian's rate-limit documentation for the relevant app type, or a measured burst against a test tenant. |
+| U5 | Whether GitHub Projects v2 can filter items by a custom field value server-side, rather than fetching items and filtering client-side. | The Projects filtering docs, or a GraphQL query that filters `items` by a field value. |
+| U6 | Whether a Jira custom field can hold the run id and be used in JQL and webhook filters. | Jira custom-field and JQL docs, or a test issue with the field and a matching JQL/webhook filter. |
+| U7 | Whether Linear has custom fields, or only labels, for a run id, and whether either is filterable in GraphQL. | The Linear GraphQL schema and filtering docs. |
+| U8 | Whether GitHub App installation tokens, Jira OAuth 2.0 app tokens, and Linear OAuth app tokens can be scoped to one team or board and produce an audit trail that names the agent. | Each provider's authentication, authorization, and audit-log docs, or a test action observed in the audit log. |
+| U9 | Webhook ordering guarantees for all three trackers, and whether GitHub automatically redelivers failed deliveries and for how long. | Provider webhook delivery docs, or an observed out-of-order or failed delivery. |
+| U10 | Whether each tracker can make a move plus a comment atomic, and whether any accepts an idempotency key or a delivery identifier that distinguishes "not applied" from "applied but unacknowledged". | The mutation and webhook docs, or a retry test after an induced timeout. |

@@ -72,6 +72,7 @@ Secrets handling is described in [docs/secrets.md](docs/secrets.md).
 - [Infrastructure, Helm, and Kubernetes specification](infrastructure_helm_kubernetes_specification.md)
 - [Virtual keys, OTel schema, and analytics specification](virtual_keys_otel_schema_analytics_specification.md)
 - [Meta-agent evaluation and upgrade handoff specification](meta_agent_evaluation_upgrade_handoff_specification.md)
+- [External board integration scope](docs/board-integration.md)
 - [Implementation guide for coding agents](agent_implementation_guide.md)
 - [Target umbrella chart](Chart.yaml)
 - [Target local values](values-local.yaml)
