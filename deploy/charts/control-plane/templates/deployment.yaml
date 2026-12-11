@@ -20,7 +20,10 @@ spec:
         {{- include "control-plane.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "control-plane.serviceAccountName" . }}
-      automountServiceAccountToken: false
+      # The run adapter reads SandboxTemplates and creates Sandboxes and
+      # per-run Secrets through the API server. The Role in
+      # deploy/templates/rbac.yaml bounds what the token can do.
+      automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -60,6 +63,22 @@ spec:
                 secretKeyRef:
                   name: {{ include "control-plane.secretName" . }}
                   key: internalToken
+                  optional: true
+            # Dev-only bearer for the user-facing routes. Shared environments
+            # replace the dev verifier and leave this key out of the Secret.
+            - name: CONTROL_PLANE_DEV_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "control-plane.secretName" . }}
+                  key: devAuthToken
+                  optional: true
+            # PEM-encoded P-256 key for the run claims JWT. Absent in local
+            # development, where the control plane generates an ephemeral key.
+            - name: AGENTO_CLAIMS_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "control-plane.secretName" . }}
+                  key: claimsPrivateKey
                   optional: true
           envFrom:
             - configMapRef:

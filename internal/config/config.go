@@ -3,8 +3,12 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
+	"time"
 )
 
 // DefaultControlPlanePort is the control-plane HTTP port when PORT is unset.
@@ -12,6 +16,33 @@ const DefaultControlPlanePort = 8080
 
 // DefaultMetaAgentPort is the meta-agent HTTP port when PORT is unset.
 const DefaultMetaAgentPort = 8081
+
+// DefaultRunKeyTTL is the virtual-key lifetime when RUN_KEY_TTL is unset.
+const DefaultRunKeyTTL = 24 * time.Hour
+
+// Defaults for the run runtime and the claims token.
+const (
+	DefaultSandboxNamespace  = "control-plane"
+	DefaultSandboxTemplate   = "agent-run"
+	DefaultGatewayURL        = "http://agentgateway.agentgateway-system.svc/v1"
+	DefaultAgentOTLPEndpoint = "http://agento-otel-collector.control-plane.svc:4318"
+	DefaultClaimsIssuer      = "agento-control-plane"
+	DefaultClaimsAudience    = "agento-agent"
+)
+
+// Defaults for the run workflow.
+const (
+	DefaultTemporalHostPort  = "localhost:7233"
+	DefaultTemporalNamespace = "default"
+	DefaultTemporalTaskQueue = "agento-runs"
+)
+
+// Environments understood by Environment.
+const (
+	EnvDevelopment = "development"
+	EnvStaging     = "staging"
+	EnvProduction  = "production"
+)
 
 // Port returns the HTTP port from PORT, or def when PORT is unset or empty.
 // It rejects values that are not a usable TCP port.
@@ -25,4 +56,220 @@ func Port(def int) (int, error) {
 		return 0, fmt.Errorf("invalid PORT %q: must be an integer between 1 and 65535", raw)
 	}
 	return port, nil
+}
+
+// Environment returns the deployment environment from AGENTO_ENV, or def when
+// it is unset. Values are case-insensitive and limited to the known
+// environments, so a typo cannot silently disable the production guards.
+func Environment(def string) (string, error) {
+	raw := os.Getenv("AGENTO_ENV")
+	if raw == "" {
+		return def, nil
+	}
+	environment := strings.ToLower(strings.TrimSpace(raw))
+	switch environment {
+	case EnvDevelopment, EnvStaging, EnvProduction:
+		return environment, nil
+	default:
+		return "", fmt.Errorf(
+			"invalid AGENTO_ENV %q: must be %q, %q, or %q",
+			raw, EnvDevelopment, EnvStaging, EnvProduction,
+		)
+	}
+}
+
+// LiteLLMURL returns LITELLM_URL, the proxy base URL. An empty value leaves
+// the key client stubbed.
+func LiteLLMURL() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("LITELLM_URL"))
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("invalid LITELLM_URL %q: must be an absolute http or https URL", raw)
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
+// LiteLLMMasterKey returns LITELLM_MASTER_KEY. The value is never echoed.
+func LiteLLMMasterKey() (string, error) {
+	return serviceToken("LITELLM_MASTER_KEY")
+}
+
+// RunKeyTTL returns RUN_KEY_TTL, or DefaultRunKeyTTL when it is unset. It
+// rejects values that are not a positive duration.
+func RunKeyTTL() (time.Duration, error) {
+	raw := os.Getenv("RUN_KEY_TTL")
+	if raw == "" {
+		return DefaultRunKeyTTL, nil
+	}
+	ttl, err := time.ParseDuration(raw)
+	if err != nil || ttl <= 0 {
+		return 0, fmt.Errorf("invalid RUN_KEY_TTL %q: must be a positive duration such as 24h", raw)
+	}
+	return ttl, nil
+}
+
+// DevAuthToken returns CONTROL_PLANE_DEV_AUTH_TOKEN. An empty value disables
+// the development verifier, so every user-facing request is rejected.
+func DevAuthToken() (string, error) {
+	return serviceToken("CONTROL_PLANE_DEV_AUTH_TOKEN")
+}
+
+// InternalServiceToken returns INTERNAL_SERVICE_TOKEN, the bearer token the
+// workflow's revoke activity presents to the internal endpoint.
+func InternalServiceToken() (string, error) {
+	return serviceToken("INTERNAL_SERVICE_TOKEN")
+}
+
+// RuntimeMode returns RUNTIME_MODE, or "sandbox" when it is unset. The caller
+// validates it with sandbox.Parse.
+func RuntimeMode() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("RUNTIME_MODE"))
+	if raw == "" {
+		return "sandbox", nil
+	}
+	return raw, nil
+}
+
+// SandboxNamespace returns SANDBOX_NAMESPACE, where run Sandboxes and the
+// SandboxTemplate live.
+func SandboxNamespace() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("SANDBOX_NAMESPACE"))
+	if raw == "" {
+		return DefaultSandboxNamespace, nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("invalid SANDBOX_NAMESPACE %q: must not contain whitespace", raw)
+	}
+	return raw, nil
+}
+
+// SandboxTemplateName returns SANDBOX_TEMPLATE, the blueprint copied into
+// each Sandbox.
+func SandboxTemplateName() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("SANDBOX_TEMPLATE"))
+	if raw == "" {
+		return DefaultSandboxTemplate, nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("invalid SANDBOX_TEMPLATE %q: must not contain whitespace", raw)
+	}
+	return raw, nil
+}
+
+// GatewayURL returns GATEWAY_URL, the OpenAI-compatible endpoint the agent pod
+// calls.
+func GatewayURL() (string, error) {
+	return httpURL("GATEWAY_URL", DefaultGatewayURL)
+}
+
+// AgentOTLPEndpoint returns AGENT_OTEL_EXPORTER_OTLP_ENDPOINT, the Collector
+// endpoint injected into the agent pod's environment.
+func AgentOTLPEndpoint() (string, error) {
+	return httpURL("AGENT_OTEL_EXPORTER_OTLP_ENDPOINT", DefaultAgentOTLPEndpoint)
+}
+
+// TemporalHostPort returns TEMPORAL_HOSTPORT, the Temporal frontend address.
+// An empty value uses the local development default.
+func TemporalHostPort() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("TEMPORAL_HOSTPORT"))
+	if raw == "" {
+		raw = DefaultTemporalHostPort
+	}
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil || host == "" || port == "" {
+		return "", fmt.Errorf("invalid TEMPORAL_HOSTPORT %q: must be host:port such as localhost:7233", raw)
+	}
+	return raw, nil
+}
+
+// TemporalNamespace returns TEMPORAL_NAMESPACE, or "default".
+func TemporalNamespace() (string, error) {
+	return nonEmptyDefault("TEMPORAL_NAMESPACE", DefaultTemporalNamespace)
+}
+
+// TemporalTaskQueue returns TEMPORAL_TASK_QUEUE, or "agento-runs".
+func TemporalTaskQueue() (string, error) {
+	return nonEmptyDefault("TEMPORAL_TASK_QUEUE", DefaultTemporalTaskQueue)
+}
+
+// WorkflowWorker reports whether this process should run the Temporal worker.
+// It defaults to false so a developer can run the HTTP server without a
+// worker and tests never start one by accident.
+func WorkflowWorker() (bool, error) {
+	raw := strings.TrimSpace(os.Getenv("WORKFLOW_WORKER"))
+	if raw == "" {
+		return false, nil
+	}
+	enabled, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid WORKFLOW_WORKER %q: must be a boolean such as true", raw)
+	}
+	return enabled, nil
+}
+
+// ClaimsIssuer returns AGENTO_CLAIMS_ISSUER, or the platform default.
+func ClaimsIssuer() (string, error) {
+	return nonEmptyDefault("AGENTO_CLAIMS_ISSUER", DefaultClaimsIssuer)
+}
+
+// ClaimsAudience returns AGENTO_CLAIMS_AUDIENCE, or the platform default.
+func ClaimsAudience() (string, error) {
+	return nonEmptyDefault("AGENTO_CLAIMS_AUDIENCE", DefaultClaimsAudience)
+}
+
+// ClaimsPrivateKey returns AGENTO_CLAIMS_PRIVATE_KEY, a PEM-encoded P-256
+// key. The value is never echoed. An empty value lets the caller generate an
+// ephemeral key in development.
+func ClaimsPrivateKey() (string, error) {
+	return strings.TrimSpace(os.Getenv("AGENTO_CLAIMS_PRIVATE_KEY")), nil
+}
+
+// ClaimsPrivateKeyFile returns AGENTO_CLAIMS_PRIVATE_KEY_FILE, a path to a
+// PEM-encoded P-256 key. The caller reads the file.
+func ClaimsPrivateKeyFile() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("AGENTO_CLAIMS_PRIVATE_KEY_FILE"))
+	if raw == "" {
+		return "", nil
+	}
+	return raw, nil
+}
+
+func httpURL(name, def string) (string, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def, nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("invalid %s %q: must be an absolute http or https URL", name, raw)
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
+func nonEmptyDefault(name, def string) (string, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def, nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("invalid %s %q: must not contain whitespace", name, raw)
+	}
+	return raw, nil
+}
+
+func serviceToken(name string) (string, error) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		// Never echo the value: it is a credential.
+		return "", fmt.Errorf("invalid %s: must not contain whitespace", name)
+	}
+	return raw, nil
 }

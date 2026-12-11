@@ -1,0 +1,357 @@
+// Package workflow owns the run lifecycle.
+//
+// RunWorkflow is the only writer of a run's status. It creates the Sandbox,
+// watches it through two long-running activities, classifies an exhausted
+// budget, and revokes the virtual key on a disconnected context after every
+// outcome, including cancellation.
+package workflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+	sdkworkflow "go.temporal.io/sdk/workflow"
+
+	"github.com/bolacha/agento/internal/runs"
+	"github.com/bolacha/agento/internal/sandbox"
+)
+
+const (
+	// DefaultPollInterval is how often a watch activity reads Sandbox state.
+	// One activity loops, so this interval never adds workflow history.
+	DefaultPollInterval = 2 * time.Second
+
+	// HeartbeatTimeout lets a worker crash be noticed while a watch activity
+	// is blocked. A heartbeat is recorded every poll.
+	HeartbeatTimeout = 30 * time.Second
+
+	// RevokeTimeout bounds one attempt of the revoke activity. A transient
+	// failure retries without a total-attempt limit, so revocation keeps
+	// trying until the key is gone.
+	RevokeTimeout = time.Minute
+)
+
+// Input is the workflow's serializable input.
+//
+// It repeats the run fields with JSON tags because runs.Run hides its
+// identifiers from the public contract. The virtual key is not part of the
+// input; the activities read it from the store by run id.
+type Input struct {
+	RunID       string        `json:"run_id"`
+	WorkspaceID string        `json:"workspace_id"`
+	ProjectID   string        `json:"project_id"`
+	SpecID      string        `json:"spec_id"`
+	Agent       string        `json:"agent"`
+	Model       string        `json:"model"`
+	KeyAlias    string        `json:"key_alias"`
+	PodName     string        `json:"pod_name"`
+	BudgetUSD   float64       `json:"budget_usd"`
+	CreatedAt   time.Time     `json:"created_at"`
+	Namespace   string        `json:"namespace"`
+	Timeout     time.Duration `json:"timeout"`
+}
+
+// InputFromRequest builds the workflow input from the control plane's start
+// request.
+func InputFromRequest(req runs.StartRequest) Input {
+	return Input{
+		RunID:       req.Run.ID,
+		WorkspaceID: req.Run.WorkspaceID,
+		ProjectID:   req.Run.ProjectID,
+		SpecID:      req.Run.SpecID,
+		Agent:       req.Run.Agent,
+		Model:       req.Run.Model,
+		KeyAlias:    req.Run.KeyAlias,
+		PodName:     req.Run.PodName,
+		BudgetUSD:   req.Run.BudgetUSD,
+		CreatedAt:   req.Run.CreatedAt,
+		Namespace:   req.Namespace,
+		Timeout:     req.Timeout,
+	}
+}
+
+func (in Input) run() runs.Run {
+	return runs.Run{
+		ID:          in.RunID,
+		WorkspaceID: in.WorkspaceID,
+		ProjectID:   in.ProjectID,
+		SpecID:      in.SpecID,
+		Agent:       in.Agent,
+		Model:       in.Model,
+		Status:      runs.StatusPending,
+		KeyAlias:    in.KeyAlias,
+		PodName:     in.PodName,
+		BudgetUSD:   in.BudgetUSD,
+		CreatedAt:   in.CreatedAt,
+		UpdatedAt:   in.CreatedAt,
+	}
+}
+
+// RunWorkflow is the run state machine. It returns its final view, so tests
+// and operators can read the status sequence without replaying history.
+func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) {
+	if in.Timeout <= 0 {
+		// The handler always sets a timeout; this keeps a direct start or an
+		// older caller bounded too.
+		in.Timeout = 24 * time.Hour
+	}
+
+	view = runs.View{
+		Run:           in.run(),
+		StatusHistory: []runs.Status{runs.StatusPending},
+	}
+	view.Run.Status = runs.StatusPending
+	view.Run.UpdatedAt = sdkworkflow.Now(ctx)
+	view.Run.Error = nil
+
+	if err := sdkworkflow.SetQueryHandler(ctx, runs.QueryName, func() (runs.View, error) {
+		return view, nil
+	}); err != nil {
+		return view, fmt.Errorf("register run query: %w", err)
+	}
+
+	setStatus := func(status runs.Status) {
+		if view.Run.Status == status {
+			return
+		}
+		view.Run.Status = status
+		view.Run.UpdatedAt = sdkworkflow.Now(ctx)
+		view.StatusHistory = append(view.StatusHistory, status)
+	}
+
+	var ref sandbox.RunRef
+	var canceled bool
+
+	defer func() {
+		if temporal.IsCanceledError(ctx.Err()) {
+			setStatus(runs.StatusCanceled)
+			canceled = true
+		}
+
+		if canceled {
+			// Suspend the Sandbox so it stops consuming resources before its
+			// shutdownTime. The name is deterministic, so this still reaches
+			// a Sandbox created by a CreateRun that was canceled before it
+			// could return its ref. A failure here cannot block revocation.
+			cancelRef := ref
+			if cancelRef.Name == "" {
+				cancelRef = sandbox.RunRef{Namespace: in.Namespace, Name: "run-" + in.RunID}
+			}
+			suspendCtx, cancelSuspend := sdkworkflow.NewDisconnectedContext(ctx)
+			defer cancelSuspend()
+			suspendCtx = sdkworkflow.WithActivityOptions(suspendCtx, sdkworkflow.ActivityOptions{
+				StartToCloseTimeout: 30 * time.Second,
+				RetryPolicy: &temporal.RetryPolicy{
+					InitialInterval:    time.Second,
+					BackoffCoefficient: 2,
+					MaximumInterval:    5 * time.Second,
+					MaximumAttempts:    3,
+				},
+			})
+			var suspended any
+			if suspendErr := sdkworkflow.ExecuteActivity(
+				suspendCtx, (*Activities).CancelRun, cancelRef,
+			).Get(suspendCtx, &suspended); suspendErr != nil {
+				sdkworkflow.GetLogger(ctx).Warn("suspend canceled run", "error", suspendErr)
+			}
+		}
+
+		// No MaximumAttempts: a transient LiteLLM failure keeps retrying
+		// until the key is gone. A missing key is non-retryable and ends the
+		// workflow instead of burning attempts for the retention window.
+		// The disconnected context means cancellation cannot skip this work.
+		revokeCtx, cancelRevoke := sdkworkflow.NewDisconnectedContext(ctx)
+		defer cancelRevoke()
+		revokeCtx = sdkworkflow.WithActivityOptions(revokeCtx, sdkworkflow.ActivityOptions{
+			StartToCloseTimeout: RevokeTimeout,
+			RetryPolicy: &temporal.RetryPolicy{
+				InitialInterval:    time.Second,
+				BackoffCoefficient: 2,
+				MaximumInterval:    30 * time.Second,
+			},
+		})
+		if revokeErr := sdkworkflow.ExecuteActivity(
+			revokeCtx, (*Activities).RevokeKey, in.RunID,
+		).Get(revokeCtx, nil); revokeErr != nil {
+			err = errors.Join(err, fmt.Errorf("revoke run key: %w", revokeErr))
+		}
+	}()
+
+	// Creation belongs to the workflow. The handler has already minted the
+	// key and stored the run; CreateRun reads the key, signs the claims, and
+	// asks the adapter for the Sandbox.
+	createCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
+		StartToCloseTimeout: 2 * time.Minute,
+		// The adapter's Create is not idempotent at the API-server level.
+		// Retrying it could leave a second Sandbox, so one attempt and a
+		// failed run is safer than a duplicate.
+		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
+	if createErr := sdkworkflow.ExecuteActivity(createCtx, (*Activities).CreateRun, in).Get(createCtx, &ref); createErr != nil {
+		if temporal.IsCanceledError(ctx.Err()) {
+			return view, nil
+		}
+		setStatus(runs.StatusFailed)
+		view.Run.Error = errorPtr("could not create the agent sandbox")
+		sdkworkflow.GetLogger(ctx).Error("create run sandbox", "error", createErr)
+		return view, nil
+	}
+	if ref.Name != "" {
+		view.Run.PodName = ref.Name
+	}
+
+	watchCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
+		StartToCloseTimeout: in.Timeout + time.Minute,
+		HeartbeatTimeout:    HeartbeatTimeout,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    30 * time.Second,
+		},
+	})
+
+	var readyState sandbox.RunState
+	if readyErr := sdkworkflow.ExecuteActivity(watchCtx, (*Activities).WaitReady, ref).Get(watchCtx, &readyState); readyErr != nil {
+		if temporal.IsCanceledError(ctx.Err()) {
+			return view, nil
+		}
+		setStatus(runs.StatusFailed)
+		view.Run.Error = errorPtr("could not observe the agent sandbox")
+		sdkworkflow.GetLogger(ctx).Error("wait for run sandbox", "error", readyErr)
+		return view, nil
+	}
+
+	// A very short run can finish before Ready. Record running first so the
+	// public sequence is still pending, running, terminal.
+	setStatus(runs.StatusRunning)
+
+	final := readyState
+	if !final.Terminal() {
+		if finalErr := sdkworkflow.ExecuteActivity(watchCtx, (*Activities).AwaitFinished, ref).Get(watchCtx, &final); finalErr != nil {
+			if temporal.IsCanceledError(ctx.Err()) {
+				return view, nil
+			}
+			setStatus(runs.StatusFailed)
+			view.Run.Error = errorPtr("could not observe the agent sandbox")
+			sdkworkflow.GetLogger(ctx).Error("await run sandbox", "error", finalErr)
+			return view, nil
+		}
+	}
+
+	switch final {
+	case sandbox.RunSucceeded:
+		setStatus(runs.StatusSucceeded)
+	case sandbox.RunCanceled:
+		setStatus(runs.StatusCanceled)
+	case sandbox.RunFailed:
+		// Classify before writing the terminal status so a client never sees
+		// a transient "failed" for a run that exhausted its budget.
+		exhausted := classifyBudget(ctx, in.RunID, in.BudgetUSD)
+		if exhausted {
+			setStatus(runs.StatusBudgetExhausted)
+			view.Run.Error = errorPtr("run exhausted its budget")
+		} else {
+			setStatus(runs.StatusFailed)
+			view.Run.Error = errorPtr("agent pod exited unsuccessfully")
+		}
+	default:
+		setStatus(runs.StatusFailed)
+		view.Run.Error = errorPtr("agent sandbox ended in an unknown state")
+	}
+
+	return view, nil
+}
+
+func classifyBudget(ctx sdkworkflow.Context, runID string, budgetUSD float64) bool {
+	ctx = sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
+		StartToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    5 * time.Second,
+			MaximumAttempts:    3,
+		},
+	})
+	var exhausted bool
+	if err := sdkworkflow.ExecuteActivity(
+		ctx, (*Activities).ClassifyBudget, runID, budgetUSD,
+	).Get(ctx, &exhausted); err != nil {
+		// Classification is best-effort: a failure leaves the run failed.
+		sdkworkflow.GetLogger(ctx).Warn("classify run budget", "error", err)
+		return false
+	}
+	return exhausted
+}
+
+func errorPtr(message string) *string {
+	return &message
+}
+
+// Starter starts and cancels run workflows through Temporal.
+type Starter struct {
+	client    client.Client
+	taskQueue string
+}
+
+var _ runs.Workflow = (*Starter)(nil)
+
+// NewStarter returns a workflow starter on taskQueue.
+func NewStarter(client client.Client, taskQueue string) *Starter {
+	return &Starter{client: client, taskQueue: taskQueue}
+}
+
+// Start implements runs.Workflow.
+func (s *Starter) Start(ctx context.Context, req runs.StartRequest) error {
+	if s == nil || s.client == nil {
+		return errors.New("workflow: starter has no Temporal client")
+	}
+	if req.Run.ID == "" {
+		return errors.New("workflow: run id is required")
+	}
+	if s.taskQueue == "" {
+		return errors.New("workflow: task queue is required")
+	}
+
+	options := client.StartWorkflowOptions{
+		ID:                       req.Run.ID,
+		TaskQueue:                s.taskQueue,
+		WorkflowIDReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+		WorkflowExecutionTimeout: 0,
+		// A run's memo carries the fields an operator lists without a query.
+		Memo: map[string]any{
+			"pod_name":   req.Run.PodName,
+			"budget_usd": req.Run.BudgetUSD,
+		},
+	}
+	if _, err := s.client.ExecuteWorkflow(ctx, options, RunWorkflow, InputFromRequest(req)); err != nil {
+		var started *serviceerror.WorkflowExecutionAlreadyStarted
+		if errors.As(err, &started) {
+			// The workflow id is the run id, so a repeated start is a retry,
+			// not a second run.
+			return nil
+		}
+		return fmt.Errorf("workflow: start run %q: %w", req.Run.ID, err)
+	}
+	return nil
+}
+
+// Cancel implements runs.Workflow.
+func (s *Starter) Cancel(ctx context.Context, runID string) error {
+	if s == nil || s.client == nil {
+		return errors.New("workflow: starter has no Temporal client")
+	}
+	if err := s.client.CancelWorkflow(ctx, runID, ""); err != nil {
+		var notFound *serviceerror.NotFound
+		if errors.As(err, &notFound) {
+			return runs.ErrNotFound
+		}
+		return fmt.Errorf("workflow: cancel run %q: %w", runID, err)
+	}
+	return nil
+}

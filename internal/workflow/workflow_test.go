@@ -1,0 +1,418 @@
+package workflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/testsuite"
+
+	"github.com/bolacha/agento/internal/claims"
+	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/runs"
+	"github.com/bolacha/agento/internal/sandbox"
+)
+
+const testRunID = "11111111-1111-4111-8111-111111111111"
+
+type fakeRuntime struct {
+	mu          sync.Mutex
+	states      []sandbox.RunState
+	statusCalls int
+	creates     []sandbox.RunRequest
+	createErr   error
+	cancels     int
+}
+
+func (f *fakeRuntime) Create(_ context.Context, req sandbox.RunRequest) (sandbox.RunRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.createErr != nil {
+		return sandbox.RunRef{}, f.createErr
+	}
+	f.creates = append(f.creates, req)
+	return sandbox.RunRef{Namespace: req.Namespace, Name: "run-" + req.RunID}, nil
+}
+
+func (f *fakeRuntime) Status(context.Context, sandbox.RunRef) (sandbox.RunState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.states) == 0 {
+		return sandbox.RunRunning, nil
+	}
+	index := f.statusCalls
+	f.statusCalls++
+	if index >= len(f.states) {
+		index = len(f.states) - 1
+	}
+	return f.states[index], nil
+}
+
+func (f *fakeRuntime) Cancel(context.Context, sandbox.RunRef) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancels++
+	return nil
+}
+
+func (f *fakeRuntime) Delete(context.Context, sandbox.RunRef) error { return nil }
+
+func (f *fakeRuntime) createRequests() []sandbox.RunRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]sandbox.RunRequest(nil), f.creates...)
+}
+
+type fakeKeys struct {
+	mu        sync.Mutex
+	info      litellm.KeyInfo
+	infoErr   error
+	deleted   []string
+	deleteErr error
+	infos     int
+}
+
+func (f *fakeKeys) Generate(context.Context, litellm.GenerateRequest) (litellm.Generated, error) {
+	return litellm.Generated{Key: "sk-generated"}, nil
+}
+
+func (f *fakeKeys) Info(context.Context, string) (litellm.KeyInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.infos++
+	return f.info, f.infoErr
+}
+
+func (f *fakeKeys) Delete(_ context.Context, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	f.deleted = append(f.deleted, key)
+	return nil
+}
+
+func (f *fakeKeys) deletedKeys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.deleted...)
+}
+
+type fakeClaims struct {
+	mu     sync.Mutex
+	signed []claims.Claims
+}
+
+func (f *fakeClaims) Sign(c claims.Claims) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.signed = append(f.signed, c)
+	return fmt.Sprintf("jwt-test-%d", len(f.signed)), nil
+}
+
+func (f *fakeClaims) requests() []claims.Claims {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]claims.Claims(nil), f.signed...)
+}
+
+type testEnv struct {
+	runtime    *fakeRuntime
+	keys       *fakeKeys
+	store      *runs.MemoryStore
+	claims     *fakeClaims
+	activities *Activities
+}
+
+func newTestEnv(t *testing.T, states ...sandbox.RunState) *testEnv {
+	t.Helper()
+
+	store := runs.NewMemoryStore()
+	now := time.Now().UTC()
+	_, err := store.Create(
+		context.Background(),
+		runs.Run{
+			ID:          testRunID,
+			WorkspaceID: "ws-1",
+			ProjectID:   "proj-1",
+			SpecID:      "spec-1",
+			Agent:       "coder",
+			Model:       "deepseek-chat",
+			Status:      runs.StatusPending,
+			KeyAlias:    "run-" + testRunID,
+			PodName:     "run-" + testRunID,
+			BudgetUSD:   1.5,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		"idem-test",
+		"hash-test",
+		func(context.Context) (string, error) { return "sk-test", nil },
+	)
+	if err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+
+	env := &testEnv{
+		runtime: &fakeRuntime{states: states},
+		keys:    &fakeKeys{},
+		store:   store,
+		claims:  &fakeClaims{},
+	}
+	env.activities = &Activities{
+		Runtime:      env.runtime,
+		Keys:         env.keys,
+		Store:        env.store,
+		Claims:       env.claims,
+		Namespace:    "control-plane",
+		PollInterval: time.Millisecond,
+	}
+	return env
+}
+
+func testInput() Input {
+	return Input{
+		RunID:       testRunID,
+		WorkspaceID: "ws-1",
+		ProjectID:   "proj-1",
+		SpecID:      "spec-1",
+		Agent:       "coder",
+		Model:       "deepseek-chat",
+		KeyAlias:    "run-" + testRunID,
+		PodName:     "run-" + testRunID,
+		BudgetUSD:   1.5,
+		CreatedAt:   time.Now().UTC(),
+		Namespace:   "control-plane",
+		Timeout:     time.Minute,
+	}
+}
+
+func (e *testEnv) execute(t *testing.T, setup func(*testsuite.TestWorkflowEnvironment)) (runs.View, error) {
+	t.Helper()
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(RunWorkflow)
+	env.RegisterActivity(e.activities)
+	if setup != nil {
+		setup(env)
+	}
+	env.ExecuteWorkflow(RunWorkflow, testInput())
+
+	workflowErr := env.GetWorkflowError()
+	var view runs.View
+	resultErr := env.GetWorkflowResult(&view)
+	if resultErr != nil {
+		return runs.View{}, errors.Join(workflowErr, resultErr)
+	}
+	return view, workflowErr
+}
+
+func assertHistory(t *testing.T, got []runs.Status, want ...runs.Status) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("status history = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("status history = %v, want %v", got, want)
+		}
+	}
+}
+
+func assertOneRevoke(t *testing.T, env *testEnv) {
+	t.Helper()
+	deleted := env.keys.deletedKeys()
+	if len(deleted) != 1 {
+		t.Fatalf("key delete calls = %d, want exactly 1", len(deleted))
+	}
+	if deleted[0] != "sk-test" {
+		t.Fatalf("deleted key = %q, want the minted key", deleted[0])
+	}
+}
+
+func TestRunWorkflowSucceeds(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunRunning, sandbox.RunSucceeded)
+
+	view, err := env.execute(t, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusSucceeded {
+		t.Fatalf("status = %q, want succeeded", view.Run.Status)
+	}
+	assertHistory(t, view.StatusHistory,
+		runs.StatusPending, runs.StatusRunning, runs.StatusSucceeded)
+	assertOneRevoke(t, env)
+	t.Logf("status history: %v; key delete calls: %d", view.StatusHistory, len(env.keys.deletedKeys()))
+
+	creates := env.runtime.createRequests()
+	if len(creates) != 1 {
+		t.Fatalf("runtime Create calls = %d, want 1", len(creates))
+	}
+	if creates[0].Key != "sk-test" {
+		t.Fatalf("runtime key = %q, want the stored key", creates[0].Key)
+	}
+	if creates[0].Claims == "" {
+		t.Fatal("runtime claims = empty, want a signed token")
+	}
+	if creates[0].SecretName != "run-"+testRunID {
+		t.Fatalf("secret name = %q, want run-%s", creates[0].SecretName, testRunID)
+	}
+	if got := env.claims.requests(); len(got) != 1 {
+		t.Fatalf("claims Sign calls = %d, want 1", len(got))
+	}
+	if env.runtime.statusCalls < 4 {
+		t.Fatalf("status polls = %d, want at least 4", env.runtime.statusCalls)
+	}
+}
+
+func TestRunWorkflowAgentFailure(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunRunning, sandbox.RunFailed)
+
+	view, err := env.execute(t, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if view.Run.Error == nil {
+		t.Fatal("run error = nil, want a failure message")
+	}
+	assertHistory(t, view.StatusHistory,
+		runs.StatusPending, runs.StatusRunning, runs.StatusFailed)
+	assertOneRevoke(t, env)
+	t.Logf("status history: %v; key delete calls: %d", view.StatusHistory, len(env.keys.deletedKeys()))
+}
+
+func TestRunWorkflowBudgetExhausted(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunRunning, sandbox.RunFailed)
+	env.keys.info = litellm.KeyInfo{Spend: 1.5, MaxBudget: 1.5}
+
+	view, err := env.execute(t, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusBudgetExhausted {
+		t.Fatalf("status = %q, want budget_exhausted", view.Run.Status)
+	}
+	if view.Run.Error == nil || !strings.Contains(*view.Run.Error, "budget") {
+		t.Fatalf("run error = %v, want a budget message", view.Run.Error)
+	}
+	assertHistory(t, view.StatusHistory,
+		runs.StatusPending, runs.StatusRunning, runs.StatusBudgetExhausted)
+	assertOneRevoke(t, env)
+	t.Logf("status history: %v; key delete calls: %d", view.StatusHistory, len(env.keys.deletedKeys()))
+}
+
+func TestRunWorkflowCanceled(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning)
+
+	view, err := env.execute(t, func(env *testsuite.TestWorkflowEnvironment) {
+		env.RegisterDelayedCallback(func() {
+			env.CancelWorkflow()
+		}, 20*time.Millisecond)
+	})
+	if err != nil && !temporal.IsCanceledError(err) {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusCanceled {
+		t.Fatalf("status = %q, want canceled", view.Run.Status)
+	}
+	assertHistory(t, view.StatusHistory,
+		runs.StatusPending, runs.StatusRunning, runs.StatusCanceled)
+	assertOneRevoke(t, env)
+	t.Logf("status history: %v; key delete calls: %d", view.StatusHistory, len(env.keys.deletedKeys()))
+	if env.runtime.cancels != 1 {
+		t.Fatalf("runtime Cancel calls = %d, want 1", env.runtime.cancels)
+	}
+}
+
+func TestRunWorkflowCreateFailureStillRevokes(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending)
+	env.runtime.createErr = errors.New("sandbox API unavailable")
+
+	view, err := env.execute(t, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	assertHistory(t, view.StatusHistory, runs.StatusPending, runs.StatusFailed)
+	assertOneRevoke(t, env)
+}
+
+func TestRunWorkflowMissingKeyFailsFast(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending)
+
+	// Simulate a control-plane restart: the workflow exists, the in-memory
+	// store no longer has the run.
+	env.store = runs.NewMemoryStore()
+	env.activities.Store = env.store
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = env.execute(t, nil)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("workflow did not end; a missing key must be non-retryable")
+	}
+
+	if got := env.keys.deletedKeys(); len(got) != 0 {
+		t.Fatalf("key delete calls = %d, want 0 (the key is unrecoverable)", len(got))
+	}
+}
+
+func TestActivityClassifyBudgetUsesSpendAndLimit(t *testing.T) {
+	tests := []struct {
+		name    string
+		info    litellm.KeyInfo
+		budget  float64
+		want    bool
+		wantErr bool
+	}{
+		{
+			name:   "spend below the key limit",
+			info:   litellm.KeyInfo{Spend: 0.4, MaxBudget: 1.5},
+			budget: 1.5,
+			want:   false,
+		},
+		{
+			name:   "spend at the key limit",
+			info:   litellm.KeyInfo{Spend: 1.5, MaxBudget: 1.5},
+			budget: 1.5,
+			want:   true,
+		},
+		{
+			name:   "the request budget is the fallback",
+			info:   litellm.KeyInfo{Spend: 2},
+			budget: 2,
+			want:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newTestEnv(t, sandbox.RunPending)
+			env.keys.info = tt.info
+			got, err := env.activities.ClassifyBudget(context.Background(), testRunID, tt.budget)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ClassifyBudget() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Fatalf("ClassifyBudget() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

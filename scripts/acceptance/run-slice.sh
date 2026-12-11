@@ -1,0 +1,793 @@
+#!/usr/bin/env bash
+#
+# End-to-end acceptance for the run-api vertical slice. It brings the cluster
+# telemetry stack to the state `make telemetry-install` describes, starts a
+# host control plane on :18080 against in-cluster LiteLLM and Temporal, creates
+# a run, and checks the six results from the Phase 7 outline in order:
+#
+#   1. create returns a key, a replay is stable, and reads hide it
+#   2. one Ready Sandbox, env from the run Secret, no provider key in the pod
+#   3. the pod log shows a completion through the gateway and its OTLP trace
+#   4. GET walked pending -> running -> succeeded
+#   5. the run key is gone and a second revoke returns 204
+#   6. the run's own trace carries the five dimensions in Langfuse, and a
+#      synthetic fake-key span reads [REDACTED]
+#
+# Every observed value is written to ledger/evidence/acceptance-<timestamp>.md.
+# The script exits non-zero if any check fails. It is re-runnable on a cluster
+# where `make telemetry-install` already ran.
+
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+
+cd "$ACCEPT_ROOT"
+
+CP_PORT="${CP_PORT:-18080}"
+API="http://127.0.0.1:$CP_PORT"
+RUN_TIMEOUT_SECONDS="${RUN_TIMEOUT_SECONDS:-120}"
+BUDGET_USD="${BUDGET_USD:-0.10}"
+WORKSPACE_ID="ws-acceptance"
+PROJECT_ID="proj-acceptance"
+SPEC_ID="spec-acceptance"
+AGENT="agent-acceptance"
+MODEL="deepseek-chat"
+
+CP_PID=""
+LITELLM_PF_PID=""
+TEMPORAL_PF_PID=""
+LANGFUSE_PF_PID=""
+RUN_ID=""
+RUN_KEY=""
+RUN_ALIAS=""
+RUN_POD=""
+RUN_TRACE_ID=""
+RUN_STATUSES=()
+TIMELINE=""
+LITELLM_PORT=""
+TEMPORAL_PORT=""
+LANGFUSE_PORT=""
+LITELLM_URL=""
+TEMPORAL_HOSTPORT=""
+LANGFUSE_URL=""
+DEV_TOKEN=""
+INTERNAL_TOKEN=""
+LITELLM_MASTER_KEY=""
+
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  set +e
+  if [ -n "$RUN_ID" ] && [ "${KEEP_RESOURCES:-0}" != "1" ]; then
+    kubectl -n control-plane delete sandbox "run-$RUN_ID" --ignore-not-found --wait=false >/dev/null 2>&1
+    kubectl -n control-plane delete secret "run-$RUN_ID" --ignore-not-found >/dev/null 2>&1
+  fi
+  stop_pid "$CP_PID"
+  stop_pid "$LITELLM_PF_PID"
+  stop_pid "$TEMPORAL_PF_PID"
+  stop_pid "$LANGFUSE_PF_PID"
+  rm -rf "$ACCEPT_TMP"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+finish() {
+  section "Result"
+  if [ "$ACCEPT_FAIL" -ne 0 ]; then
+    record "**RESULT: FAIL** — one or more checks failed."
+    record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
+    if [ -s "$ACCEPT_TMP/control-plane.log" ]; then
+      record "### Control-plane log (tail)"
+      printf '```text\n' >>"$ACCEPT_TRANSCRIPT"
+      tail -n 20 "$ACCEPT_TMP/control-plane.log" | tee -a "$ACCEPT_TRANSCRIPT" || true
+      printf '```\n' >>"$ACCEPT_TRANSCRIPT"
+    fi
+    exit 1
+  fi
+  record "**RESULT: PASS** — all six checks passed."
+  record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
+  exit 0
+}
+
+record_status() {
+  local status="$1"
+  if [ "${#RUN_STATUSES[@]}" -eq 0 ] || [ "${RUN_STATUSES[${#RUN_STATUSES[@]}-1]}" != "$status" ]; then
+    RUN_STATUSES+=("$status")
+    if [ -z "$TIMELINE" ]; then
+      TIMELINE="t+$(elapsed) $status"
+    else
+      TIMELINE="$TIMELINE -> $status (t+$(elapsed))"
+    fi
+  fi
+}
+
+run_make() {
+  local target="$1"
+  local log="$ACCEPT_TMP/make-$target.log"
+  note "make $target (log: $log)"
+  if make -C "$ACCEPT_ROOT" "$target" >"$log" 2>&1; then
+    pass "make $target exited 0"
+    tail -n 4 "$log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+  else
+    fail "make $target failed"
+    tail -n 30 "$log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+}
+
+wait_workload() {
+  local kind="$1" name="$2" timeout="$3"
+  if kubectl -n control-plane rollout status "$kind/$name" --timeout="${timeout}s" >/dev/null 2>&1; then
+    pass "$kind/$name ready"
+  else
+    fail "$kind/$name did not become ready in ${timeout}s"
+  fi
+}
+
+start_forward() {
+  local ns="$1" svc="$2" mapping="$3" name="$4"
+  local local_port="${mapping%%:*}"
+  local log="$ACCEPT_TMP/pf-$name.log"
+  kubectl -n "$ns" port-forward "svc/$svc" "$mapping" >"$log" 2>&1 &
+  local pid=$!
+  case "$name" in
+    litellm) LITELLM_PF_PID="$pid" ;;
+    temporal) TEMPORAL_PF_PID="$pid" ;;
+    langfuse) LANGFUSE_PF_PID="$pid" ;;
+  esac
+  if wait_for_port "$local_port" 20; then
+    pass "port-forward $name on 127.0.0.1:$local_port"
+  else
+    fail "port-forward $name did not become ready"
+    tail -n 5 "$log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+}
+
+preflight() {
+  section "Preflight"
+  require_cmd kubectl helm curl jq make go python3 openssl base64 git || return 1
+  if ! kubectl cluster-info >/dev/null 2>&1; then
+    fail "kubectl cannot reach a cluster (context: $(kubectl config current-context 2>/dev/null || echo unknown))"
+    return 1
+  fi
+  pass "cluster reachable: context $(kubectl config current-context)"
+  local kube_version
+  kube_version=$(kubectl get --raw /version 2>/dev/null | jq -r '.gitVersion // "unknown"' 2>/dev/null || true)
+  note "Kubernetes ${kube_version:-unknown}"
+  local release_rev
+  release_rev=$(helm -n control-plane list -o json 2>/dev/null | jq -r '.[] | select(.name=="agento") | .revision' 2>/dev/null || true)
+  note "release agento revision: ${release_rev:-unknown}"
+  if port_open "$CP_PORT"; then
+    fail "port $CP_PORT is already in use; stop the process on it and rerun"
+    return 1
+  fi
+  pass "port $CP_PORT is free"
+  if ! run_make telemetry-prereqs; then return 1; fi
+  if ! run_make telemetry-install; then return 1; fi
+  wait_workload deployment litellm 240
+  wait_workload deployment langfuse-web 300
+  wait_workload deployment langfuse-worker 300
+  wait_workload deployment agento-otel-collector 180
+  wait_workload deployment temporal-frontend 240
+  wait_workload deployment agentgateway 180
+  wait_workload statefulset langfuse-clickhouse-0-0 300
+  local tpl
+  tpl=$(kubectl -n control-plane get sandboxtemplate agent-run -o jsonpath='{.spec.podTemplate.spec.containers[0].command[2]}' 2>/dev/null || true)
+  if [ -n "$tpl" ] && printf '%s' "$tpl" | grep -q 'chat/completions' &&
+    printf '%s' "$tpl" | grep -q '/v1/traces'; then
+    pass "SandboxTemplate agent-run calls the gateway and exports its own span"
+  else
+    fail "SandboxTemplate agent-run is missing the instrumented runner; make telemetry-install did not apply this checkout"
+  fi
+  LITELLM_PORT=$(free_port)
+  TEMPORAL_PORT=$(free_port)
+  LANGFUSE_PORT=$(free_port)
+  LITELLM_URL="http://127.0.0.1:$LITELLM_PORT"
+  TEMPORAL_HOSTPORT="127.0.0.1:$TEMPORAL_PORT"
+  LANGFUSE_URL="http://127.0.0.1:$LANGFUSE_PORT"
+  start_forward control-plane litellm "$LITELLM_PORT:4000" litellm || return 1
+  start_forward control-plane temporal-frontend "$TEMPORAL_PORT:7233" temporal || return 1
+  start_forward control-plane langfuse-web "$LANGFUSE_PORT:3000" langfuse || return 1
+  DEV_TOKEN=$(kget_secret control-plane agento-control-plane devAuthToken || true)
+  INTERNAL_TOKEN=$(kget_secret control-plane agento-control-plane internalToken || true)
+  LITELLM_MASTER_KEY=$(kget_secret control-plane agento-control-plane litellmMasterKey || true)
+  if [ -z "$DEV_TOKEN" ] || [ -z "$INTERNAL_TOKEN" ] || [ -z "$LITELLM_MASTER_KEY" ]; then
+    fail "control-plane Secret is missing devAuthToken, internalToken, or litellmMasterKey"
+    return 1
+  fi
+  pass "control-plane credentials read from the agento-control-plane Secret"
+  # Install-time assertion for the Langfuse exporter: the Collector uses the
+  # langfuse-init key pair as its Basic auth. If Postgres persisted old keys
+  # while langfuse-init was recreated, every pod stays healthy and only trace
+  # export fails with 401. Ask Langfuse to authenticate the pair now, with a
+  # short retry so a fresh headless init is not a spurious failure.
+  local langfuse_public langfuse_secret langfuse_code="" langfuse_project_id=""
+  langfuse_public=$(kget_secret control-plane langfuse-init LANGFUSE_INIT_PROJECT_PUBLIC_KEY || true)
+  langfuse_secret=$(kget_secret control-plane langfuse-init LANGFUSE_INIT_PROJECT_SECRET_KEY || true)
+  if [ -z "$langfuse_public" ] || [ -z "$langfuse_secret" ]; then
+    fail "langfuse-init Secret is missing the project API key pair"
+    return 1
+  fi
+  local langfuse_deadline=$(( $(date +%s) + 60 ))
+  while [ "$(date +%s)" -lt "$langfuse_deadline" ]; do
+    langfuse_code=$(curl -sS --max-time 5 -o "$ACCEPT_TMP/langfuse-projects.json" -w '%{http_code}' \
+      -u "$langfuse_public:$langfuse_secret" "$LANGFUSE_URL/api/public/projects" 2>/dev/null || true)
+    if [ "$langfuse_code" = 200 ]; then
+      langfuse_project_id=$(jq -r '.data[0].id // empty' "$ACCEPT_TMP/langfuse-projects.json" 2>/dev/null || true)
+      break
+    fi
+    sleep 2
+  done
+  if [ "$langfuse_code" != 200 ]; then
+    fail "Langfuse rejected the langfuse-init API pair (last HTTP ${langfuse_code:-none}); the Collector would export with 401"
+    return 1
+  fi
+  pass "Langfuse accepted the langfuse-init API pair (project ${langfuse_project_id:-unknown})"
+  local cp_bin="$ACCEPT_TMP/control-plane"
+  if ! go build -o "$cp_bin" ./cmd/control-plane >"$ACCEPT_TMP/build.log" 2>&1; then
+    fail "go build ./cmd/control-plane failed"
+    tail -n 20 "$ACCEPT_TMP/build.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  pass "control-plane binary built from the working tree"
+  local env_file="$ACCEPT_TMP/control-plane.env"
+  umask 077
+  {
+    printf 'PORT=%s\n' "$CP_PORT"
+    printf 'LITELLM_MASTER_KEY=%s\n' "$LITELLM_MASTER_KEY"
+    printf 'INTERNAL_SERVICE_TOKEN=%s\n' "$INTERNAL_TOKEN"
+    printf 'CONTROL_PLANE_DEV_AUTH_TOKEN=%s\n' "$DEV_TOKEN"
+    printf 'RUNTIME_MODE=%s\n' sandbox
+    printf 'LITELLM_URL=%s\n' "$LITELLM_URL"
+    printf 'TEMPORAL_HOSTPORT=%s\n' "$TEMPORAL_HOSTPORT"
+    printf 'TEMPORAL_NAMESPACE=%s\n' default
+    printf 'TEMPORAL_TASK_QUEUE=%s\n' agento-runs
+    printf 'WORKFLOW_WORKER=%s\n' true
+    printf 'RUN_KEY_TTL=%s\n' 24h
+    printf 'SANDBOX_NAMESPACE=%s\n' control-plane
+    printf 'SANDBOX_TEMPLATE=%s\n' agent-run
+    printf 'GATEWAY_URL=%s\n' 'http://agentgateway.agentgateway-system.svc/v1'
+    printf 'AGENT_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agento-otel-collector.control-plane.svc:4318'
+    printf 'OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agento-otel-collector.control-plane.svc:4317'
+    printf 'TELEMETRY_ALLOW_UNSCRUBBED=%s\n' false
+  } >"$env_file"
+  ( set -a; . "$env_file"; set +a; rm -f "$env_file"; exec "$cp_bin" ) >"$ACCEPT_TMP/control-plane.log" 2>&1 &
+  CP_PID=$!
+  if wait_for_http "$API/healthz" 30; then
+    pass "host control plane healthy on :$CP_PORT"
+  else
+    fail "host control plane did not answer /healthz"
+    tail -n 20 "$ACCEPT_TMP/control-plane.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Langfuse $LANGFUSE_PORT; control plane :$CP_PORT"
+}
+
+check_create() {
+  section "Check 1 — create returns a key, a replay is stable, and reads hide it"
+  local idem="acceptance-$ACCEPT_STAMP-$(openssl rand -hex 4)"
+  local body
+  body=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s}' \
+    "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS")
+  local code
+  code=$(curl -sS -D "$ACCEPT_TMP/create.headers" -o "$ACCEPT_TMP/create.json" -w '%{http_code}' \
+    -X POST "$API/v1/runs" \
+    -H "Authorization: Bearer $DEV_TOKEN" \
+    -H "Idempotency-Key: $idem" \
+    -H 'Content-Type: application/json' \
+    -d "$body" || true)
+  assert_eq "$code" 201 "POST /v1/runs HTTP"
+  if [ "$code" != 201 ]; then
+    if [ -s "$ACCEPT_TMP/create.json" ]; then
+      detail "$(head -c 500 "$ACCEPT_TMP/create.json")"
+    fi
+    return 1
+  fi
+  RUN_ID=$(jq -r '.id // empty' "$ACCEPT_TMP/create.json")
+  RUN_KEY=$(jq -r '.key // empty' "$ACCEPT_TMP/create.json")
+  RUN_ALIAS=$(jq -r '.key_alias // empty' "$ACCEPT_TMP/create.json")
+  RUN_POD=$(jq -r '.pod_name // empty' "$ACCEPT_TMP/create.json")
+  local status
+  status=$(jq -r '.status // empty' "$ACCEPT_TMP/create.json")
+  assert_eq "$status" pending "create status"
+  assert_eq "$RUN_POD" "run-$RUN_ID" "create pod_name"
+  assert_eq "$RUN_ALIAS" "run-$RUN_ID" "create key_alias"
+  if [ -z "$RUN_ID" ]; then
+    fail "create returned no run id"
+    return 1
+  fi
+  if [ -n "$RUN_KEY" ]; then
+    pass "create returned key: $(key_shape "$RUN_KEY")"
+  else
+    fail "create returned no key"
+  fi
+  local location
+  location=$(grep -i '^location:' "$ACCEPT_TMP/create.headers" | tr -d '\r' | awk '{print $2}' || true)
+  assert_eq "$location" "/v1/runs/$RUN_ID" "Location header"
+  RUN_STATUSES=("$status")
+  TIMELINE="t+0s create=$status"
+  local replay_code
+  replay_code=$(curl -sS -o "$ACCEPT_TMP/replay.json" -w '%{http_code}' \
+    -X POST "$API/v1/runs" \
+    -H "Authorization: Bearer $DEV_TOKEN" \
+    -H "Idempotency-Key: $idem" \
+    -H 'Content-Type: application/json' \
+    -d "$body" || true)
+  assert_eq "$replay_code" 201 "replay HTTP"
+  if [ "$replay_code" = 201 ]; then
+    assert_eq "$(jq -r '.id // empty' "$ACCEPT_TMP/replay.json")" "$RUN_ID" "replay id"
+    note "replay returned the same id; its key is the same create-response field, not a read"
+  fi
+  local read_code
+  read_code=$(curl -sS -o "$ACCEPT_TMP/read.json" -w '%{http_code}' \
+    "$API/v1/runs/$RUN_ID" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$read_code" 200 "GET /v1/runs/{id} HTTP"
+  if [ "$read_code" = 200 ]; then
+    assert_eq "$(jq -r '.id // empty' "$ACCEPT_TMP/read.json")" "$RUN_ID" "GET id"
+    assert_eq "$(jq -r 'has("key")' "$ACCEPT_TMP/read.json")" false "GET body has a key field"
+    assert_eq "$(jq -r '.key // empty' "$ACCEPT_TMP/read.json")" "" "GET key value"
+    assert_eq "$(jq -r '.key_alias // empty' "$ACCEPT_TMP/read.json")" "$RUN_ALIAS" "GET key_alias"
+    record_status "$(jq -r '.status // empty' "$ACCEPT_TMP/read.json")"
+  fi
+}
+
+check_sandbox() {
+  section "Check 2 — one Ready Sandbox, env from the run Secret, no provider key"
+  local sandbox="run-$RUN_ID" ready="" phase=""
+  local deadline=$(( $(date +%s) + 30 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    ready=$(kubectl -n control-plane get sandbox "$sandbox" -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.status}{end}' 2>/dev/null || true)
+    phase=$(kubectl -n control-plane get pod "$sandbox" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+    if [ "$ready" = True ] && [ "$phase" = Running ]; then break; fi
+    sleep 1
+  done
+  assert_eq "$ready" True "Sandbox $sandbox Ready condition"
+  assert_eq "$phase" Running "pod $sandbox phase"
+  if [ "$phase" != Running ]; then
+    fail "pod $sandbox is not Running; cannot inspect its environment"
+    return 1
+  fi
+  local pod_json="$ACCEPT_TMP/pod.json"
+  if ! kubectl -n control-plane get pod "$sandbox" -o json >"$pod_json" 2>"$ACCEPT_TMP/pod.err"; then
+    fail "could not read pod $sandbox"
+    tail -n 5 "$ACCEPT_TMP/pod.err" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  local report="$ACCEPT_TMP/pod-report.txt"
+  python3 - "$pod_json" "$sandbox" >"$report" <<'PY'
+import json
+import sys
+
+pod = json.load(open(sys.argv[1]))
+sandbox = sys.argv[2]
+container = pod["spec"]["containers"][0]
+env = {item["name"]: item for item in container.get("env", [])}
+
+
+def ref(name):
+    item = env.get(name, {})
+    from_ = item.get("valueFrom") or {}
+    secret = from_.get("secretKeyRef") or {}
+    return "%s/%s" % (secret.get("name", ""), secret.get("key", ""))
+
+
+print("image=%s" % container.get("image", ""))
+print("openai_ref=%s" % ref("OPENAI_API_KEY"))
+print("claims_ref=%s" % ref("AGENTO_CLAIMS_JWT"))
+print("env_names=%s" % ",".join(sorted(env)))
+print("provider_names=%s" % ",".join(sorted(
+    name for name in env
+    if any(part in name.upper() for part in ("DEEPSEEK", "LITELLM", "LANGFUSE", "MASTER", "SALT"))
+)))
+print("literal_sk=%s" % ("yes" if any("sk-" in (item.get("value") or "") for item in env.values()) else "no"))
+spec = json.dumps(pod)
+provider_markers = ("DEEPSEEK_API_KEY", "LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "LANGFUSE_SECRET_KEY", "agento-litellm-upstream")
+print("spec_has_provider=%s" % ("yes" if any(marker in spec for marker in provider_markers) else "no"))
+PY
+  # shellcheck disable=SC1090
+  . "$report"
+  assert_eq "$openai_ref" "$sandbox/OPENAI_API_KEY" "open pod env ref"
+  assert_eq "$claims_ref" "$sandbox/AGENTO_CLAIMS_JWT" "claims pod env ref"
+  assert_contains "$env_names" "OPENAI_BASE_URL" "pod env"
+  assert_contains "$env_names" "OTEL_RESOURCE_ATTRIBUTES" "pod env"
+  assert_contains "$env_names" "AGENTO_OTEL_RESOURCE" "pod env"
+  assert_contains "$env_names" "AGENTO_OTEL_SPAN_ATTRS" "pod env"
+  assert_contains "$env_names" "AGENTO_MODEL" "pod env"
+  assert_contains "$env_names" "OTEL_EXPORTER_OTLP_ENDPOINT" "pod env"
+  assert_eq "$provider_names" "" "provider-key env names"
+  assert_eq "$literal_sk" no "literal sk- values in the pod spec"
+  assert_eq "$spec_has_provider" no "provider secret references in the pod spec"
+  note "runner image: $image"
+  local secret_keys
+  secret_keys=$(kubectl -n control-plane get secret "$sandbox" -o json 2>/dev/null | jq -r '.data | keys | sort | join(",")' 2>/dev/null || true)
+  assert_eq "$secret_keys" "AGENTO_CLAIMS_JWT,OPENAI_API_KEY" "run Secret keys"
+}
+
+check_model_call() {
+  section "Check 3 — the pod log shows a completion from the gateway"
+  local log=""
+  local deadline=$(( $(date +%s) + 40 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    log=$(kubectl -n control-plane logs "$RUN_POD" -c agent 2>/dev/null || true)
+    case "$log" in
+      *"agento-run-completion: ok"*) break ;;
+    esac
+    sleep 1
+  done
+  if [ -z "$log" ]; then
+    fail "no log from pod $RUN_POD"
+    return 1
+  fi
+  assert_contains "$log" "agento-run: calling http://agentgateway.agentgateway-system.svc/v1/chat/completions" "pod log gateway call"
+  assert_contains "$log" "agento-run-completion: ok" "pod log completion marker"
+  local completion
+  completion=$(printf '%s\n' "$log" | sed -n 's/^agento-run: completion //p' | tail -1)
+  if [ -z "$completion" ]; then
+    fail "pod log has no completion JSON"
+  else
+    local content model total
+    content=$(printf '%s' "$completion" | jq -r '.choices[0].message.content // empty' 2>/dev/null || true)
+    model=$(printf '%s' "$completion" | jq -r '.model // empty' 2>/dev/null || true)
+    total=$(printf '%s' "$completion" | jq -r '.usage.total_tokens // empty' 2>/dev/null || true)
+    if [ -n "$content" ]; then
+      pass "completion content: $content"
+    else
+      fail "completion has no message content"
+    fi
+    assert_eq "$model" "$MODEL" "completion model"
+    if [ -n "$total" ]; then note "usage total_tokens=$total"; else fail "completion has no usage"; fi
+  fi
+  # The span POST happens before the tail sleep; wait for that log line so the
+  # trace id the pod announced can be compared with the trace Langfuse stored.
+  deadline=$(( $(date +%s) + 30 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    log=$(kubectl -n control-plane logs "$RUN_POD" -c agent 2>/dev/null || true)
+    case "$log" in
+      *"agento-run-span: "*) break ;;
+    esac
+    sleep 1
+  done
+  local trace_line
+  trace_line=$(printf '%s\n' "$log" | sed -n 's/^agento-run: trace \([0-9a-f]\{32\}\) span \([0-9a-f]\{16\}\)$/\1 \2/p' | tail -1)
+  if [ -n "$trace_line" ]; then
+    RUN_TRACE_ID="${trace_line%% *}"
+    pass "runner announced trace ${RUN_TRACE_ID} span ${trace_line##* }"
+  else
+    fail "pod log has no OTLP trace id"
+  fi
+  assert_contains "$log" "agento-run-span: " "pod log OTLP export"
+  if [ -n "$RUN_KEY" ]; then
+    assert_not_contains "$log" "$RUN_KEY" "pod log vs the run key"
+  else
+    fail "no run key to compare the pod log against"
+  fi
+}
+
+check_status() {
+  section "Check 4 — GET walked pending -> running -> succeeded"
+  local deadline=$(( $(date +%s) + RUN_TIMEOUT_SECONDS + 30 ))
+  local body="$ACCEPT_TMP/status.json" status="" code=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    code=$(curl -sS -o "$body" -w '%{http_code}' \
+      "$API/v1/runs/$RUN_ID" -H "Authorization: Bearer $DEV_TOKEN" || true)
+    if [ "$code" != 200 ]; then
+      fail "GET /v1/runs/{id} returned HTTP $code"
+      break
+    fi
+    status=$(jq -r '.status // empty' "$body")
+    record_status "$status"
+    case "$status" in
+      succeeded|failed|canceled|budget_exhausted) break ;;
+    esac
+    sleep 1
+  done
+  note "status timeline: $TIMELINE"
+  assert_eq "$status" succeeded "final run status"
+  if [ "$status" = succeeded ]; then
+    if [ -z "$(jq -r '.error // empty' "$body")" ]; then
+      pass "terminal error is null"
+    else
+      fail "terminal error is not null"
+    fi
+  else
+    local run_error
+    run_error=$(jq -r '.error // empty' "$body")
+    fail "terminal error: ${run_error:-none}"
+  fi
+  assert_eq "$(jq -r '.pod_name // empty' "$body")" "$RUN_POD" "final pod_name"
+  assert_eq "$(jq -r 'has("key")' "$body")" false "final GET has a key field"
+  local joined
+  joined=$(printf '%s ' "${RUN_STATUSES[@]}")
+  assert_contains "$joined" "pending" "observed status pending"
+  assert_contains "$joined" "running" "observed status running"
+  assert_contains "$joined" "succeeded" "observed status succeeded"
+}
+
+check_revoke() {
+  section "Check 5 — the key is gone and a second revoke returns 204"
+  local r1 r2
+  r1=$(curl -sS -o "$ACCEPT_TMP/revoke1.json" -w '%{http_code}' \
+    -X POST "$API/v1/internal/runs/$RUN_ID/revoke" \
+    -H "Authorization: Bearer $INTERNAL_TOKEN" || true)
+  assert_eq "$r1" 204 "first revoke HTTP"
+  r2=$(curl -sS -o "$ACCEPT_TMP/revoke2.json" -w '%{http_code}' \
+    -X POST "$API/v1/internal/runs/$RUN_ID/revoke" \
+    -H "Authorization: Bearer $INTERNAL_TOKEN" || true)
+  assert_eq "$r2" 204 "second revoke HTTP"
+  local info_code="" info_status=""
+  local deadline=$(( $(date +%s) + 20 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    info_code=$(curl -sS -o "$ACCEPT_TMP/keyinfo.json" -w '%{http_code}' \
+      "$LITELLM_URL/key/info?key=$RUN_KEY" \
+      -H "Authorization: Bearer $LITELLM_MASTER_KEY" || true)
+    if [ "$info_code" = 200 ]; then
+      info_status=$(jq -r '.info.status // .status // empty' "$ACCEPT_TMP/keyinfo.json" 2>/dev/null || true)
+      [ "$info_status" = deleted ] && break
+    elif [ "$info_code" = 404 ]; then
+      fail "/key/info returned 404; LiteLLM soft-deletes and should answer 200 status=deleted"
+      break
+    fi
+    sleep 1
+  done
+  assert_eq "$info_status" deleted "/key/info status"
+  local models_code
+  models_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+    "$LITELLM_URL/v1/models" -H "Authorization: Bearer $RUN_KEY" || true)
+  assert_eq "$models_code" 401 "data-plane /v1/models with the run key"
+  note "revoke HTTP: $r1 then $r2; /key/info HTTP $info_code status=$info_status; /v1/models HTTP $models_code"
+}
+
+check_telemetry() {
+  section "Check 6 — the run's own trace carries the five dimensions; a fake key reads [REDACTED]"
+  local ch_pw=""
+  ch_pw=$(kget_secret control-plane langfuse-clickhouse-auth password || true)
+  if [ -z "$ch_pw" ]; then
+    fail "cannot read the ClickHouse password from langfuse-clickhouse-auth"
+    return 1
+  fi
+  ch() {
+    kubectl -n control-plane exec langfuse-clickhouse-0-0-0 -- \
+      clickhouse-client --user default --password "$ch_pw" --query "$1" 2>/dev/null
+  }
+
+  # Part 1: the span the run pod emitted for its gateway call. It is the run's
+  # own trace, not a synthetic one.
+  note "part 1: the run pod's own span"
+  local row="" deadline=$(( $(date +%s) + 90 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    row=$(ch "SELECT trace_id, name, metadata_names, metadata_values FROM events_full WHERE name='agento.run' AND indexOf(metadata_names, 'resourceAttributes.user_api_key_alias') > 0 AND metadata_values[indexOf(metadata_names, 'resourceAttributes.user_api_key_alias')] = '$RUN_ALIAS' ORDER BY event_ts DESC LIMIT 1 FORMAT JSONEachRow" || true)
+    [ -n "$row" ] && break
+    sleep 2
+  done
+  if [ -z "$row" ]; then
+    fail "ClickHouse has no agento.run span for key alias $RUN_ALIAS; the pod did not export, or the Collector dropped it"
+    return 1
+  fi
+  local summary
+  summary=$(printf '%s' "$row" | python3 -c '
+import json
+import sys
+
+record = json.loads(sys.stdin.read())
+pairs = dict(zip(record.get("metadata_names", []), record.get("metadata_values", [])))
+print(json.dumps({
+    "name": record.get("name", ""),
+    "trace": record.get("trace_id", ""),
+    "workspace": pairs.get("resourceAttributes.org.workspace_id", ""),
+    "project": pairs.get("resourceAttributes.app.project_id", ""),
+    "spec": pairs.get("resourceAttributes.app.spec_id", ""),
+    "agent": pairs.get("resourceAttributes.gen_ai.agent.name", ""),
+    "alias": pairs.get("resourceAttributes.user_api_key_alias", ""),
+    "run_id": pairs.get("resourceAttributes.agento.run.id", ""),
+    "model": pairs.get("attributes.gen_ai.request.model", ""),
+    "operation": pairs.get("attributes.gen_ai.operation.name", ""),
+    "input_tokens": pairs.get("attributes.gen_ai.usage.input_tokens", ""),
+    "output_tokens": pairs.get("attributes.gen_ai.usage.output_tokens", ""),
+}))
+')
+  local trace name workspace project spec agent alias run_id model operation input_tokens output_tokens
+  trace=$(printf '%s' "$summary" | jq -r '.trace')
+  name=$(printf '%s' "$summary" | jq -r '.name')
+  workspace=$(printf '%s' "$summary" | jq -r '.workspace')
+  project=$(printf '%s' "$summary" | jq -r '.project')
+  spec=$(printf '%s' "$summary" | jq -r '.spec')
+  agent=$(printf '%s' "$summary" | jq -r '.agent')
+  alias=$(printf '%s' "$summary" | jq -r '.alias')
+  run_id=$(printf '%s' "$summary" | jq -r '.run_id')
+  model=$(printf '%s' "$summary" | jq -r '.model')
+  operation=$(printf '%s' "$summary" | jq -r '.operation')
+  input_tokens=$(printf '%s' "$summary" | jq -r '.input_tokens')
+  output_tokens=$(printf '%s' "$summary" | jq -r '.output_tokens')
+  assert_eq "$name" "agento.run" "run span name"
+  if [ -n "$RUN_TRACE_ID" ]; then
+    assert_eq "$trace" "$RUN_TRACE_ID" "run span trace id vs the id the pod announced"
+  else
+    fail "check 3 captured no trace id from the pod log"
+  fi
+  assert_eq "$workspace" "$WORKSPACE_ID" "run span workspace dimension"
+  assert_eq "$project" "$PROJECT_ID" "run span project dimension"
+  assert_eq "$spec" "$SPEC_ID" "run span spec dimension"
+  assert_eq "$agent" "$AGENT" "run span agent dimension"
+  assert_eq "$alias" "$RUN_ALIAS" "run span key alias dimension"
+  assert_eq "$run_id" "$RUN_ID" "run span run id"
+  assert_eq "$model" "$MODEL" "run span model dimension"
+  assert_eq "$operation" chat "run span operation"
+  if [ "${input_tokens:-0}" -gt 0 ] 2>/dev/null && [ "${output_tokens:-0}" -gt 0 ] 2>/dev/null; then
+    pass "run span usage: input_tokens=$input_tokens output_tokens=$output_tokens"
+  else
+    fail "run span usage is missing or zero (input=${input_tokens:-none} output=${output_tokens:-none})"
+  fi
+  note "run trace: $trace"
+
+  # The join: the LiteLLM spans for this call must be in the same trace,
+  # which only happens if the runner's traceparent reached LiteLLM.
+  local litellm_spans=""
+  deadline=$(( $(date +%s) + 60 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    litellm_spans=$(ch "SELECT count() AS litellm_spans FROM events_full WHERE trace_id='$trace' AND indexOf(metadata_names, 'attributes.litellm.metadata.user_api_key_alias') > 0 AND metadata_values[indexOf(metadata_names, 'attributes.litellm.metadata.user_api_key_alias')] = '$RUN_ALIAS' FORMAT JSONEachRow" 2>/dev/null | jq -r '.litellm_spans // 0' 2>/dev/null || echo 0)
+    case "$litellm_spans" in '' | *[!0-9]*) litellm_spans=0 ;; esac
+    [ "$litellm_spans" -gt 0 ] && break
+    sleep 2
+  done
+  if [ "${litellm_spans:-0}" -gt 0 ]; then
+    pass "traceparent propagated: $litellm_spans LiteLLM span(s) carry the alias in the run's trace"
+  else
+    fail "no LiteLLM span carries the alias in trace $trace; traceparent did not propagate"
+  fi
+
+  # The promise's five dimensions, through Langfuse's own API: workspace,
+  # project, agent, model, and key alias. Model is a span attribute, the rest
+  # are resource attributes.
+  local public secret filter obs found
+  public=$(kget_secret control-plane langfuse-init LANGFUSE_INIT_PROJECT_PUBLIC_KEY || true)
+  secret=$(kget_secret control-plane langfuse-init LANGFUSE_INIT_PROJECT_SECRET_KEY || true)
+  filter=$(python3 -c '
+import json
+import sys
+
+keys = [
+    "resourceAttributes.org.workspace_id",
+    "resourceAttributes.app.project_id",
+    "resourceAttributes.gen_ai.agent.name",
+    "attributes.gen_ai.request.model",
+    "resourceAttributes.user_api_key_alias",
+]
+values = sys.argv[1:6]
+print(json.dumps([
+    {"type": "stringObject", "column": "metadata", "key": key, "operator": "=", "value": value}
+    for key, value in zip(keys, values)
+]))
+' "$WORKSPACE_ID" "$PROJECT_ID" "$AGENT" "$MODEL" "$RUN_ALIAS")
+  found=""
+  deadline=$(( $(date +%s) + 60 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    obs=$(curl -sS -G "$LANGFUSE_URL/api/public/v2/observations" \
+      --data-urlencode "filter=$filter" --data-urlencode 'limit=20' \
+      -u "$public:$secret" 2>/dev/null || true)
+    if printf '%s' "$obs" | jq -e --arg trace "$trace" '.data[]? | select(.traceId == $trace)' >/dev/null 2>&1; then
+      found=yes
+      break
+    fi
+    sleep 2
+  done
+  assert_eq "$found" yes "Langfuse v2 five-dimension filter returned the run's trace"
+  note "filter: workspace, project, agent, model, alias (spec is recorded above, not part of the promise's five)"
+
+  # Part 2: the redaction clause. A synthetic span, in its own trace, carries a
+  # fake key in the three scrubbed attributes. The Collector must store
+  # [REDACTED] instead, and the run's trace must be untouched by it.
+  note "part 2: a fake-key span reads [REDACTED]"
+  local synth_trace_id fake_key payload
+  synth_trace_id=$(openssl rand -hex 16)
+  fake_key="sk-ACCEPTANCE-CANARY-$(date +%s)-$(openssl rand -hex 4)"
+  payload="$ACCEPT_TMP/span.json"
+  if ! DRY_RUN=1 TRACE_ID="$synth_trace_id" FAKE_KEY="$fake_key" \
+      WORKSPACE_ID="$WORKSPACE_ID" PROJECT_ID="$PROJECT_ID" SPEC_ID="$SPEC_ID" \
+      AGENT_NAME="$AGENT" KEY_ALIAS="$RUN_ALIAS" MODEL="$MODEL" \
+      bash "$ACCEPT_ROOT/scripts/dev/emit-span.sh" >"$payload" 2>"$ACCEPT_TMP/span.err"; then
+    fail "could not build the synthetic span"
+    tail -n 10 "$ACCEPT_TMP/span.err" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  local litellm_pod
+  litellm_pod=$(kubectl -n control-plane get pods -l app.kubernetes.io/name=litellm -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+  if [ -z "$litellm_pod" ]; then
+    fail "no LiteLLM pod is available to relay the OTLP span"
+    return 1
+  fi
+  local collector_out
+  collector_out=$(kubectl -n control-plane exec -i "$litellm_pod" -- python -c '
+import sys, urllib.request
+data = sys.stdin.buffer.read()
+request = urllib.request.Request(
+    "http://agento-otel-collector.control-plane.svc:4318/v1/traces",
+    data=data,
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+print("collector_status=%d" % urllib.request.urlopen(request, timeout=10).status)
+' <"$payload" 2>"$ACCEPT_TMP/exec.err" || true)
+  assert_eq "$collector_out" "collector_status=200" "collector accepted the synthetic OTLP span"
+  if [ "$collector_out" != "collector_status=200" ]; then
+    tail -n 10 "$ACCEPT_TMP/exec.err" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+  fi
+  local ch_row=""
+  deadline=$(( $(date +%s) + 40 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    ch_row=$(ch "SELECT trace_id, name, input, output, metadata_names, metadata_values FROM events_full WHERE trace_id='$synth_trace_id' ORDER BY event_ts DESC LIMIT 1 FORMAT JSONEachRow" || true)
+    [ -n "$ch_row" ] && break
+    sleep 2
+  done
+  if [ -z "$ch_row" ]; then
+    fail "ClickHouse has no row for synthetic trace $synth_trace_id"
+    return 1
+  fi
+  local synth_summary
+  synth_summary=$(printf '%s' "$ch_row" | python3 -c '
+import json
+import sys
+
+record = json.loads(sys.stdin.read())
+pairs = dict(zip(record.get("metadata_names", []), record.get("metadata_values", [])))
+fake = sys.argv[1]
+print(json.dumps({
+    "name": record.get("name", ""),
+    "input": record.get("input") or "",
+    "output": record.get("output") or "",
+    "workspace": pairs.get("resourceAttributes.org.workspace_id", ""),
+    "project": pairs.get("resourceAttributes.app.project_id", ""),
+    "agent": pairs.get("resourceAttributes.gen_ai.agent.name", ""),
+    "fake_in_input": fake in (record.get("input") or ""),
+    "fake_in_output": fake in (record.get("output") or ""),
+}))
+' "$fake_key")
+  local synth_name synth_input synth_output synth_workspace synth_project synth_agent
+  synth_name=$(printf '%s' "$synth_summary" | jq -r '.name')
+  synth_input=$(printf '%s' "$synth_summary" | jq -r '.input')
+  synth_output=$(printf '%s' "$synth_summary" | jq -r '.output')
+  synth_workspace=$(printf '%s' "$synth_summary" | jq -r '.workspace')
+  synth_project=$(printf '%s' "$synth_summary" | jq -r '.project')
+  synth_agent=$(printf '%s' "$synth_summary" | jq -r '.agent')
+  assert_eq "$synth_name" "agento.synthetic.run" "synthetic span name"
+  assert_contains "$synth_input" "[REDACTED]" "synthetic input"
+  assert_contains "$synth_output" "[REDACTED]" "synthetic output"
+  assert_eq "$(printf '%s' "$synth_summary" | jq -r '.fake_in_input')" false "fake key absent from synthetic input"
+  assert_eq "$(printf '%s' "$synth_summary" | jq -r '.fake_in_output')" false "fake key absent from synthetic output"
+  assert_eq "$synth_workspace" "$WORKSPACE_ID" "synthetic span workspace"
+  assert_eq "$synth_project" "$PROJECT_ID" "synthetic span project"
+  assert_eq "$synth_agent" "$AGENT" "synthetic span agent"
+  if [ "$synth_trace_id" != "$trace" ]; then
+    pass "the redaction proof is a separate trace ($synth_trace_id), not the run's"
+  else
+    fail "the synthetic span reused the run's trace id"
+  fi
+  note "ClickHouse synthetic input: $synth_input"
+  note "ClickHouse synthetic output: $synth_output"
+}
+
+{
+  printf '# Run API acceptance — %s\n\n' "$ACCEPT_STAMP"
+  printf -- '- Host: `%s`\n' "$(hostname)"
+  printf -- '- Repo: `%s`\n' "$ACCEPT_ROOT"
+  printf -- '- Git: `%s` (working tree, not committed)\n' "$(git -C "$ACCEPT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  printf -- '- Context: `%s`\n' "$(kubectl config current-context 2>/dev/null || echo unknown)"
+  printf -- '- Run: workspace `%s`, project `%s`, spec `%s`, agent `%s`, model `%s`, budget `%s`, timeout `%ss`\n' \
+    "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS"
+  printf -- '- Control plane: host process on `:%s`; LiteLLM/Temporal/Langfuse through port-forwards.\n' "$CP_PORT"
+  printf '\n'
+} | tee -a "$ACCEPT_TRANSCRIPT"
+
+preflight || finish
+if ! check_create; then
+  finish
+fi
+check_sandbox || true
+check_model_call || true
+check_status || true
+check_revoke || true
+check_telemetry || true
+finish

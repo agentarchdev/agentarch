@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestPort(t *testing.T) {
 	tests := []struct {
@@ -34,6 +38,359 @@ func TestPort(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Fatalf("Port(%d) with PORT=%q = %d, want %d", tt.def, tt.env, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEnvironment(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		def     string
+		want    string
+		wantErr bool
+	}{
+		{name: "unset uses default", env: "", def: EnvDevelopment, want: EnvDevelopment},
+		{name: "development", env: "development", def: EnvProduction, want: EnvDevelopment},
+		{name: "staging", env: "staging", def: EnvDevelopment, want: EnvStaging},
+		{name: "case and space are normalized", env: " Production ", def: EnvDevelopment, want: EnvProduction},
+		{name: "unknown is invalid", env: "qa", def: EnvDevelopment, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("AGENTO_ENV", tt.env)
+			got, err := Environment(tt.def)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Environment() with AGENTO_ENV=%q: want error, got %q", tt.env, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Environment() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("Environment() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLiteLLMURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    string
+		wantErr bool
+	}{
+		{name: "unset leaves the stub", env: "", want: ""},
+		{name: "http is accepted", env: "http://localhost:4000", want: "http://localhost:4000"},
+		{name: "https is accepted", env: "https://proxy.example/v1", want: "https://proxy.example/v1"},
+		{name: "trailing slash is trimmed", env: "http://localhost:4000/", want: "http://localhost:4000"},
+		{name: "space is trimmed", env: " http://localhost:4000 ", want: "http://localhost:4000"},
+		{name: "missing scheme is invalid", env: "localhost:4000", wantErr: true},
+		{name: "relative path is invalid", env: "/litellm", wantErr: true},
+		{name: "wrong scheme is invalid", env: "ftp://localhost:4000", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("LITELLM_URL", tt.env)
+			got, err := LiteLLMURL()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("LiteLLMURL() with LITELLM_URL=%q: want error, got %q", tt.env, got)
+				}
+				if !strings.Contains(err.Error(), "LITELLM_URL") {
+					t.Fatalf("error does not name the field: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LiteLLMURL() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("LiteLLMURL() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunKeyTTL(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "unset uses 24h", env: "", want: DefaultRunKeyTTL},
+		{name: "valid override", env: "90m", want: 90 * time.Minute},
+		{name: "zero is invalid", env: "0s", wantErr: true},
+		{name: "negative is invalid", env: "-1h", wantErr: true},
+		{name: "non-duration is invalid", env: "tomorrow", wantErr: true},
+		{name: "bare number is invalid", env: "3600", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("RUN_KEY_TTL", tt.env)
+			got, err := RunKeyTTL()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("RunKeyTTL() with RUN_KEY_TTL=%q: want error, got %v", tt.env, got)
+				}
+				if !strings.Contains(err.Error(), "RUN_KEY_TTL") {
+					t.Fatalf("error does not name the field: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RunKeyTTL() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("RunKeyTTL() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLiteLLMMasterKey(t *testing.T) {
+	t.Run("unset is empty", func(t *testing.T) {
+		t.Setenv("LITELLM_MASTER_KEY", "")
+		if got, err := LiteLLMMasterKey(); err != nil || got != "" {
+			t.Fatalf("LiteLLMMasterKey() = %q, %v; want empty, nil", got, err)
+		}
+	})
+
+	t.Run("value is returned", func(t *testing.T) {
+		t.Setenv("LITELLM_MASTER_KEY", "master-secret")
+		if got, err := LiteLLMMasterKey(); err != nil || got != "master-secret" {
+			t.Fatalf("LiteLLMMasterKey() = %q, %v; want master-secret, nil", got, err)
+		}
+	})
+
+	t.Run("whitespace is rejected without echoing the value", func(t *testing.T) {
+		t.Setenv("LITELLM_MASTER_KEY", "do-not-print me")
+		_, err := LiteLLMMasterKey()
+		if err == nil {
+			t.Fatal("LiteLLMMasterKey() with whitespace: want error")
+		}
+		if strings.Contains(err.Error(), "do-not-print") {
+			t.Fatalf("error echoed the credential: %v", err)
+		}
+		if !strings.Contains(err.Error(), "LITELLM_MASTER_KEY") {
+			t.Fatalf("error does not name the field: %v", err)
+		}
+	})
+}
+
+func TestRuntimeSettings(t *testing.T) {
+	t.Run("namespace defaults", func(t *testing.T) {
+		t.Setenv("SANDBOX_NAMESPACE", "")
+		if got, err := SandboxNamespace(); err != nil || got != DefaultSandboxNamespace {
+			t.Fatalf("SandboxNamespace() = %q, %v; want %q, nil", got, err, DefaultSandboxNamespace)
+		}
+	})
+	t.Run("namespace override", func(t *testing.T) {
+		t.Setenv("SANDBOX_NAMESPACE", "runs")
+		if got, err := SandboxNamespace(); err != nil || got != "runs" {
+			t.Fatalf("SandboxNamespace() = %q, %v; want runs, nil", got, err)
+		}
+	})
+	t.Run("template defaults", func(t *testing.T) {
+		t.Setenv("SANDBOX_TEMPLATE", "")
+		if got, err := SandboxTemplateName(); err != nil || got != DefaultSandboxTemplate {
+			t.Fatalf("SandboxTemplateName() = %q, %v; want %q, nil", got, err, DefaultSandboxTemplate)
+		}
+	})
+	t.Run("runtime mode defaults", func(t *testing.T) {
+		t.Setenv("RUNTIME_MODE", "")
+		if got, err := RuntimeMode(); err != nil || got != "sandbox" {
+			t.Fatalf("RuntimeMode() = %q, %v; want sandbox, nil", got, err)
+		}
+	})
+	t.Run("gateway URL defaults", func(t *testing.T) {
+		t.Setenv("GATEWAY_URL", "")
+		if got, err := GatewayURL(); err != nil || got != DefaultGatewayURL {
+			t.Fatalf("GatewayURL() = %q, %v; want %q, nil", got, err, DefaultGatewayURL)
+		}
+	})
+	t.Run("gateway URL must be absolute", func(t *testing.T) {
+		t.Setenv("GATEWAY_URL", "agentgateway:8080")
+		if _, err := GatewayURL(); err == nil || !strings.Contains(err.Error(), "GATEWAY_URL") {
+			t.Fatalf("GatewayURL() error = %v, want one naming GATEWAY_URL", err)
+		}
+	})
+	t.Run("agent OTLP endpoint defaults", func(t *testing.T) {
+		t.Setenv("AGENT_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+		if got, err := AgentOTLPEndpoint(); err != nil || got != DefaultAgentOTLPEndpoint {
+			t.Fatalf("AgentOTLPEndpoint() = %q, %v; want %q, nil", got, err, DefaultAgentOTLPEndpoint)
+		}
+	})
+	t.Run("agent OTLP endpoint override", func(t *testing.T) {
+		t.Setenv("AGENT_OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318/")
+		if got, err := AgentOTLPEndpoint(); err != nil || got != "http://collector:4318" {
+			t.Fatalf("AgentOTLPEndpoint() = %q, %v; want the trimmed override", got, err)
+		}
+	})
+}
+
+func TestClaimsSettings(t *testing.T) {
+	t.Run("issuer and audience default", func(t *testing.T) {
+		t.Setenv("AGENTO_CLAIMS_ISSUER", "")
+		t.Setenv("AGENTO_CLAIMS_AUDIENCE", "")
+		issuer, err := ClaimsIssuer()
+		if err != nil || issuer != DefaultClaimsIssuer {
+			t.Fatalf("ClaimsIssuer() = %q, %v; want %q", issuer, err, DefaultClaimsIssuer)
+		}
+		audience, err := ClaimsAudience()
+		if err != nil || audience != DefaultClaimsAudience {
+			t.Fatalf("ClaimsAudience() = %q, %v; want %q", audience, err, DefaultClaimsAudience)
+		}
+	})
+	t.Run("private key is accepted verbatim", func(t *testing.T) {
+		const pemKey = "-----BEGIN EC PRIVATE KEY-----\nabc\n-----END EC PRIVATE KEY-----"
+		t.Setenv("AGENTO_CLAIMS_PRIVATE_KEY", pemKey)
+		if got, err := ClaimsPrivateKey(); err != nil || got != pemKey {
+			t.Fatalf("ClaimsPrivateKey() = %q, %v; want the PEM value", got, err)
+		}
+	})
+	t.Run("private key file is optional", func(t *testing.T) {
+		t.Setenv("AGENTO_CLAIMS_PRIVATE_KEY_FILE", "")
+		if got, err := ClaimsPrivateKeyFile(); err != nil || got != "" {
+			t.Fatalf("ClaimsPrivateKeyFile() = %q, %v; want empty, nil", got, err)
+		}
+	})
+}
+
+func TestServiceTokens(t *testing.T) {
+	t.Run("unset is empty", func(t *testing.T) {
+		t.Setenv("CONTROL_PLANE_DEV_AUTH_TOKEN", "")
+		t.Setenv("INTERNAL_SERVICE_TOKEN", "")
+		if got, err := DevAuthToken(); err != nil || got != "" {
+			t.Fatalf("DevAuthToken() = %q, %v; want empty, nil", got, err)
+		}
+		if got, err := InternalServiceToken(); err != nil || got != "" {
+			t.Fatalf("InternalServiceToken() = %q, %v; want empty, nil", got, err)
+		}
+	})
+
+	t.Run("values are returned", func(t *testing.T) {
+		t.Setenv("CONTROL_PLANE_DEV_AUTH_TOKEN", "dev-secret")
+		t.Setenv("INTERNAL_SERVICE_TOKEN", "internal-secret")
+		if got, err := DevAuthToken(); err != nil || got != "dev-secret" {
+			t.Fatalf("DevAuthToken() = %q, %v; want dev-secret, nil", got, err)
+		}
+		if got, err := InternalServiceToken(); err != nil || got != "internal-secret" {
+			t.Fatalf("InternalServiceToken() = %q, %v; want internal-secret, nil", got, err)
+		}
+	})
+
+	t.Run("whitespace is rejected without echoing the value", func(t *testing.T) {
+		t.Setenv("CONTROL_PLANE_DEV_AUTH_TOKEN", "do-not-print me")
+		_, err := DevAuthToken()
+		if err == nil {
+			t.Fatal("DevAuthToken() with whitespace: want error")
+		}
+		if strings.Contains(err.Error(), "do-not-print") {
+			t.Fatalf("error echoed the credential: %v", err)
+		}
+		if !strings.Contains(err.Error(), "CONTROL_PLANE_DEV_AUTH_TOKEN") {
+			t.Fatalf("error does not name the field: %v", err)
+		}
+	})
+}
+
+func TestTemporalHostPort(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    string
+		wantErr bool
+	}{
+		{name: "unset uses the local default", env: "", want: DefaultTemporalHostPort},
+		{name: "in-cluster service", env: "temporal-frontend:7233", want: "temporal-frontend:7233"},
+		{name: "missing port is invalid", env: "temporal-frontend", wantErr: true},
+		{name: "missing host is invalid", env: ":7233", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TEMPORAL_HOSTPORT", tt.env)
+			got, err := TemporalHostPort()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("TemporalHostPort() with TEMPORAL_HOSTPORT=%q: want error, got %q", tt.env, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("TemporalHostPort() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("TemporalHostPort() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTemporalNamespaceAndQueue(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		t.Setenv("TEMPORAL_NAMESPACE", "")
+		t.Setenv("TEMPORAL_TASK_QUEUE", "")
+		namespace, err := TemporalNamespace()
+		if err != nil || namespace != DefaultTemporalNamespace {
+			t.Fatalf("TemporalNamespace() = %q, %v; want %q", namespace, err, DefaultTemporalNamespace)
+		}
+		queue, err := TemporalTaskQueue()
+		if err != nil || queue != DefaultTemporalTaskQueue {
+			t.Fatalf("TemporalTaskQueue() = %q, %v; want %q", queue, err, DefaultTemporalTaskQueue)
+		}
+	})
+
+	t.Run("whitespace is rejected", func(t *testing.T) {
+		t.Setenv("TEMPORAL_NAMESPACE", "two words")
+		if _, err := TemporalNamespace(); err == nil {
+			t.Fatal("TemporalNamespace() accepted whitespace")
+		}
+		t.Setenv("TEMPORAL_TASK_QUEUE", "two words")
+		if _, err := TemporalTaskQueue(); err == nil {
+			t.Fatal("TemporalTaskQueue() accepted whitespace")
+		}
+	})
+}
+
+func TestWorkflowWorker(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    bool
+		wantErr bool
+	}{
+		{name: "unset is off", env: "", want: false},
+		{name: "true", env: "true", want: true},
+		{name: "1", env: "1", want: true},
+		{name: "false", env: "false", want: false},
+		{name: "invalid", env: "yes please", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("WORKFLOW_WORKER", tt.env)
+			got, err := WorkflowWorker()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("WorkflowWorker() with WORKFLOW_WORKER=%q: want error", tt.env)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("WorkflowWorker() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("WorkflowWorker() = %v, want %v", got, tt.want)
 			}
 		})
 	}

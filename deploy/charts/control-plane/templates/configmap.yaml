@@ -1,6 +1,7 @@
 {{- $global := .Values.global | default dict }}
 {{- $runtime := $global.runtime | default dict }}
 {{- $telemetry := $global.telemetry | default dict }}
+{{- $temporal := .Values.temporal | default dict }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,3 +13,17 @@ data:
   RUNTIME_MODE: {{ $runtime.mode | default "sandbox" | quote }}
   TELEMETRY_ALLOW_UNSCRUBBED: {{ $telemetry.allowUnscrubbed | default false | quote }}
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ $telemetry.otlpEndpoint | default "" | quote }}
+  LITELLM_URL: {{ .Values.litellmURL | default "" | quote }}
+  RUN_KEY_TTL: {{ .Values.runKeyTTL | default "24h" | quote }}
+  # The run adapter reads the SandboxTemplate and creates Sandboxes in the
+  # platform namespace.
+  SANDBOX_NAMESPACE: {{ $global.namespace | default .Release.Namespace | quote }}
+  SANDBOX_TEMPLATE: {{ .Values.sandboxTemplate | default "agent-run" | quote }}
+  GATEWAY_URL: {{ .Values.gatewayURL | default "http://agentgateway.agentgateway-system.svc/v1" | quote }}
+  AGENT_OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.agentOtelEndpoint | default "http://agento-otel-collector.control-plane.svc:4318" | quote }}
+  # The workflow is the run record. The worker runs in this pod so the
+  # in-memory key store is shared with the activities.
+  TEMPORAL_HOSTPORT: {{ $temporal.hostPort | default "temporal-frontend:7233" | quote }}
+  TEMPORAL_NAMESPACE: {{ $temporal.namespace | default "default" | quote }}
+  TEMPORAL_TASK_QUEUE: {{ $temporal.taskQueue | default "agento-runs" | quote }}
+  WORKFLOW_WORKER: {{ dig "worker" true $temporal | quote }}

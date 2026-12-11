@@ -20,6 +20,31 @@ service:
 
 containerPort: 8080
 
+# LiteLLM proxy base URL. Empty leaves the key client stubbed, which keeps
+# unit tests and a bare deployment hermetic.
+litellmURL: ""
+# Virtual-key lifetime used when a run sets no timeout.
+runKeyTTL: 24h
+
+# Temporal frontend for run workflows. The workflow is the run record, so
+# replicaCount above must stay 1 while the store is in memory. worker runs the
+# Temporal worker in this pod; disable it only when a separate worker process
+# shares the same durable store.
+temporal:
+  hostPort: temporal-frontend:7233
+  namespace: default
+  taskQueue: agento-runs
+  worker: true
+
+# SandboxTemplate the run adapter copies into each Sandbox.
+sandboxTemplate: agent-run
+# OpenAI-compatible endpoint the agent pod calls (agentgateway in Phase 6).
+gatewayURL: http://agentgateway.agentgateway-system.svc/v1
+# OTLP/HTTP endpoint injected into the agent pod as
+# OTEL_EXPORTER_OTLP_ENDPOINT. The Collector's Service name is
+# agento-otel-collector (its chart fullnameOverride).
+agentOtelEndpoint: http://agento-otel-collector.control-plane.svc:4318
+
 resources:
   requests:
     cpu: 100m

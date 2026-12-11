@@ -1,8 +1,8 @@
 // Package telemetry holds the OTLP scrubbing shared by platform services.
 //
-// All platform OTLP traverses the Willow router before fan-out. This package
-// implements the last line of defence: virtual keys are redacted from span
-// attributes even if a service forgets to omit them.
+// Platform OTLP traverses the OpenTelemetry Collector before fan-out. This
+// package implements the last line of defence: virtual keys are redacted from
+// span attributes even if a service forgets to omit them.
 package telemetry
 
 import "regexp"

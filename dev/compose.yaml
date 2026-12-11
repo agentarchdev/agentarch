@@ -1,0 +1,51 @@
+# Dev-only LiteLLM proxy with Postgres for virtual keys.
+#
+#   make dev-litellm       # docker compose -f dev/compose.yaml up -d
+#   make dev-litellm-down  # docker compose -f dev/compose.yaml down
+#
+# LiteLLM reads dev/.env.local (git-ignored) through env_file. That file must
+# define DEEPSEEK_API_KEY, DEEPSEEK_API_BASE, and LITELLM_MASTER_KEY; see
+# dev/.env.example. The proxy listens on http://localhost:4000.
+name: agento-dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm
+      POSTGRES_DB: litellm
+    volumes:
+      - litellm-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  litellm:
+    image: ghcr.io/berriai/litellm-database:main-stable
+    command: ["--config", "/app/litellm-config.yaml", "--port", "4000"]
+    env_file:
+      - .env.local
+    environment:
+      DATABASE_URL: postgresql://litellm:litellm@postgres:5432/litellm
+    ports:
+      - "4000:4000"
+    volumes:
+      - ./litellm-config.yaml:/app/litellm-config.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 60s
+
+volumes:
+  litellm-pgdata:

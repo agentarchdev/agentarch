@@ -1,0 +1,628 @@
+package httpapi_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bolacha/agento/internal/auth"
+	"github.com/bolacha/agento/internal/httpapi"
+	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/runs"
+)
+
+const (
+	userToken     = "user-token"
+	internalToken = "internal-token"
+	testRunID     = "11111111-1111-4111-8111-111111111111"
+	validBody     = `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder","model":"deepseek-chat"}`
+)
+
+type fakeKeys struct {
+	mu          sync.Mutex
+	generated   int
+	aliases     []string
+	requests    []litellm.GenerateRequest
+	deleted     []string
+	generateErr error
+	deleteErr   error
+	infoErr     error
+}
+
+func (f *fakeKeys) Generate(_ context.Context, req litellm.GenerateRequest) (litellm.Generated, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.generateErr != nil {
+		return litellm.Generated{}, f.generateErr
+	}
+	f.generated++
+	f.aliases = append(f.aliases, req.Alias)
+	f.requests = append(f.requests, req)
+	return litellm.Generated{
+		Key:   fmt.Sprintf("sk-test-%d", f.generated),
+		Alias: req.Alias,
+	}, nil
+}
+
+func (f *fakeKeys) Info(context.Context, string) (litellm.KeyInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.infoErr != nil {
+		return litellm.KeyInfo{}, f.infoErr
+	}
+	return litellm.KeyInfo{}, nil
+}
+
+func (f *fakeKeys) Delete(_ context.Context, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = append(f.deleted, key)
+	return f.deleteErr
+}
+
+func (f *fakeKeys) stats() (generated int, aliases, deleted []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.generated, append([]string(nil), f.aliases...), append([]string(nil), f.deleted...)
+}
+
+func (f *fakeKeys) generateRequests() []litellm.GenerateRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]litellm.GenerateRequest(nil), f.requests...)
+}
+
+type fakeWorkflow struct {
+	mu        sync.Mutex
+	starts    []runs.StartRequest
+	cancels   []string
+	startErr  error
+	cancelErr error
+}
+
+func (f *fakeWorkflow) Start(_ context.Context, req runs.StartRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.startErr != nil {
+		return f.startErr
+	}
+	f.starts = append(f.starts, req)
+	return nil
+}
+
+func (f *fakeWorkflow) Cancel(_ context.Context, runID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cancelErr != nil {
+		return f.cancelErr
+	}
+	f.cancels = append(f.cancels, runID)
+	return nil
+}
+
+func (f *fakeWorkflow) started() []runs.StartRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]runs.StartRequest(nil), f.starts...)
+}
+
+func (f *fakeWorkflow) canceled() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cancels...)
+}
+
+type harness struct {
+	handler  http.Handler
+	store    *runs.MemoryStore
+	keys     *fakeKeys
+	workflow *fakeWorkflow
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	return newHarnessWithTTL(t, 0)
+}
+
+func newHarnessWithTTL(t *testing.T, keyTTL time.Duration) *harness {
+	t.Helper()
+
+	userAuth, err := auth.NewDev(userToken, "development")
+	if err != nil {
+		t.Fatalf("auth.NewDev() unexpected error: %v", err)
+	}
+	store := runs.NewMemoryStore()
+	keys := &fakeKeys{}
+	runWorkflow := &fakeWorkflow{}
+	handler := httpapi.New(httpapi.Deps{
+		Store:        store,
+		Projection:   store,
+		Keys:         keys,
+		KeyTTL:       keyTTL,
+		Workflow:     runWorkflow,
+		UserAuth:     userAuth,
+		InternalAuth: auth.NewInternal(internalToken),
+	})
+	return &harness{handler: handler, store: store, keys: keys, workflow: runWorkflow}
+}
+
+func (h *harness) do(t *testing.T, method, path, token, body, idempotencyKey string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func (h *harness) seed(t *testing.T, id string, status runs.Status) string {
+	t.Helper()
+	now := time.Now().UTC()
+	key := "sk-seed-" + id
+	_, err := h.store.Create(
+		context.Background(),
+		runs.Run{
+			ID:          id,
+			WorkspaceID: "ws-1",
+			ProjectID:   "proj-1",
+			SpecID:      "spec-1",
+			Agent:       "coder",
+			Model:       "deepseek-chat",
+			Status:      runs.StatusPending,
+			KeyAlias:    "run-" + id,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		"seed-"+id,
+		"seed-hash-"+id,
+		func(context.Context) (string, error) { return key, nil },
+	)
+	if err != nil {
+		t.Fatalf("seed Create() unexpected error: %v", err)
+	}
+	if status != runs.StatusPending {
+		run, err := h.store.Get(context.Background(), id)
+		if err != nil {
+			t.Fatalf("seed Get() unexpected error: %v", err)
+		}
+		run.Status = status
+		run.UpdatedAt = now
+		if err := h.store.Update(context.Background(), run); err != nil {
+			t.Fatalf("seed Update() unexpected error: %v", err)
+		}
+	}
+	return key
+}
+
+func decode(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("response is not JSON: %v\n%s", err, rec.Body.String())
+	}
+	return body
+}
+
+func TestRunStatusMatrix(t *testing.T) {
+	terminal := runs.StatusSucceeded
+	running := runs.StatusRunning
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		token      string
+		body       string
+		idempotent string
+		seed       *runs.Status
+		wantStatus int
+		wantJSON   bool
+	}{
+		{
+			name: "create returns 201", method: "POST", path: "/v1/runs",
+			token: userToken, body: validBody, idempotent: "idem-1",
+			wantStatus: http.StatusCreated, wantJSON: true,
+		},
+		{
+			name: "create without token returns 401", method: "POST", path: "/v1/runs",
+			body: validBody, idempotent: "idem-1", wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "create with wrong token returns 401", method: "POST", path: "/v1/runs",
+			token: "wrong", body: validBody, idempotent: "idem-1", wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "create with internal token returns 401", method: "POST", path: "/v1/runs",
+			token: internalToken, body: validBody, idempotent: "idem-1", wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "create without idempotency key returns 422", method: "POST", path: "/v1/runs",
+			token: userToken, body: validBody, wantStatus: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "create with malformed JSON returns 422", method: "POST", path: "/v1/runs",
+			token: userToken, body: `{"workspace_id":`, idempotent: "idem-1",
+			wantStatus: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "create with unknown field returns 422", method: "POST", path: "/v1/runs",
+			token:      userToken,
+			body:       `{"workspace_id":"ws","project_id":"p","spec_id":"s","agent":"a","model":"m","extra":true}`,
+			idempotent: "idem-1", wantStatus: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "create without workspace returns 422", method: "POST", path: "/v1/runs",
+			token:      userToken,
+			body:       `{"project_id":"p","spec_id":"s","agent":"a","model":"m"}`,
+			idempotent: "idem-1", wantStatus: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "create with zero budget returns 422", method: "POST", path: "/v1/runs",
+			token:      userToken,
+			body:       `{"workspace_id":"ws","project_id":"p","spec_id":"s","agent":"a","model":"m","budget_usd":0}`,
+			idempotent: "idem-1", wantStatus: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "create with zero timeout returns 422", method: "POST", path: "/v1/runs",
+			token:      userToken,
+			body:       `{"workspace_id":"ws","project_id":"p","spec_id":"s","agent":"a","model":"m","timeout_seconds":0}`,
+			idempotent: "idem-1", wantStatus: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "get returns 200", method: "GET", path: "/v1/runs/" + testRunID,
+			token: userToken, seed: ptr(runs.StatusPending),
+			wantStatus: http.StatusOK, wantJSON: true,
+		},
+		{
+			name: "get without token returns 401", method: "GET", path: "/v1/runs/" + testRunID,
+			seed: ptr(runs.StatusPending), wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "get unknown run returns 404", method: "GET", path: "/v1/runs/missing",
+			token: userToken, wantStatus: http.StatusNotFound,
+		},
+		{
+			name: "cancel pending run returns 202", method: "POST", path: "/v1/runs/" + testRunID + "/cancel",
+			token: userToken, seed: &running, wantStatus: http.StatusAccepted, wantJSON: true,
+		},
+		{
+			name: "cancel terminal run returns 409", method: "POST", path: "/v1/runs/" + testRunID + "/cancel",
+			token: userToken, seed: &terminal, wantStatus: http.StatusConflict,
+		},
+		{
+			name: "cancel unknown run returns 404", method: "POST", path: "/v1/runs/missing/cancel",
+			token: userToken, wantStatus: http.StatusNotFound,
+		},
+		{
+			name: "revoke returns 204", method: "POST", path: "/v1/internal/runs/" + testRunID + "/revoke",
+			token: internalToken, seed: ptr(runs.StatusPending), wantStatus: http.StatusNoContent,
+		},
+		{
+			name: "revoke without token returns 401", method: "POST", path: "/v1/internal/runs/" + testRunID + "/revoke",
+			seed: ptr(runs.StatusPending), wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "revoke with user token returns 401", method: "POST", path: "/v1/internal/runs/" + testRunID + "/revoke",
+			token: userToken, seed: ptr(runs.StatusPending), wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "revoke unknown run returns 404", method: "POST", path: "/v1/internal/runs/missing/revoke",
+			token: internalToken, wantStatus: http.StatusNotFound,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			if tt.seed != nil {
+				h.seed(t, testRunID, *tt.seed)
+			}
+			rec := h.do(t, tt.method, tt.path, tt.token, tt.body, tt.idempotent)
+
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body %s", rec.Code, tt.wantStatus, rec.Body.String())
+			}
+
+			switch {
+			case tt.wantStatus == http.StatusNoContent:
+				if rec.Body.Len() != 0 {
+					t.Fatalf("204 body = %q, want empty", rec.Body.String())
+				}
+			case tt.wantStatus >= 400:
+				if got := rec.Header().Get("Content-Type"); got != "application/problem+json" {
+					t.Fatalf("Content-Type = %q, want application/problem+json", got)
+				}
+				body := decode(t, rec)
+				if body["type"] != "about:blank" {
+					t.Fatalf("problem type = %v, want about:blank", body["type"])
+				}
+				if got := int(body["status"].(float64)); got != tt.wantStatus {
+					t.Fatalf("problem status = %d, want %d", got, tt.wantStatus)
+				}
+				if _, ok := body["title"]; !ok {
+					t.Fatal("problem is missing title")
+				}
+			case tt.wantJSON:
+				if got := rec.Header().Get("Content-Type"); got != "application/json" {
+					t.Fatalf("Content-Type = %q, want application/json", got)
+				}
+			}
+		})
+	}
+}
+
+func ptr[T any](v T) *T {
+	return &v
+}
+
+func TestCreateRunResponse(t *testing.T) {
+	h := newHarness(t)
+	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-1")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+
+	if got := rec.Header().Get("Location"); !strings.HasPrefix(got, "/v1/runs/") {
+		t.Fatalf("Location = %q, want a run URI", got)
+	}
+
+	body := decode(t, rec)
+	id, _ := body["id"].(string)
+	if !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(id) {
+		t.Fatalf("id = %q, want a UUID v4", id)
+	}
+	key, _ := body["key"].(string)
+	if !strings.HasPrefix(key, "sk-") {
+		t.Fatalf("key = %q, want an sk- key", key)
+	}
+	if body["status"] != "pending" {
+		t.Fatalf("status = %v, want pending", body["status"])
+	}
+	if body["key_alias"] != "run-"+id {
+		t.Fatalf("key_alias = %v, want run-%s", body["key_alias"], id)
+	}
+	if body["pod_name"] != "run-"+id {
+		t.Fatalf("pod_name = %v, want the sandbox name run-%s", body["pod_name"], id)
+	}
+	if _, ok := body["workspace_id"]; ok {
+		t.Fatal("create response exposed workspace_id")
+	}
+
+	starts := h.workflow.started()
+	if len(starts) != 1 {
+		t.Fatalf("workflow starts = %d, want 1", len(starts))
+	}
+	start := starts[0]
+	if start.Run.ID != id || start.Run.PodName != "run-"+id || start.Run.KeyAlias != "run-"+id {
+		t.Fatalf("workflow start = %+v, want the run record with run-%s", start, id)
+	}
+	if start.Namespace != "control-plane" {
+		t.Fatalf("workflow namespace = %q, want control-plane", start.Namespace)
+	}
+	if start.Timeout <= 0 {
+		t.Fatalf("workflow timeout = %v, want positive", start.Timeout)
+	}
+
+	read := h.do(t, "GET", "/v1/runs/"+id, userToken, "", "")
+	if read.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", read.Code)
+	}
+	if _, ok := decode(t, read)["key"]; ok {
+		t.Fatal("GET exposed the virtual key")
+	}
+}
+
+func TestCreateRunIdempotentReplay(t *testing.T) {
+	h := newHarness(t)
+
+	first := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-replay")
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first create status = %d, want 201; body %s", first.Code, first.Body.String())
+	}
+	firstBody := decode(t, first)
+
+	second := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-replay")
+	if second.Code != http.StatusCreated {
+		t.Fatalf("replay status = %d, want 201; body %s", second.Code, second.Body.String())
+	}
+	secondBody := decode(t, second)
+
+	if firstBody["id"] != secondBody["id"] {
+		t.Fatalf("replay id = %v, want %v", secondBody["id"], firstBody["id"])
+	}
+	if firstBody["key"] != secondBody["key"] {
+		t.Fatalf("replay key = %v, want the original key", secondBody["key"])
+	}
+
+	generated, aliases, _ := h.keys.stats()
+	if generated != 1 {
+		t.Fatalf("keys generated = %d, want 1", generated)
+	}
+	if len(aliases) != 1 {
+		t.Fatalf("mint calls = %d, want 1", len(aliases))
+	}
+	if got := len(h.workflow.started()); got != 1 {
+		t.Fatalf("workflow starts = %d, want 1", got)
+	}
+
+	conflictBody := `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"other","model":"deepseek-chat"}`
+	conflict := h.do(t, "POST", "/v1/runs", userToken, conflictBody, "idem-replay")
+	if conflict.Code != http.StatusConflict {
+		t.Fatalf("conflicting body status = %d, want 409; body %s", conflict.Code, conflict.Body.String())
+	}
+	if got := conflict.Header().Get("Content-Type"); got != "application/problem+json" {
+		t.Fatalf("conflict Content-Type = %q, want application/problem+json", got)
+	}
+}
+
+func TestRevokeRunTwice(t *testing.T) {
+	h := newHarness(t)
+	seededKey := h.seed(t, testRunID, runs.StatusPending)
+
+	first := h.do(t, "POST", "/v1/internal/runs/"+testRunID+"/revoke", internalToken, "", "")
+	if first.Code != http.StatusNoContent {
+		t.Fatalf("first revoke status = %d, want 204; body %s", first.Code, first.Body.String())
+	}
+	second := h.do(t, "POST", "/v1/internal/runs/"+testRunID+"/revoke", internalToken, "", "")
+	if second.Code != http.StatusNoContent {
+		t.Fatalf("second revoke status = %d, want 204; body %s", second.Code, second.Body.String())
+	}
+
+	_, _, deleted := h.keys.stats()
+	if len(deleted) != 2 {
+		t.Fatalf("delete calls = %d, want 2", len(deleted))
+	}
+	for _, key := range deleted {
+		if key != seededKey {
+			t.Fatalf("deleted key = %q, want %q", key, seededKey)
+		}
+	}
+
+	read := h.do(t, "GET", "/v1/runs/"+testRunID, userToken, "", "")
+	if read.Code != http.StatusOK {
+		t.Fatalf("GET after revoke status = %d, want 200", read.Code)
+	}
+	if got := decode(t, read)["status"]; got != "pending" {
+		t.Fatalf("status after revoke = %v, want pending; revoke must not write state", got)
+	}
+}
+
+func TestRevokeRunConcurrentDeleteIsIdempotent(t *testing.T) {
+	h := newHarness(t)
+	h.seed(t, testRunID, runs.StatusPending)
+	h.keys.deleteErr = errors.New("proxy returned a transient error")
+	h.keys.infoErr = litellm.ErrKeyNotFound
+
+	rec := h.do(t, "POST", "/v1/internal/runs/"+testRunID+"/revoke", internalToken, "", "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("revoke status = %d, want 204 when the key is already gone; body %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRevokeRunSurfacesRealDeleteError(t *testing.T) {
+	h := newHarness(t)
+	h.seed(t, testRunID, runs.StatusPending)
+	h.keys.deleteErr = errors.New("proxy unavailable")
+
+	rec := h.do(t, "POST", "/v1/internal/runs/"+testRunID+"/revoke", internalToken, "", "")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("revoke status = %d, want 500 when the key may still be live", rec.Code)
+	}
+}
+
+func TestCancelDoesNotWriteTerminalState(t *testing.T) {
+	h := newHarness(t)
+	h.seed(t, testRunID, runs.StatusRunning)
+
+	rec := h.do(t, "POST", "/v1/runs/"+testRunID+"/cancel", userToken, "", "")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("cancel status = %d, want 202", rec.Code)
+	}
+	if got := decode(t, rec)["status"]; got != "running" {
+		t.Fatalf("cancel body status = %v, want the current running state", got)
+	}
+	canceled := h.workflow.canceled()
+	if len(canceled) != 1 || canceled[0] != testRunID {
+		t.Fatalf("workflow cancels = %v, want [%s]", canceled, testRunID)
+	}
+
+	read := h.do(t, "GET", "/v1/runs/"+testRunID, userToken, "", "")
+	if got := decode(t, read)["status"]; got != "running" {
+		t.Fatalf("status after cancel = %v, want running; the workflow owns the transition", got)
+	}
+}
+
+func TestCreateRunKeyDuration(t *testing.T) {
+	t.Run("the configured TTL fills in an omitted timeout", func(t *testing.T) {
+		h := newHarnessWithTTL(t, 90*time.Minute)
+		rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-ttl")
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+		}
+		requests := h.keys.generateRequests()
+		if len(requests) != 1 {
+			t.Fatalf("mint calls = %d, want 1", len(requests))
+		}
+		if requests[0].Duration != 90*time.Minute {
+			t.Fatalf("mint duration = %v, want the configured 1h30m", requests[0].Duration)
+		}
+	})
+
+	t.Run("an explicit timeout sets the key duration", func(t *testing.T) {
+		h := newHarnessWithTTL(t, 90*time.Minute)
+		body := `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder","model":"deepseek-chat","timeout_seconds":120}`
+		rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-timeout")
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+		}
+		requests := h.keys.generateRequests()
+		if len(requests) != 1 {
+			t.Fatalf("mint calls = %d, want 1", len(requests))
+		}
+		if requests[0].Duration != 2*time.Minute {
+			t.Fatalf("mint duration = %v, want the run timeout 2m", requests[0].Duration)
+		}
+	})
+}
+
+func TestCreateRunKeyMintingFailure(t *testing.T) {
+	h := newHarness(t)
+	h.keys.generateErr = errors.New("proxy unavailable")
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-1")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body %s", rec.Code, rec.Body.String())
+	}
+	if got := len(h.workflow.started()); got != 0 {
+		t.Fatalf("workflow starts = %d, want 0", got)
+	}
+}
+
+func TestCreateRunWorkflowStartFailureRevokesKey(t *testing.T) {
+	h := newHarness(t)
+	h.workflow.startErr = errors.New("temporal unavailable")
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-start-fail")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body %s", rec.Code, rec.Body.String())
+	}
+
+	_, _, deleted := h.keys.stats()
+	if len(deleted) != 1 {
+		t.Fatalf("delete calls = %d, want the minted key revoked once", len(deleted))
+	}
+	if deleted[0] == "" {
+		t.Fatal("deleted key is empty")
+	}
+
+	// The failed run must not be replayed: a retry with the same
+	// Idempotency-Key has to mint a new key and start a fresh workflow.
+	h.workflow.startErr = nil
+	retry := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-start-fail")
+	if retry.Code != http.StatusCreated {
+		t.Fatalf("retry status = %d, want 201; body %s", retry.Code, retry.Body.String())
+	}
+	generated, _, _ := h.keys.stats()
+	if generated != 2 {
+		t.Fatalf("keys generated = %d, want 2 (the failed attempt and the retry)", generated)
+	}
+	if got := len(h.workflow.started()); got != 1 {
+		t.Fatalf("workflow starts = %d, want 1 after the retry", got)
+	}
+}

@@ -1,0 +1,101 @@
+{{- /*
+Collector configuration.
+
+The opentelemetry-collector subchart mounts an existing ConfigMap instead of
+generating one (configMap.existingName). Its contract is a data key named
+`relay`, mounted at /conf/relay.yaml. Keeping the config in a template rather
+than in values.yaml lets the scrubbing rules be reviewed next to the chart, and
+lets the local Docker proof render exactly the config that ships.
+
+Scrubbing has two stages because they cover different shapes:
+  - transform/scrub replaces a key embedded inside the three attributes that
+    carry prompt, completion, and tool arguments.
+  - redaction/keys masks any whole attribute value that is only a key. It
+    cannot see a key inside a longer string, which is why the transform stage
+    exists.
+Any other attribute carrying an embedded key is not scrubbed; the evidence
+records that boundary.
+*/ -}}
+{{- if (index .Values "opentelemetry-collector").enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agento-otel-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agento-otel-collector
+    app.kubernetes.io/part-of: agento
+    agento.dev/component: telemetry
+data:
+  relay: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: ${env:MY_POD_IP}:4317
+          http:
+            endpoint: ${env:MY_POD_IP}:4318
+    processors:
+      memory_limiter:
+        check_interval: 5s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+      transform/scrub:
+        # A missing attribute would otherwise raise on every span.
+        error_mode: ignore
+        trace_statements:
+          - context: span
+            statements:
+              # span.attributes is the explicit form; bare attributes[...] is
+              # rewritten by the Collector with a deprecation warning.
+              - replace_pattern(span.attributes["gen_ai.prompt"], "sk[-_][A-Za-z0-9._-]{4,}", "[REDACTED]")
+              - replace_pattern(span.attributes["gen_ai.completion"], "sk[-_][A-Za-z0-9._-]{4,}", "[REDACTED]")
+              - replace_pattern(span.attributes["mcp.tool.arguments"], "sk[-_][A-Za-z0-9._-]{4,}", "[REDACTED]")
+      redaction/keys:
+        # Without allow_all_keys the processor removes every attribute, not
+        # just the blocked ones. Whole-value matches only; the transform stage
+        # handles a key embedded in a longer string.
+        allow_all_keys: true
+        blocked_values:
+          - "sk-[A-Za-z0-9_-]{8,}"
+      batch: {}
+    exporters:
+      # Metrics leg: Prometheus scrapes this port through the chart Service.
+      prometheus:
+        endpoint: 0.0.0.0:8889
+      # Defined unconditionally so a config rendered without Langfuse still has
+      # a valid traces pipeline; it joins the pipeline only on request.
+      debug:
+        verbosity: detailed
+      {{- if .Values.telemetry.langfuse.enabled }}
+      otlphttp/langfuse:
+        endpoint: {{ .Values.telemetry.langfuse.otlpEndpoint | quote }}
+        headers:
+          # base64(public-key:secret-key), from the langfuse-otel-auth Secret
+          # via extraEnvsFrom. Never inline credentials here.
+          Authorization: "Basic ${env:LANGFUSE_OTLP_AUTH}"
+      {{- end }}
+    extensions:
+      health_check:
+        endpoint: ${env:MY_POD_IP}:13133
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, transform/scrub, redaction/keys, batch]
+          exporters:
+            {{- if .Values.telemetry.langfuse.enabled }}
+            - otlphttp/langfuse
+            {{- end }}
+            {{- if .Values.telemetry.debugExporter }}
+            - debug
+            {{- end }}
+            {{- if not (or .Values.telemetry.langfuse.enabled .Values.telemetry.debugExporter) }}
+            - debug
+            {{- end }}
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [prometheus]
+{{- end }}

@@ -1,0 +1,278 @@
+// Package runs models a run and stores the records the control plane owns.
+//
+// A Run carries the public fields of api/openapi/control-plane.yaml plus the
+// request identifiers the workload needs. It never carries the virtual key:
+// the store keeps that separately and only the create response exposes it.
+//
+// The lifecycle status has one writer: the run workflow. The in-memory store
+// holds the record and the virtual key until the workflow's revoke activity
+// deletes the key; the projection reads status back through a Temporal query.
+package runs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// QueryName is the workflow query that returns a View. The workflow handler
+// and the Temporal projection both use it.
+const QueryName = "run"
+
+// Status is a run state from the contract's Run.status enum.
+type Status string
+
+const (
+	StatusPending            Status = "pending"
+	StatusRunning            Status = "running"
+	StatusWaitingForApproval Status = "waiting_for_approval"
+	StatusSucceeded          Status = "succeeded"
+	StatusFailed             Status = "failed"
+	StatusCanceled           Status = "canceled"
+	StatusBudgetExhausted    Status = "budget_exhausted"
+)
+
+// Terminal reports whether the status is final. A terminal run accepts no
+// further cancellation.
+func (s Status) Terminal() bool {
+	switch s {
+	case StatusSucceeded, StatusFailed, StatusCanceled, StatusBudgetExhausted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Run is one agent run.
+type Run struct {
+	ID          string    `json:"id"`
+	WorkspaceID string    `json:"-"`
+	ProjectID   string    `json:"-"`
+	SpecID      string    `json:"-"`
+	Agent       string    `json:"-"`
+	Model       string    `json:"-"`
+	Status      Status    `json:"status"`
+	KeyAlias    string    `json:"key_alias,omitempty"`
+	PodName     string    `json:"pod_name,omitempty"`
+	BudgetUSD   float64   `json:"budget_usd,omitempty"`
+	Error       *string   `json:"error,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// Creation is the outcome of a create attempt.
+//
+// Replayed is true when the idempotency key already held an identical request,
+// in which case Key is the key minted the first time and Run is the stored
+// record. The key never appears on a read.
+type Creation struct {
+	Run      Run
+	Key      string
+	Replayed bool
+}
+
+// Store keeps run records and the idempotency outcomes that make retries safe.
+type Store interface {
+	// Create makes the idempotency decision and stores a new run.
+	//
+	// When idempotencyKey holds an identical requestHash, Create returns the
+	// stored creation without calling mint. A different hash returns
+	// ErrIdempotencyConflict. Otherwise Create calls mint once, stores the run
+	// with its key, and returns the creation.
+	Create(
+		ctx context.Context,
+		r Run,
+		idempotencyKey, requestHash string,
+		mint func(context.Context) (string, error),
+	) (Creation, error)
+	// Get returns the stored run.
+	Get(ctx context.Context, id string) (Run, error)
+	// Update replaces the stored run.
+	Update(ctx context.Context, r Run) error
+	// Key returns the virtual key minted for id. It is used by revoke and by
+	// the idempotent replay of create; it is never part of a read response.
+	Key(ctx context.Context, id string) (string, error)
+	// Discard removes the run and its idempotency record. The create handler
+	// uses it when the workflow could not be started, so a retry starts a
+	// fresh run instead of replaying one no workflow will finish.
+	Discard(ctx context.Context, id, idempotencyKey string) error
+}
+
+// Projection supplies the status the client reads. The Temporal-backed
+// implementation in temporal.go is the one the control plane serves.
+type Projection interface {
+	Get(ctx context.Context, id string) (Run, error)
+}
+
+// StartRequest is everything the control plane hands the run workflow when a
+// run is created.
+type StartRequest struct {
+	// Run is the immutable run record. Status is pending; the workflow owns
+	// every transition after this point.
+	Run Run
+	// Namespace is where the run's Sandbox lives.
+	Namespace string
+	// Timeout bounds the pod and the claims token.
+	Timeout time.Duration
+}
+
+// Workflow starts and cancels run workflows. The Temporal implementation
+// lives in internal/workflow; handlers depend on this seam so tests need no
+// server.
+type Workflow interface {
+	// Start starts the workflow for req.Run. Starting an already-running run
+	// returns the existing execution instead of an error.
+	Start(ctx context.Context, req StartRequest) error
+	// Cancel requests cancellation of the workflow named by runID.
+	Cancel(ctx context.Context, runID string) error
+}
+
+// View is the run workflow's query result.
+//
+// StatusHistory is diagnostic: it records each status the workflow wrote, in
+// order, so tests and operators can see the sequence without replaying
+// history.
+type View struct {
+	Run           Run      `json:"run"`
+	StatusHistory []Status `json:"status_history,omitempty"`
+}
+
+var (
+	// ErrNotFound reports a run id the store does not hold.
+	ErrNotFound = errors.New("runs: run not found")
+	// ErrIdempotencyConflict reports an Idempotency-Key reused with a
+	// different request body.
+	ErrIdempotencyConflict = errors.New("runs: idempotency key reused with a different request")
+)
+
+// MemoryStore is the single-process Store for the slice. The control plane is
+// pinned to one replica; a restart forgets the records and their keys, which
+// is a documented limit until Phase 7 moves the store behind a database.
+type MemoryStore struct {
+	mu          sync.Mutex
+	runs        map[string]*record
+	idempotency map[string]*idempotencyRecord
+}
+
+type record struct {
+	run Run
+	key string
+}
+
+type idempotencyRecord struct {
+	runID       string
+	key         string
+	requestHash string
+}
+
+var (
+	_ Store      = (*MemoryStore)(nil)
+	_ Projection = (*MemoryStore)(nil)
+)
+
+// NewMemoryStore returns an empty store.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		runs:        make(map[string]*record),
+		idempotency: make(map[string]*idempotencyRecord),
+	}
+}
+
+// Create implements Store. It holds the lock while minting so two writers
+// cannot mint two keys for one idempotency key; the slice has one replica and
+// a stubbed minter, and Phase 3 revisits the locking when the client does I/O.
+func (s *MemoryStore) Create(
+	ctx context.Context,
+	r Run,
+	idempotencyKey, requestHash string,
+	mint func(context.Context) (string, error),
+) (Creation, error) {
+	if err := ctx.Err(); err != nil {
+		return Creation{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if existing, ok := s.idempotency[idempotencyKey]; ok {
+		if existing.requestHash != requestHash {
+			return Creation{}, ErrIdempotencyConflict
+		}
+		stored, ok := s.runs[existing.runID]
+		if !ok {
+			return Creation{}, fmt.Errorf("runs: idempotency record points at missing run %q", existing.runID)
+		}
+		return Creation{Run: stored.run, Key: stored.key, Replayed: true}, nil
+	}
+
+	if mint == nil {
+		return Creation{}, errors.New("runs: Create requires a mint function")
+	}
+	key, err := mint(ctx)
+	if err != nil {
+		return Creation{}, err
+	}
+	if key == "" {
+		return Creation{}, errors.New("runs: mint returned an empty key")
+	}
+
+	s.runs[r.ID] = &record{run: r, key: key}
+	s.idempotency[idempotencyKey] = &idempotencyRecord{
+		runID:       r.ID,
+		key:         key,
+		requestHash: requestHash,
+	}
+	return Creation{Run: r, Key: key}, nil
+}
+
+// Get implements Store and Projection.
+func (s *MemoryStore) Get(_ context.Context, id string) (Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stored, ok := s.runs[id]
+	if !ok {
+		return Run{}, ErrNotFound
+	}
+	return stored.run, nil
+}
+
+// Update implements Store.
+func (s *MemoryStore) Update(_ context.Context, r Run) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stored, ok := s.runs[r.ID]
+	if !ok {
+		return ErrNotFound
+	}
+	stored.run = r
+	return nil
+}
+
+// Key implements Store.
+func (s *MemoryStore) Key(_ context.Context, id string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stored, ok := s.runs[id]
+	if !ok {
+		return "", ErrNotFound
+	}
+	return stored.key, nil
+}
+
+// Discard implements Store. It is safe to call for a run that is already
+// gone.
+func (s *MemoryStore) Discard(_ context.Context, id, idempotencyKey string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.runs, id)
+	if existing, ok := s.idempotency[idempotencyKey]; ok && existing.runID == id {
+		delete(s.idempotency, idempotencyKey)
+	}
+	return nil
+}

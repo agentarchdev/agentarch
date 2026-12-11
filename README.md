@@ -22,9 +22,10 @@ The platform is five decoupled planes:
 ├── cmd/
 │   ├── control-plane/      # Run API, key lifecycle, sandbox creation
 │   └── meta-agent/         # Post-run evaluation worker
-├── internal/               # config, keys, sandbox, telemetry helpers
+├── internal/               # config, httpapi, runs, workflow, litellm, claims, sandbox, telemetry
 ├── deploy/                 # Umbrella Helm chart and the control-plane subchart
-├── docs/                   # Development environment and secrets guides
+├── docs/                   # Run API, development environment, and secrets guides
+├── scripts/                # Acceptance and local probes
 ├── .github/workflows/      # Continuous integration
 └── *_*.md, Chart.yaml, values-local.yaml   # Phase 1 design specification
 ```
@@ -33,19 +34,33 @@ The root `Chart.yaml` and `values-local.yaml` are design documents describing th
 
 ## Status
 
-Phase 0 scaffold. The nine specification documents at the repository root are the design; `deploy/` and the Go module are the implementation. The control plane currently exposes only `/healthz` and `/version`; run creation, key minting, and sandbox creation land in Phase 2 behind the frozen contract in `api/openapi/control-plane.yaml`.
+Phases 0 through 7 of the run API slice are implemented in the working tree
+(uncommitted). `POST /v1/runs` mints a run-scoped LiteLLM virtual key, starts a
+Temporal workflow, and the adapter creates one Sandbox from the `agent-run`
+SandboxTemplate. The pod reaches the model only through agentgateway with that
+key, the workflow revokes the key on every terminal path, and the run pod's own
+OTLP span reaches Langfuse through the Collector, which scrubs secrets. The
+contract is frozen in `api/openapi/control-plane.yaml`; `docs/run-api.md`
+records the behavior where the contract leaves a choice to the platform,
+including the slice's real limits (in-memory store, single replica, three-day
+Temporal retention).
 
 ## Quickstart
 
-Prerequisites: Go 1.27+, Helm 3.22+, and Colima.
+Prerequisites: Go 1.27+, Helm 3.22+, Colima, `kubectl`, `jq`, and Python 3.
 
 ```sh
-make dev-up          # start the Colima k3s cluster (see docs/dev-environment.md)
-make verify          # gofmt, vet, tests, OpenAPI parse, helm lint and template
-helm template agento deploy
+make dev-up                     # start the Colima k3s cluster (see docs/dev-environment.md)
+make verify                     # gofmt, vet, tests, OpenAPI parse, helm lint and template
+make telemetry-install          # Secrets (idempotent) plus the telemetry stack, two Helm passes
+make acceptance                 # the six-result proof, writing ledger/evidence/
 ```
 
-`make dev-up` is never run for you by CI. Tear down with `make dev-down`; see [docs/dev-environment.md](docs/dev-environment.md) for the full teardown.
+`make dev-up` is never run for you by CI. The install needs a DeepSeek
+credential: copy `dev/.env.example` to `dev/.env.local` and fill it in first.
+Tear down with `make dev-down`; see [docs/dev-environment.md](docs/dev-environment.md)
+for the full teardown. The run API and its acceptance are described in
+[docs/run-api.md](docs/run-api.md).
 
 Secrets handling is described in [docs/secrets.md](docs/secrets.md).
 

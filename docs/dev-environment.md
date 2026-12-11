@@ -1,6 +1,10 @@
 # Local development environment
 
-agento development runs on a single-node k3s cluster inside Colima. Phase 0 does not install any charts; this document describes the cluster the later phases target.
+agento development runs on a single-node k3s cluster inside Colima.
+`make telemetry-prereqs` and `make telemetry-install` install the platform
+stack; `make acceptance` starts a host control plane on `:18080` and proves the
+run API slice end to end. The control-plane subchart stays disabled locally
+(`control-plane.enabled=false`); the host process is the accepted local path.
 
 ## Prerequisites
 
@@ -8,6 +12,8 @@ agento development runs on a single-node k3s cluster inside Colima. Phase 0 does
 - Helm 3.22+
 - Go 1.27+
 - `kubectl` pointed at the Colima context
+- `make`, `jq`, `curl`, `openssl`, and Python 3 for the acceptance and chart
+  checks
 
 ## Start the cluster
 
@@ -23,8 +29,19 @@ colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.
 
 ## Why these resources
 
-- **6 CPUs and 12 GB memory.** Phase 1 adds Keycloak, LiteLLM, Langfuse (with ClickHouse and Postgres), Temporal, Willow, and the gateway. Six CPUs keeps the control plane responsive while one heavy component starts, and 12 GB leaves room for those data services without swapping the VM.
-- **60 GB disk.** ClickHouse and Postgres grow during trace-heavy testing; 60 GB avoids a resize in the middle of a Phase 1 run.
+- **6 CPUs and 12 GB memory.** The stack is LiteLLM and its Postgres,
+  Temporal's four services, agentgateway, the OpenTelemetry Collector, and
+  Langfuse (web, worker, ClickHouse, Postgres, Redis, and an S3-compatible
+  store), plus the cluster prerequisites. Six CPUs keeps the API server and the
+  Temporal worker responsive while Langfuse and ClickHouse start. 12 GB is the
+  practical floor; Phase 6 measured about 7,460 MiB used of 12 GiB (62%) with
+  everything running.
+- **Langfuse web is the memory-sensitive workload.** It needs
+  `NODE_OPTIONS=--max-old-space-size=1536` and a 2 GiB limit. Without the heap
+  flag and the limit, its startup crashes before it serves
+  `/api/public/health`; this was the Phase 6 startup failure. The local values
+  set both.
+- **60 GB disk.** ClickHouse and Postgres grow during trace-heavy testing; 60 GB avoids a resize in the middle of a run.
 - **No UI flags.** The profile is CPU-only. GPU workloads need a host with a GPU runtime and are out of scope for local development.
 
 ## Why Kubernetes 1.34
@@ -32,6 +49,29 @@ colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.
 ADR-008 fixes the v1 runtime at `agent-sandbox` with a Kubernetes 1.34 floor. Colima's k3s `v1.34.3+k3s1` satisfies that floor and keeps the local profile aligned with the chart's `kubeVersion`. `kagent` plus Agent Substrate requires Kubernetes 1.37+, so the local cluster cannot exercise that mode until Colima ships a newer k3s.
 
 `--kubernetes-disable=traefik` removes the bundled ingress controller. agentgateway plus the Gateway API provides ingress in Phase 1, and two controllers competing for the same ports causes confusing failures.
+
+The Phase 7 smoke test ran on this exact version (`v1.34.3+k3s1`): the
+agent-sandbox dependency and umbrella installed, a run Sandbox reached
+`Ready=True`, the pod completed a real model call through agentgateway and
+emitted its own OTLP span, `GET` walked `pending → running → succeeded`, the
+key was revoked, and Langfuse returned the run's own trace under the
+five-dimension filter (workspace, project, agent, model, key alias) with
+LiteLLM's spans in the same trace. The `kagent` mode remains untested because
+Agent Substrate requires Kubernetes 1.37+.
+
+## Services
+
+| Component | Local workloads | Purpose |
+| --- | --- | --- |
+| agentgateway | `deployment/agentgateway`; Service in `agentgateway-system` | LLM/MCP data plane. The run pod's `OPENAI_BASE_URL` points here. |
+| LiteLLM | `deployment/litellm`, `agento-postgresql` | Virtual-key mint/revoke, model routing, OTel export. |
+| Temporal | `temporal-frontend`, `temporal-history`, `temporal-matching`, `temporal-worker` | Durable run workflow. |
+| Langfuse | `langfuse-web`, `langfuse-worker`, `langfuse-clickhouse-0-0`, `langfuse-postgresql`, `langfuse-redis`, `langfuse-s3-all-in-one` | Traces and the five-dimension query. |
+| OpenTelemetry Collector | `deployment/agento-otel-collector` | Scrubs `sk-` values and fans traces out to Langfuse. |
+| Cluster prerequisites | cert-manager, ClickHouse operator, Gateway API and agentgateway CRDs | Installed by `make telemetry-prereqs`; not part of the umbrella. |
+
+The control-plane subchart is intentionally disabled in `deploy/values-local.yaml`.
+`make acceptance` builds and runs the control plane on the host instead.
 
 ## Teardown
 
@@ -42,12 +82,71 @@ colima delete        # remove the VM and all cluster state
 
 Use `colima delete` when a chart leaves cluster-scoped resources behind, or when upgrading the k3s version.
 
-## Apply the chart locally
+## Install the stack
 
-Phase 0 only renders the chart:
+Prerequisites first, then the umbrella:
+
+```sh
+make telemetry-prereqs
+make telemetry-install
+```
+
+`telemetry-prereqs` applies the Gateway API and agentgateway CRDs, cert-manager,
+and the ClickHouse operator. `telemetry-install` runs
+`scripts/dev/bootstrap-secrets.sh` (the four Secrets the stack mounts; the
+script also creates the `control-plane` namespace because nothing else in the
+install does; see [secrets.md](secrets.md)), then runs two Helm passes: the
+first installs everything except Temporal and waits for `agento-postgresql-0`;
+the second enables Temporal. A single pass fails because Temporal's pre-upgrade
+hook reads the LiteLLM database Secret that the LiteLLM subchart creates after
+hooks. Both targets are idempotent.
+
+Within the bootstrap, `agento-control-plane` is re-applied from the fixed dev
+literals on every run; `agento-litellm-upstream` and `langfuse-init` are created
+only when missing, so re-running keeps their generated credentials stable; and
+`langfuse-otel-auth` is derived from `langfuse-init` on every run. The script
+refuses to create a new `langfuse-init` while the Langfuse Postgres volume still
+exists, because that database keeps the keys it was seeded with.
+
+The first install needs an upstream model credential: copy `dev/.env.example`
+to `dev/.env.local` and fill in `DEEPSEEK_API_KEY` (and `DEEPSEEK_API_BASE`).
+`dev/.env.local` is git-ignored; the bootstrap script is the only reader the
+install has.
+
+The chart still renders as:
 
 ```sh
 helm template agento deploy -f deploy/values-local.yaml
 ```
 
-A later phase installs it. Do not install `deploy/` into a shared cluster: its local values create development-only Secrets by design.
+Do not install `deploy/` into a shared cluster: its local values create
+development-only Secrets by design.
+
+## Acceptance and the host control plane
+
+```sh
+make acceptance
+```
+
+The script runs `make telemetry-prereqs` and `make telemetry-install` again
+(idempotent), waits for the workloads, port-forwards the in-cluster LiteLLM,
+Temporal, and Langfuse on free local ports, builds `cmd/control-plane`, and
+starts it on `:18080` with the run worker. It then creates a run and checks the
+six results in order. The generated transcript is
+`ledger/evidence/acceptance-<timestamp>.md`; it records observed values, not
+only PASS. The host process is stopped and the run's Sandbox and Secret are
+deleted on exit (set `KEEP_RESOURCES=1` to keep them for debugging).
+
+## Optional compose LiteLLM
+
+The Phase 3 key-lifecycle stack is separate:
+
+```sh
+make dev-litellm
+bash scripts/dev/key-lifecycle.sh
+make dev-litellm-down
+```
+
+It runs LiteLLM and Postgres in Docker on port 4000. The run's gateway uses the
+in-cluster LiteLLM, not this compose proxy; the acceptance script port-forwards
+the in-cluster Service to a free port, so the compose stack does not interfere.

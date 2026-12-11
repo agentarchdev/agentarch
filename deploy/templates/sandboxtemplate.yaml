@@ -1,0 +1,113 @@
+{{- /*
+SandboxTemplate agent-run is the blueprint for one agent pod.
+
+A Sandbox carries no templateRef: the run adapter reads this object and copies
+spec.podTemplate into every Sandbox it creates, then adds the per-run Secret
+env, the telemetry attributes, and the shutdown time. Keep this template free
+of credentials and of any per-run value; only the adapter may inject those.
+
+Phase 6 (agentgateway and the OTel Collector) must not edit this file. Phase 7
+changed the runner to make one instrumented call; the adapter still owns every
+per-run value it injects, including OTEL_EXPORTER_OTLP_ENDPOINT.
+*/ -}}
+{{- $sandbox := .Values.sandbox | default dict }}
+{{- $image := $sandbox.image | default dict }}
+{{- if or (not (hasKey $sandbox "enabled")) $sandbox.enabled }}
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: {{ $sandbox.templateName | default "agent-run" }}
+  namespace: {{ .Values.global.namespace | default .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agento-run
+    app.kubernetes.io/part-of: agento
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agento-run
+    spec:
+      # The agent needs no API access. The run Secret is its only credential.
+      automountServiceAccountToken: false
+      # Never keeps a crash from restarting forever: Finished is observable.
+      restartPolicy: Never
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: "{{ $image.repository | default "busybox" }}:{{ $image.tag | default "1.36" }}"
+          imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
+          # The runner is a shell: one real chat completion through the
+          # gateway with only the mounted virtual key, one OTLP span for that
+          # call, then a tail sleep so the status walk can observe running.
+          # busybox:1.36 ships wget and od and is already on the local node.
+          # A real instrumented runner replaces this in a later phase.
+          #
+          # The adapter injects the per-run values:
+          #   AGENTO_MODEL            the model to request
+          #   AGENTO_OTEL_RESOURCE    OTLP/JSON resource attributes (array)
+          #   AGENTO_OTEL_SPAN_ATTRS  OTLP/JSON span attributes (array contents)
+          # Both attribute values are encoded by the adapter, so an identifier
+          # or model name cannot break the payload. The runner adds only the
+          # integer usage attributes it reads from the completion.
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              # OTLP ids are hex; /dev/urandom and od are in busybox. Seconds
+              # are enough resolution for one span.
+              trace_id="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+              span_id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+              start_ns="$(( $(date +%s) * 1000000000 ))"
+              echo "agento-run: trace ${trace_id} span ${span_id}"
+              echo "agento-run: calling ${OPENAI_BASE_URL}/chat/completions"
+              payload='{"model":"'"${AGENTO_MODEL}"'","messages":[{"role":"user","content":"Reply with exactly: agento-run-ok"}],"max_tokens":8}'
+              response="$(wget -q -O - \
+                --header="Authorization: Bearer ${OPENAI_API_KEY}" \
+                --header="Content-Type: application/json" \
+                --header="traceparent: 00-${trace_id}-${span_id}-01" \
+                --post-data="${payload}" \
+                "${OPENAI_BASE_URL}/chat/completions")" || {
+                  echo "agento-run: model call failed"
+                  exit 1
+                }
+              end_ns="$(( $(date +%s) * 1000000000 ))"
+              echo "agento-run: completion ${response}"
+              case "${response}" in
+                *'"choices"'*) echo "agento-run-completion: ok" ;;
+                *) echo "agento-run-completion: missing"; exit 1 ;;
+              esac
+              input_tokens="$(printf '%s' "${response}" | sed -n 's/.*"prompt_tokens":\([0-9][0-9]*\).*/\1/p')"
+              output_tokens="$(printf '%s' "${response}" | sed -n 's/.*"completion_tokens":\([0-9][0-9]*\).*/\1/p')"
+              span='{"resourceSpans":[{"resource":{"attributes":'"${AGENTO_OTEL_RESOURCE}"'},"scopeSpans":[{"scope":{"name":"agento.run","version":"0.1.0"},"spans":[{"traceId":"'"${trace_id}"'","spanId":"'"${span_id}"'","name":"agento.run","kind":3,"startTimeUnixNano":"'"${start_ns}"'","endTimeUnixNano":"'"${end_ns}"'","attributes":['"${AGENTO_OTEL_SPAN_ATTRS}"',{"key":"gen_ai.usage.input_tokens","value":{"intValue":"'"${input_tokens:-0}"'"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"'"${output_tokens:-0}"'"}}],"status":{"code":1}}]}]}]}'
+              # Telemetry is best effort: a Collector outage must not fail the
+              # run. The acceptance check fails if the span never arrives.
+              if span_response="$(wget -q -O - \
+                  --header="Content-Type: application/json" \
+                  --post-data="${span}" \
+                  "${OTEL_EXPORTER_OTLP_ENDPOINT}/v1/traces")"; then
+                echo "agento-run-span: ${span_response}"
+              else
+                echo "agento-run-span: failed"
+              fi
+              sleep {{ $sandbox.runSeconds | default 20 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+{{- end }}

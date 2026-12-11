@@ -1,0 +1,23 @@
+apiVersion: v2
+name: agent-sandbox
+description: Kubernetes controller for managing agent sandboxes
+type: application
+version: 0.1.6
+# Vendored from release v1.0.14 of kubernetes-sigs/agent-sandbox (the chart
+# lives at helm/ in that tag; the published OCI path has no tags). Re-vendor
+# rather than editing: upstream owns every file below this Chart.yaml.
+appVersion: v1.0.14
+keywords:
+  - agent
+  - sandbox
+  - kubernetes
+home: https://github.com/kubernetes-sigs/agent-sandbox
+sources:
+  - https://github.com/kubernetes-sigs/agent-sandbox
+maintainers:
+  - name: Kubernetes SIGs
+    url: https://github.com/kubernetes-sigs
+annotations:
+  agento.dev/upstream-repository: https://github.com/kubernetes-sigs/agent-sandbox
+  agento.dev/upstream-tag: v1.0.14
+  agento.dev/upstream-path: helm/

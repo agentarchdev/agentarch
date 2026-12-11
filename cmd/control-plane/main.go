@@ -1,12 +1,14 @@
 // Command control-plane serves the agento run API.
 //
-// Phase 0 exposes only liveness and version endpoints. Run creation, key
-// minting, and sandbox creation land in Phase 2 behind the same frozen API
-// contract in api/openapi/control-plane.yaml.
+// The run routes in api/openapi/control-plane.yaml are registered here. Phase
+// 2 wires them over the litellm and sandbox stubs; later phases replace each
+// stub behind the same interface.
 package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,10 +18,173 @@ import (
 	"syscall"
 	"time"
 
+	"go.temporal.io/sdk/client"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/bolacha/agento/internal/auth"
+	"github.com/bolacha/agento/internal/claims"
 	"github.com/bolacha/agento/internal/config"
+	"github.com/bolacha/agento/internal/httpapi"
+	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/runs"
+	"github.com/bolacha/agento/internal/sandbox"
+	"github.com/bolacha/agento/internal/sandbox/k8s"
+	runworkflow "github.com/bolacha/agento/internal/workflow"
 )
 
 const version = "0.1.0"
+
+// buildKeyClient returns the real LiteLLM client when LITELLM_URL is set and
+// the hermetic stub otherwise.
+func buildKeyClient(logger *slog.Logger) (litellm.Client, error) {
+	baseURL, err := config.LiteLLMURL()
+	if err != nil {
+		return nil, err
+	}
+	if baseURL == "" {
+		logger.Info("LITELLM_URL is unset: using the key client stub")
+		return litellm.Stub{}, nil
+	}
+	masterKey, err := config.LiteLLMMasterKey()
+	if err != nil {
+		return nil, err
+	}
+	if masterKey == "" {
+		return nil, errors.New("LITELLM_URL is set but LITELLM_MASTER_KEY is empty")
+	}
+	client, err := litellm.NewHTTPClient(baseURL, masterKey)
+	if err != nil {
+		return nil, err
+	}
+	logger.Info("using the LiteLLM key client", "url", baseURL)
+	return client, nil
+}
+
+// buildRuntime selects the runtime adapter. The sandbox adapter reads the
+// SandboxTemplate through a dynamic client, which works in-cluster and from a
+// developer's kubeconfig.
+func buildRuntime(logger *slog.Logger) (sandbox.AgentRun, error) {
+	rawMode, err := config.RuntimeMode()
+	if err != nil {
+		return nil, err
+	}
+	mode, err := sandbox.Parse(rawMode)
+	if err != nil {
+		return nil, err
+	}
+	if mode != sandbox.Sandbox {
+		return nil, fmt.Errorf("runtime.mode %q is not implemented in this slice", mode)
+	}
+
+	namespace, err := config.SandboxNamespace()
+	if err != nil {
+		return nil, err
+	}
+	templateName, err := config.SandboxTemplateName()
+	if err != nil {
+		return nil, err
+	}
+	gatewayURL, err := config.GatewayURL()
+	if err != nil {
+		return nil, err
+	}
+	otlpEndpoint, err := config.AgentOTLPEndpoint()
+	if err != nil {
+		return nil, err
+	}
+	kubeConfig, err := kubeConfig()
+	if err != nil {
+		return nil, err
+	}
+	client, err := dynamic.NewForConfig(kubeConfig)
+	if err != nil {
+		return nil, fmt.Errorf("build Kubernetes client: %w", err)
+	}
+	adapter, err := k8s.New(k8s.Config{
+		Client:       client,
+		Namespace:    namespace,
+		TemplateName: templateName,
+		GatewayURL:   gatewayURL,
+		OTLPEndpoint: otlpEndpoint,
+	})
+	if err != nil {
+		return nil, err
+	}
+	logger.Info("using the agent-sandbox runtime adapter",
+		"namespace", namespace, "template", templateName)
+	return adapter, nil
+}
+
+// kubeConfig prefers in-cluster credentials and falls back to the standard
+// kubeconfig lookup, so the binary runs both ways.
+func kubeConfig() (*rest.Config, error) {
+	if cfg, err := rest.InClusterConfig(); err == nil {
+		return cfg, nil
+	}
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+		loadingRules, &clientcmd.ConfigOverrides{},
+	).ClientConfig()
+}
+
+// buildClaimsSigner loads the ES256 key from AGENTO_CLAIMS_PRIVATE_KEY or its
+// file, and generates an ephemeral key in development when neither is set.
+func buildClaimsSigner(logger *slog.Logger, environment string) (*claims.ES256, error) {
+	rawKey, err := config.ClaimsPrivateKey()
+	if err != nil {
+		return nil, err
+	}
+	keyFile, err := config.ClaimsPrivateKeyFile()
+	if err != nil {
+		return nil, err
+	}
+	if rawKey != "" && keyFile != "" {
+		return nil, errors.New("set only one of AGENTO_CLAIMS_PRIVATE_KEY and AGENTO_CLAIMS_PRIVATE_KEY_FILE")
+	}
+
+	var pemBytes []byte
+	switch {
+	case rawKey != "":
+		pemBytes = []byte(rawKey)
+	case keyFile != "":
+		pemBytes, err = os.ReadFile(keyFile)
+		if err != nil {
+			// The path is configuration, not the credential itself.
+			return nil, fmt.Errorf("read AGENTO_CLAIMS_PRIVATE_KEY_FILE %q: %w", keyFile, err)
+		}
+	}
+
+	var key *ecdsa.PrivateKey
+	if len(pemBytes) == 0 {
+		if environment == config.EnvProduction {
+			return nil, errors.New("AGENTO_CLAIMS_PRIVATE_KEY is required when AGENTO_ENV=production")
+		}
+		generated, err := claims.GenerateKey()
+		if err != nil {
+			return nil, err
+		}
+		key = generated
+		logger.Warn("AGENTO_CLAIMS_PRIVATE_KEY is unset: using an ephemeral signing key")
+	} else {
+		parsed, err := claims.ParsePEM(pemBytes)
+		if err != nil {
+			return nil, err
+		}
+		key = parsed
+	}
+
+	issuer, err := config.ClaimsIssuer()
+	if err != nil {
+		return nil, err
+	}
+	audience, err := config.ClaimsAudience()
+	if err != nil {
+		return nil, err
+	}
+	return claims.NewES256(key, issuer, audience)
+}
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -35,7 +200,116 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
-	mux := http.NewServeMux()
+	environment, err := config.Environment(config.EnvDevelopment)
+	if err != nil {
+		return err
+	}
+	devToken, err := config.DevAuthToken()
+	if err != nil {
+		return err
+	}
+	internalToken, err := config.InternalServiceToken()
+	if err != nil {
+		return err
+	}
+	userAuth, err := auth.NewDev(devToken, environment)
+	if err != nil {
+		return err
+	}
+
+	keyTTL, err := config.RunKeyTTL()
+	if err != nil {
+		return err
+	}
+	keys, err := buildKeyClient(logger)
+	if err != nil {
+		return err
+	}
+	runtime, err := buildRuntime(logger)
+	if err != nil {
+		return err
+	}
+	signer, err := buildClaimsSigner(logger, environment)
+	if err != nil {
+		return err
+	}
+	namespace, err := config.SandboxNamespace()
+	if err != nil {
+		return err
+	}
+	temporalHostPort, err := config.TemporalHostPort()
+	if err != nil {
+		return err
+	}
+	temporalNamespace, err := config.TemporalNamespace()
+	if err != nil {
+		return err
+	}
+	taskQueue, err := config.TemporalTaskQueue()
+	if err != nil {
+		return err
+	}
+	runWorker, err := config.WorkflowWorker()
+	if err != nil {
+		return err
+	}
+
+	temporalClient, err := client.NewLazyClient(client.Options{
+		HostPort:  temporalHostPort,
+		Namespace: temporalNamespace,
+	})
+	if err != nil {
+		return fmt.Errorf("create Temporal client: %w", err)
+	}
+	defer temporalClient.Close()
+
+	store := runs.NewMemoryStore()
+	activities := &runworkflow.Activities{
+		Runtime:     runtime,
+		Keys:        keys,
+		Store:       store,
+		Claims:      signer,
+		Namespace:   namespace,
+		SpendSettle: time.Second,
+	}
+
+	if runWorker {
+		worker, err := runworkflow.NewWorker(runworkflow.WorkerConfig{
+			Client:     temporalClient,
+			TaskQueue:  taskQueue,
+			Activities: activities,
+		})
+		if err != nil {
+			return err
+		}
+		if err := worker.Start(); err != nil {
+			return fmt.Errorf("start run workflow worker: %w", err)
+		}
+		defer worker.Stop()
+		logger.Info("run workflow worker started",
+			"hostport", temporalHostPort, "namespace", temporalNamespace, "taskQueue", taskQueue)
+	}
+
+	mux := httpapi.New(httpapi.Deps{
+		Store:            store,
+		Projection:       runs.NewTemporalProjection(temporalClient),
+		Keys:             keys,
+		KeyTTL:           keyTTL,
+		Workflow:         runworkflow.NewStarter(temporalClient, taskQueue),
+		SandboxNamespace: namespace,
+		UserAuth:         userAuth,
+		InternalAuth:     auth.NewInternal(internalToken),
+	})
+
+	// The public half of the claims key, for any workload that verifies a
+	// run token. There is no authentication on a public key document.
+	mux.HandleFunc("GET /.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(signer.JWKS()); err != nil {
+			logger.Error("write JWKS", "error", err)
+		}
+	})
+
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintln(w, `{"status":"ok"}`)

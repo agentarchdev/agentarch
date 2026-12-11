@@ -1,0 +1,93 @@
+{{- /*
+Gateway and route for agentgateway.
+
+The controller runs in the release namespace, but a Gateway's data-plane
+Service is created in the Gateway's own namespace and named after it. The run
+Sandbox already points at http://agentgateway.agentgateway-system.svc/v1, so
+the Gateway lives in that namespace and the HTTPRoute next to it. LiteLLM is in
+the release namespace, which makes the backend reference cross-namespace and
+needs the ReferenceGrant below.
+*/ -}}
+{{- if .Values.agentgateway.enabled }}
+{{- $ns := .Values.gateway.namespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: agento
+    agento.dev/component: gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ .Values.gateway.name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: agento
+    agento.dev/component: gateway
+spec:
+  gatewayClassName: {{ .Values.gateway.className }}
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: litellm
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: agento
+spec:
+  parentRefs:
+    - name: {{ .Values.gateway.name }}
+  rules:
+    # The OpenAI-compatible surface of the proxy, which is what the agent pod
+    # calls. Key management stays on the control plane's own client.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: {{ .Values.gateway.backend.service }}
+          namespace: {{ .Release.Namespace }}
+          port: {{ .Values.gateway.backend.port }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ReferenceGrant
+metadata:
+  name: agentgateway-litellm
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento
+spec:
+  # Permit only the route above, for only the LiteLLM Service.
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: {{ $ns }}
+  to:
+    - group: ""
+      kind: Service
+      name: {{ .Values.gateway.backend.service }}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayParameters
+metadata:
+  name: {{ .Values.gateway.name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: agento
+spec:
+  # The proxy is provisioned per Gateway. Keep its footprint bounded on the
+  # 12 GB local cluster.
+  resources:
+    {{- toYaml .Values.gateway.resources | nindent 4 }}
+{{- end }}

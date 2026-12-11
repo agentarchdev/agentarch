@@ -317,6 +317,17 @@ def check(doc) -> list[str]:
         if idempotency.get("required") is not True:
             errors.append("Idempotency-Key must be required")
 
+    # 5. Revoke deletes the key and never writes run state.
+    revoke = doc["paths"]["/v1/internal/runs/{run_id}/revoke"]["post"]
+    revoke_description = revoke.get("description", "")
+    if "marks the run terminal" in revoke_description:
+        errors.append(
+            "revoke description must not say it marks the run terminal; "
+            "the run workflow owns terminal state"
+        )
+    if "Idempotent" not in revoke_description:
+        errors.append("revoke description must state that revocation is idempotent")
+
     return errors
 
 
@@ -335,7 +346,7 @@ def main() -> int:
             print(f"  - {error}", file=sys.stderr)
         return 1
 
-    print("check_openapi: ok (6 invariant groups)")
+    print("check_openapi: ok (7 invariant groups)")
     return 0
 
 

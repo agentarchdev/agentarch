@@ -7,7 +7,7 @@ global:
     mode: sandbox
   telemetry:
     allowUnscrubbed: false
-    otlpEndpoint: http://willow.control-plane.svc:4317
+    otlpEndpoint: http://agento-otel-collector.control-plane.svc:4317
 
 runtime:
   # sandbox | kagent. kagent requires Kubernetes 1.37+ (ADR-008).
@@ -16,7 +16,25 @@ runtime:
 telemetry:
   # Never enable outside local development (ADR-010).
   allowUnscrubbed: false
-  otlpEndpoint: http://willow.control-plane.svc:4317
+  # The Collector is the scrubbing hop (ADR-004/ADR-010 as amended); Willow is
+  # an allowed implementation behind the same endpoint. Every exporter in the
+  # platform points here, and the Collector is the only process that talks to
+  # Langfuse.
+  otlpEndpoint: http://agento-otel-collector.control-plane.svc:4317
+  collector:
+    # Name of the Service the opentelemetry-collector subchart creates (its
+    # fullnameOverride) and the gRPC OTLP port.
+    serviceName: agento-otel-collector
+    port: 4317
+  # Adds the debug exporter to the traces pipeline. Off by default: it prints
+  # span contents. The local proof renders the same template with it on.
+  debugExporter: false
+  langfuse:
+    # Off until the langfuse dependency is installed. The exporter is omitted
+    # from the Collector config while this is false, so the pipeline stays
+    # valid with the debug exporter alone.
+    enabled: false
+    otlpEndpoint: http://langfuse-web.control-plane.svc:3000/api/public/otel
 
 control-plane:
   enabled: true
@@ -35,5 +53,398 @@ control-plane:
     limits:
       cpu: 500m
       memory: 256Mi
-  # Pre-created Secret holding litellmMasterKey and internalToken.
+  # Pre-created Secret holding litellmMasterKey, internalToken, and (dev only)
+  # devAuthToken.
   existingSecret: agento-control-plane
+  # LiteLLM proxy base URL. Empty leaves the key client stubbed.
+  litellmURL: ""
+  # Virtual-key lifetime used when a run sets no timeout.
+  runKeyTTL: 24h
+  # Temporal frontend for run workflows. The temporal dependency below is
+  # installed in this release's namespace, so the short service name works.
+  temporal:
+    hostPort: temporal-frontend:7233
+    namespace: default
+    taskQueue: agento-runs
+    worker: true
+
+# Vendored upstream chart (deploy/charts/agent-sandbox). The run adapter reads
+# the SandboxTemplate CRD in Phase 4, so the extensions controller must be on;
+# it defaults to false upstream.
+agent-sandbox:
+  enabled: true
+  image:
+    # The chart deliberately has no default tag, so a missing value would
+    # render an untagged image. Pin the release we vendored.
+    tag: v1.0.14
+  controller:
+    extensions: true
+  # The controller watches Sandboxes in every namespace; keep its own namespace
+  # separate from control-plane so runtime and control plane can be torn down
+  # independently.
+  namespace:
+    create: true
+    name: agent-sandbox-system
+
+# Run Sandbox blueprint (Phase 4). The adapter copies spec.podTemplate from
+# SandboxTemplate agent-run into each Sandbox. The agent stays a shell in this
+# slice: it proves the runtime hop, not the model call (Phase 6).
+sandbox:
+  enabled: true
+  templateName: agent-run
+  image:
+    repository: busybox
+    # Phase 1 already pulled 1.36 onto the local node, so runs start warm.
+    tag: "1.36"
+    pullPolicy: IfNotPresent
+  # Seconds the pod sleeps after printing its start line. Long enough to
+  # observe Ready and to exercise cancel.
+  runSeconds: 20
+
+# ==============================================================================
+# Phase 6: the telemetry path. Every dependency below starts disabled so a
+# render or install for another phase stays small; the checks that need one
+# flip it on in values-local.yaml or with --set. Footprints are sized for the
+# 12 GB local cluster and recorded in ledger/evidence/phase6-telemetry.md.
+# ==============================================================================
+
+# CRDs for AgentgatewayPolicy, AgentgatewayParameters, and friends. The proxy
+# chart ships none, so this separate chart is a required dependency.
+agentgateway-crds:
+  enabled: false
+
+agentgateway:
+  enabled: false
+  fullnameOverride: agentgateway
+  # Controller only; the data-plane proxy is provisioned per Gateway.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  # Attach proxy resources to the default GatewayClass the controller manages.
+  gatewayClassParametersRefs:
+    agentgateway:
+      name: agentgateway
+      namespace: agentgateway-system
+
+gateway:
+  # The run Sandbox points at agentgateway.agentgateway-system.svc; a Gateway's
+  # data-plane Service is named after the Gateway and lives in its namespace,
+  # so both values are load-bearing, not cosmetic.
+  namespace: agentgateway-system
+  name: agentgateway
+  className: agentgateway
+  backend:
+    service: litellm
+    port: 4000
+  # Gateway spans cross the same Collector and scrubbing processors as pod and
+  # LiteLLM spans. Off would leave the gateway silent but still proxying.
+  tracing:
+    enabled: true
+  # The per-Gateway proxy deployment. Small: one replica forwards one agent.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+# In-cluster LiteLLM is the acceptance path; dev/compose.yaml remains the fast
+# harness for key-lifecycle work. The upstream DeepSeek key and salt come from
+# the agento-litellm-upstream Secret, created imperatively from dev/.env.local;
+# they are never a value or a file in this repository.
+litellm:
+  enabled: false
+  fullnameOverride: litellm
+  # Reuse the control plane's master key instead of the chart generating a
+  # second one, so both halves administer the same proxy.
+  masterkeySecretName: agento-control-plane
+  masterkeySecretKey: litellmMasterKey
+  environmentSecrets:
+    - agento-litellm-upstream
+  # OTel v2 (LITELLM_OTEL_V2) emits one trace per proxy request with the
+  # canonical gen_ai.* attributes plus the virtual-key identity. Export goes to
+  # the Collector over OTLP/HTTP so the langfuse exporter stays the only process
+  # that talks to Langfuse.
+  envVars:
+    LITELLM_OTEL_V2: "true"
+    OTEL_EXPORTER: otlp_http
+    OTEL_ENDPOINT: http://agento-otel-collector.control-plane.svc:4318
+    OTEL_SERVICE_NAME: litellm
+  proxy_config:
+    model_list:
+      - model_name: deepseek-chat
+        litellm_params:
+          # deepseek/ carries LiteLLM's cost map, so spend and max_budget work.
+          model: deepseek/deepseek-chat
+          api_base: os.environ/DEEPSEEK_API_BASE
+          api_key: os.environ/DEEPSEEK_API_KEY
+    general_settings:
+      master_key: os.environ/PROXY_MASTER_KEY
+    litellm_settings:
+      # One status means out of budget everywhere (design question 6).
+      budget_exceeded_status_code: 429
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 2Gi
+  # Bundled Postgres. Its Service is <release>-postgresql (the chart hardcodes
+  # that name for DATABASE_HOST), which Temporal also uses; keep the release
+  # name `agento` or update temporal.server.config.persistence below.
+  postgresql:
+    auth:
+      username: litellm
+      database: litellm
+    primary:
+      initdb:
+        scripts:
+          # Temporal asks the server to create its own databases; the chart's
+          # user needs the privilege. Runs only on first init of the volume.
+          grant-createdb.sql: |
+            ALTER ROLE litellm CREATEDB;
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+temporal:
+  enabled: false
+  fullnameOverride: temporal
+  server:
+    config:
+      # The chart default is "debug,info"; debug is too chatty for a run trace.
+      logLevel: info
+      persistence:
+        defaultStore: default
+        visibilityStore: visibility
+        # Cannot change after the first install.
+        numHistoryShards: 512
+        datastores:
+          default:
+            sql:
+              createDatabase: true
+              manageSchema: true
+              defaultDb: postgres
+              pluginName: postgres12
+              driverName: postgres12
+              databaseName: temporal
+              connectAddr: agento-postgresql:5432
+              connectProtocol: tcp
+              user: litellm
+              # Secret rendered by the litellm subchart for its bundled
+              # Postgres. Same credentials, one database server.
+              existingSecret: litellm-dbcredentials
+              secretKey: password
+              maxConns: 10
+              maxIdleConns: 10
+          visibility:
+            sql:
+              createDatabase: true
+              manageSchema: true
+              defaultDb: postgres
+              pluginName: postgres12
+              driverName: postgres12
+              databaseName: temporal_visibility
+              connectAddr: agento-postgresql:5432
+              connectProtocol: tcp
+              user: litellm
+              existingSecret: litellm-dbcredentials
+              secretKey: password
+              maxConns: 10
+              maxIdleConns: 10
+      # The run workflow uses the default namespace; three-day retention is the
+      # documented limit of this slice.
+      namespaces:
+        create: true
+        namespace:
+          - name: default
+            retention: 72h
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    history:
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi
+  # Neither the admin-tools Deployment nor the web UI is needed to run a
+  # workflow; the schema jobs still use the admin-tools image directly.
+  admintools:
+    enabled: false
+  web:
+    enabled: false
+  schema:
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+langfuse:
+  enabled: false
+  # The Collector exporter and the acceptance check expect langfuse-web.
+  fullnameOverride: langfuse
+  langfuse:
+    replicas: 1
+    features:
+      telemetryEnabled: false
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    web:
+      replicas: 1
+      # Node sizes its heap from the container limit; the default cap (~512 MiB)
+      # crashes Langfuse web during startup migrations. Raise the heap to
+      # 1.5 GiB and give the container room for it.
+      additionalEnv:
+        - name: NODE_OPTIONS
+          value: "--max-old-space-size=1536"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: "1"
+          memory: 2Gi
+    worker:
+      replicas: 1
+      # Same Node heap sizing as web; the worker batches OTLP writes into
+      # ClickHouse and buffers under load.
+      additionalEnv:
+        - name: NODE_OPTIONS
+          value: "--max-old-space-size=768"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: 500m
+          memory: 1Gi
+  # Renamed so it cannot collide with LiteLLM's bundled <release>-postgresql.
+  postgresql:
+    deploy: true
+    fullnameOverride: langfuse-postgresql
+    storage:
+      requestedSize: 2Gi
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+  redis:
+    deploy: true
+    fullnameOverride: langfuse-redis
+  clickhouse:
+    deploy: true
+    # The chart deploys ClickHouseCluster/KeeperCluster CRs, so a live install
+    # needs the ClickHouse operator and its cert-manager prerequisite (not a
+    # Helm dependency, see the Phase 6 evidence). The guard is skipped for
+    # offline rendering, where no API discovery exists.
+    crdCheck: false
+    cluster:
+      replicas: 1
+      storage:
+        size: 2Gi
+      resources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+        limits:
+          cpu: "1"
+          memory: 2Gi
+    keeper:
+      enabled: true
+      replicas: 1
+      storage:
+        size: 1Gi
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 250m
+          memory: 256Mi
+  s3:
+    deploy: true
+    fullnameOverride: langfuse-s3
+    allInOne:
+      data:
+        size: 2Gi
+      resources:
+        requests:
+          cpu: 50m
+          memory: 96Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+
+opentelemetry-collector:
+  enabled: false
+  fullnameOverride: agento-otel-collector
+  mode: deployment
+  replicaCount: 1
+  image:
+    # contrib is required for the transform and redaction processors.
+    repository: otel/opentelemetry-collector-contrib
+  # The config lives in deploy/templates/otel-collector-config.yaml; the chart
+  # mounts it under the key it expects (`relay`).
+  configMap:
+    create: false
+    existingName: agento-otel-collector
+  extraEnvsFrom:
+    # LANGFUSE_OTLP_AUTH = base64(public-key:secret-key), created imperatively
+    # and optional so a config without Langfuse still starts.
+    - secretRef:
+        name: langfuse-otel-auth
+        optional: true
+  serviceAccount:
+    automountServiceAccountToken: false
+  ports:
+    otlp:
+      enabled: true
+    otlp-http:
+      enabled: true
+    jaeger-compact:
+      enabled: false
+    jaeger-thrift:
+      enabled: false
+    jaeger-grpc:
+      enabled: false
+    zipkin:
+      enabled: false
+    metrics:
+      enabled: true
+      containerPort: 8889
+      servicePort: 8889
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 300m
+      memory: 384Mi

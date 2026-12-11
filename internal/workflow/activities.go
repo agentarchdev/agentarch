@@ -1,0 +1,263 @@
+package workflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
+
+	"github.com/bolacha/agento/internal/claims"
+	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/runs"
+	"github.com/bolacha/agento/internal/sandbox"
+)
+
+// Activities are the side effects RunWorkflow is allowed to cause.
+//
+// Every activity reads the virtual key through Store rather than receiving it
+// as an argument, so the key never enters workflow history. The worker runs
+// in the control-plane process, which owns the store; a separate worker
+// process would need the durable store that Phase 7 adds.
+type Activities struct {
+	Runtime sandbox.AgentRun
+	Keys    litellm.Client
+	Store   runs.Store
+	Claims  claims.Signer
+	// Namespace is where the run Sandboxes live.
+	Namespace string
+	// PollInterval is how often the watch activities read Sandbox state.
+	// Zero uses DefaultPollInterval.
+	PollInterval time.Duration
+	// SpendSettle is the pause before re-reading spend when the first read
+	// is below the budget. Phase 3 measured the spend accounting lag at about
+	// one second. Zero disables the re-read.
+	SpendSettle time.Duration
+}
+
+// CreateRun creates the run's Sandbox. It signs the run claims here, so the
+// token is minted inside the workflow's ownership rather than in the HTTP
+// handler, and reads the key the handler minted from the store.
+func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, error) {
+	if a.Runtime == nil {
+		return sandbox.RunRef{}, temporal.NewNonRetryableApplicationError(
+			"run runtime is not configured", "RuntimeUnavailable", nil,
+		)
+	}
+	key, err := a.key(ctx, in.RunID)
+	if err != nil {
+		return sandbox.RunRef{}, err
+	}
+
+	timeout := in.Timeout
+	if timeout <= 0 {
+		timeout = 24 * time.Hour
+	}
+	now := time.Now().UTC()
+	token, err := a.Claims.Sign(claims.Claims{
+		RunID:       in.RunID,
+		WorkspaceID: in.WorkspaceID,
+		ProjectID:   in.ProjectID,
+		SpecID:      in.SpecID,
+		Agent:       in.Agent,
+		IssuedAt:    now,
+		ExpiresAt:   now.Add(timeout),
+	})
+	if err != nil {
+		return sandbox.RunRef{}, fmt.Errorf("sign claims for run %s: %w", in.RunID, err)
+	}
+
+	namespace := in.Namespace
+	if namespace == "" {
+		namespace = a.Namespace
+	}
+	return a.Runtime.Create(ctx, sandbox.RunRequest{
+		RunID:      in.RunID,
+		Namespace:  namespace,
+		SecretName: "run-" + in.RunID,
+		Key:        key,
+		Claims:     token,
+		Model:      in.Model,
+		KeyAlias:   in.KeyAlias,
+		Attributes: sandbox.Attributes{
+			WorkspaceID: in.WorkspaceID,
+			ProjectID:   in.ProjectID,
+			SpecID:      in.SpecID,
+			Agent:       in.Agent,
+		},
+		Timeout: timeout,
+	})
+}
+
+// WaitReady watches until the Sandbox is running or has already reached a
+// terminal state. It is one activity per run, so the poll loop never adds
+// workflow history.
+func (a *Activities) WaitReady(ctx context.Context, ref sandbox.RunRef) (sandbox.RunState, error) {
+	interval := a.pollInterval()
+	for {
+		activity.RecordHeartbeat(ctx, ref.Name)
+
+		state, err := a.Runtime.Status(ctx, ref)
+		if err != nil {
+			if errors.Is(err, sandbox.ErrRunNotFound) {
+				return sandbox.RunFailed, fmt.Errorf("sandbox %s disappeared before becoming ready: %w", ref.Name, err)
+			}
+			return "", err
+		}
+		switch state {
+		case sandbox.RunRunning, sandbox.RunSucceeded, sandbox.RunFailed, sandbox.RunCanceled:
+			return state, nil
+		}
+
+		if err := sleepContext(ctx, interval); err != nil {
+			return "", err
+		}
+	}
+}
+
+// AwaitFinished watches until the Sandbox reports a terminal condition. It
+// heartbeats on every poll, so a worker restart retries the activity and
+// re-watches without growing workflow history.
+func (a *Activities) AwaitFinished(ctx context.Context, ref sandbox.RunRef) (sandbox.RunState, error) {
+	interval := a.pollInterval()
+	last := sandbox.RunPending
+	for {
+		activity.RecordHeartbeat(ctx, ref.Name, string(last))
+
+		state, err := a.Runtime.Status(ctx, ref)
+		if err != nil {
+			if errors.Is(err, sandbox.ErrRunNotFound) {
+				// shutdownPolicy: Delete can remove the Sandbox before a poll
+				// sees Finished. Without a terminal condition the run cannot
+				// be proven successful, so report failure rather than guess.
+				return sandbox.RunFailed, nil
+			}
+			return "", err
+		}
+		switch state {
+		case sandbox.RunSucceeded, sandbox.RunFailed, sandbox.RunCanceled:
+			return state, nil
+		case sandbox.RunRunning:
+			last = state
+		}
+
+		if err := sleepContext(ctx, interval); err != nil {
+			return "", err
+		}
+	}
+}
+
+// CancelRun suspends the Sandbox after a canceled workflow. It is
+// best-effort: a missing Sandbox means the pod is already gone.
+func (a *Activities) CancelRun(ctx context.Context, ref sandbox.RunRef) error {
+	if a.Runtime == nil {
+		return nil
+	}
+	err := a.Runtime.Cancel(ctx, ref)
+	if errors.Is(err, sandbox.ErrRunNotFound) {
+		return nil
+	}
+	return err
+}
+
+// RevokeKey deletes the run's virtual key. Delete is idempotent, so a replay
+// after a partially completed revoke succeeds without a second effect.
+//
+// A missing key record is non-retryable: the in-memory store lost it on a
+// control-plane restart, and no number of retries can recover it. The
+// workflow ends with this error instead of retrying for the retention window.
+func (a *Activities) RevokeKey(ctx context.Context, runID string) error {
+	key, err := a.key(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if err := a.Keys.Delete(ctx, key); err != nil {
+		return fmt.Errorf("revoke key for run %s: %w", runID, err)
+	}
+	return nil
+}
+
+// ClassifyBudget reports whether the run spent its whole budget. A missing
+// key is treated as "cannot classify": revocation reports that failure.
+func (a *Activities) ClassifyBudget(ctx context.Context, runID string, budgetUSD float64) (bool, error) {
+	key, err := a.key(ctx, runID)
+	if err != nil {
+		return false, nil
+	}
+
+	info, err := a.Keys.Info(ctx, key)
+	if errors.Is(err, litellm.ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read spend for run %s: %w", runID, err)
+	}
+
+	limit := info.MaxBudget
+	if limit <= 0 {
+		limit = budgetUSD
+	}
+	if limit <= 0 {
+		return false, nil
+	}
+	if info.Spend >= limit {
+		return true, nil
+	}
+
+	if a.SpendSettle > 0 {
+		if err := sleepContext(ctx, a.SpendSettle); err != nil {
+			return false, err
+		}
+		// Spend accounting lags the request by about a second. If the first
+		// read was below the cap, read once more before deciding.
+		settled, err := a.Keys.Info(ctx, key)
+		if err == nil && settled.MaxBudget > 0 {
+			info = settled
+		}
+	}
+	return info.Spend >= limit, nil
+}
+
+func (a *Activities) key(ctx context.Context, runID string) (string, error) {
+	if a.Store == nil {
+		return "", temporal.NewNonRetryableApplicationError(
+			"run store is not configured", "KeyUnavailable", nil,
+		)
+	}
+	key, err := a.Store.Key(ctx, runID)
+	if errors.Is(err, runs.ErrNotFound) {
+		return "", temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("run %s has no key record; the control-plane in-memory store lost it", runID),
+			"KeyUnavailable", err,
+		)
+	}
+	if err != nil {
+		return "", err
+	}
+	if key == "" {
+		return "", temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("run %s has an empty key record", runID), "KeyUnavailable", nil,
+		)
+	}
+	return key, nil
+}
+
+func (a *Activities) pollInterval() time.Duration {
+	if a.PollInterval > 0 {
+		return a.PollInterval
+	}
+	return DefaultPollInterval
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}

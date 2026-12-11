@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: agento control plane
-  version: 0.1.0
+  version: 0.2.0
   description: |
     Frozen Phase 1 contract for the agento control plane. The service is the
     sole owner of run identity, LiteLLM virtual-key minting and revocation, and
@@ -138,8 +138,10 @@ paths:
       summary: Revoke a run key
       description: |
         Internal endpoint called by the workflow's final activity and by the
-        orphan-key reconciler. Revokes the virtual key and marks the run terminal.
-        Callers authenticate with the internal service token, not a user OIDC token.
+        orphan-key reconciler. Revokes the virtual key. Idempotent: a replay
+        returns 204 and changes nothing. Terminal state is written by the run
+        workflow, never by this endpoint. Callers authenticate with the internal
+        service token, not a user OIDC token.
       tags:
         - internal
       security:

@@ -1,0 +1,33 @@
+{{- /*
+Gateway-side telemetry policy.
+
+The claims JWT is mounted into the run pod (Phase 4) but deliberately not
+validated here: agentgateway's configurable token location rejects a token in
+Authorization, and that header carries the sk- key. Adding a JWT provider now
+would either break model calls or leave a policy that authorizes nothing.
+Revisit when the first CEL policy needs claims.
+
+Tracing is enabled instead, so gateway spans reach the same Collector and pass
+the same scrubbing processors. The Collector is referenced by URL rather than
+backendRef because the policy and the Collector live in different namespaces,
+and a cross-namespace backendRef would require a ReferenceGrant that this
+policy kind does not consume.
+*/ -}}
+{{- if and .Values.agentgateway.enabled .Values.gateway.tracing.enabled }}
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: {{ .Values.gateway.name }}-tracing
+  namespace: {{ .Values.gateway.namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ .Values.gateway.name }}
+  frontend:
+    tracing:
+      url: http://{{ .Values.telemetry.collector.serviceName }}.{{ .Release.Namespace }}.svc:{{ .Values.telemetry.collector.port }}
+      protocol: GRPC
+{{- end }}

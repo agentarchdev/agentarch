@@ -6,12 +6,124 @@
 
 - marked `# DEV ONLY` in the file,
 - prefixed `local-dev`,
-- rendered into a Kubernetes `Secret` by the control-plane subchart, and
-- referenced from the Deployment with `secretKeyRef`, never inlined as an `env` value.
+- rendered into a Kubernetes `Secret` by the control-plane subchart when it is
+  enabled, and
+- referenced from the Deployment with `secretKeyRef`, never inlined as an
+  `env` value.
 
-CI enforces the convention: the `guard` job fails if the `local-dev` marker appears anywhere outside `deploy/values-local.yaml` and `docs/`.
+The local profile disables the control-plane subchart, so
+`scripts/dev/bootstrap-secrets.sh` (called by `make telemetry-install`) writes
+the same literals into the `agento-control-plane` Secret by hand. Enabling the
+subchart renders them from `control-plane.devSecrets` instead.
+
+CI enforces the convention: the `guard` job fails if the `local-dev` marker
+appears anywhere outside `deploy/values-local.yaml`, the root design-document
+`values-local.yaml`, and `docs/`.
 
 These values are committed on purpose so a fresh clone can render a working local chart. They must never be used on a cluster that holds real data. Production values set `existingSecret` to a pre-created Secret and leave `devSecrets` empty.
+
+## Secrets the local stack mounts
+
+`make telemetry-install` runs `scripts/dev/bootstrap-secrets.sh`, which creates
+the four Secrets below. Keeping them in one idempotent script is what makes the
+acceptance reproducible from a fresh checkout instead of depending on Secrets
+someone created by hand. The script also creates the `control-plane` namespace
+if it is missing: `telemetry-prereqs` installs only cluster-scoped
+prerequisites, and the Helm passes have no `--create-namespace`, so nothing else
+in the documented install would.
+
+| Secret | Keys | Source |
+| --- | --- | --- |
+| `agento-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken` | The `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. |
+| `agento-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
+| `langfuse-init` | `LANGFUSE_INIT_ORG_*`, `LANGFUSE_INIT_PROJECT_*`, `LANGFUSE_INIT_USER_*` | Generated once (`pk-lf-`/`sk-lf-` keys). Langfuse's headless init consumes it through `langfuse.additionalEnvFrom`. |
+| `langfuse-otel-auth` | `LANGFUSE_OTLP_AUTH` | Always derived from `langfuse-init` as `base64(public:secret)`, so deleting this Secret repairs the exporter instead of leaving a stale pair. |
+
+The provider and Langfuse Secrets are created only when missing, so re-running
+the install keeps the running deployment's credentials stable. The first run
+needs `DEEPSEEK_API_KEY`; copy `dev/.env.example` to `dev/.env.local` and fill
+it in. No script prints a secret value.
+
+If `langfuse-init` is missing while the Langfuse Postgres volume still exists,
+the bootstrap script stops instead of generating new keys: that database keeps
+the keys it was seeded with, so the Collector's exporter would fail with a 401
+while every pod stayed healthy. Restore the original Secret, delete the Langfuse
+data (or the namespace), or set `ALLOW_LANGFUSE_REINIT=1` to proceed
+deliberately. The acceptance preflight separately authenticates the
+`langfuse-init` pair against Langfuse (`GET /api/public/projects`) before any
+run starts.
+
+## Control-plane environment
+
+| Variable | Source | Notes |
+| --- | --- | --- |
+| `LITELLM_MASTER_KEY` | Secret key `litellmMasterKey` | Admin credential for `/key/*`. Empty leaves the key client stubbed. |
+| `LITELLM_URL` | ConfigMap `LITELLM_URL` | LiteLLM base URL. Empty keeps the stub; the compose proxy is `http://localhost:4000` from the host. |
+| `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h`; used when a run sets no `timeout_seconds`. |
+| `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
+| `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
+
+Secret keys are referenced with `optional: true`, so a deployment without them starts and answers 401 instead of crash-looping. The chart never inlines these values as `env` literals.
+
+## Run Secret
+
+The Kubernetes adapter creates `run-<id>` before the Sandbox and attaches it
+with an ownerReference. It has exactly two keys:
+
+| Key | Use |
+| --- | --- |
+| `OPENAI_API_KEY` | The run-scoped LiteLLM virtual key. The pod reads it with `secretKeyRef`. |
+| `AGENTO_CLAIMS_JWT` | The short-lived claims token the gateway would validate when the policy lands. |
+
+The pod template never contains the key value. `OPENAI_API_KEY` and
+`AGENTO_CLAIMS_JWT` are `secretKeyRef`s; there is no provider key
+(`DEEPSEEK_API_KEY`, `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`,
+`LANGFUSE_SECRET_KEY`) in the pod spec. Provider credentials are mounted only
+by LiteLLM in the control-plane namespace, not by the run pod.
+
+The adapter sets `shutdownPolicy: Delete` with a `shutdownTime` equal to the
+run's timeout, so the Sandbox and its owner-referenced Secret are deleted with
+the pod. The acceptance script also deletes `run-<id>` and its Secret after the
+checks (unless `KEEP_RESOURCES=1`), so repeated runs do not accumulate
+credentials.
+
+## Internal revoke route
+
+`POST /v1/internal/runs/{run_id}/revoke` is the only internal route. It
+authenticates with `INTERNAL_SERVICE_TOKEN`, not the user's bearer, and answers
+204 when the key is gone, including the second call. The workflow uses the same
+delete through its `RevokeKey` activity. A missing in-memory run record answers
+404; a key LiteLLM already soft-deleted is still 204 because delete is
+idempotent. The acceptance check does not retry a 500 into a 204: the first
+response must be 204.
+
+## Acceptance and dev tokens
+
+`make acceptance` reads `devAuthToken`, `internalToken`, and
+`litellmMasterKey` from the `agento-control-plane` Secret. It starts a host
+control plane with `CONTROL_PLANE_DEV_AUTH_TOKEN` and
+`INTERNAL_SERVICE_TOKEN` in its environment, and calls the user routes with the
+dev bearer. It reads the run key only from the create response, keeps it in a
+shell variable, and records only the alias and shape in
+`ledger/evidence/acceptance-<timestamp>.md`. The key is used against the
+in-cluster LiteLLM port-forward; that is the same proxy agentgateway uses, not
+the optional compose proxy.
+
+The dev literals are created by `scripts/dev/bootstrap-secrets.sh` through
+`make telemetry-install` and match `deploy/values-local.yaml`; they are not
+valid on a cluster with real data. The `LITELLM_MASTER_KEY` is also the
+in-cluster LiteLLM admin key; do not reuse it outside the dev cluster.
+
+## Local LiteLLM proxy
+
+`dev/compose.yaml` runs LiteLLM with Postgres. It reads `dev/.env.local` through compose `env_file`; that file is git-ignored and must define `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_MASTER_KEY`, and `LITELLM_SALT_KEY` (see `dev/.env.example`). `LITELLM_MASTER_KEY` must match `control-plane.devSecrets.litellmMasterKey` in `deploy/values-local.yaml`.
+
+The lifecycle check reads the same file, prints the alias and key shape, and never prints the key value:
+
+```sh
+make dev-litellm
+bash scripts/dev/key-lifecycle.sh
+```
 
 ## Why `secretKeyRef`
 

@@ -1,0 +1,19 @@
+# Local LiteLLM proxy for the run API slice. Dev only.
+#
+# Virtual keys live in the Postgres service declared in dev/compose.yaml.
+# dev/.env.local supplies DEEPSEEK_API_KEY, DEEPSEEK_API_BASE, and
+# LITELLM_MASTER_KEY; see dev/.env.example for the expected names.
+
+model_list:
+  - model_name: deepseek-chat
+    litellm_params:
+      # The upstream is OpenAI-compatible and its base URL ends in /v1. The
+      # deepseek/ provider carries LiteLLM's cost map, so spend is tracked and
+      # max_budget can be enforced.
+      model: deepseek/deepseek-chat
+      api_base: os.environ/DEEPSEEK_API_BASE
+      api_key: os.environ/DEEPSEEK_API_KEY
+
+litellm_settings:
+  # One status means "out of budget" everywhere (design question 6).
+  budget_exceeded_status_code: 429

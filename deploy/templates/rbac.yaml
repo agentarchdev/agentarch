@@ -1,0 +1,79 @@
+{{- /*
+RBAC for the control plane's run adapter.
+
+The adapter reads SandboxTemplate/agent-run, creates one Sandbox and one
+Secret per run, reads Sandbox conditions, suspends on cancel, and deletes both
+objects. The controller (agent-sandbox-system) owns pod creation, so this Role
+grants no pod access.
+
+The service account belongs to the control-plane subchart, which is disabled
+in the local profile where the binary runs on the host with a kubeconfig. The
+binding is still rendered so an in-cluster release works unchanged.
+*/ -}}
+{{- $sandbox := .Values.sandbox | default dict }}
+{{- $cp := index .Values "control-plane" | default dict }}
+{{- $cpSA := $cp.serviceAccount | default dict }}
+{{- $namespace := .Values.global.namespace | default .Release.Namespace }}
+{{- $serviceAccount := $cpSA.name | default (printf "%s-control-plane" .Release.Name) }}
+{{- if or (not (hasKey $sandbox "enabled")) $sandbox.enabled }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agento-run-runtime
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: agento-run-runtime
+    app.kubernetes.io/part-of: agento
+rules:
+  - apiGroups:
+      - agents.x-k8s.io
+    resources:
+      - sandboxes
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - extensions.agents.x-k8s.io
+    resources:
+      - sandboxtemplates
+    verbs:
+      - get
+      - list
+      - watch
+  # Per-run Secrets hold the virtual key and claims JWT. They carry an
+  # ownerReference to the Sandbox, so the adapter never needs a broad list.
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agento-run-runtime
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: agento-run-runtime
+    app.kubernetes.io/part-of: agento
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agento-run-runtime
+subjects:
+  - kind: ServiceAccount
+    name: {{ $serviceAccount }}
+    namespace: {{ $namespace }}
+{{- end }}

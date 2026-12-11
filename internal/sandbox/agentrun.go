@@ -3,16 +3,21 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // ErrNotImplemented is returned by Stub. It is never wrapped, so callers can
 // test for it with errors.Is.
 var ErrNotImplemented = errors.New("sandbox: runtime adapter not implemented")
 
+// ErrRunNotFound reports a Sandbox the runtime no longer holds. It is wrapped,
+// so callers test for it with errors.Is.
+var ErrRunNotFound = errors.New("sandbox: run not found")
+
 // AgentRun is the runtime-neutral seam between the control plane and whichever
 // sandbox runtime is selected by runtime.mode. The control plane never talks
 // to agent-sandbox or kagent CRDs directly; the adapter for the selected
-// runtime translates these calls. Phase 0 ships only Stub.
+// runtime translates these calls.
 type AgentRun interface {
 	// Create asks the runtime to create the pod described by req.
 	Create(ctx context.Context, req RunRequest) (RunRef, error)
@@ -24,14 +29,36 @@ type AgentRun interface {
 	Delete(ctx context.Context, ref RunRef) error
 }
 
-// RunRequest is the minimum a runtime adapter needs to create an agent pod.
+// Attributes are the run identifiers carried into pod labels and telemetry.
+type Attributes struct {
+	WorkspaceID string
+	ProjectID   string
+	SpecID      string
+	Agent       string
+}
+
+// RunRequest is everything a runtime adapter needs to create an agent pod.
 type RunRequest struct {
 	RunID     string
 	Namespace string
-	Image     string
-	// SecretName names the Secret holding the run-scoped key and claims JWT.
-	// It is a name, never the secret value.
+	// Image overrides the template's agent container image when set.
+	Image      string
 	SecretName string
+	// Key is the run-scoped virtual key. The adapter writes it to the run's
+	// Secret and never logs it.
+	Key string
+	// Claims is the signed, short-lived JWT mounted beside the key.
+	Claims string
+	// Model is the model the pod asks the gateway for. It becomes a span
+	// attribute, so the run's trace is sliceable by model.
+	Model string
+	// KeyAlias is the run's virtual-key alias. It joins the pod's telemetry
+	// to the LiteLLM spans for the same request.
+	KeyAlias string
+	// Attributes become pod labels and OTEL_RESOURCE_ATTRIBUTES entries.
+	Attributes Attributes
+	// Timeout bounds the pod's life; the adapter sets shutdownTime from it.
+	Timeout time.Duration
 }
 
 // RunRef identifies a runtime object.
@@ -51,6 +78,16 @@ const (
 	RunFailed    RunState = "failed"
 	RunCanceled  RunState = "canceled"
 )
+
+// Terminal reports whether the runtime state is final.
+func (s RunState) Terminal() bool {
+	switch s {
+	case RunSucceeded, RunFailed, RunCanceled:
+		return true
+	default:
+		return false
+	}
+}
 
 // Stub is an AgentRun with no runtime behind it. Every method reports
 // ErrNotImplemented instead of fabricating success.

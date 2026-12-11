@@ -1,0 +1,67 @@
+// Package httpapi is the control plane's HTTP surface.
+//
+// It registers the run routes from api/openapi/control-plane.yaml on a
+// stdlib ServeMux, authenticates every route, and answers errors as RFC 9457
+// problem details. Handlers depend on the runs, litellm, and sandbox seams, so
+// tests exercise every documented status over fakes.
+package httpapi
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/bolacha/agento/internal/auth"
+	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/runs"
+)
+
+// Deps are the handlers' collaborators. Every field is required.
+type Deps struct {
+	// Store holds run records, the virtual keys, and idempotency outcomes.
+	Store runs.Store
+	// Projection supplies the status returned by reads.
+	Projection runs.Projection
+	// Keys mints and deletes run-scoped virtual keys.
+	Keys litellm.Client
+	// KeyTTL is the virtual-key lifetime used when a run sets no timeout.
+	// Zero leaves the request without a duration.
+	KeyTTL time.Duration
+	// Workflow starts and cancels the run workflow. The workflow owns run
+	// creation, every status transition, and revocation.
+	Workflow runs.Workflow
+	// SandboxNamespace is where run Sandboxes live. Empty uses control-plane.
+	SandboxNamespace string
+	// UserAuth authenticates user-facing routes.
+	UserAuth auth.Verifier
+	// InternalAuth authenticates the internal revoke route.
+	InternalAuth auth.Verifier
+}
+
+// New builds the run API router. Register /healthz and /version on the
+// returned mux; they are intentionally outside auth.
+func New(d Deps) *http.ServeMux {
+	h := &handlers{deps: d}
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/runs", requireAuth(d.UserAuth, http.HandlerFunc(h.createRun)))
+	mux.Handle("GET /v1/runs/{run_id}", requireAuth(d.UserAuth, http.HandlerFunc(h.getRun)))
+	mux.Handle("POST /v1/runs/{run_id}/cancel", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRun)))
+	mux.Handle(
+		"POST /v1/internal/runs/{run_id}/revoke",
+		requireAuth(d.InternalAuth, http.HandlerFunc(h.revokeRun)),
+	)
+	return mux
+}
+
+func requireAuth(verifier auth.Verifier, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if verifier == nil {
+			writeProblem(w, r, http.StatusUnauthorized, "authentication is not configured")
+			return
+		}
+		if err := verifier.Verify(r); err != nil {
+			writeProblem(w, r, http.StatusUnauthorized, "missing or invalid bearer token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
