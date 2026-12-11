@@ -22,6 +22,7 @@ lint:
 
 openapi:
 	python3 -c "import yaml; yaml.safe_load(open('api/openapi/control-plane.yaml'))"
+	python3 scripts/check_openapi.py
 
 helm-lint:
 	helm lint deploy

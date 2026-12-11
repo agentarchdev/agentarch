@@ -58,7 +58,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Run'
+                $ref: '#/components/schemas/RunCreated'
         '409':
           description: Idempotency-Key reused with a different request body.
           content:
@@ -183,6 +183,9 @@ components:
   schemas:
     Run:
       type: object
+      description: |
+        A run as returned on read. The run-scoped virtual key is never part of
+        this schema; it appears only in RunCreated.
       required:
         - id
         - status
@@ -211,12 +214,6 @@ components:
         key_alias:
           type: string
           description: Stable alias for analytics. Never the secret value.
-        key:
-          type: string
-          writeOnly: true
-          description: |
-            The run-scoped virtual key. Returned exactly once, in the 201
-            response to POST /v1/runs, and omitted from every subsequent read.
         pod_name:
           type: string
           description: Sandbox pod name, once the runtime has created it.
@@ -229,6 +226,18 @@ components:
             - string
             - 'null'
           description: Human-readable failure reason for terminal failures.
+    RunCreated:
+      allOf:
+        - $ref: '#/components/schemas/Run'
+        - type: object
+          required:
+            - key
+          properties:
+            key:
+              type: string
+              description: |
+                The run-scoped virtual key, returned exactly once, on creation.
+                Every subsequent read returns Run without it.
     RunCreate:
       type: object
       additionalProperties: false

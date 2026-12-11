@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Deterministic invariant checks for the control-plane OpenAPI contract.
+
+This gate uses only the Python standard library and no network. It parses the
+subset of YAML the contract uses, then asserts the properties that generated
+clients depend on. Redocly still validates the full document in CI, but this
+script is the blocking check.
+
+Run from anywhere:  python3 scripts/check_openapi.py
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+CONTRACT = Path(__file__).resolve().parent.parent / "api" / "openapi" / "control-plane.yaml"
+
+RUN_STATES = [
+    "pending",
+    "running",
+    "waiting_for_approval",
+    "succeeded",
+    "failed",
+    "canceled",
+    "budget_exhausted",
+]
+
+
+class ParseError(Exception):
+    """The contract used YAML this focused parser does not understand."""
+
+
+class _Parser:
+    """A small indentation-based parser for the YAML subset in this contract."""
+
+    BLOCK_MARKERS = {"|", ">", "|-", ">-", "|+", ">+"}
+
+    def __init__(self, text: str) -> None:
+        self.lines = text.splitlines()
+        self.pos = 0
+
+    def parse(self):
+        node = self._parse_node(0)
+        if self._peek() is not None:
+            raise ParseError(f"unexpected content at line {self.pos + 1}")
+        return node
+
+    def _peek(self):
+        while self.pos < len(self.lines):
+            raw = self.lines[self.pos]
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                self.pos += 1
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if "\t" in raw[:indent]:
+                raise ParseError(f"tab indentation at line {self.pos + 1}")
+            return indent, stripped
+        return None
+
+    def _parse_node(self, indent: int):
+        peek = self._peek()
+        if peek is None or peek[0] != indent:
+            raise ParseError(f"expected indentation {indent} at line {self.pos + 1}")
+        text = peek[1]
+        if text == "-" or text.startswith("- "):
+            return self._parse_sequence(indent)
+        return self._parse_mapping(indent)
+
+    def _parse_mapping(self, indent: int) -> dict:
+        result = {}
+        while True:
+            peek = self._peek()
+            if peek is None or peek[0] < indent:
+                return result
+            current, text = peek
+            if current > indent:
+                raise ParseError(f"unexpected indentation at line {self.pos + 1}")
+            if text == "-" or text.startswith("- "):
+                return result
+            key, value = self._split_key(text)
+            if key in result:
+                raise ParseError(f"duplicate key {key!r} at line {self.pos + 1}")
+            self.pos += 1
+            result[key] = self._parse_value(value, indent)
+        return result
+
+    def _parse_sequence(self, indent: int) -> list:
+        result = []
+        while True:
+            peek = self._peek()
+            if peek is None or peek[0] != indent:
+                return result
+            _, text = peek
+            if not (text == "-" or text.startswith("- ")):
+                return result
+            rest = text[1:].strip()
+            self.pos += 1
+            if rest == "":
+                nested = self._peek()
+                if nested is None or nested[0] <= indent:
+                    result.append(None)
+                else:
+                    result.append(self._parse_node(nested[0]))
+                continue
+            if self._is_mapping_entry(rest):
+                key_indent = indent + 2
+                key, value = self._split_key(rest)
+                item = {key: self._parse_value(value, key_indent)}
+                nested = self._peek()
+                if nested is not None and nested[0] > indent:
+                    for extra_key, extra_value in self._parse_mapping(nested[0]).items():
+                        if extra_key in item:
+                            raise ParseError(
+                                f"duplicate key {extra_key!r} at line {self.pos + 1}"
+                            )
+                        item[extra_key] = extra_value
+                result.append(item)
+            else:
+                result.append(self._parse_scalar(rest))
+        return result
+
+    def _parse_value(self, value: str, parent_indent: int):
+        if value == "":
+            nested = self._peek()
+            if nested is None or nested[0] <= parent_indent:
+                return None
+            return self._parse_node(nested[0])
+        if value in self.BLOCK_MARKERS:
+            return self._parse_block_scalar(parent_indent)
+        return self._parse_scalar(value)
+
+    def _parse_block_scalar(self, parent_indent: int) -> str:
+        chunks = []
+        while self.pos < len(self.lines):
+            raw = self.lines[self.pos]
+            if raw.strip() == "":
+                chunks.append("")
+                self.pos += 1
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if indent <= parent_indent:
+                break
+            chunks.append(raw)
+            self.pos += 1
+        return "\n".join(chunks).strip("\n")
+
+    @staticmethod
+    def _is_mapping_entry(text: str) -> bool:
+        if text[0] in "'\"":
+            end = _quoted_end(text)
+            rest = text[end + 1 :].lstrip()
+            return rest.startswith(":")
+        return re.match(r"^[^:]+:(?:[ \t].*)?$", text) is not None
+
+    @staticmethod
+    def _split_key(text: str):
+        if text[0] in "'\"":
+            end = _quoted_end(text)
+            key = text[1:end]
+            rest = text[end + 1 :].lstrip()
+            if not rest.startswith(":"):
+                raise ParseError(f"missing ':' after key {key!r}")
+            return key, rest[1:].strip()
+        match = re.match(r"^([^:]+):(?:[ \t]+(.*))?$", text)
+        if match is None:
+            raise ParseError(f"expected 'key: value', got {text!r}")
+        return match.group(1).strip(), (match.group(2) or "").strip()
+
+    def _parse_scalar(self, text: str):
+        if text == "[]":
+            return []
+        if text == "{}":
+            return {}
+        if text.startswith("[") and text.endswith("]"):
+            inner = text[1:-1].strip()
+            if not inner:
+                return []
+            return [self._parse_scalar(part.strip()) for part in _split_flow(inner)]
+        if text.startswith("'") and text.endswith("'") and len(text) >= 2:
+            return text[1:-1].replace("''", "'")
+        if text.startswith('"') and text.endswith('"') and len(text) >= 2:
+            return text[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        lowered = text.lower()
+        if lowered in {"null", "~"}:
+            return None
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+        if re.fullmatch(r"-?[0-9]+", text):
+            return int(text)
+        if re.fullmatch(r"-?[0-9]+\.[0-9]+", text):
+            return float(text)
+        return text
+
+
+def _quoted_end(text: str) -> int:
+    quote = text[0]
+    index = 1
+    while index < len(text):
+        if text[index] == quote:
+            if quote == "'" and index + 1 < len(text) and text[index + 1] == "'":
+                index += 2
+                continue
+            return index
+        if quote == '"' and text[index] == "\\":
+            index += 2
+            continue
+        index += 1
+    raise ParseError(f"unterminated quoted string: {text!r}")
+
+
+def _split_flow(text: str) -> list[str]:
+    parts = []
+    buffer = []
+    quote = None
+    for char in text:
+        if quote is not None:
+            buffer.append(char)
+            if char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+            buffer.append(char)
+        elif char == ",":
+            parts.append("".join(buffer))
+            buffer = []
+        else:
+            buffer.append(char)
+    parts.append("".join(buffer))
+    return parts
+
+
+def _resolve(doc, ref: str):
+    if not ref.startswith("#/"):
+        raise ParseError(f"only local references are supported: {ref!r}")
+    node = doc
+    for part in ref[2:].split("/"):
+        try:
+            node = node[part]
+        except (KeyError, TypeError) as exc:
+            raise ParseError(f"unresolvable reference {ref!r}") from exc
+    return node
+
+
+def _collect(schema: dict, doc) -> tuple[dict, set[str]]:
+    """Return the effective properties and required names, following allOf."""
+    properties = dict(schema.get("properties", {}))
+    required = set(schema.get("required", []))
+    for branch in schema.get("allOf", []):
+        if "$ref" in branch:
+            branch = _resolve(doc, branch["$ref"])
+        branch_properties, branch_required = _collect(branch, doc)
+        properties.update(branch_properties)
+        required |= branch_required
+    return properties, required
+
+
+def _find_write_only(node, path: str, errors: list[str]) -> None:
+    if isinstance(node, dict):
+        if node.get("writeOnly") is True:
+            errors.append(f"writeOnly is true at {path}")
+        for key, value in node.items():
+            _find_write_only(value, f"{path}/{key}", errors)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            _find_write_only(value, f"{path}/{index}", errors)
+
+
+def check(doc) -> list[str]:
+    errors: list[str] = []
+    schemas = doc["components"]["schemas"]
+    run = schemas["Run"]
+    run_properties, _ = _collect(run, doc)
+
+    post = doc["paths"]["/v1/runs"]["post"]
+
+    # 1. The create response resolves to a schema that requires key.
+    created_schema = post["responses"]["201"]["content"]["application/json"]["schema"]
+    if created_schema.get("$ref") != "#/components/schemas/RunCreated":
+        errors.append(
+            "POST /v1/runs 201 must reference #/components/schemas/RunCreated, "
+            f"got {created_schema!r}"
+        )
+    else:
+        created = _resolve(doc, created_schema["$ref"])
+        created_properties, created_required = _collect(created, doc)
+        if "key" not in created_properties:
+            errors.append("RunCreated does not define a key property")
+        if "key" not in created_required:
+            errors.append("RunCreated does not require key")
+
+    # 2. Reads never expose the key, and nothing is request-only in a response.
+    if "key" in run_properties:
+        errors.append("Run must not define a key property")
+    _find_write_only(doc, "#", errors)
+
+    # 3. Run.status carries exactly the seven public states.
+    status = run_properties.get("status", {}).get("enum")
+    if status != RUN_STATES:
+        errors.append(f"Run.status enum must be {RUN_STATES}, got {status!r}")
+
+    # 4. Create requires the Idempotency-Key header.
+    parameters = post.get("parameters", [])
+    idempotency = next(
+        (param for param in parameters if param.get("name") == "Idempotency-Key"),
+        None,
+    )
+    if idempotency is None:
+        errors.append("POST /v1/runs must declare the Idempotency-Key parameter")
+    else:
+        if idempotency.get("in") != "header":
+            errors.append("Idempotency-Key must be a header parameter")
+        if idempotency.get("required") is not True:
+            errors.append("Idempotency-Key must be required")
+
+    return errors
+
+
+def main() -> int:
+    try:
+        text = CONTRACT.read_text(encoding="utf-8")
+        doc = _Parser(text).parse()
+    except (OSError, ParseError) as exc:
+        print(f"check_openapi: FAIL: {exc}", file=sys.stderr)
+        return 1
+
+    errors = check(doc)
+    if errors:
+        print("check_openapi: FAIL", file=sys.stderr)
+        for error in errors:
+            print(f"  - {error}", file=sys.stderr)
+        return 1
+
+    print("check_openapi: ok (6 invariant groups)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
