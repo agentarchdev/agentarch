@@ -428,6 +428,92 @@ func TestCreateRunResponse(t *testing.T) {
 	}
 }
 
+func TestCreateRunExternalRef(t *testing.T) {
+	h := newHarness(t)
+	body := validBody[:len(validBody)-1] + `,"external_ref":{"provider":"github","board":"7","item":"PVTI_1"}}`
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-ref")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	created := decode(t, rec)
+	ref, ok := created["external_ref"].(map[string]any)
+	if !ok {
+		t.Fatalf("create response external_ref = %v, want an object", created["external_ref"])
+	}
+	if ref["provider"] != "github" || ref["board"] != "7" || ref["item"] != "PVTI_1" {
+		t.Fatalf("create response external_ref = %v, want the submitted reference", ref)
+	}
+
+	starts := h.workflow.started()
+	if len(starts) != 1 {
+		t.Fatalf("workflow starts = %d, want 1", len(starts))
+	}
+	want := runs.ExternalRef{Provider: "github", Board: "7", Item: "PVTI_1"}
+	if got := starts[0].Run.ExternalRef; got == nil || *got != want {
+		t.Fatalf("workflow start external ref = %+v, want %+v", got, want)
+	}
+
+	read := h.do(t, "GET", "/v1/runs/"+created["id"].(string), userToken, "", "")
+	if read.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200; body %s", read.Code, read.Body.String())
+	}
+	echoed, ok := decode(t, read)["external_ref"].(map[string]any)
+	if !ok {
+		t.Fatal("GET did not echo the external reference")
+	}
+	if echoed["provider"] != "github" || echoed["board"] != "7" || echoed["item"] != "PVTI_1" {
+		t.Fatalf("GET external_ref = %v, want the submitted reference", echoed)
+	}
+}
+
+func TestCreateRunExternalRefValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		ref  string
+		want string
+	}{
+		{
+			name: "unknown provider",
+			ref:  `{"provider":"jira","board":"7","item":"PVTI_1"}`,
+			want: "external_ref.provider must be github",
+		},
+		{
+			name: "missing provider",
+			ref:  `{"board":"7","item":"PVTI_1"}`,
+			want: "external_ref.provider must be github",
+		},
+		{
+			name: "empty board",
+			ref:  `{"provider":"github","board":"","item":"PVTI_1"}`,
+			want: "external_ref.board is required",
+		},
+		{
+			name: "empty item",
+			ref:  `{"provider":"github","board":"7","item":""}`,
+			want: "external_ref.item is required",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			body := validBody[:len(validBody)-1] + `,"external_ref":` + tt.ref + `}`
+
+			rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-ref")
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+			}
+			if got := decode(t, rec)["detail"]; got != tt.want {
+				t.Fatalf("problem detail = %v, want %q", got, tt.want)
+			}
+			if got := len(h.workflow.started()); got != 0 {
+				t.Fatalf("workflow starts = %d, want 0", got)
+			}
+		})
+	}
+}
+
 func TestCreateRunIdempotentReplay(t *testing.T) {
 	h := newHarness(t)
 

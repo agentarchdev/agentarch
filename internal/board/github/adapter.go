@@ -1,0 +1,453 @@
+// Package github implements board.Board for GitHub Projects v2.
+//
+// The adapter owns the only knowledge of GitHub's GraphQL shapes. It never
+// sends a version or etag, because GitHub's UpdateProjectV2ItemFieldValueInput
+// has none; the read-back after each mutation is the only confirmation
+// available. The API version is pinned because items(query:) filtering and the
+// REST items API are recent.
+package github
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/bolacha/agento/internal/board"
+)
+
+const (
+	// defaultEndpoint is GitHub's GraphQL API. Tests point Config.Endpoint at
+	// an httptest server instead.
+	defaultEndpoint = "https://api.github.com/graphql"
+	// apiVersion is the pinned REST/GraphQL version. A dated version keeps a
+	// future GitHub change from moving this adapter's behavior silently.
+	apiVersion = "2026-03-10"
+	// columnField is the single-select field the adapter treats as a column.
+	// The project's options are its columns.
+	columnField = "Status"
+	// maxResponseBytes bounds one GraphQL response. Project item reads are
+	// small; a larger body is a misconfigured endpoint, not data.
+	maxResponseBytes = 1 << 20
+)
+
+// Config is one workspace's GitHub connection.
+type Config struct {
+	// Endpoint overrides the GraphQL endpoint. Empty means api.github.com.
+	Endpoint string
+	// Token is an installation or personal token. It is never logged.
+	Token string
+}
+
+// doer is the HTTP seam. It is satisfied by *http.Client and by test doubles.
+type doer interface {
+	Do(*http.Request) (*http.Response, error)
+}
+
+// Adapter implements board.Board against GitHub Projects v2.
+type Adapter struct {
+	endpoint string
+	token    string
+	client   doer
+}
+
+var _ board.Board = (*Adapter)(nil)
+
+// New returns an adapter. A nil client uses http.DefaultClient.
+func New(cfg Config, client doer) *Adapter {
+	endpoint := cfg.Endpoint
+	if endpoint == "" {
+		endpoint = defaultEndpoint
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return &Adapter{endpoint: endpoint, token: cfg.Token, client: client}
+}
+
+// Read returns the item's current column and whether it carries a comment.
+func (a *Adapter) Read(ctx context.Context, ref board.ItemRef) (board.Item, error) {
+	item, err := a.readProjectItem(ctx, ref)
+	if err != nil {
+		return board.Item{}, err
+	}
+	return board.Item{
+		Ref:        ref,
+		Column:     fieldValueName(item),
+		HasComment: item.Content != nil && item.Content.Comments.TotalCount > 0,
+	}, nil
+}
+
+// Move resolves column to a single-select option, writes it, and confirms it by
+// reading the item's field value back.
+func (a *Adapter) Move(ctx context.Context, ref board.ItemRef, column string) error {
+	item, err := a.readProjectItem(ctx, ref)
+	if err != nil {
+		return err
+	}
+	field := item.Project.Field
+	if field == nil {
+		return fmt.Errorf("%w: project %q has no single-select %q field", board.ErrColumnAbsent, ref.Board, columnField)
+	}
+	optionID, err := resolveOption(field.Options, column)
+	if err != nil {
+		return err
+	}
+
+	// No version or etag is sent: UpdateProjectV2ItemFieldValueInput has none,
+	// so the write is unconditional. The read-back below is the confirmation.
+	var input updateFieldVariables
+	input.Input.ProjectID = item.Project.ID
+	input.Input.ItemID = item.ID
+	input.Input.FieldID = field.ID
+	input.Input.Value.SingleSelectOptionID = optionID
+	if err := a.execute(ctx, updateFieldMutation, input, &struct{}{}); err != nil {
+		return err
+	}
+
+	after, err := a.readProjectItem(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if got := fieldValueName(after); got != column {
+		return fmt.Errorf("%w: column is %q after the move, want %q", board.ErrUnconfirmed, got, column)
+	}
+	return nil
+}
+
+// Comment posts body unless a comment containing marker is already there, then
+// confirms the marker by reading the comments back. The marker makes a retried
+// handoff safe: a comment that landed despite a lost response is not repeated.
+func (a *Adapter) Comment(ctx context.Context, ref board.ItemRef, body, marker string) error {
+	item, err := a.readComments(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if item.Content == nil || item.Content.ID == "" {
+		return fmt.Errorf("%w: item %q has no commentable content", board.ErrUnconfirmed, ref.Item)
+	}
+	if hasMarker(item.Content.Comments.Nodes, marker) {
+		return nil
+	}
+
+	var input addCommentVariables
+	input.Input.SubjectID = item.Content.ID
+	input.Input.Body = body
+	if err := a.execute(ctx, addCommentMutation, input, &struct{}{}); err != nil {
+		return err
+	}
+
+	after, err := a.readComments(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if after.Content == nil || !hasMarker(after.Content.Comments.Nodes, marker) {
+		return fmt.Errorf("%w: comment marker %q was not found after posting", board.ErrUnconfirmed, marker)
+	}
+	return nil
+}
+
+// readProjectItem reads the item, its project, the column field's options, and
+// the item's current field value.
+func (a *Adapter) readProjectItem(ctx context.Context, ref board.ItemRef) (itemNode, error) {
+	var data itemData
+	if err := a.execute(ctx, projectItemQuery, itemVariables{Item: ref.Item}, &data); err != nil {
+		return itemNode{}, err
+	}
+	return a.checkedItem(data.Item, ref)
+}
+
+// readComments reads the item's content and its comments.
+func (a *Adapter) readComments(ctx context.Context, ref board.ItemRef) (itemNode, error) {
+	var data itemData
+	if err := a.execute(ctx, itemCommentsQuery, itemVariables{Item: ref.Item}, &data); err != nil {
+		return itemNode{}, err
+	}
+	return a.checkedItem(data.Item, ref)
+}
+
+// checkedItem rejects a null item, a node that is not a project item, and an
+// item that belongs to a different project than ref names.
+func (a *Adapter) checkedItem(item *itemNode, ref board.ItemRef) (itemNode, error) {
+	if item == nil || item.ID == "" || item.Project.ID == "" {
+		return itemNode{}, fmt.Errorf("%w: %q", board.ErrItemAbsent, ref.Item)
+	}
+	if strconv.Itoa(item.Project.Number) != ref.Board {
+		return itemNode{}, fmt.Errorf(
+			"%w: item %q belongs to project %d, not %q",
+			board.ErrItemAbsent, ref.Item, item.Project.Number, ref.Board,
+		)
+	}
+	return *item, nil
+}
+
+// resolveOption maps a column name to exactly one option id. A missing or
+// duplicated name is a configuration error, never a guess.
+func resolveOption(options []option, column string) (string, error) {
+	var matches []string
+	for _, candidate := range options {
+		if candidate.Name == column {
+			matches = append(matches, candidate.ID)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return "", fmt.Errorf("%w: %q", board.ErrColumnAbsent, column)
+	case 1:
+		return matches[0], nil
+	default:
+		return "", fmt.Errorf("%w: %d options are named %q", board.ErrColumnAbsent, len(matches), column)
+	}
+}
+
+// fieldValueName returns the item's current single-select value, or "" when the
+// field has no value.
+func fieldValueName(item itemNode) string {
+	if item.FieldValueByName == nil {
+		return ""
+	}
+	return item.FieldValueByName.Name
+}
+
+func hasMarker(comments []comment, marker string) bool {
+	for _, candidate := range comments {
+		if strings.Contains(candidate.Body, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// request is the GraphQL envelope the API accepts. Struct fields, not a map,
+// keep the encoded body deterministic.
+type request struct {
+	Query     string `json:"query"`
+	Variables any    `json:"variables,omitempty"`
+}
+
+// response is the GraphQL envelope GitHub returns.
+type response struct {
+	Data   json.RawMessage `json:"data"`
+	Errors []struct {
+		Message string `json:"message"`
+	} `json:"errors"`
+}
+
+// execute posts one GraphQL operation. A lost, timed-out, or ambiguous
+// mutation is ErrUnconfirmed: the handler cannot tell whether GitHub applied
+// it, and returning nil would invent an outcome.
+func (a *Adapter) execute(ctx context.Context, query string, variables any, out any) error {
+	body, err := json.Marshal(request{Query: query, Variables: variables})
+	if err != nil {
+		return fmt.Errorf("github: encode request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("github: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", apiVersion)
+	if a.token != "" {
+		req.Header.Set("Authorization", "Bearer "+a.token)
+	}
+
+	resp, err := a.client.Do(req)
+	if err != nil {
+		if isTimeout(err) {
+			return fmt.Errorf("%w: %v", board.ErrUnconfirmed, err)
+		}
+		return fmt.Errorf("github: request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	payload, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	switch {
+	case resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout:
+		return fmt.Errorf("%w: HTTP %d", board.ErrUnconfirmed, resp.StatusCode)
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+		return fmt.Errorf("github: HTTP %d: %s", resp.StatusCode, snippet(payload))
+	}
+	if readErr != nil {
+		return fmt.Errorf("%w: read response: %v", board.ErrUnconfirmed, readErr)
+	}
+
+	var envelope response
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		return fmt.Errorf("%w: decode response: %v", board.ErrUnconfirmed, err)
+	}
+	if len(envelope.Errors) > 0 {
+		return fmt.Errorf("%w: %s", board.ErrUnconfirmed, envelope.Errors[0].Message)
+	}
+	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
+		return fmt.Errorf("%w: response carried no data", board.ErrUnconfirmed)
+	}
+	if err := json.Unmarshal(envelope.Data, out); err != nil {
+		return fmt.Errorf("%w: decode data: %v", board.ErrUnconfirmed, err)
+	}
+	return nil
+}
+
+type itemVariables struct {
+	Item string `json:"item"`
+}
+
+type updateFieldVariables struct {
+	Input struct {
+		ProjectID string `json:"projectId"`
+		ItemID    string `json:"itemId"`
+		FieldID   string `json:"fieldId"`
+		Value     struct {
+			SingleSelectOptionID string `json:"singleSelectOptionId"`
+		} `json:"value"`
+	} `json:"input"`
+}
+
+type addCommentVariables struct {
+	Input struct {
+		SubjectID string `json:"subjectId"`
+		Body      string `json:"body"`
+	} `json:"input"`
+}
+
+type itemData struct {
+	Item *itemNode `json:"item"`
+}
+
+type itemNode struct {
+	ID               string      `json:"id"`
+	Project          project     `json:"project"`
+	Content          *content    `json:"content"`
+	FieldValueByName *fieldValue `json:"fieldValueByName"`
+}
+
+type project struct {
+	ID     string             `json:"id"`
+	Number int                `json:"number"`
+	Field  *singleSelectField `json:"field"`
+}
+
+type singleSelectField struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Options []option `json:"options"`
+}
+
+type option struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type fieldValue struct {
+	Name     string `json:"name"`
+	OptionID string `json:"optionId"`
+}
+
+type content struct {
+	ID       string   `json:"id"`
+	Comments comments `json:"comments"`
+}
+
+type comments struct {
+	TotalCount int       `json:"totalCount"`
+	Nodes      []comment `json:"nodes"`
+}
+
+type comment struct {
+	ID   string `json:"id"`
+	Body string `json:"body"`
+}
+
+const projectItemQuery = `query ProjectItem($item: ID!) {
+  item: node(id: $item) {
+    ... on ProjectV2Item {
+      id
+      project {
+        id
+        number
+        field(name: "Status") {
+          ... on ProjectV2SingleSelectField {
+            id
+            name
+            options {
+              id
+              name
+            }
+          }
+        }
+      }
+      fieldValueByName(name: "Status") {
+        ... on ProjectV2ItemFieldSingleSelectValue {
+          name
+          optionId
+        }
+      }
+      content {
+        ... on Issue {
+          comments(first: 1) {
+            totalCount
+          }
+        }
+        ... on PullRequest {
+          comments(first: 1) {
+            totalCount
+          }
+        }
+      }
+    }
+  }
+}`
+
+const itemCommentsQuery = `query ItemComments($item: ID!) {
+  item: node(id: $item) {
+    ... on ProjectV2Item {
+      id
+      project {
+        id
+        number
+      }
+      content {
+        ... on Issue {
+          id
+          comments(first: 100) {
+            nodes {
+              id
+              body
+            }
+          }
+        }
+        ... on PullRequest {
+          id
+          comments(first: 100) {
+            nodes {
+              id
+              body
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+const updateFieldMutation = `mutation UpdateField($input: UpdateProjectV2ItemFieldValueInput!) {
+  updateProjectV2ItemFieldValue(input: $input) {
+    projectV2Item {
+      id
+    }
+  }
+}`
+
+const addCommentMutation = `mutation AddComment($input: AddCommentInput!) {
+  addComment(input: $input) {
+    commentEdge {
+      node {
+        id
+      }
+    }
+  }
+}`

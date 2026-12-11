@@ -43,18 +43,19 @@ const (
 // identifiers from the public contract. The virtual key is not part of the
 // input; the activities read it from the store by run id.
 type Input struct {
-	RunID       string        `json:"run_id"`
-	WorkspaceID string        `json:"workspace_id"`
-	ProjectID   string        `json:"project_id"`
-	SpecID      string        `json:"spec_id"`
-	Agent       string        `json:"agent"`
-	Model       string        `json:"model"`
-	KeyAlias    string        `json:"key_alias"`
-	PodName     string        `json:"pod_name"`
-	BudgetUSD   float64       `json:"budget_usd"`
-	CreatedAt   time.Time     `json:"created_at"`
-	Namespace   string        `json:"namespace"`
-	Timeout     time.Duration `json:"timeout"`
+	RunID       string            `json:"run_id"`
+	WorkspaceID string            `json:"workspace_id"`
+	ProjectID   string            `json:"project_id"`
+	SpecID      string            `json:"spec_id"`
+	Agent       string            `json:"agent"`
+	Model       string            `json:"model"`
+	KeyAlias    string            `json:"key_alias"`
+	PodName     string            `json:"pod_name"`
+	BudgetUSD   float64           `json:"budget_usd"`
+	ExternalRef *runs.ExternalRef `json:"external_ref,omitempty"`
+	CreatedAt   time.Time         `json:"created_at"`
+	Namespace   string            `json:"namespace"`
+	Timeout     time.Duration     `json:"timeout"`
 }
 
 // InputFromRequest builds the workflow input from the control plane's start
@@ -70,6 +71,7 @@ func InputFromRequest(req runs.StartRequest) Input {
 		KeyAlias:    req.Run.KeyAlias,
 		PodName:     req.Run.PodName,
 		BudgetUSD:   req.Run.BudgetUSD,
+		ExternalRef: req.Run.ExternalRef,
 		CreatedAt:   req.Run.CreatedAt,
 		Namespace:   req.Namespace,
 		Timeout:     req.Timeout,
@@ -88,6 +90,7 @@ func (in Input) run() runs.Run {
 		KeyAlias:    in.KeyAlias,
 		PodName:     in.PodName,
 		BudgetUSD:   in.BudgetUSD,
+		ExternalRef: in.ExternalRef,
 		CreatedAt:   in.CreatedAt,
 		UpdatedAt:   in.CreatedAt,
 	}

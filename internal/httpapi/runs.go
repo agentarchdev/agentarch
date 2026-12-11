@@ -31,13 +31,14 @@ type handlers struct {
 // createRequest mirrors the contract's RunCreate. Pointers distinguish an
 // omitted optional field from an explicit zero.
 type createRequest struct {
-	WorkspaceID    string   `json:"workspace_id"`
-	ProjectID      string   `json:"project_id"`
-	SpecID         string   `json:"spec_id"`
-	Agent          string   `json:"agent"`
-	Model          string   `json:"model"`
-	BudgetUSD      *float64 `json:"budget_usd"`
-	TimeoutSeconds *int     `json:"timeout_seconds"`
+	WorkspaceID    string            `json:"workspace_id"`
+	ProjectID      string            `json:"project_id"`
+	SpecID         string            `json:"spec_id"`
+	Agent          string            `json:"agent"`
+	Model          string            `json:"model"`
+	BudgetUSD      *float64          `json:"budget_usd"`
+	TimeoutSeconds *int              `json:"timeout_seconds"`
+	ExternalRef    *runs.ExternalRef `json:"external_ref"`
 }
 
 func (req createRequest) validate() error {
@@ -56,6 +57,12 @@ func (req createRequest) validate() error {
 		return errors.New("budget_usd must be greater than 0")
 	case req.TimeoutSeconds != nil && *req.TimeoutSeconds < 1:
 		return errors.New("timeout_seconds must be at least 1")
+	case req.ExternalRef != nil && req.ExternalRef.Provider != "github":
+		return errors.New("external_ref.provider must be github")
+	case req.ExternalRef != nil && req.ExternalRef.Board == "":
+		return errors.New("external_ref.board is required")
+	case req.ExternalRef != nil && req.ExternalRef.Item == "":
+		return errors.New("external_ref.item is required")
 	default:
 		return nil
 	}
@@ -116,6 +123,7 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		Model:       req.Model,
 		Status:      runs.StatusPending,
 		KeyAlias:    "run-" + id,
+		ExternalRef: req.ExternalRef,
 		// The adapter names the Sandbox and its pod run-<id>. Setting it here
 		// keeps the create response unchanged now that the workflow creates
 		// the Sandbox.

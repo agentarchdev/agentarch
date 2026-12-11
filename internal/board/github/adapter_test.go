@@ -1,0 +1,469 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"sync"
+	"testing"
+
+	"github.com/bolacha/agento/internal/board"
+)
+
+const (
+	projectItemTodo = `{"data":{"item":{"id":"PVTI_1","project":{"id":"PVT_1","number":7,"field":{"id":"F_status","name":"Status","options":[{"id":"opt_todo","name":"Todo"},{"id":"opt_done","name":"Done"}]}},"fieldValueByName":{"name":"Todo","optionId":"opt_todo"},"content":{"comments":{"totalCount":2}}}}}`
+
+	projectItemDone = `{"data":{"item":{"id":"PVTI_1","project":{"id":"PVT_1","number":7,"field":{"id":"F_status","name":"Status","options":[{"id":"opt_todo","name":"Todo"},{"id":"opt_done","name":"Done"}]}},"fieldValueByName":{"name":"Done","optionId":"opt_done"},"content":{"comments":{"totalCount":2}}}}}`
+
+	projectItemDuplicateOptions = `{"data":{"item":{"id":"PVTI_1","project":{"id":"PVT_1","number":7,"field":{"id":"F_status","name":"Status","options":[{"id":"opt_a","name":"Done"},{"id":"opt_b","name":"Done"}]}},"fieldValueByName":{"name":"Todo","optionId":"opt_todo"},"content":{"comments":{"totalCount":2}}}}}`
+
+	projectItemOtherBoard = `{"data":{"item":{"id":"PVTI_1","project":{"id":"PVT_8","number":8,"field":{"id":"F_status","name":"Status","options":[{"id":"opt_todo","name":"Todo"}]}},"fieldValueByName":{"name":"Todo","optionId":"opt_todo"},"content":{"comments":{"totalCount":0}}}}}`
+
+	projectItemNull = `{"data":{"item":null}}`
+
+	updateFieldOK = `{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_1"}}}}`
+
+	commentsNone = `{"data":{"item":{"id":"PVTI_1","project":{"id":"PVT_1","number":7},"content":{"id":"I_1","comments":{"nodes":[]}}}}}`
+
+	commentsWithMarker = `{"data":{"item":{"id":"PVTI_1","project":{"id":"PVT_1","number":7},"content":{"id":"I_1","comments":{"nodes":[{"id":"C_1","body":"handoff for run-1"}]}}}}}`
+
+	addCommentOK = `{"data":{"addComment":{"commentEdge":{"node":{"id":"C_2"}}}}}`
+
+	graphqlError = `{"errors":[{"message":"boom"}]}`
+)
+
+// The query documents are duplicated here on purpose: the tests assert the
+// adapter sends exactly this text, so a change to the adapter's constants
+// cannot silently change the fixtures too.
+const (
+	wantProjectItemQuery = `query ProjectItem($item: ID!) {
+  item: node(id: $item) {
+    ... on ProjectV2Item {
+      id
+      project {
+        id
+        number
+        field(name: "Status") {
+          ... on ProjectV2SingleSelectField {
+            id
+            name
+            options {
+              id
+              name
+            }
+          }
+        }
+      }
+      fieldValueByName(name: "Status") {
+        ... on ProjectV2ItemFieldSingleSelectValue {
+          name
+          optionId
+        }
+      }
+      content {
+        ... on Issue {
+          comments(first: 1) {
+            totalCount
+          }
+        }
+        ... on PullRequest {
+          comments(first: 1) {
+            totalCount
+          }
+        }
+      }
+    }
+  }
+}`
+
+	wantItemCommentsQuery = `query ItemComments($item: ID!) {
+  item: node(id: $item) {
+    ... on ProjectV2Item {
+      id
+      project {
+        id
+        number
+      }
+      content {
+        ... on Issue {
+          id
+          comments(first: 100) {
+            nodes {
+              id
+              body
+            }
+          }
+        }
+        ... on PullRequest {
+          id
+          comments(first: 100) {
+            nodes {
+              id
+              body
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+	wantUpdateFieldMutation = `mutation UpdateField($input: UpdateProjectV2ItemFieldValueInput!) {
+  updateProjectV2ItemFieldValue(input: $input) {
+    projectV2Item {
+      id
+    }
+  }
+}`
+
+	wantAddCommentMutation = `mutation AddComment($input: AddCommentInput!) {
+  addComment(input: $input) {
+    commentEdge {
+      node {
+        id
+      }
+    }
+  }
+}`
+)
+
+var testRef = board.ItemRef{Board: "7", Item: "PVTI_1"}
+
+type gqlRequest struct {
+	Query     string          `json:"query"`
+	Variables json.RawMessage `json:"variables"`
+}
+
+type capturedRequest struct {
+	gql    gqlRequest
+	header http.Header
+}
+
+type responseSpec struct {
+	status int
+	body   string
+}
+
+type fakeServer struct {
+	t         *testing.T
+	mu        sync.Mutex
+	responses []responseSpec
+	requests  []capturedRequest
+}
+
+func newFakeServer(t *testing.T, responses ...responseSpec) (*fakeServer, *httptest.Server) {
+	t.Helper()
+	fake := &fakeServer{t: t, responses: responses}
+	srv := httptest.NewServer(http.HandlerFunc(fake.handle))
+	t.Cleanup(srv.Close)
+	return fake, srv
+}
+
+func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		f.t.Errorf("read request body: %v", err)
+	}
+	var gql gqlRequest
+	if err := json.Unmarshal(raw, &gql); err != nil {
+		f.t.Errorf("decode request body: %v", err)
+	}
+	f.requests = append(f.requests, capturedRequest{gql: gql, header: r.Header.Clone()})
+
+	if len(f.requests) > len(f.responses) {
+		f.t.Errorf("request %d has no scripted response", len(f.requests))
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+		return
+	}
+	spec := f.responses[len(f.requests)-1]
+	if spec.status == 0 {
+		spec.status = http.StatusOK
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(spec.status)
+	_, _ = io.WriteString(w, spec.body)
+}
+
+func (f *fakeServer) captured() []capturedRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]capturedRequest(nil), f.requests...)
+}
+
+func newAdapter(t *testing.T, fake *fakeServer, srv *httptest.Server) *Adapter {
+	t.Helper()
+	return New(Config{Endpoint: srv.URL, Token: "token-1"}, srv.Client())
+}
+
+func requireCall(t *testing.T, got capturedRequest, wantQuery string, wantVariables any) {
+	t.Helper()
+	if got.gql.Query != wantQuery {
+		t.Fatalf("query =\n%s\nwant\n%s", got.gql.Query, wantQuery)
+	}
+	var variables any
+	if len(got.gql.Variables) > 0 {
+		if err := json.Unmarshal(got.gql.Variables, &variables); err != nil {
+			t.Fatalf("decode variables: %v", err)
+		}
+	}
+	if !reflect.DeepEqual(variables, wantVariables) {
+		t.Fatalf("variables = %#v, want %#v", variables, wantVariables)
+	}
+}
+
+func itemVariablesFor(item string) map[string]any {
+	return map[string]any{"item": item}
+}
+
+func TestRead(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: projectItemTodo})
+	adapter := newAdapter(t, fake, srv)
+
+	item, err := adapter.Read(context.Background(), testRef)
+	if err != nil {
+		t.Fatalf("Read() unexpected error: %v", err)
+	}
+	if item.Column != "Todo" {
+		t.Fatalf("Read() column = %q, want Todo", item.Column)
+	}
+	if !item.HasComment {
+		t.Fatal("Read() HasComment = false, want true")
+	}
+
+	requests := fake.captured()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(requests))
+	}
+	requireCall(t, requests[0], wantProjectItemQuery, itemVariablesFor("PVTI_1"))
+
+	header := requests[0].header
+	if got := header.Get("X-GitHub-Api-Version"); got != apiVersion {
+		t.Fatalf("X-GitHub-Api-Version = %q, want %q", got, apiVersion)
+	}
+	if got := header.Get("Authorization"); got != "Bearer token-1" {
+		t.Fatalf("Authorization = %q, want the configured token", got)
+	}
+}
+
+func TestMoveResolvesTheOptionAndConfirmsReadBack(t *testing.T) {
+	fake, srv := newFakeServer(t,
+		responseSpec{body: projectItemTodo},
+		responseSpec{body: updateFieldOK},
+		responseSpec{body: projectItemDone},
+	)
+	adapter := newAdapter(t, fake, srv)
+
+	if err := adapter.Move(context.Background(), testRef, "Done"); err != nil {
+		t.Fatalf("Move() unexpected error: %v", err)
+	}
+
+	requests := fake.captured()
+	if len(requests) != 3 {
+		t.Fatalf("requests = %d, want 3", len(requests))
+	}
+	requireCall(t, requests[0], wantProjectItemQuery, itemVariablesFor("PVTI_1"))
+	requireCall(t, requests[1], wantUpdateFieldMutation, map[string]any{
+		"input": map[string]any{
+			"projectId": "PVT_1",
+			"itemId":    "PVTI_1",
+			"fieldId":   "F_status",
+			"value":     map[string]any{"singleSelectOptionId": "opt_done"},
+		},
+	})
+	requireCall(t, requests[2], wantProjectItemQuery, itemVariablesFor("PVTI_1"))
+}
+
+func TestMoveUnknownColumn(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: projectItemTodo})
+	adapter := newAdapter(t, fake, srv)
+
+	err := adapter.Move(context.Background(), testRef, "Blocked")
+	if !errors.Is(err, board.ErrColumnAbsent) {
+		t.Fatalf("Move() error = %v, want ErrColumnAbsent", err)
+	}
+	if got := len(fake.captured()); got != 1 {
+		t.Fatalf("requests = %d, want 1; an unknown column must not mutate", got)
+	}
+}
+
+func TestMoveDuplicateColumnNames(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: projectItemDuplicateOptions})
+	adapter := newAdapter(t, fake, srv)
+
+	err := adapter.Move(context.Background(), testRef, "Done")
+	if !errors.Is(err, board.ErrColumnAbsent) {
+		t.Fatalf("Move() error = %v, want ErrColumnAbsent for an ambiguous column", err)
+	}
+	if got := len(fake.captured()); got != 1 {
+		t.Fatalf("requests = %d, want 1; an ambiguous column must not mutate", got)
+	}
+}
+
+func TestMoveReadBackMismatch(t *testing.T) {
+	fake, srv := newFakeServer(t,
+		responseSpec{body: projectItemTodo},
+		responseSpec{body: updateFieldOK},
+		responseSpec{body: projectItemTodo},
+	)
+	adapter := newAdapter(t, fake, srv)
+
+	err := adapter.Move(context.Background(), testRef, "Done")
+	if !errors.Is(err, board.ErrUnconfirmed) {
+		t.Fatalf("Move() error = %v, want ErrUnconfirmed when the read-back differs", err)
+	}
+}
+
+func TestMoveItemAbsent(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: projectItemNull})
+	adapter := newAdapter(t, fake, srv)
+
+	if err := adapter.Move(context.Background(), testRef, "Done"); !errors.Is(err, board.ErrItemAbsent) {
+		t.Fatalf("Move() error = %v, want ErrItemAbsent", err)
+	}
+}
+
+func TestMoveItemOnAnotherBoard(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: projectItemOtherBoard})
+	adapter := newAdapter(t, fake, srv)
+
+	if err := adapter.Move(context.Background(), testRef, "Done"); !errors.Is(err, board.ErrItemAbsent) {
+		t.Fatalf("Move() error = %v, want ErrItemAbsent when the item belongs to another project", err)
+	}
+}
+
+func TestCommentSkipsWhenMarkerIsPresent(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: commentsWithMarker})
+	adapter := newAdapter(t, fake, srv)
+
+	if err := adapter.Comment(context.Background(), testRef, "handoff for run-1", "run-1"); err != nil {
+		t.Fatalf("Comment() unexpected error: %v", err)
+	}
+	requests := fake.captured()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %d, want 1; an existing marker must not post again", len(requests))
+	}
+	requireCall(t, requests[0], wantItemCommentsQuery, itemVariablesFor("PVTI_1"))
+}
+
+func TestCommentPostsThenConfirmsMarker(t *testing.T) {
+	fake, srv := newFakeServer(t,
+		responseSpec{body: commentsNone},
+		responseSpec{body: addCommentOK},
+		responseSpec{body: commentsWithMarker},
+	)
+	adapter := newAdapter(t, fake, srv)
+
+	if err := adapter.Comment(context.Background(), testRef, "handoff for run-1", "run-1"); err != nil {
+		t.Fatalf("Comment() unexpected error: %v", err)
+	}
+	requests := fake.captured()
+	if len(requests) != 3 {
+		t.Fatalf("requests = %d, want 3", len(requests))
+	}
+	requireCall(t, requests[0], wantItemCommentsQuery, itemVariablesFor("PVTI_1"))
+	requireCall(t, requests[1], wantAddCommentMutation, map[string]any{
+		"input": map[string]any{"subjectId": "I_1", "body": "handoff for run-1"},
+	})
+	requireCall(t, requests[2], wantItemCommentsQuery, itemVariablesFor("PVTI_1"))
+}
+
+func TestCommentMissingReadBack(t *testing.T) {
+	fake, srv := newFakeServer(t,
+		responseSpec{body: commentsNone},
+		responseSpec{body: addCommentOK},
+		responseSpec{body: commentsNone},
+	)
+	adapter := newAdapter(t, fake, srv)
+
+	err := adapter.Comment(context.Background(), testRef, "handoff for run-1", "run-1")
+	if !errors.Is(err, board.ErrUnconfirmed) {
+		t.Fatalf("Comment() error = %v, want ErrUnconfirmed when the marker is absent after posting", err)
+	}
+}
+
+func TestAmbiguousResponsesAreUnconfirmed(t *testing.T) {
+	tests := []struct {
+		name      string
+		responses []responseSpec
+	}{
+		{
+			name: "bad gateway",
+			responses: []responseSpec{
+				{body: projectItemTodo},
+				{status: http.StatusBadGateway, body: `upstream`},
+			},
+		},
+		{
+			name: "gateway timeout",
+			responses: []responseSpec{
+				{body: projectItemTodo},
+				{status: http.StatusGatewayTimeout, body: `timeout`},
+			},
+		},
+		{
+			name: "graphql error",
+			responses: []responseSpec{
+				{body: projectItemTodo},
+				{body: graphqlError},
+			},
+		},
+		{
+			name: "empty response",
+			responses: []responseSpec{
+				{body: projectItemTodo},
+				{body: `{"data":null}`},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake, srv := newFakeServer(t, tt.responses...)
+			adapter := newAdapter(t, fake, srv)
+
+			if err := adapter.Move(context.Background(), testRef, "Done"); !errors.Is(err, board.ErrUnconfirmed) {
+				t.Fatalf("Move() error = %v, want ErrUnconfirmed", err)
+			}
+		})
+	}
+}
+
+type timeoutDoer struct{}
+
+func (timeoutDoer) Do(*http.Request) (*http.Response, error) {
+	return nil, timeoutError{}
+}
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+func TestClientTimeoutIsUnconfirmed(t *testing.T) {
+	adapter := New(Config{Endpoint: "https://example.invalid/graphql"}, timeoutDoer{})
+
+	if _, err := adapter.Read(context.Background(), testRef); !errors.Is(err, board.ErrUnconfirmed) {
+		t.Fatalf("Read() error = %v, want ErrUnconfirmed for a client timeout", err)
+	}
+}
+
+func TestUnauthorizedIsNotUnconfirmed(t *testing.T) {
+	_, srv := newFakeServer(t, responseSpec{status: http.StatusUnauthorized, body: `{"message":"Bad credentials"}`})
+	adapter := New(Config{Endpoint: srv.URL}, srv.Client())
+
+	_, err := adapter.Read(context.Background(), testRef)
+	if err == nil {
+		t.Fatal("Read() error = nil, want an error")
+	}
+	if errors.Is(err, board.ErrUnconfirmed) {
+		t.Fatalf("Read() error = %v, want a definite error for 401", err)
+	}
+}

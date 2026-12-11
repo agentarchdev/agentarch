@@ -45,21 +45,32 @@ func (s Status) Terminal() bool {
 	}
 }
 
+// ExternalRef names the board item a run belongs to.
+//
+// It is create-only: the request hash makes a replay with a different
+// reference an idempotency conflict, and no endpoint re-points a run.
+type ExternalRef struct {
+	Provider string `json:"provider"`
+	Board    string `json:"board"`
+	Item     string `json:"item"`
+}
+
 // Run is one agent run.
 type Run struct {
-	ID          string    `json:"id"`
-	WorkspaceID string    `json:"-"`
-	ProjectID   string    `json:"-"`
-	SpecID      string    `json:"-"`
-	Agent       string    `json:"-"`
-	Model       string    `json:"-"`
-	Status      Status    `json:"status"`
-	KeyAlias    string    `json:"key_alias,omitempty"`
-	PodName     string    `json:"pod_name,omitempty"`
-	BudgetUSD   float64   `json:"budget_usd,omitempty"`
-	Error       *string   `json:"error,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string       `json:"id"`
+	WorkspaceID string       `json:"-"`
+	ProjectID   string       `json:"-"`
+	SpecID      string       `json:"-"`
+	Agent       string       `json:"-"`
+	Model       string       `json:"-"`
+	Status      Status       `json:"status"`
+	KeyAlias    string       `json:"key_alias,omitempty"`
+	PodName     string       `json:"pod_name,omitempty"`
+	BudgetUSD   float64      `json:"budget_usd,omitempty"`
+	ExternalRef *ExternalRef `json:"external_ref,omitempty"`
+	Error       *string      `json:"error,omitempty"`
+	CreatedAt   time.Time    `json:"created_at"`
+	UpdatedAt   time.Time    `json:"updated_at"`
 }
 
 // Creation is the outcome of a create attempt.

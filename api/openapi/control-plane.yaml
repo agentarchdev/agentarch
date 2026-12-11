@@ -228,6 +228,32 @@ components:
             - string
             - 'null'
           description: Human-readable failure reason for terminal failures.
+        external_ref:
+          $ref: '#/components/schemas/ExternalRef'
+    ExternalRef:
+      type: object
+      description: |
+        The board item a run belongs to. When the run ends, its workflow lands
+        a handoff on this item: a move to the workspace's configured column and
+        a comment naming the run.
+      additionalProperties: false
+      required:
+        - provider
+        - board
+        - item
+      properties:
+        provider:
+          type: string
+          enum:
+            - github
+        board:
+          type: string
+          minLength: 1
+          description: Provider board identifier; for GitHub, the project number.
+        item:
+          type: string
+          minLength: 1
+          description: Provider item identifier; for GitHub, the project item id.
     RunCreated:
       allOf:
         - $ref: '#/components/schemas/Run'
@@ -274,6 +300,8 @@ components:
           type: integer
           minimum: 1
           description: Wall-clock limit before the run is failed and its key revoked.
+        external_ref:
+          $ref: '#/components/schemas/ExternalRef'
     Problem:
       type: object
       description: RFC 9457 problem details.

@@ -328,6 +328,33 @@ def check(doc) -> list[str]:
     if "Idempotent" not in revoke_description:
         errors.append("revoke description must state that revocation is idempotent")
 
+    # 6. The external reference is closed and required wherever it appears, so
+    # a run cannot name a card without naming all of its parts.
+    external_ref = schemas.get("ExternalRef")
+    if external_ref is None:
+        errors.append("components.schemas must define ExternalRef")
+    else:
+        if external_ref.get("additionalProperties") is not False:
+            errors.append("ExternalRef must be closed (additionalProperties: false)")
+        external_properties, external_required = _collect(external_ref, doc)
+        for member in ("provider", "board", "item"):
+            if member not in external_properties:
+                errors.append(f"ExternalRef does not define {member}")
+            if member not in external_required:
+                errors.append(f"ExternalRef must require {member}")
+        provider = external_properties.get("provider", {})
+        if "github" not in (provider.get("enum") or []):
+            errors.append("ExternalRef.provider must enumerate github")
+
+    for schema_name in ("RunCreate", "Run"):
+        properties, _ = _collect(schemas.get(schema_name, {}), doc)
+        reference = properties.get("external_ref", {}).get("$ref")
+        if reference != "#/components/schemas/ExternalRef":
+            errors.append(
+                f"{schema_name}.external_ref must reference "
+                "#/components/schemas/ExternalRef"
+            )
+
     return errors
 
 
@@ -346,7 +373,7 @@ def main() -> int:
             print(f"  - {error}", file=sys.stderr)
         return 1
 
-    print("check_openapi: ok (7 invariant groups)")
+    print("check_openapi: ok (8 invariant groups)")
     return 0
 
 

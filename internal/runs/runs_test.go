@@ -73,6 +73,31 @@ func TestMemoryStoreCreate(t *testing.T) {
 	}
 }
 
+func TestMemoryStorePreservesExternalRef(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	run := testRun("run-ref")
+	run.ExternalRef = &ExternalRef{Provider: "github", Board: "7", Item: "PVTI_1"}
+
+	created, err := store.Create(ctx, run, "idem-ref", "hash-ref", func(context.Context) (string, error) {
+		return "sk-ref", nil
+	})
+	if err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	if created.Run.ExternalRef == nil || *created.Run.ExternalRef != *run.ExternalRef {
+		t.Fatalf("Create() external ref = %+v, want %+v", created.Run.ExternalRef, run.ExternalRef)
+	}
+
+	stored, err := store.Get(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("Get() unexpected error: %v", err)
+	}
+	if stored.ExternalRef == nil || *stored.ExternalRef != *run.ExternalRef {
+		t.Fatalf("Get() external ref = %+v, want %+v", stored.ExternalRef, run.ExternalRef)
+	}
+}
+
 func TestMemoryStoreUnknownRun(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()

@@ -1,0 +1,58 @@
+// Package board defines the seam between the control plane and an external
+// tracker.
+//
+// A Board moves an item to a named column and comments on it. No tracker
+// offers a conditional write or an idempotency key, so every mutation is
+// treated as unconfirmed until a read-back shows the intended state. An
+// adapter returns ErrUnconfirmed rather than guessing.
+package board
+
+import (
+	"context"
+	"errors"
+)
+
+// ItemRef names an item on a board.
+type ItemRef struct {
+	// Board is the provider's board identifier. For GitHub Projects it is the
+	// project number; the adapter checks that the item belongs to it.
+	Board string
+	// Item is the provider's item identifier.
+	Item string
+}
+
+// Item is what a read-back needs: the current column and whether the item
+// carries at least one comment.
+//
+// Comment does its own marker-specific read, so HasComment only tells a
+// caller that the item has been commented on at all.
+type Item struct {
+	Ref        ItemRef
+	Column     string
+	HasComment bool
+}
+
+// Board is the narrow seam to one tracker. The run workflow is its only
+// caller in this slice.
+type Board interface {
+	// Read returns the item's current column and comment state.
+	Read(ctx context.Context, ref ItemRef) (Item, error)
+	// Move puts the item in the named column and confirms it by reading the
+	// item back. A column the board does not define is ErrColumnAbsent.
+	Move(ctx context.Context, ref ItemRef, column string) error
+	// Comment posts body unless the item already carries a comment containing
+	// marker, then confirms the marker by reading the comments back.
+	Comment(ctx context.Context, ref ItemRef, body, marker string) error
+}
+
+var (
+	// ErrUnconfirmed reports a mutation whose effect could not be established.
+	// The board may or may not have applied it.
+	ErrUnconfirmed = errors.New("board: mutation could not be confirmed")
+	// ErrColumnAbsent reports a column the board does not define, or one whose
+	// name is ambiguous.
+	ErrColumnAbsent = errors.New("board: column not found on the board")
+	// ErrItemAbsent reports an item the board does not hold, or one that
+	// belongs to a different board than the reference names.
+	ErrItemAbsent = errors.New("board: item not found")
+)
