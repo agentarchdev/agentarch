@@ -80,6 +80,10 @@ func (p *TemporalProjection) Get(ctx context.Context, id string) (Run, error) {
 			}
 		}
 
+		// Only the final attempt decides the fallback. An earlier not-ready
+		// followed by NotFound must stay the documented 404, so the flag is
+		// reset at the start of every attempt.
+		notReady = false
 		value, err := p.Client.QueryWorkflow(ctx, id, "", QueryName)
 		switch {
 		case err == nil:
@@ -110,6 +114,10 @@ func (p *TemporalProjection) Get(ctx context.Context, id string) (Run, error) {
 // fallbackApplies reports whether the stored create record is still the run
 // the client is asking about: non-terminal and young enough to be the gap
 // before the workflow's first task.
+//
+// The terminal check is inert for today's store, whose record is create-only
+// and therefore always pending. Keep it: a fallback store that ever holds
+// terminal records must not resurrect them.
 func (p *TemporalProjection) fallbackApplies(run Run) bool {
 	if run.Status.Terminal() || run.CreatedAt.IsZero() {
 		return false

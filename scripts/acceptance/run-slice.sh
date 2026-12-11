@@ -34,6 +34,10 @@ cd "$ACCEPT_ROOT"
 CP_PORT="${CP_PORT:-18080}"
 API="http://127.0.0.1:$CP_PORT"
 RUN_TIMEOUT_SECONDS="${RUN_TIMEOUT_SECONDS:-120}"
+# The platform's readiness budget. Exported explicitly so check 2 can assert
+# that the Sandbox's shutdownTime covers it; the old defect gave the pod only
+# RUN_TIMEOUT_SECONDS from create.
+STARTUP_TIMEOUT_SECONDS="${STARTUP_TIMEOUT_SECONDS:-360}"
 BUDGET_USD="${BUDGET_USD:-0.10}"
 # A model absent from dev/litellm-config.yaml's model_list. LiteLLM rejects the
 # request before calling an upstream, so the runner exits 1 deterministically
@@ -233,6 +237,31 @@ ensure_forward() {
   start_forward "$ns" "$svc" "$mapping" "$name"
 }
 
+# temporal_path_ready proves the path a run read uses: frontend to history,
+# not a TCP connect. The frontend logs "Not enough hosts to serve the request"
+# for about 30 seconds while history membership forms; a query in that window
+# hangs and a GET answers 500. The probe queries a missing workflow, so only
+# a frontend that reached history can answer NotFound.
+temporal_path_ready() {
+  local timeout="${1:-60}" start elapsed output bin="$ACCEPT_TMP/temporal-probe"
+  if ! go build -o "$bin" ./scripts/acceptance/temporal-probe >"$ACCEPT_TMP/temporal-probe-build.log" 2>&1; then
+    fail "go build ./scripts/acceptance/temporal-probe failed"
+    tail -n 20 "$ACCEPT_TMP/temporal-probe-build.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  note "waiting for Temporal frontend->history (up to ${timeout}s)"
+  start=$(date +%s)
+  if output=$("$bin" -hostport "$TEMPORAL_HOSTPORT" -namespace default -timeout "${timeout}s" 2>&1); then
+    elapsed=$(( $(date +%s) - start ))
+    pass "Temporal frontend->history answered after ${elapsed}s (${output})"
+  else
+    elapsed=$(( $(date +%s) - start ))
+    fail "Temporal frontend->history did not answer within ${elapsed}s"
+    printf '%s\n' "$output" | tail -n 10 | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+}
+
 # start_board_stub builds and runs the in-memory GitHub Projects endpoint beside
 # the control plane.
 #
@@ -322,6 +351,7 @@ preflight() {
   start_forward control-plane litellm "$LITELLM_PORT:4000" litellm || return 1
   start_forward control-plane temporal-frontend "$TEMPORAL_PORT:7233" temporal || return 1
   start_forward control-plane langfuse-web "$LANGFUSE_PORT:3000" langfuse || return 1
+  temporal_path_ready 60 || return 1
   DEV_TOKEN=$(kget_secret control-plane agento-control-plane devAuthToken || true)
   INTERNAL_TOKEN=$(kget_secret control-plane agento-control-plane internalToken || true)
   LITELLM_MASTER_KEY=$(kget_secret control-plane agento-control-plane litellmMasterKey || true)
@@ -381,6 +411,7 @@ preflight() {
     printf 'TEMPORAL_TASK_QUEUE=%s\n' agento-runs
     printf 'WORKFLOW_WORKER=%s\n' true
     printf 'RUN_KEY_TTL=%s\n' 24h
+    printf 'RUN_STARTUP_TIMEOUT=%ss\n' "$STARTUP_TIMEOUT_SECONDS"
     printf 'SANDBOX_NAMESPACE=%s\n' control-plane
     printf 'SANDBOX_TEMPLATE=%s\n' agent-run
     printf 'GATEWAY_URL=%s\n' 'http://agentgateway.agentgateway-system.svc/v1'
@@ -573,6 +604,40 @@ PY
   assert_eq "$literal_sk" no "literal sk- values in the pod spec"
   assert_eq "$spec_has_provider" no "provider secret references in the pod spec"
   note "runner image: $image"
+  # The Sandbox and its claims are created before the pod exists, so their
+  # lifetime must include the startup budget on top of timeout_seconds. The
+  # old defect set shutdownTime to create + timeout, which a slow start could
+  # pass before the pod ever ran. Allow 5s of clock and round-trip slack.
+  local sandbox_json="$ACCEPT_TMP/sandbox.json" shutdown created delta=""
+  if ! kubectl -n control-plane get sandbox "$sandbox" -o json >"$sandbox_json" 2>"$ACCEPT_TMP/sandbox.err"; then
+    fail "could not read sandbox $sandbox"
+    tail -n 5 "$ACCEPT_TMP/sandbox.err" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  read -r created shutdown delta < <(python3 - "$sandbox_json" <<'PY'
+import json
+import sys
+from datetime import datetime
+
+obj = json.load(open(sys.argv[1]))
+created = obj["metadata"]["creationTimestamp"]
+shutdown = obj["spec"].get("shutdownTime", "")
+delta = ""
+if shutdown:
+    def parse(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    delta = int((parse(shutdown) - parse(created)).total_seconds())
+print(created, shutdown, delta)
+PY
+)
+  note "Sandbox shutdownTime: $shutdown (created $created, delta ${delta:-unknown}s)"
+  local want_lifetime=$(( STARTUP_TIMEOUT_SECONDS + RUN_TIMEOUT_SECONDS ))
+  local want_lifetime_slack=$(( want_lifetime - 5 ))
+  if [ -n "$delta" ] && [ "$delta" -ge "$want_lifetime_slack" ]; then
+    pass "Sandbox lifetime = ${delta}s, at least startup ${STARTUP_TIMEOUT_SECONDS}s + timeout ${RUN_TIMEOUT_SECONDS}s"
+  else
+    fail "Sandbox lifetime = '${delta:-missing}', want at least ${want_lifetime_slack}s (startup ${STARTUP_TIMEOUT_SECONDS}s + timeout ${RUN_TIMEOUT_SECONDS}s, 5s slack)"
+  fi
   local secret_keys
   secret_keys=$(kubectl -n control-plane get secret "$sandbox" -o json 2>/dev/null | jq -r '.data | keys | sort | join(",")' 2>/dev/null || true)
   assert_eq "$secret_keys" "AGENTO_CLAIMS_JWT,OPENAI_API_KEY" "run Secret keys"

@@ -55,10 +55,16 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		return sandbox.RunRef{}, err
 	}
 
-	timeout := in.Timeout
-	if timeout <= 0 {
-		timeout = 24 * time.Hour
+	if in.Timeout <= 0 {
+		in.Timeout = 24 * time.Hour
 	}
+	if in.StartupTimeout <= 0 {
+		in.StartupTimeout = DefaultStartupTimeout
+	}
+	// The Sandbox and its claims exist from create, before the pod does, so
+	// both get the startup budget plus the execution window. AwaitFinished
+	// still measures execution from running with in.Timeout alone.
+	lifetime := in.Lifetime()
 	now := time.Now().UTC()
 	token, err := a.Claims.Sign(claims.Claims{
 		RunID:       in.RunID,
@@ -67,7 +73,7 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		SpecID:      in.SpecID,
 		Agent:       in.Agent,
 		IssuedAt:    now,
-		ExpiresAt:   now.Add(timeout),
+		ExpiresAt:   now.Add(lifetime),
 	})
 	if err != nil {
 		return sandbox.RunRef{}, fmt.Errorf("sign claims for run %s: %w", in.RunID, err)
@@ -91,7 +97,7 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 			SpecID:      in.SpecID,
 			Agent:       in.Agent,
 		},
-		Timeout: timeout,
+		Timeout: lifetime,
 	})
 }
 

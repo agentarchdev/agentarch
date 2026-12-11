@@ -40,6 +40,11 @@ const (
 	// carries none: 15 minutes, matching the control plane's
 	// RUN_STARTUP_TIMEOUT default. It is separate from a run's timeout.
 	DefaultStartupTimeout = 15 * time.Minute
+
+	// LifetimeMargin is scheduling slack for the Sandbox and its claims. It
+	// is the same minute keyLifetime adds in the HTTP handler: both cover the
+	// gap between create and the pod existing, not agent execution.
+	LifetimeMargin = time.Minute
 )
 
 // Input is the workflow's serializable input.
@@ -84,6 +89,15 @@ func InputFromRequest(req runs.StartRequest) Input {
 		Namespace:   req.Namespace,
 		Timeout:     req.Timeout,
 	}
+}
+
+// Lifetime bounds the Sandbox's life and its claims. The Sandbox and claims
+// exist from create, before the pod does, so their lifetime is the readiness
+// budget plus the execution window plus scheduling margin. The execution
+// window alone would let a slow start delete the pod or expire its claims
+// before the agent's first call.
+func (in Input) Lifetime() time.Duration {
+	return in.StartupTimeout + in.Timeout + LifetimeMargin
 }
 
 func (in Input) run() runs.Run {

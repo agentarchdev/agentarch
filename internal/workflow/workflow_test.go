@@ -198,6 +198,39 @@ func (e *testEnv) execute(t *testing.T, setup func(*testsuite.TestWorkflowEnviro
 	return e.executeInput(t, testInput(), setup)
 }
 
+// TestCreateRunLifetimeCoversStartup pins the activity's arithmetic: the
+// Sandbox's shutdownTime and the claims' expiry both get the startup budget
+// on top of the execution window. A fake runtime with no shutdown check would
+// let the workflow tests pass while a real pod was deleted mid-start.
+func TestCreateRunLifetimeCoversStartup(t *testing.T) {
+	env := newTestEnv(t)
+	in := testInput()
+	in.StartupTimeout = 10 * time.Minute
+	in.Timeout = 2 * time.Minute
+
+	if _, err := env.activities.CreateRun(context.Background(), in); err != nil {
+		t.Fatalf("CreateRun() unexpected error: %v", err)
+	}
+
+	requests := env.runtime.createRequests()
+	if len(requests) != 1 {
+		t.Fatalf("create requests = %d, want 1", len(requests))
+	}
+	want := 13 * time.Minute
+	if requests[0].Timeout != want {
+		t.Fatalf("RunRequest.Timeout = %v, want %v (startup 10m + execution 2m + margin 1m)",
+			requests[0].Timeout, want)
+	}
+
+	signed := env.claims.requests()
+	if len(signed) != 1 {
+		t.Fatalf("signed claims = %d, want 1", len(signed))
+	}
+	if lifetime := signed[0].ExpiresAt.Sub(signed[0].IssuedAt); lifetime < want {
+		t.Fatalf("claims lifetime = %v, want at least %v", lifetime, want)
+	}
+}
+
 func (e *testEnv) executeInput(t *testing.T, in Input, setup func(*testsuite.TestWorkflowEnvironment)) (runs.View, error) {
 	t.Helper()
 

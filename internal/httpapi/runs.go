@@ -237,6 +237,10 @@ func (h *handlers) getRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		// A 500 must say why in the log; the body stays the generic problem.
+		if h.deps.Logger != nil {
+			h.deps.Logger.Error("read run failed", "run_id", r.PathValue("run_id"), "error", err)
+		}
 		writeProblem(w, r, http.StatusInternalServerError, "could not read the run")
 		return
 	}

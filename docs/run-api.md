@@ -23,7 +23,9 @@ projects the workflow's `run` query, so `GET` needs no database.
 | `canceled` | Cancellation was requested, or the Sandbox was suspended. |
 
 `timeout_seconds` bounds execution from the moment the Sandbox reports
-`running`, not from the create request. The wait for Ready is bounded
+`running`, not from the create request. The platform grants the pod the
+startup budget on top of `timeout_seconds`, so a slow start never shortens the
+agent's execution window. The wait for Ready is bounded
 separately by `RUN_STARTUP_TIMEOUT` (default `15m`): an expired readiness
 budget ends `failed` with
 `agent sandbox did not become ready within the <budget> startup budget`, while
@@ -358,6 +360,9 @@ These are the slice's real limits, not placeholders:
 - **Temporal retention is three days.** The run workflow is the record; after
   the retention window the query target is gone and `GET /v1/runs/{id}`
   answers 404. Extend retention before relying on older runs.
+- **A read does not retry a backend outage.** `GET /v1/runs/{id}` answers 5xx
+  while Temporal is unavailable; only the short not-ready query window is
+  retried, not a frontend membership gap or a history outage.
 - **`control-plane.replicaCount` is 1.** The run store (records, virtual keys,
   and idempotency outcomes) is in memory, and the workflow worker runs in the
   same process (`WORKFLOW_WORKER=true`). More than one replica would split

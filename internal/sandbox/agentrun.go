@@ -57,7 +57,10 @@ type RunRequest struct {
 	KeyAlias string
 	// Attributes become pod labels and OTEL_RESOURCE_ATTRIBUTES entries.
 	Attributes Attributes
-	// Timeout bounds the pod's life; the adapter sets shutdownTime from it.
+	// Timeout is the Sandbox's wall-clock lifetime, not the agent's execution
+	// budget: the adapter only uses it for shutdownTime. The workflow adds the
+	// startup budget and a scheduling margin, so a slow start never shortens
+	// the execution window.
 	Timeout time.Duration
 }
 

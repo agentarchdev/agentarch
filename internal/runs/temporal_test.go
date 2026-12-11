@@ -183,6 +183,33 @@ func TestTemporalProjectionNotFoundDoesNotFallBack(t *testing.T) {
 	}
 }
 
+// TestTemporalProjectionNotFoundAfterNotReadyDoesNotFallBack covers the final
+// attempt deciding the fallback: an earlier not-ready answer must not license
+// the stored record when the workflow has since become NotFound.
+func TestTemporalProjectionNotFoundAfterNotReadyDoesNotFallBack(t *testing.T) {
+	run := testRun("run-1")
+	fallback := &countingProjection{run: run}
+	client := &flakyQueryClient{errs: []error{
+		serviceerror.NewQueryFailed("query handler not registered"),
+		serviceerror.NewQueryFailed("query handler not registered"),
+		serviceerror.NewNotFound("workflow not found"),
+	}}
+	projection := &TemporalProjection{
+		Client: client, Attempts: 3, RetryDelay: 0,
+		Fallback: fallback, FallbackWindow: DefaultFallbackWindow,
+	}
+
+	if _, err := projection.Get(context.Background(), run.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get() error = %v, want ErrNotFound", err)
+	}
+	if fallback.calls != 0 {
+		t.Fatalf("fallback calls = %d, want 0 when the final query is not found", fallback.calls)
+	}
+	if client.calls != 3 {
+		t.Fatalf("query calls = %d, want 3", client.calls)
+	}
+}
+
 func TestTemporalProjectionFallbackSkipsStaleRecord(t *testing.T) {
 	run := testRun("run-1")
 	run.CreatedAt = time.Now().Add(-2 * DefaultFallbackWindow)
