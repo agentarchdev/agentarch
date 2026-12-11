@@ -9,7 +9,7 @@ acceptance for each phase, and ranks the decisions the user has to make. It is
 scoping: no code, no contract change, and no chart change follow from it.
 
 Claims are marked. A `file:line` citation was checked against the working tree
-on 2026-12-11, whose `HEAD` is `918fe2e`. `docs/run-api.md` and
+on 2026-12-11, whose `HEAD` is `08503f7`. `docs/run-api.md` and
 `docs/board-integration.md` are being edited while this note is written, so
 citations into them name the section instead of a line. An external claim
 carries a source number from [Sources](#sources) and the date it was checked.
@@ -21,17 +21,17 @@ runs.
 
 | Capability the vision names | What exists | Citation |
 | --- | --- | --- |
-| A run the platform owns end to end | Seven statuses, a Temporal workflow, one pod per run, a revoked key at the end | `internal/runs/runs.go:28-35`, `internal/workflow/workflow.go:101-239` |
-| A contract for starting and watching a run | Four routes: create, read, cancel, internal revoke | `internal/httpapi/router.go:45-50` |
-| A card a run belongs to | `ExternalRef {provider, board, item}`, accepted only at create; a replay with a different reference is a 409 | `internal/runs/runs.go:52-56`, `api/openapi/control-plane.yaml:231-256`, `docs/run-api.md`, Board handoff |
-| An outcome landed on the board | Move to a column, then a comment, each read back; after key revoke; failure becomes `board_move_unconfirmed:` in `error` | `internal/workflow/workflow.go:194-216`, `internal/handoff/handoff.go:79-157` |
-| A board connection per workspace | Secret `agento-board-<workspace_id>` (App identity or static token) and a ConfigMap (project, success and failure columns) | `internal/boardconfig/config.go:27-99`, `internal/boardconfig/k8s.go:29-102` |
+| A run the platform owns end to end | Seven statuses, a Temporal workflow, one pod per run, a revoked key at the end | `internal/runs/runs.go:27-33`, `internal/workflow/workflow.go:123-345` |
+| A contract for starting and watching a run | Four routes: create, read, cancel, internal revoke | `internal/httpapi/router.go:53-59` |
+| A card a run belongs to | `ExternalRef {provider, board, item}`, accepted only at create; a replay with a different reference is a 409 | `internal/runs/runs.go:51-55`, `api/openapi/control-plane.yaml:231-256`, `docs/run-api.md`, Board handoff |
+| An outcome landed on the board | Move to a column, then a comment, each read back; after key revoke; failure becomes `board_move_unconfirmed:` in `error` | `internal/workflow/workflow.go:221-244`, `internal/handoff/handoff.go:79-157` |
+| A board connection per workspace | Secret `agento-board-<workspace_id>` (App identity or static token) and a ConfigMap (project, success and failure columns) | `internal/boardconfig/config.go:27-98`, `internal/boardconfig/k8s.go:29-102` |
 | A decision about a column | One rule, in Go: `succeeded` lands in the success column, every other terminal status in the failure column | `internal/boardconfig/config.go:59-64` |
 | A principal that acts | One static dev bearer token, constant-time compared; it refuses to start in production; no user, no roles | `internal/auth/auth.go:45-76` |
 | Attribution on a run | Claims carry run, workspace, project, spec, and agent; five telemetry attributes name the same fields plus the key alias | `internal/claims/jwt.go:42-46`, `internal/sandbox/k8s/adapter.go:352-388` |
-| A key that belongs to someone | One key per run, alias `run-<id>`; `GenerateRequest.UserID` exists and the caller leaves it empty | `internal/httpapi/runs.go:125-130`, `internal/httpapi/runs.go:158-163`, `internal/litellm/litellm.go:32-33` |
-| A state for "someone must answer" | `waiting_for_approval` is in the contract and no workflow path writes it | `internal/runs/runs.go:30`, `api/openapi/control-plane.yaml:205`, `docs/harness-support.md:403-406` |
-| Proof the handoff works | Seven acceptance checks; the seventh runs the handoff against `cmd/board-stub` | `scripts/acceptance/run-slice.sh:1023-1182`, `docs/run-api.md`, End-to-end acceptance |
+| A key that belongs to someone | One key per run, alias `run-<id>`; `GenerateRequest.UserID` exists and the caller leaves it empty | `internal/httpapi/runs.go:126-132`, `internal/httpapi/runs.go:172-177`, `internal/litellm/litellm.go:32-33` |
+| A state for "someone must answer" | `waiting_for_approval` is in the contract and no workflow path writes it | `internal/runs/runs.go:29`, `api/openapi/control-plane.yaml:205`, `docs/harness-support.md:403-406` |
+| Proof the handoff works | Seven acceptance checks; the seventh runs the handoff against `cmd/board-stub` | `scripts/acceptance/run-slice.sh:1124-1288`, `docs/run-api.md`, End-to-end acceptance |
 
 The shape of the gap is narrow and specific. Everything the slice does is
 outbound: a run that already exists stamps a card. Nothing reads a card, so a
@@ -43,7 +43,7 @@ definitions of a factory. The credential for inbound already exists and is
 unused — `webhook_secret` is required in the Secret shape, and
 `docs/run-api.md` (Board handoff) says it is reserved for the inbound phase —
 and the config code says the same about writing the run id onto the card
-(`internal/boardconfig/config.go:34-38`). The slice also does not claim that
+(`internal/boardconfig/config.go:35-38`). The slice also does not claim that
 the credential works against a real project: no handoff has run against live
 GitHub, and the App-cannot-see-a-private-project question is open
 (`docs/run-api.md`, Board handoff → Limits; `docs/board-integration.md`, The
@@ -55,8 +55,8 @@ App credential question).
 servers defined as YAML that the control plane reads. A team stands up its own
 factory by writing and reviewing configuration, not by writing Go. Today the
 control plane has no such input: configuration is environment variables and
-per-workspace Kubernetes objects (`internal/config/config.go:139-152`,
-`internal/boardconfig/config.go:15-99`), and nothing describes an agent.
+per-workspace Kubernetes objects (`internal/config/config.go:161-170`,
+`internal/boardconfig/config.go:15-98`), and nothing describes an agent.
 
 **The board as the control surface.** The team plugs in the board it already
 uses (GitHub Projects first) and says what happens **in each column**: an agent
@@ -71,7 +71,7 @@ do not exist.
 
 **A run attributed to a person.** A key is generated for the person who moved
 the card, so spend and audit name a human rather than a workspace. Today the
-run's key belongs to no one (`internal/httpapi/runs.go:158-163`), and the claims
+run's key belongs to no one (`internal/httpapi/runs.go:172-177`), and the claims
 cannot carry an identity (`internal/claims/jwt.go:42-46`).
 
 **Questions and approvals in Slack.** A direct message when one person's input
@@ -105,8 +105,8 @@ own bot. Today there is no principal at all — one static bearer authenticates
 every caller (`internal/auth/auth.go:45-76`) — and the run's claims carry no
 user (`internal/claims/jwt.go:42-46`), while the key type has a `UserID` field
 that is never set (`internal/litellm/litellm.go:32-33`,
-`internal/httpapi/runs.go:158-163`). A key is minted per run and revoked when
-the run ends (`internal/workflow/workflow.go:172-186`), which means there is no
+`internal/httpapi/runs.go:172-177`). A key is minted per run and revoked when
+the run ends (`internal/workflow/workflow.go:199-213`), which means there is no
 object that outlives a run and could belong to a person, and nothing in the
 platform creates, lists, or revokes such an object. The board makes this
 worse: when the platform moves a card, GitHub records the edit as no audit
@@ -255,7 +255,7 @@ platform: GitHub's update carries no precondition. Nothing in the platform
 prevents two runs from naming one card, and both will move it
 (`docs/run-api.md`, Board handoff → Limits). The claim therefore has to live
 in the platform with a fencing token, and the obvious home — the in-memory
-store — dies with the process (`internal/runs/runs.go:161-163`).
+store — dies with the process (`internal/runs/runs.go:165-167`).
 
 A claim also has to answer a question the board cannot: is the claim per card or
 per column? Per column forbids two cards in the same column from running
@@ -283,7 +283,7 @@ order the work makes sense in, not what the user has decided.
 | Phase | User-visible outcome | Gated on |
 | --- | --- | --- |
 | 1. A card starts a run | Move a card into a column; exactly one run appears, and the existing handoff stamps the card when it ends | D1 (decided), plus one live outbound handoff |
-| 2. The factory is a folder | Edit YAML, and the next run uses the new agent, skills, and MCP servers, with no Go change and no control-plane redeploy | D4 |
+| 2. The factory is a folder | Edit YAML, and the next run uses the new agent, skills, and MCP servers, with no Go change and no control-plane redeploy | D4 (D7, D8 decided) |
 | 3. Policy per column | Each column says what happens — an agent, an orchestrator, or nothing — and the factory honors it | D3 (decided) |
 | 4. A run belongs to a person | Spend and audit name the person who moved the card, and a person who leaves can be cut off | D2 (decided) |
 | 5. Slack is where people answer | A DM for one person, a channel message for the team, and open/approve buttons that resume exactly one run | D5 (decided) |
@@ -330,9 +330,9 @@ the raw body with `X-Hub-Signature-256`; dedupe on `X-GitHub-Delivery`; a
 resolution from `(provider, board)` to a workspace, because a webhook does not
 arrive carrying a workspace id; a claim keyed on the card, per H5; a durable
 place for the dedupe record and the claim, because the current store is
-in-memory and single-replica (`internal/runs/runs.go:161-163`); and one file that
+in-memory and single-replica (`internal/runs/runs.go:165-167`); and one file that
 names the column and the agent. `ExternalRef` already carries the three fields
-the run needs (`internal/runs/runs.go:52-56`), and a run created this way should
+the run needs (`internal/runs/runs.go:51-55`), and a run created this way should
 carry the reference from birth rather than being re-pointed later.
 
 **Acceptance.** Moving a card into the column produces exactly one run.
@@ -362,16 +362,20 @@ uses the new agent, skills, and MCP servers. Nothing is rebuilt and the control
 plane is not redeployed. A bad file is rejected with the field named, before any
 pod is created.
 
-**Needs.** A schema for agents, runtimes, skills, orchestrators, and MCP servers;
-a loader (D4 decides Git, CRD, or ConfigMap); validation that rejects unknown
-fields, in the codebase's existing habit
-(`internal/httpapi/runs.go:96`); a resolved snapshot recorded on the run so the
-run can be explained later; and a resolution from a skill or MCP name to
-something a sandbox can actually consume — today skills are `SKILL.md` diffs the
-Meta-Agent proposes, and MCP is gateway filtering keyed on claims
-(`architecture_decision_records_adrs.md:30`,
-`infrastructure_helm_kubernetes_specification.md:38-46`), neither of which is a
-definition a run can be started from.
+**Needs.** A schema for an agent definition that names its runtime bundle —
+image, extra tools, secret references, and default model together, with a run
+naming the agent and never the image (D7) — plus the orchestrators and MCP
+servers a definition references; a loader (D4 decides Git, CRD, or ConfigMap);
+validation that rejects unknown fields, in the codebase's existing habit
+(`internal/httpapi/runs.go:97`); a resolved snapshot recorded on the run so the
+run can be explained later; a base image that supplies the pod contract, with
+agent layers adding tools on top; and runtime skills shipped inside that image,
+versioned with the API and backed by a CLI (D8), so loading a definition can
+check that the image carries the skill names it uses. Two things a definition
+names are not yet definitions: operator skills are today `SKILL.md` diffs the
+Meta-Agent proposes (`product_requirements_document_prd.md:37`,
+`architecture_decision_records_adrs.md:30`), and MCP is gateway filtering keyed
+on claims (`infrastructure_helm_kubernetes_specification.md:38-46`).
 
 **Acceptance.** A file with an unknown key or a missing required field is
 rejected with the field named and no run starts. A valid change takes effect on
@@ -398,7 +402,7 @@ so a run finishes under the configuration it started with; the action set on the
 board, which today is read, move, and comment only
 (`internal/board/board.go:39-45`); and a wait state for "a person must answer".
 `waiting_for_approval` exists in the contract and is never written
-(`internal/runs/runs.go:30`, `docs/harness-support.md:403-406`), so this is the
+(`internal/runs/runs.go:29`, `docs/harness-support.md:403-406`), so this is the
 phase that gives it a writer and a resume path.
 
 **Acceptance.** Two policies matching one column resolve by the documented rule,
@@ -428,7 +432,7 @@ produces a run attributed to the workspace, and the record says why.
 **Needs.** The identity model from H1; a principal object with a lifecycle
 (create on first sight, revoke on removal); a key per person per workspace with
 a short TTL, minted where `GenerateRequest.UserID` is now empty
-(`internal/httpapi/runs.go:158-163`); an immutable actor recorded on the run
+(`internal/httpapi/runs.go:172-177`); an immutable actor recorded on the run
 independently of the key, so attribution survives a key bug; and a decision on
 what an unknown board account means. The claims will need a field they do not
 have (`internal/claims/jwt.go:42-46`), and telemetry a name it does not carry
@@ -479,7 +483,8 @@ remains the record of the column the card landed in.
 
 Ranked by what has to be answered first. Each answer unblocks the phase beside
 it; none of them is a detail that can be deferred past the phase that assumes
-it.
+it. D7 and D8 were decided after the others and are appended rather than
+renumbered, so the numbers other notes cite stay stable.
 
 ### D1. Does the board start work, and is inbound the next phase?
 
@@ -583,6 +588,104 @@ exist. Decide before Phase 3 ships the orchestrator's action set, since
 "attach artifacts" is one of the actions the policy will name.
 
 **Unblocks.** Phase 3's action set and the content of a Phase 5 message.
+
+### D7. What is a runtime: the agent's bundle, or a request parameter?
+
+**Options.** (a) Each agent definition names its runtime bundle — image, extra
+tools, secret references, and default model — and a run names only the agent.
+(b) `RunCreate` gains an optional `image`, so a caller picks the image per run.
+(c) One platform-wide image, chosen at install time.
+
+**Recommendation.** (a). The tempting shortcut is already coded: the sandbox
+request carries an `Image` override (`internal/sandbox/agentrun.go:44-45`), the
+adapter applies it to the pod template (`internal/sandbox/k8s/adapter.go:158`),
+and no production caller sets it — only the adapter test does
+(`internal/sandbox/k8s/adapter_test.go:272-276`) and the workflow's request does
+not (`internal/workflow/activities.go:86-101`). Wiring it to `RunCreate` is a few
+lines and it would be wrong. The pod receives the run's virtual key
+(`internal/sandbox/k8s/adapter.go:165-177`) and the signed claims token
+(`internal/sandbox/agentrun.go:50-51`), so a request-level image is an "execute
+arbitrary code with my credentials" parameter: a caller who can name an image can
+run anything that reads the key and acts on the card.
+
+**Decided 2026-12-11T20:39Z: (a).** With two constraints that belong to the
+decision. A base image supplies the pod contract — entrypoint, span emission,
+artifact submission, and reading only the virtual key — and agent layers add
+tools on top, so every image inherits conformance instead of retesting it.
+Credentials are short-lived tokens minted per run from the agent's identity,
+never long-lived keys mounted into the pod, so revocation is immediate and the
+audit trail names the run. Today the template supplies the entrypoint and the
+span (`deploy/templates/sandboxtemplate.yaml:58-99`), and the pod
+authenticates with the key the adapter mounted (`:72`); the claims token is
+signed per run with an expiry
+(`internal/workflow/activities.go:69-80`, `internal/claims/jwt.go:37-46`); and
+the workflow revokes the key at the terminal state
+(`internal/workflow/workflow.go:199-213`). Artifact submission is the half that
+does not exist yet (H4), so the contract names it before the base image can
+implement it.
+
+**Open question: what "the agent's identity" is.** The claims carry an agent
+name (`internal/claims/jwt.go:46`), which is a label, not an identity a token can
+be minted from. Whether it becomes a service account per agent, per agent per
+workspace, or something else, and who rotates it, is not decided here.
+
+**What a wrong choice forecloses.** A request-level image forecloses any claim
+that a run executes reviewed code, and it makes the supply chain unauditable. A
+platform-wide image forecloses per-team tools and forces every team's tooling
+into one build. Bundling tools without the base contract forecloses conformance:
+each image rediscovers the entrypoint, the span, and key handling on its own.
+
+**Unblocks.** Phase 2's schema, and the definition a column policy points at.
+
+### D8. Who owns a skill: the runtime or the operator?
+
+**Options.** (a) Two kinds with two owners: runtime skills ship in the base image
+and teach an agent to use agento; operator skills live in the repository and
+teach a person to use agento. (b) One kind of skill, written by whoever needs it
+and shipped with either. (c) All skills in the repository, so they version with
+the factory definition.
+
+**Recommendation.** (a). The two kinds have different readers and different
+failure modes: a runtime skill is read by an agent mid-run and is wrong when the
+API moves; an operator skill is read by a person before a run and is wrong when
+the product's workflow changes. Versioning them together forces one to be
+replaced for the other's reasons.
+
+**Decided 2026-12-11T20:39Z: (a).** Runtime skills — report progress, submit an
+artifact, ask a person — ship in the base image, versioned with the API and
+backed by a small CLI, so the prose calls the CLI instead of quoting a request
+shape. The OpenAPI checker should assert that the endpoints a skill names still
+exist: it already holds the contract to eight invariant groups
+(`scripts/check_openapi.py:273`, `:376`), and the routes a skill would name are
+the three user-facing ones (`api/openapi/control-plane.yaml:24`, `:86`, `:107`)
+with the internal revoke route beside them (`:135`). Operator skills — write an
+agent definition, read a failed run, choose a column policy — live in the
+repository like the prebuilt skills here
+(`.factory/skills/rpi/SKILL.md`, `.factory/skills/visual-pr/SKILL.md`), which
+are skills for a coding agent in this repository rather than documentation for
+agento's API, so the pattern is the precedent and the content is new.
+
+The failure mode being designed out is drift. A skill that quotes an endpoint or
+a payload by hand is wrong the day the contract changes, and an agent reading it
+fails in a way that looks like a model error. Today nothing connects a skill to
+the contract: skills are `SKILL.md` diffs the Meta-Agent proposes
+(`product_requirements_document_prd.md:37`,
+`architecture_decision_records_adrs.md:30`), and the one checker in `scripts/`
+reads the OpenAPI file, not a skill.
+
+**Open question: the CLI does not exist.** `cmd/` holds `control-plane`,
+`board-stub`, `board-smoke`, and `meta-agent`, none of which is a client for a
+running platform. Whether the runtime CLI is a new command or a subcommand of an
+existing binary is not decided here.
+
+**What a wrong choice forecloses.** Runtime skills in the repository forecloses a
+coherent image: the image and its prose version separately, and an old image with
+a new skill is wrong in a way nobody notices. Operator skills in the image
+forecloses fixing documentation without a rebuild, and turns a docs fix into a
+platform release.
+
+**Unblocks.** Phase 2's definition schema, and the meaning of "a skill" when a
+column policy names one.
 
 ## Suggestions
 
