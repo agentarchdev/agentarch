@@ -155,12 +155,10 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 	unlock := h.locks.lock(idempotencyKey)
 	defer unlock()
 
-	// The key is minted before the pod exists, so its lifetime covers the
-	// platform's readiness budget and the run's execution window. The extra
-	// minute belongs to scheduling, not to the agent's budget: timeout_seconds
-	// still measures execution from running, and the workflow revokes the key
-	// at the terminal state, so the longer lifetime costs nothing afterwards.
-	keyDuration := keyLifetime(h.deps.StartupTimeout, timeout)
+	// The key is minted before the pod exists, so it gets the Sandbox
+	// lifetime plus a minute for the revoke to authenticate after the pod's
+	// deadline. timeout_seconds still measures execution from running.
+	keyDuration := runs.KeyLifetime(h.deps.StartupTimeout, timeout)
 
 	requestHash := hashRequest(body)
 	creation, err := h.deps.Store.Create(
@@ -303,15 +301,6 @@ func (h *handlers) revokeRun(w http.ResponseWriter, r *http.Request) {
 func hashRequest(body []byte) string {
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])
-}
-
-// keyLifetime is the virtual key's lifetime. The key is minted before the pod
-// exists: startup covers scheduling, image pulls, and node provisioning;
-// execution is the run's own timeout, counted from running; the minute is
-// scheduling slack, not agent budget. The workflow revokes the key at the
-// terminal state, so the longer lifetime costs nothing after the run ends.
-func keyLifetime(startup, execution time.Duration) time.Duration {
-	return startup + execution + time.Minute
 }
 
 // newID returns a random RFC 4122 version 4 UUID.

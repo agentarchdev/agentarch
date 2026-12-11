@@ -216,9 +216,9 @@ func TestCreateRunLifetimeCoversStartup(t *testing.T) {
 	if len(requests) != 1 {
 		t.Fatalf("create requests = %d, want 1", len(requests))
 	}
-	want := 13 * time.Minute
+	want := 15 * time.Minute
 	if requests[0].Timeout != want {
-		t.Fatalf("RunRequest.Timeout = %v, want %v (startup 10m + execution 2m + margin 1m)",
+		t.Fatalf("RunRequest.Timeout = %v, want %v (startup 10m + execution 2m + margin 3m)",
 			requests[0].Timeout, want)
 	}
 
@@ -228,6 +228,16 @@ func TestCreateRunLifetimeCoversStartup(t *testing.T) {
 	}
 	if lifetime := signed[0].ExpiresAt.Sub(signed[0].IssuedAt); lifetime < want {
 		t.Fatalf("claims lifetime = %v, want at least %v", lifetime, want)
+	}
+}
+
+// TestLifetimeMarginCoversCreateActivity guards the two numbers against drift:
+// the margin must at least absorb the create activity's own bound plus the
+// scheduling gap before the readiness clock starts.
+func TestLifetimeMarginCoversCreateActivity(t *testing.T) {
+	if runs.LifetimeMargin < CreateRunTimeout+time.Minute {
+		t.Fatalf("runs.LifetimeMargin = %v, want at least CreateRunTimeout (%v) + 1m",
+			runs.LifetimeMargin, CreateRunTimeout)
 	}
 }
 

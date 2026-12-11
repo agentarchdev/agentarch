@@ -24,8 +24,9 @@ projects the workflow's `run` query, so `GET` needs no database.
 
 `timeout_seconds` bounds execution from the moment the Sandbox reports
 `running`, not from the create request. The platform grants the pod the
-startup budget on top of `timeout_seconds`, so a slow start never shortens the
-agent's execution window. The wait for Ready is bounded
+startup budget and a three-minute margin on top of `timeout_seconds`; the
+margin absorbs the create activity's own two-minute bound, so a slow start
+never shortens the agent's execution window. The wait for Ready is bounded
 separately by `RUN_STARTUP_TIMEOUT` (default `15m`): an expired readiness
 budget ends `failed` with
 `agent sandbox did not become ready within the <budget> startup budget`, while

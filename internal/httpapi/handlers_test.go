@@ -679,8 +679,9 @@ func TestCreateRunKeyDuration(t *testing.T) {
 			t.Fatalf("mint calls = %d, want 1", len(requests))
 		}
 		// The default startup budget (15m) plus the configured execution
-		// timeout (1h30m) plus the one-minute scheduling margin.
-		if want := 15*time.Minute + 90*time.Minute + time.Minute; requests[0].Duration != want {
+		// timeout (1h30m) plus the create/scheduling margin (3m) plus the
+		// revoke minute.
+		if want := 15*time.Minute + 90*time.Minute + 3*time.Minute + time.Minute; requests[0].Duration != want {
 			t.Fatalf("mint duration = %v, want %v", requests[0].Duration, want)
 		}
 	})
@@ -696,7 +697,7 @@ func TestCreateRunKeyDuration(t *testing.T) {
 		if len(requests) != 1 {
 			t.Fatalf("mint calls = %d, want 1", len(requests))
 		}
-		if want := 15*time.Minute + 2*time.Minute + time.Minute; requests[0].Duration != want {
+		if want := 15*time.Minute + 2*time.Minute + 3*time.Minute + time.Minute; requests[0].Duration != want {
 			t.Fatalf("mint duration = %v, want %v", requests[0].Duration, want)
 		}
 		started := h.workflow.started()
@@ -720,8 +721,8 @@ func TestCreateRunKeyLifetimeCoversStartup(t *testing.T) {
 	if len(requests) != 1 {
 		t.Fatalf("mint calls = %d, want 1", len(requests))
 	}
-	if want := startup + 2*time.Minute + time.Minute; requests[0].Duration != want {
-		t.Fatalf("mint duration = %v, want startup %v + execution 2m + margin 1m = %v", requests[0].Duration, startup, want)
+	if want := startup + 2*time.Minute + 3*time.Minute + time.Minute; requests[0].Duration != want {
+		t.Fatalf("mint duration = %v, want startup %v + execution 2m + margin 3m + revoke 1m = %v", requests[0].Duration, startup, want)
 	}
 
 	// The longer key must not lengthen the run: the workflow still gets the
