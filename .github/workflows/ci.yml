@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: go
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./...
+
+  chart:
+    name: chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.22.0
+      - run: helm lint deploy
+      - run: helm template agento deploy > /dev/null
+
+  guard:
+    name: guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject dev-only values outside the local profile and docs
+        run: |
+          set -euo pipefail
+          # Split the marker so this workflow file is not itself a match.
+          marker="local""-dev"
+          hits=$(grep -rIl --exclude-dir=.git --exclude-dir=.factory --exclude-dir=.agents -- "$marker" . \
+            | grep -v '^./deploy/values-local.yaml$' \
+            | grep -v '^./values-local.yaml$' \
+            | grep -v '^./docs/' || true)
+          if [ -n "$hits" ]; then
+            echo "Found dev-only values outside deploy/values-local.yaml and docs/:"
+            echo "$hits"
+            exit 1
+          fi
+
+  openapi:
+    name: openapi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install YAML parser
+        run: python3 -m pip install --disable-pip-version-check pyyaml
+      - name: Parse the contract
+        run: python3 -c "import yaml; yaml.safe_load(open('api/openapi/control-plane.yaml'))"
+      - name: Lint with Redocly (best effort)
+        continue-on-error: true
+        run: npx --yes @redocly/cli@latest lint api/openapi/control-plane.yaml

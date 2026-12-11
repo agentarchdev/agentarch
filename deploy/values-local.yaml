@@ -1,0 +1,47 @@
+# ==============================================================================
+# Colima / k3s local development profile. See docs/dev-environment.md.
+#
+# Everything marked DEV ONLY is committed on purpose and must never be used on
+# a cluster that holds real data. No secret is inlined into a pod env var: the
+# control-plane subchart renders these into a Kubernetes Secret and mounts them
+# with secretKeyRef.
+# ==============================================================================
+
+global:
+  namespace: control-plane
+  environment: local
+  runtime:
+    mode: sandbox
+  telemetry:
+    allowUnscrubbed: false
+    otlpEndpoint: http://willow.control-plane.svc:4317
+
+runtime:
+  mode: sandbox
+
+telemetry:
+  allowUnscrubbed: false
+  otlpEndpoint: http://willow.control-plane.svc:4317
+
+control-plane:
+  enabled: true
+  image:
+    repository: ghcr.io/bolacha/agento/control-plane
+    tag: "0.1.0"
+    pullPolicy: Never
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  # Empty existingSecret makes the subchart render its own Secret from
+  # devSecrets below.
+  existingSecret: ""
+  devSecrets:
+    # DEV ONLY
+    litellmMasterKey: local-dev-litellm-master-key
+    # DEV ONLY
+    internalToken: local-dev-internal-token

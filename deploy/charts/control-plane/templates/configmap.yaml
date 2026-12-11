@@ -1,0 +1,14 @@
+{{- $global := .Values.global | default dict }}
+{{- $runtime := $global.runtime | default dict }}
+{{- $telemetry := $global.telemetry | default dict }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "control-plane.fullname" . }}
+  namespace: {{ include "control-plane.namespace" . }}
+  labels:
+    {{- include "control-plane.labels" . | nindent 4 }}
+data:
+  RUNTIME_MODE: {{ $runtime.mode | default "sandbox" | quote }}
+  TELEMETRY_ALLOW_UNSCRUBBED: {{ $telemetry.allowUnscrubbed | default false | quote }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ $telemetry.otlpEndpoint | default "" | quote }}

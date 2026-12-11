@@ -1,0 +1,6 @@
+apiVersion: v2
+name: control-plane
+description: agento control plane - run API, virtual-key lifecycle, and sandbox creation.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

@@ -1,0 +1,250 @@
+# ==============================================================================
+# values-local.yaml — Lightweight Overrides for Colima k3s (Local Development)
+# ==============================================================================
+# Recommended Colima startup:
+#   colima start --kubernetes --cpu 6 --memory 12 --disk 60 --kubernetes-disable=traefik
+#
+# Key Local Adjustments:
+# - Single replicas across all services (no HA overhead)
+# - Standard containerd `runc` runtime (disables gVisor/Kata runtimeClassName)
+# - Reduced memory requests/limits for ClickHouse, Postgres, Redis, and Keycloak
+# - Uses agent-sandbox (or standard pods) by default; flip kagent.enabled=true on K8s 1.37+
+# ==============================================================================
+
+global:
+  environment: local
+  domain: "agentic.local"
+  # Leave empty on Colima (uses standard runc). Set to "gvisor" or "kata" in values-prod.yaml.
+  sandboxRuntimeClassName: ""
+
+# ------------------------------------------------------------------------------
+# 1. Keycloak (OIDC Broker + Google Federation)
+# ------------------------------------------------------------------------------
+keycloak:
+  enabled: true
+  replicas: 1
+  command:
+    - "/opt/keycloak/bin/kc.sh"
+    - "start-dev"
+    - "--import-realm"
+  extraEnv: |
+    - name: KEYCLOAK_ADMIN
+      value: admin
+    - name: KEYCLOAK_ADMIN_PASSWORD
+      value: admin-local-dev
+    - name: KC_HTTP_RELATIVE_PATH
+      value: /
+  database:
+    vendor: dev-file
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+# ------------------------------------------------------------------------------
+# 2. agentgateway (Gateway API Ingress + CEL RBAC + Zero-Secret Egress)
+# ------------------------------------------------------------------------------
+agentgateway:
+  enabled: true
+  replicaCount: 1
+  service:
+    type: LoadBalancer
+    ports:
+      http: 80
+      https: 443
+  # Generous timeouts so long-lived SSE/WebSocket agent turns do not drop
+  timeouts:
+    request: "1800s"
+    idle: "600s"
+  oidc:
+    issuerUrl: "http://auth.agentic.local/realms/agentic-platform"
+  telemetry:
+    otlpEndpoint: "http://langfuse-web:3000/api/public/otel"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+# ------------------------------------------------------------------------------
+# 3. LiteLLM Proxy (User-Scoped `sk_...` Virtual Keys & Dollar Caps)
+# ------------------------------------------------------------------------------
+litellm:
+  enabled: true
+  replicaCount: 1
+  # SECURITY: Always pin immutable image digests in staging/prod
+  image:
+    repository: ghcr.io/berriai/litellm-database
+    tag: "main-stable"
+    pullPolicy: IfNotPresent
+  masterkey: "sk-local-master-dev-key"
+  db:
+    deployStandalone: true
+    useExisting: false
+  proxy_config:
+    general_settings:
+      master_key: "os.environ/PROXY_MASTER_KEY"
+      store_model_in_db: true
+    litellm_settings:
+      callbacks: ["langfuse_otel"]
+      # Ensures sk_ virtual key metadata (user_id, project_id, workspace_id, spec_id)
+      # propagates onto every OpenTelemetry span
+      redact_user_api_key_info: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+# ------------------------------------------------------------------------------
+# 4. Langfuse (4D Analytics: Project, Agent, Workspace, Model & sk_ Key)
+# ------------------------------------------------------------------------------
+langfuse:
+  enabled: true
+  langfuse:
+    nextauth:
+      url: "http://traces.agentic.local"
+      secret:
+        value: "local-dev-nextauth-secret-change-me"
+    salt:
+      value: "local-dev-salt-change-me"
+    encryptionKey:
+      value: "0000000000000000000000000000000000000000000000000000000000000000"
+  web:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 150m
+        memory: 384Mi
+      limits:
+        cpu: 1000m
+        memory: 768Mi
+  worker:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 150m
+        memory: 384Mi
+      limits:
+        cpu: 1000m
+        memory: 768Mi
+  postgresql:
+    primary:
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          memory: 512Mi
+  clickhouse:
+    replicaCount: 1
+    shards: 1
+    zookeeper:
+      enabled: false
+    resources:
+      requests:
+        cpu: 200m
+        memory: 768Mi
+      limits:
+        cpu: 1000m
+        memory: 1536Mi
+  redis:
+    architecture: standalone
+    master:
+      resources:
+        requests:
+          cpu: 50m
+          memory: 128Mi
+        limits:
+          memory: 256Mi
+  s3:
+    deploy: true # Uses lightweight local MinIO
+
+# ------------------------------------------------------------------------------
+# 5. Temporal (Durable Workflows for Post-Run Meta-Agent Loops)
+# ------------------------------------------------------------------------------
+temporal:
+  enabled: true
+  server:
+    replicaCount: 1
+    frontend:
+      replicaCount: 1
+    history:
+      replicaCount: 1
+    matching:
+      replicaCount: 1
+    worker:
+      replicaCount: 1
+  web:
+    enabled: true
+    replicaCount: 1
+  cassandra:
+    enabled: false
+  elasticsearch:
+    enabled: false
+  prometheus:
+    enabled: false
+  grafana:
+    enabled: false
+  postgresql:
+    enabled: true
+    primary:
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          memory: 512Mi
+
+# ------------------------------------------------------------------------------
+# 6. Paperclip (Primary Workspace UI, Kanban Board, Heartbeats & Review Gates)
+# ------------------------------------------------------------------------------
+paperclip:
+  enabled: true
+  # Upstream single-replica constraint; scale via one release per org in prod
+  replicaCount: 1
+  auth:
+    mode: oidc
+    oidcIssuer: "http://auth.agentic.local/realms/agentic-platform"
+  gateway:
+    baseUrl: "http://agentgateway:80"
+  telemetry:
+    otlpEndpoint: "http://langfuse-web:3000/api/public/otel"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+# ------------------------------------------------------------------------------
+# 7. Agent Execution Runtime (Colima-Safe Defaults)
+# ------------------------------------------------------------------------------
+kagent:
+  # Set to true only if your Colima k3s cluster runs Kubernetes 1.37+
+  enabled: false
+  substrate:
+    runtimeClassName: ""
+
+agentSandbox:
+  enabled: true
+  controller:
+    replicas: 1
+  defaultWarmPool:
+    replicas: 1
+    runtimeClassName: "" # Standard runc on Colima; override to "gvisor" in prod
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi

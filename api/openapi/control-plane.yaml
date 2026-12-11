@@ -1,0 +1,288 @@
+openapi: 3.1.0
+info:
+  title: agento control plane
+  version: 0.1.0
+  description: |
+    Frozen Phase 1 contract for the agento control plane. The service is the
+    sole owner of run identity, LiteLLM virtual-key minting and revocation, and
+    sandbox CRD creation. Run creation returns the virtual key exactly once;
+    later reads expose only the key alias.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: https://control-plane.agento.internal
+    description: Platform deployment
+security:
+  - bearerAuth: []
+tags:
+  - name: runs
+    description: User-facing run lifecycle.
+  - name: internal
+    description: Service-to-service lifecycle calls.
+paths:
+  /v1/runs:
+    post:
+      operationId: createRun
+      summary: Create a run
+      description: |
+        Mints a run-scoped virtual key, records the run, and asks the runtime to
+        create a sandbox pod. Retried requests with the same Idempotency-Key and
+        body return the original run; reuse with a different body is a conflict.
+      tags:
+        - runs
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Client-generated key that makes retries safe.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunCreate'
+      responses:
+        '201':
+          description: Run created. `key` is present on this response only.
+          headers:
+            Location:
+              description: Canonical URI of the created run.
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '409':
+          description: Idempotency-Key reused with a different request body.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: The request body failed validation.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: The workspace or project budget is exhausted.
+          headers:
+            Retry-After:
+              description: Seconds until the budget window resets.
+              schema:
+                type: integer
+                minimum: 0
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/runs/{run_id}:
+    get:
+      operationId: getRun
+      summary: Get a run
+      tags:
+        - runs
+      parameters:
+        - $ref: '#/components/parameters/RunID'
+      responses:
+        '200':
+          description: The run.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '404':
+          description: No run with that id is visible to the caller.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/runs/{run_id}/cancel:
+    post:
+      operationId: cancelRun
+      summary: Cancel a run
+      description: Requests cancellation and returns the run in its current state.
+      tags:
+        - runs
+      parameters:
+        - $ref: '#/components/parameters/RunID'
+      responses:
+        '202':
+          description: Cancellation accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '404':
+          description: No run with that id is visible to the caller.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The run already reached a terminal state.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/internal/runs/{run_id}/revoke:
+    post:
+      operationId: revokeRun
+      summary: Revoke a run key
+      description: |
+        Internal endpoint called by the workflow's final activity and by the
+        orphan-key reconciler. Revokes the virtual key and marks the run terminal.
+        Callers authenticate with the internal service token, not a user OIDC token.
+      tags:
+        - internal
+      security:
+        - internalAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RunID'
+      responses:
+        '204':
+          description: Key revoked.
+        '401':
+          description: Missing or invalid internal service token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: No run with that id.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Keycloak-issued OIDC access token for user-facing endpoints.
+    internalAuth:
+      type: http
+      scheme: bearer
+      description: Internal service token for control-plane-to-control-plane calls.
+  parameters:
+    RunID:
+      name: run_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    Run:
+      type: object
+      required:
+        - id
+        - status
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+            - pending
+            - running
+            - waiting_for_approval
+            - succeeded
+            - failed
+            - canceled
+            - budget_exhausted
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        key_alias:
+          type: string
+          description: Stable alias for analytics. Never the secret value.
+        key:
+          type: string
+          writeOnly: true
+          description: |
+            The run-scoped virtual key. Returned exactly once, in the 201
+            response to POST /v1/runs, and omitted from every subsequent read.
+        pod_name:
+          type: string
+          description: Sandbox pod name, once the runtime has created it.
+        budget_usd:
+          type: number
+          format: double
+          minimum: 0
+        error:
+          type:
+            - string
+            - 'null'
+          description: Human-readable failure reason for terminal failures.
+    RunCreate:
+      type: object
+      additionalProperties: false
+      required:
+        - workspace_id
+        - project_id
+        - spec_id
+        - agent
+        - model
+      properties:
+        workspace_id:
+          type: string
+          minLength: 1
+        project_id:
+          type: string
+          minLength: 1
+        spec_id:
+          type: string
+          minLength: 1
+        agent:
+          type: string
+          minLength: 1
+        model:
+          type: string
+          minLength: 1
+        budget_usd:
+          type: number
+          format: double
+          exclusiveMinimum: 0
+          description: Hard cap for this run. Defaults to the project cap.
+        timeout_seconds:
+          type: integer
+          minimum: 1
+          description: Wall-clock limit before the run is failed and its key revoked.
+    Problem:
+      type: object
+      description: RFC 9457 problem details.
+      required:
+        - type
+        - title
+        - status
+      properties:
+        type:
+          type: string
+          format: uri
+          description: URI identifying the problem type.
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 100
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference

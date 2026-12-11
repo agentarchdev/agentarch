@@ -1,0 +1,39 @@
+# Platform-wide configuration. Subcharts receive the `global` block, so shared
+# settings live there; the top-level `runtime` and `telemetry` keys mirror them
+# as the documented platform contract for umbrella templates added in Phase 1.
+global:
+  namespace: control-plane
+  runtime:
+    mode: sandbox
+  telemetry:
+    allowUnscrubbed: false
+    otlpEndpoint: http://willow.control-plane.svc:4317
+
+runtime:
+  # sandbox | kagent. kagent requires Kubernetes 1.37+ (ADR-008).
+  mode: sandbox
+
+telemetry:
+  # Never enable outside local development (ADR-010).
+  allowUnscrubbed: false
+  otlpEndpoint: http://willow.control-plane.svc:4317
+
+control-plane:
+  enabled: true
+  image:
+    repository: ghcr.io/bolacha/agento/control-plane
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  replicaCount: 1
+  service:
+    type: ClusterIP
+    port: 80
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  # Pre-created Secret holding litellmMasterKey and internalToken.
+  existingSecret: agento-control-plane
