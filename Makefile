@@ -35,10 +35,20 @@ openapi:
 # reproducible; update is the fallback on a checkout without the lock. Skip the
 # download when every dependency is already present, so `make verify` stays a
 # local check after the first build.
+#
+# The HTTPS dependencies need their repositories registered; a fresh runner or
+# machine has none, and Helm then fails with "no repository definition". Add
+# them (idempotently, with --force-update) only when a build is actually needed.
 helm-deps:
 	@if [ ! -f deploy/Chart.lock ]; then \
+		helm repo add temporal https://go.temporal.io/helm-charts --force-update >/dev/null; \
+		helm repo add langfuse https://langfuse.github.io/langfuse-k8s --force-update >/dev/null; \
+		helm repo add opentelemetry https://open-telemetry.github.io/opentelemetry-helm-charts --force-update >/dev/null; \
 		helm dependency update deploy; \
 	elif helm dependency list deploy | grep -qE 'missing|wrong version'; then \
+		helm repo add temporal https://go.temporal.io/helm-charts --force-update >/dev/null; \
+		helm repo add langfuse https://langfuse.github.io/langfuse-k8s --force-update >/dev/null; \
+		helm repo add opentelemetry https://open-telemetry.github.io/opentelemetry-helm-charts --force-update >/dev/null; \
 		helm dependency build deploy; \
 	else \
 		:; \
