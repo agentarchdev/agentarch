@@ -7,3 +7,5 @@ coverage.*
 .env.*
 *.secret.yaml
 .agents/
+__pycache__/
+*.pyc
