@@ -451,7 +451,10 @@ check_create() {
 check_sandbox() {
   section "Check 2 — one Ready Sandbox, env from the run Secret, no provider key"
   local sandbox="run-$RUN_ID" ready="" phase=""
-  local deadline=$(( $(date +%s) + 30 ))
+  # A cold Sandbox can take over a minute to become Ready. Wait beyond the run
+  # timeout so a slow start is not a failure; a genuinely stuck Sandbox still
+  # fails with the assertions below.
+  local deadline=$(( $(date +%s) + 150 ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
     ready=$(kubectl -n control-plane get sandbox "$sandbox" -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.status}{end}' 2>/dev/null || true)
     phase=$(kubectl -n control-plane get pod "$sandbox" -o jsonpath='{.status.phase}' 2>/dev/null || true)
@@ -1156,7 +1159,7 @@ check_handoff() {
   # option was meant, and the card stays where it was.
   board_reset
   ensure_board_configmap "agento-board-ws-badcolumn" "Deployed"
-  ensure_board_secret "agento-board-ws-badcolumn" --from-literal=token=local-dev-board-token
+  ensure_board_secret "agento-board-ws-badcolumn" --from-literal=token=acceptance-board-token
   local bad_column_id
   bad_column_id=$(create_board_run "ws-badcolumn") || { fail "absent column: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $bad_column_id"

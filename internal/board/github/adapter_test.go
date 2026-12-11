@@ -553,7 +553,7 @@ func TestMutationTimeoutIsUnconfirmed(t *testing.T) {
 		}
 	})
 
-	t.Run("comment post", func(t *testing.T) {
+	t.Run("comment confirmation read", func(t *testing.T) {
 		_, srv := newFakeServer(t,
 			responseSpec{body: commentsNone},
 			responseSpec{body: addCommentOK},
@@ -562,6 +562,15 @@ func TestMutationTimeoutIsUnconfirmed(t *testing.T) {
 
 		if err := adapter.Comment(context.Background(), testRef, "handoff for run-1", "run-1"); !errors.Is(err, board.ErrUnconfirmed) {
 			t.Fatalf("Comment() error = %v, want ErrUnconfirmed when the confirmation read times out", err)
+		}
+	})
+
+	t.Run("comment mutation", func(t *testing.T) {
+		_, srv := newFakeServer(t, responseSpec{body: commentsNone})
+		adapter := newTimeoutAdapter(srv, 2)
+
+		if err := adapter.Comment(context.Background(), testRef, "handoff for run-1", "run-1"); !errors.Is(err, board.ErrUnconfirmed) {
+			t.Fatalf("Comment() error = %v, want ErrUnconfirmed when the comment mutation times out", err)
 		}
 	})
 }

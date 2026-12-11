@@ -20,14 +20,19 @@ type QueryClient interface {
 //
 // A freshly started workflow may not have registered its query handler yet,
 // and a run that was just created can be read before its first workflow task
-// runs. Get retries those two cases briefly so a GET immediately after POST
-// does not report a spurious 404.
+// runs. Get retries those two cases briefly and then, when a Fallback is
+// configured, answers from it. The store holds the create record, so a GET
+// immediately after POST returns the pending run instead of a 500.
 type TemporalProjection struct {
 	Client QueryClient
 	// Attempts is the number of query attempts. Values below 1 mean 1.
 	Attempts int
 	// RetryDelay is the pause between attempts.
 	RetryDelay time.Duration
+	// Fallback answers when the query is still not ready after the attempts.
+	// It is consulted only for a not-ready or not-found query answer, never
+	// for an unreadable or failed query. A nil Fallback keeps the old error.
+	Fallback Projection
 }
 
 var _ Projection = (*TemporalProjection)(nil)
@@ -57,6 +62,7 @@ func (p *TemporalProjection) Get(ctx context.Context, id string) (Run, error) {
 	}
 
 	var lastErr error
+	retryable := false
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 && p.RetryDelay > 0 {
 			if err := wait(ctx, p.RetryDelay); err != nil {
@@ -74,10 +80,22 @@ func (p *TemporalProjection) Get(ctx context.Context, id string) (Run, error) {
 			return view.Run, nil
 		case isNotFound(err):
 			lastErr = ErrNotFound
+			retryable = true
 		case isQueryNotReady(err):
 			lastErr = fmt.Errorf("runs: query run %q: %w", id, err)
+			retryable = true
 		default:
 			return Run{}, fmt.Errorf("runs: query run %q: %w", id, err)
+		}
+	}
+
+	if retryable && p.Fallback != nil {
+		run, err := p.Fallback.Get(ctx, id)
+		if err == nil {
+			return run, nil
+		}
+		if errors.Is(err, ErrNotFound) {
+			return Run{}, ErrNotFound
 		}
 	}
 

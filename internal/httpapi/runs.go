@@ -172,6 +172,9 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if h.deps.Logger != nil {
+			h.deps.Logger.Error("create run failed", "run_id", run.ID, "error", err)
+		}
 		writeProblem(w, r, http.StatusInternalServerError, "could not create the run")
 		return
 	}
@@ -197,6 +200,12 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 			// are the record.
 			if revokeErr := h.deps.Keys.Delete(cleanupCtx, creation.Key); revokeErr == nil {
 				_ = h.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey)
+			} else {
+				// The key outlives the failed start. Keep the run record so
+				// the key stays discoverable, but drop the idempotency
+				// outcome: a replay must start a fresh run, not report a
+				// creation that no workflow owns as a success.
+				_ = h.deps.Store.ReleaseIdempotency(cleanupCtx, creation.Run.ID, idempotencyKey)
 			}
 			writeProblem(w, r, http.StatusInternalServerError, "could not start the run workflow")
 			return

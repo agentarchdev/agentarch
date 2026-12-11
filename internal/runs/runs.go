@@ -12,7 +12,6 @@ package runs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 )
@@ -109,6 +108,11 @@ type Store interface {
 	// uses it when the workflow could not be started, so a retry starts a
 	// fresh run instead of replaying one no workflow will finish.
 	Discard(ctx context.Context, id, idempotencyKey string) error
+	// ReleaseIdempotency removes the idempotency record for id but keeps the
+	// run record and its key. The create handler uses it when the start failed
+	// and the key could not be revoked: a retry must start a fresh run, while
+	// the unrecovered key must stay discoverable through its run record.
+	ReleaseIdempotency(ctx context.Context, id, idempotencyKey string) error
 }
 
 // Projection supplies the status the client reads. The Temporal-backed
@@ -213,9 +217,14 @@ func (s *MemoryStore) Create(
 		}
 		stored, ok := s.runs[existing.runID]
 		if !ok {
-			return Creation{}, fmt.Errorf("runs: idempotency record points at missing run %q", existing.runID)
+			// A failed start can leave the idempotency record behind after
+			// its run was discarded. Treat it as no outcome so the retry
+			// mints a fresh key instead of failing forever on a run that no
+			// longer exists.
+			delete(s.idempotency, idempotencyKey)
+		} else {
+			return Creation{Run: stored.run, Key: stored.key, Replayed: true}, nil
 		}
-		return Creation{Run: stored.run, Key: stored.key, Replayed: true}, nil
 	}
 
 	if mint == nil {
@@ -282,6 +291,18 @@ func (s *MemoryStore) Discard(_ context.Context, id, idempotencyKey string) erro
 	defer s.mu.Unlock()
 
 	delete(s.runs, id)
+	if existing, ok := s.idempotency[idempotencyKey]; ok && existing.runID == id {
+		delete(s.idempotency, idempotencyKey)
+	}
+	return nil
+}
+
+// ReleaseIdempotency implements Store. It is safe to call for a run that is
+// already gone.
+func (s *MemoryStore) ReleaseIdempotency(_ context.Context, id, idempotencyKey string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if existing, ok := s.idempotency[idempotencyKey]; ok && existing.runID == id {
 		delete(s.idempotency, idempotencyKey)
 	}

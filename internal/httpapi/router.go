@@ -7,6 +7,7 @@
 package httpapi
 
 import (
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -15,7 +16,8 @@ import (
 	"github.com/bolacha/agento/internal/runs"
 )
 
-// Deps are the handlers' collaborators. Every field is required.
+// Deps are the handlers' collaborators. Every field except Logger is
+// required.
 type Deps struct {
 	// Store holds run records, the virtual keys, and idempotency outcomes.
 	Store runs.Store
@@ -35,6 +37,9 @@ type Deps struct {
 	UserAuth auth.Verifier
 	// InternalAuth authenticates the internal revoke route.
 	InternalAuth auth.Verifier
+	// Logger records failures whose cause the client cannot see. A nil
+	// Logger discards them.
+	Logger *slog.Logger
 }
 
 // New builds the run API router. Register /healthz and /version on the

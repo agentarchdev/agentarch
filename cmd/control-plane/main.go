@@ -343,15 +343,22 @@ func run(logger *slog.Logger) error {
 			"hostport", temporalHostPort, "namespace", temporalNamespace, "taskQueue", taskQueue)
 	}
 
+	// The store holds the record written at create. It answers a GET whose
+	// workflow query is not ready yet, so a read immediately after POST sees
+	// the pending run instead of a 500.
+	projection := runs.NewTemporalProjection(temporalClient)
+	projection.Fallback = store
+
 	mux := httpapi.New(httpapi.Deps{
 		Store:            store,
-		Projection:       runs.NewTemporalProjection(temporalClient),
+		Projection:       projection,
 		Keys:             keys,
 		KeyTTL:           keyTTL,
 		Workflow:         runworkflow.NewStarter(temporalClient, taskQueue),
 		SandboxNamespace: namespace,
 		UserAuth:         userAuth,
 		InternalAuth:     auth.NewInternal(internalToken),
+		Logger:           logger,
 	})
 
 	// The public half of the claims key, for any workload that verifies a

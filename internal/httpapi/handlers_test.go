@@ -712,3 +712,47 @@ func TestCreateRunWorkflowStartFailureRevokesKey(t *testing.T) {
 		t.Fatalf("workflow starts = %d, want 1 after the retry", got)
 	}
 }
+
+func TestCreateRunStartFailureAfterRevokeErrorAllowsFreshRetry(t *testing.T) {
+	h := newHarness(t)
+	h.workflow.startErr = errors.New("temporal unavailable")
+	h.keys.deleteErr = errors.New("proxy unavailable")
+
+	first := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-start-revoke-fail")
+	if first.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body %s", first.Code, first.Body.String())
+	}
+	if got := len(h.workflow.started()); got != 0 {
+		t.Fatalf("workflow starts = %d, want 0", got)
+	}
+
+	// The key could not be revoked, so its run stays so the key remains
+	// discoverable. The idempotency outcome must still be released: a retry
+	// with the same key and body starts a fresh run, never replays the one
+	// without a workflow.
+	requests := h.keys.generateRequests()
+	if len(requests) != 1 {
+		t.Fatalf("mint calls = %d, want 1", len(requests))
+	}
+	oldID := strings.TrimPrefix(requests[0].Alias, "run-")
+	if _, err := h.store.Get(context.Background(), oldID); err != nil {
+		t.Fatalf("failed start run record error = %v, want it kept for the unrevoked key", err)
+	}
+
+	h.workflow.startErr = nil
+	h.keys.deleteErr = nil
+	retry := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-start-revoke-fail")
+	if retry.Code != http.StatusCreated {
+		t.Fatalf("retry status = %d, want 201; body %s", retry.Code, retry.Body.String())
+	}
+	generated, _, deleted := h.keys.stats()
+	if generated != 2 {
+		t.Fatalf("keys generated = %d, want 2", generated)
+	}
+	if len(deleted) != 1 {
+		t.Fatalf("delete calls = %d, want 1", len(deleted))
+	}
+	if got := len(h.workflow.started()); got != 1 {
+		t.Fatalf("workflow starts = %d, want 1 after the retry", got)
+	}
+}

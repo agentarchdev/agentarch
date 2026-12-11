@@ -136,6 +136,88 @@ func TestStatusTerminal(t *testing.T) {
 	}
 }
 
+func TestMemoryStoreReleaseIdempotencyAllowsFreshRetry(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	run := testRun("run-release")
+
+	mintCalls := 0
+	mint := func(context.Context) (string, error) {
+		mintCalls++
+		return fmt.Sprintf("sk-%d", mintCalls), nil
+	}
+
+	first, err := store.Create(ctx, run, "idem-release", "hash", mint)
+	if err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	if err := store.ReleaseIdempotency(ctx, run.ID, "idem-release"); err != nil {
+		t.Fatalf("ReleaseIdempotency() unexpected error: %v", err)
+	}
+
+	// The run and its key stay so an unrevoked key remains discoverable.
+	if _, err := store.Get(ctx, run.ID); err != nil {
+		t.Fatalf("Get() after ReleaseIdempotency error = %v", err)
+	}
+	if got, err := store.Key(ctx, run.ID); err != nil || got != first.Key {
+		t.Fatalf("Key() after ReleaseIdempotency = %q, %v, want %q", got, err, first.Key)
+	}
+
+	// The same key and body mint a fresh run instead of replaying the old one.
+	next := testRun("run-release-2")
+	created, err := store.Create(ctx, next, "idem-release", "hash", mint)
+	if err != nil {
+		t.Fatalf("Create() after ReleaseIdempotency unexpected error: %v", err)
+	}
+	if created.Replayed {
+		t.Fatal("Create() after ReleaseIdempotency replayed the failed run")
+	}
+	if created.Run.ID != next.ID {
+		t.Fatalf("Create() run = %q, want %q", created.Run.ID, next.ID)
+	}
+	if created.Key == first.Key {
+		t.Fatalf("Create() key = %q, want a newly minted key", created.Key)
+	}
+	if mintCalls != 2 {
+		t.Fatalf("mint calls = %d, want 2", mintCalls)
+	}
+}
+
+func TestMemoryStoreCreateRecoversDanglingIdempotency(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	run := testRun("run-dangling")
+
+	mintCalls := 0
+	mint := func(context.Context) (string, error) {
+		mintCalls++
+		return fmt.Sprintf("sk-%d", mintCalls), nil
+	}
+
+	if _, err := store.Create(ctx, run, "idem-dangling", "hash", mint); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	// A partial cleanup leaves the idempotency record without its run.
+	if err := store.Discard(ctx, run.ID, "some-other-key"); err != nil {
+		t.Fatalf("Discard() unexpected error: %v", err)
+	}
+
+	next := testRun("run-dangling-2")
+	created, err := store.Create(ctx, next, "idem-dangling", "hash", mint)
+	if err != nil {
+		t.Fatalf("Create() after a dangling idempotency record error = %v, want a fresh run", err)
+	}
+	if created.Replayed {
+		t.Fatal("Create() after a dangling idempotency record replayed a missing run")
+	}
+	if created.Run.ID != next.ID {
+		t.Fatalf("Create() run = %q, want %q", created.Run.ID, next.ID)
+	}
+	if created.Key != "sk-2" {
+		t.Fatalf("Create() key = %q, want a newly minted key", created.Key)
+	}
+}
+
 func TestMemoryStoreDiscardAllowsFreshRetry(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()

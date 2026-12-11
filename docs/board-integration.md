@@ -321,7 +321,7 @@ The automated proof is check 7 of `scripts/acceptance/run-slice.sh`. It starts
 `cmd/board-stub`, a host process built from this tree that answers the same
 GraphQL shapes the adapter sends, and drives real runs through the host control
 plane, the real workflow, the real adapter, and the real Kubernetes reads. The
-check records seven handoff scenarios: a successful run whose card lands in
+check records eight handoff scenarios: a successful run whose card lands in
 `Review` with one comment naming the run, the status, and the budget; a canceled
 run in `Blocked` with its own comment; a failed run, made deterministic by a
 model the local proxy has no deployment for, in `Blocked` with its own comment

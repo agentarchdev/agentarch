@@ -106,6 +106,62 @@ func TestTemporalProjectionRetriesQueryHandlerRegistration(t *testing.T) {
 	}
 }
 
+func TestTemporalProjectionRetriesTwoNotReadyQueries(t *testing.T) {
+	run := testRun("run-1")
+	client := &flakyQueryClient{
+		errs: []error{
+			serviceerror.NewQueryFailed("query handler not registered"),
+			serviceerror.NewQueryFailed("query handler not registered"),
+		},
+		value: encodedView(t, View{Run: run}),
+	}
+	projection := &TemporalProjection{Client: client, Attempts: 3, RetryDelay: 0}
+
+	got, err := projection.Get(context.Background(), run.ID)
+	if err != nil {
+		t.Fatalf("Get() unexpected error: %v", err)
+	}
+	if got.ID != run.ID {
+		t.Fatalf("Get() id = %q, want %q", got.ID, run.ID)
+	}
+	if client.calls != 3 {
+		t.Fatalf("query calls = %d, want 3", client.calls)
+	}
+}
+
+func TestTemporalProjectionFallsBackWhenQueryNeverBecomesReady(t *testing.T) {
+	run := testRun("run-1")
+	store := NewMemoryStore()
+	if _, err := store.Create(context.Background(), run, "idem-1", "hash", func(context.Context) (string, error) {
+		return "sk-1", nil
+	}); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+
+	client := &fakeQueryClient{err: serviceerror.NewQueryFailed("query handler not registered")}
+	projection := &TemporalProjection{Client: client, Attempts: 3, RetryDelay: 0, Fallback: store}
+
+	got, err := projection.Get(context.Background(), run.ID)
+	if err != nil {
+		t.Fatalf("Get() unexpected error: %v", err)
+	}
+	if got.ID != run.ID || got.Status != StatusPending {
+		t.Fatalf("Get() = %+v, want the stored pending run", got)
+	}
+	if client.calls != 3 {
+		t.Fatalf("query calls = %d, want 3 before the fallback", client.calls)
+	}
+}
+
+func TestTemporalProjectionFallbackUnknownRun(t *testing.T) {
+	client := &fakeQueryClient{err: serviceerror.NewQueryFailed("query handler not registered")}
+	projection := &TemporalProjection{Client: client, Attempts: 3, RetryDelay: 0, Fallback: NewMemoryStore()}
+
+	if _, err := projection.Get(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get() error = %v, want ErrNotFound", err)
+	}
+}
+
 func TestTemporalProjectionOtherErrorsAreNotRetried(t *testing.T) {
 	want := errors.New("permission denied")
 	client := &fakeQueryClient{err: want}
