@@ -184,6 +184,37 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		).Get(revokeCtx, nil); revokeErr != nil {
 			err = errors.Join(err, fmt.Errorf("revoke run key: %w", revokeErr))
 		}
+
+		// The handoff runs after the revoke on purpose: a stalled board must
+		// never keep a key alive. Attempts are bounded because a card that
+		// cannot be reached is a fact to record, not a reason to retry for the
+		// retention window. The disconnected context means a canceled run
+		// still lands its card.
+		if in.ExternalRef != nil {
+			handoffCtx, cancelHandoff := sdkworkflow.NewDisconnectedContext(ctx)
+			defer cancelHandoff()
+			handoffCtx = sdkworkflow.WithActivityOptions(handoffCtx, sdkworkflow.ActivityOptions{
+				StartToCloseTimeout: time.Minute,
+				RetryPolicy: &temporal.RetryPolicy{
+					InitialInterval:    2 * time.Second,
+					BackoffCoefficient: 2,
+					MaximumInterval:    30 * time.Second,
+					MaximumAttempts:    20,
+				},
+			})
+			var outcome HandoffOutcome
+			handoffErr := sdkworkflow.ExecuteActivity(
+				handoffCtx, (*Activities).HandoffBoard, handoffRequest(in, view.Run.Status),
+			).Get(handoffCtx, &outcome)
+			if handoffErr != nil {
+				view.Run.Error = appendError(view.Run.Error,
+					"board_move_unconfirmed: "+handoffReason(handoffErr))
+				sdkworkflow.GetLogger(ctx).Error("board handoff", "error", handoffErr)
+			} else {
+				sdkworkflow.GetLogger(ctx).Info("board handoff",
+					"column", outcome.Column, "moved", outcome.Moved, "commented", outcome.Commented)
+			}
+		}
 	}()
 
 	// Creation belongs to the workflow. The handler has already minted the

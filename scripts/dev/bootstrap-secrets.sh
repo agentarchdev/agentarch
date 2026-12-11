@@ -8,6 +8,7 @@
 #   agento-litellm-upstream  upstream DeepSeek key/base and the LiteLLM salt
 #   langfuse-init            headless Langfuse org, project, API keys, user
 #   langfuse-otel-auth       base64(public:secret) for the Collector exporter
+#   agento-board-<workspace> the local workspace's board Secret and ConfigMap
 #
 # This script writes to the cluster: it creates the namespace when missing and
 # the Secrets above in it. Re-running is safe for a running deployment because
@@ -174,5 +175,28 @@ else
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   echo "secret langfuse-otel-auth written from langfuse-init"
 fi
+
+# --- agento-board-<workspace> -------------------------------------------------
+# The local workspace the acceptance creates runs for. Two objects with the
+# same name: the Secret holds the credential, the ConfigMap the mapping the
+# handoff needs. The Secret carries a static token because the local board stub
+# accepts any token; a real installation replaces it with the App fields
+# (app_id, installation_id, private_key, webhook_secret) that the platform
+# mints from. Nothing here is a real credential.
+BOARD_WORKSPACE_ID="${BOARD_WORKSPACE_ID:-ws-acceptance}"
+BOARD_PROJECT_NUMBER="${BOARD_PROJECT_NUMBER:-7}"
+board_name="agento-board-$BOARD_WORKSPACE_ID"
+# DEV ONLY
+kubectl -n "$NAMESPACE" create secret generic "$board_name" \
+  --from-literal=token=local-dev-board-token \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# The columns are the stub's options. A real project names its own, and a
+# column name the board does not define fails the handoff instead of guessing.
+kubectl -n "$NAMESPACE" create configmap "$board_name" \
+  --from-literal=project_number="$BOARD_PROJECT_NUMBER" \
+  --from-literal=success_column=Review \
+  --from-literal=failure_column=Blocked \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+echo "board Secret and ConfigMap $board_name ready (project $BOARD_PROJECT_NUMBER)"
 
 echo "secrets ready in namespace $NAMESPACE"

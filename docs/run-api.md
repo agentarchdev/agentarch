@@ -44,6 +44,7 @@ RunWorkflow(ctx, in)
   defer on a disconnected context:
     CancelRun(ref)        # canceled runs only; best effort
     RevokeKey(run id)     # retries until the key is gone
+    HandoffBoard(ref)     # when the run carries an external_ref
 ```
 
 The two watch activities poll the runtime adapter's `Status` every two
@@ -85,6 +86,108 @@ does not depend on an HTTP code. When a run fails, `ClassifyBudget` reads
 second), reads once more if the first value is below the cap, and compares
 `spend` with `max_budget` (falling back to the request's `budget_usd` when the
 key has no cap). A run that exhausted its budget ends `budget_exhausted`.
+
+## Board handoff
+
+A run may name a GitHub Projects v2 card with an optional `external_ref` on
+`POST /v1/runs`. Its fields are `provider` (must be `github`), `board` (the
+project number), and `item` (the project item id). The reference is create-only:
+the idempotency hash is the raw request body, so a replay with the same
+`Idempotency-Key` and a different reference answers 409, and no endpoint
+re-points a run. Every read returns it, because it is part of the run record.
+
+The request answers 422 when `provider` is anything but `github`, when `board`
+or `item` is empty, when `external_ref` carries a field the contract does not
+define, or when strict decoding rejects any other unknown field. A run without
+a reference makes no board calls.
+
+When the run reaches a terminal status, the workflow's deferred cleanup lands
+the handoff. It runs after `RevokeKey` on a disconnected context, so a board
+that stalls cannot keep a virtual key alive and a canceled run still lands its
+card. The column comes from the workspace: `succeeded` lands in
+`success_column`; `failed`, `budget_exhausted`, and `canceled` land in
+`failure_column`.
+
+The service resolves the workspace, reads the card, moves it only when it is
+not already in the target column, then comments. The comment names the run id,
+the terminal status, the workspace, and the budget:
+
+```text
+Agent run `run-...` finished **succeeded**.
+
+- Run: `run-...`
+- Workspace: `ws-...`
+- Budget: $0.5000
+```
+
+The budget line appears only when the run set `budget_usd`. Every mutation is
+read back: the move by re-reading the item's `Status` single-select value, the
+comment by re-reading the item's comments. The run id in the body is the
+marker: before posting, the adapter looks for it in the card's first 100
+comments and skips the post when it finds it.
+
+A handoff failure does not change the run's terminal status. The workflow
+appends `board_move_unconfirmed: <reason>` to the run's `error`, after any
+earlier reason and separated by `; `, and logs it. The marker covers every
+handoff failure, not only a move that could not be confirmed.
+
+An unconfirmed move is permanent. The adapter writes the field, reads the card
+back, and returns `ErrUnconfirmed` when the observed column is not the target;
+GitHub offers no conditional write or idempotency key, so the read-back is the
+only confirmation available. The service marks that error permanent and the
+activity reports it non-retryable, because a second attempt could not change
+the observation. The card is left where the read-back found it; the platform
+does not revert it or infer that it moved. A missing card or column, a missing
+workspace object, a project mismatch, and a status with no configured column
+are non-retryable for the same reason. Transport failures before the read, a
+workspace read that failed for any other reason, and credential-minting
+failures stay retryable, under the workflow's policy of a one-minute
+start-to-close timeout and at most 20 attempts.
+
+The handoff resolves the workspace at handoff time, so a workspace provisioned
+after the control plane starts works without a restart. It reads two objects in
+the platform namespace (`SANDBOX_NAMESPACE`), both named
+`agento-board-<workspace_id>`:
+
+- The Secret carries either an App identity (`app_id`, `installation_id`,
+  `private_key`, `webhook_secret`) or a static `token`. When `token` is set,
+  the App fields are not required and the token is used as it is.
+- The ConfigMap carries `project_number`, `success_column`, and
+  `failure_column`.
+
+Every ConfigMap key must be present and non-empty; every App key must be
+present unless `token` replaces them. A missing object or key is a
+non-retryable failure whose message names the object, and the key when one is
+missing, because only the operator can create it. `webhook_secret` is required
+by this object shape but no outbound call reads it; it is reserved for the
+inbound phase. The run's `external_ref.board` must equal the ConfigMap's
+`project_number`; a card on another project is refused rather than moved.
+
+A deployment with `BOARD_PROVIDER` empty has no handoff runner. A run that then
+carries an external reference records
+`board_move_unconfirmed: board handoff is not configured` and does not retry.
+
+To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
+`docs/board-smoke.md` is the runbook.
+
+### Limits
+
+- **No claim or lease on a card.** Two runs can name the same card and both
+  move it. GitHub's update carries no precondition, so the platform cannot
+  detect the race or decide which run owns the card.
+- **No webhook ingress and no card-initiated runs.** This slice is outbound
+  only: a terminal run moves its card. Nothing reads a card to start a run and
+  nothing verifies a webhook signature.
+- **The move and the comment are not atomic, and a retried comment can
+  duplicate.** A lost response can leave a comment that the next attempt does
+  not see in the first 100 comments. The run id in the body is the marker a
+  reader uses to recognise the duplicate.
+- **One project per workspace.** The ConfigMap holds one `project_number`; a
+  workspace that uses several projects is not supported.
+- **GitHub's semantics are unobserved.** No handoff has run against a live
+  GitHub project. Concurrent-writer behaviour, read-after-write visibility for
+  comments, and rate-limit responses are not recorded; the automated check
+  exercises a stub that answers the same GraphQL shapes.
 
 ## Runner
 
@@ -142,11 +245,11 @@ phase; it would consume the same adapter-injected contract.
 
 ## End-to-end acceptance
 
-`make acceptance` runs `scripts/acceptance/run-slice.sh`. The script is the
-proof, not a test double: it starts its own host control plane on `:18080`
-against the in-cluster LiteLLM and Temporal, creates a run, and records what it
-observed. It is re-runnable on a cluster where `make telemetry-install` already
-ran.
+`make acceptance` runs `scripts/acceptance/run-slice.sh`. The script starts its
+own host control plane on `:18080` against the in-cluster LiteLLM and Temporal,
+creates a run, and records what it observed; the board handoff is the one part
+that runs against a stub, described under check 7. It is re-runnable on a
+cluster where `make telemetry-install` already ran.
 
 Preflight:
 
@@ -166,8 +269,12 @@ Preflight:
 - Port-forward LiteLLM, Temporal, and Langfuse on free local ports. The
   in-cluster LiteLLM is the one agentgateway uses; the optional compose proxy
   on port 4000 is not involved.
+- Read the `agento-board-<workspace_id>` Secret and ConfigMap that
+  `scripts/dev/bootstrap-secrets.sh` writes. The local stub accepts any token;
+  the script fails before starting the control plane if either object is
+  missing.
 
-The six checks, in order:
+The seven checks, in order:
 
 | # | Result | What the script records |
 | --- | --- | --- |
@@ -177,6 +284,12 @@ The six checks, in order:
 | 4 | `GET` walked `pending → running → succeeded` | status timeline, `pod_name`, null `error` |
 | 5 | The key is gone and a second revoke returns 204 | first and second revoke `204`; `/key/info` `status=deleted`; `/v1/models` `401` |
 | 6 | The run's own trace is sliceable by five dimensions; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, LiteLLM spans in the same trace, and the Langfuse v2 five-dimension match; then a synthetic fake-key span read back with `[REDACTED]` |
+| 7 | Every terminal path lands its card; an unconfirmable move is recorded | the success card's column and comment count, and a comment naming the run, the status, and the budget; a canceled run's card in the failure column with its own comment; for an injected 504 on the move, `board_move_unconfirmed:` in `error` and the card still in its original column; for a workspace with no board objects, the missing object named in `error` and the card untouched |
+
+Check 7 runs the handoff against `cmd/board-stub`, a host process built from
+this tree that answers the same GraphQL shapes the adapter sends to GitHub. It
+exercises the platform's path, not GitHub's semantics; no live GitHub project
+is involved.
 
 The script writes `ledger/evidence/acceptance-<timestamp>.md` with the observed
 values, not only `PASS`, and exits non-zero if any check fails. It never writes
@@ -248,6 +361,8 @@ The control plane reads:
 | `LITELLM_URL` | empty | LiteLLM base URL. Empty keeps the key client stubbed; the chart uses `http://litellm:4000` in-cluster. |
 | `RUN_KEY_TTL` | `24h` | Key lifetime when a run sets no `timeout_seconds`. A run's `timeout_seconds` wins. |
 | `RUNTIME_MODE` | `sandbox` | Runtime adapter. `kagent` is accepted by parsing but not implemented. |
+| `BOARD_PROVIDER` | empty | Board handoff provider. Empty lands no cards. `github` is the only accepted value; any other value fails startup. |
+| `BOARD_API_URL` | `https://api.github.com` | Board API base. The adapter appends `/graphql`, and the App token source appends its installation token path. A stub endpoint works the same way. |
 | `SANDBOX_NAMESPACE` | `control-plane` | Namespace for the run Sandbox and its Secret. |
 | `SANDBOX_TEMPLATE` | `agent-run` | SandboxTemplate blueprint for a run. |
 | `GATEWAY_URL` | `http://agentgateway.agentgateway-system.svc/v1` | Injected into the pod as `OPENAI_BASE_URL`. |
@@ -267,6 +382,9 @@ The chart exposes the Temporal values as `control-plane.temporal.hostPort`,
 `control-plane.temporal.namespace`, `control-plane.temporal.taskQueue`, and
 `control-plane.temporal.worker`. It renders the LiteLLM URL, key TTL, run
 runtime, gateway, and agent telemetry endpoints into the control-plane
-ConfigMap, which the Deployment consumes with `envFrom`. `docs/secrets.md`
-lists the credential keys; the `agento-control-plane` Secret supplies the
-master key, the internal token, and the dev bearer token.
+ConfigMap, which the Deployment consumes with `envFrom`. The board handoff is
+`control-plane.board.provider` and `control-plane.board.apiURL`; the
+per-workspace Secret and ConfigMap are not chart objects, because a team
+provisions them. `docs/secrets.md` lists the credential keys; the
+`agento-control-plane` Secret supplies the master key, the internal token, and
+the dev bearer token.

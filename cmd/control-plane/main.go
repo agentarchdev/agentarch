@@ -20,12 +20,18 @@ import (
 
 	"go.temporal.io/sdk/client"
 	"k8s.io/client-go/dynamic"
+	kubeclient "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/bolacha/agento/internal/auth"
+	"github.com/bolacha/agento/internal/board"
+	boardgithub "github.com/bolacha/agento/internal/board/github"
+	"github.com/bolacha/agento/internal/board/githubapp"
+	"github.com/bolacha/agento/internal/boardconfig"
 	"github.com/bolacha/agento/internal/claims"
 	"github.com/bolacha/agento/internal/config"
+	"github.com/bolacha/agento/internal/handoff"
 	"github.com/bolacha/agento/internal/httpapi"
 	"github.com/bolacha/agento/internal/litellm"
 	"github.com/bolacha/agento/internal/runs"
@@ -127,6 +133,48 @@ func kubeConfig() (*rest.Config, error) {
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 		loadingRules, &clientcmd.ConfigOverrides{},
 	).ClientConfig()
+}
+
+// buildHandoff returns the board handoff runner, or nil when the deployment
+// has no board. It fails closed on an unsupported provider: a stack that names
+// one should not silently land no cards.
+func buildHandoff(logger *slog.Logger, namespace string) (runworkflow.HandoffRunner, error) {
+	provider, err := config.BoardProvider()
+	if err != nil {
+		return nil, err
+	}
+	if provider == "" {
+		return nil, nil
+	}
+	if provider != handoff.ProviderGitHub {
+		return nil, fmt.Errorf("BOARD_PROVIDER %q is not supported: want %q", provider, handoff.ProviderGitHub)
+	}
+	apiURL, err := config.BoardAPIURL()
+	if err != nil {
+		return nil, err
+	}
+	if apiURL == "" {
+		apiURL = "https://api.github.com"
+	}
+	restConfig, err := kubeConfig()
+	if err != nil {
+		return nil, err
+	}
+	typed, err := kubeclient.NewForConfig(restConfig)
+	if err != nil {
+		return nil, fmt.Errorf("build Kubernetes client for board config: %w", err)
+	}
+
+	graphqlURL := apiURL + "/graphql"
+	runner := &handoff.Service{
+		Configs: boardconfig.K8s{Client: typed, Namespace: namespace},
+		Tokens:  githubapp.New(apiURL, nil),
+		NewBoard: func(_ boardconfig.Workspace, token string) board.Board {
+			return boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil)
+		},
+	}
+	logger.Info("board handoff enabled", "provider", provider, "api", apiURL, "namespace", namespace)
+	return runner, nil
 }
 
 // buildClaimsSigner loads the ES256 key from AGENTO_CLAIMS_PRIVATE_KEY or its
@@ -264,11 +312,16 @@ func run(logger *slog.Logger) error {
 	defer temporalClient.Close()
 
 	store := runs.NewMemoryStore()
+	handoffRunner, err := buildHandoff(logger, namespace)
+	if err != nil {
+		return err
+	}
 	activities := &runworkflow.Activities{
 		Runtime:     runtime,
 		Keys:        keys,
 		Store:       store,
 		Claims:      signer,
+		Handoff:     handoffRunner,
 		Namespace:   namespace,
 		SpendSettle: time.Second,
 	}

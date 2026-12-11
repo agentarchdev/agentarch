@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/bolacha/agento/internal/claims"
+	"github.com/bolacha/agento/internal/handoff"
 	"github.com/bolacha/agento/internal/litellm"
 	"github.com/bolacha/agento/internal/runs"
 	"github.com/bolacha/agento/internal/sandbox"
@@ -26,6 +27,9 @@ type Activities struct {
 	Keys    litellm.Client
 	Store   runs.Store
 	Claims  claims.Signer
+	// Handoff lands a finished run on its board card. Nil leaves board
+	// handoffs off, which is what a deployment without a board runs.
+	Handoff HandoffRunner
 	// Namespace is where the run Sandboxes live.
 	Namespace string
 	// PollInterval is how often the watch activities read Sandbox state.
@@ -218,6 +222,33 @@ func (a *Activities) ClassifyBudget(ctx context.Context, runID string, budgetUSD
 		}
 	}
 	return info.Spend >= limit, nil
+}
+
+// HandoffBoard lands the run on its card. It is a thin adapter over the
+// handoff service so the workflow only sees plain values.
+//
+// A nil runner is non-retryable: a deployment without a board should not burn
+// twenty attempts proving it. A permanent failure is non-retryable too, so the
+// run records why its card did not move instead of retrying a configuration
+// mistake or a board that already answered.
+func (a *Activities) HandoffBoard(ctx context.Context, req HandoffRequest) (HandoffOutcome, error) {
+	if a.Handoff == nil {
+		return HandoffOutcome{}, temporal.NewNonRetryableApplicationError(
+			"board handoff is not configured", "BoardUnavailable", nil,
+		)
+	}
+	outcome, err := a.Handoff.Handoff(ctx, req.toHandoff())
+	result := HandoffOutcome{Column: outcome.Column, Moved: outcome.Moved, Commented: outcome.Commented}
+	if err != nil {
+		if errors.Is(err, handoff.ErrPermanent) {
+			// No cause: the message already carries the reason, and a cause
+			// chain would only have to survive Temporal's serialization to
+			// say the same thing.
+			return result, temporal.NewNonRetryableApplicationError(err.Error(), "BoardHandoffPermanent", nil)
+		}
+		return result, err
+	}
+	return result, nil
 }
 
 func (a *Activities) key(ctx context.Context, runID string) (string, error) {

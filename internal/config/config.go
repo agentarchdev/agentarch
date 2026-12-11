@@ -147,6 +147,33 @@ func SandboxNamespace() (string, error) {
 	return raw, nil
 }
 
+// BoardProvider returns BOARD_PROVIDER. Empty means the deployment lands no
+// handoffs, which is what a stack without a board runs.
+func BoardProvider() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("BOARD_PROVIDER"))
+	if raw == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("invalid BOARD_PROVIDER %q: must not contain whitespace", raw)
+	}
+	return raw, nil
+}
+
+// BoardAPIURL returns BOARD_API_URL, the base of the tracker's API. The GitHub
+// adapter appends /graphql, and the App token source appends the installation
+// path, so one base serves both. Empty means api.github.com.
+func BoardAPIURL() (string, error) {
+	raw := strings.TrimRight(strings.TrimSpace(os.Getenv("BOARD_API_URL")), "/")
+	if raw == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
+		return "", fmt.Errorf("invalid BOARD_API_URL %q: must be an http or https URL", raw)
+	}
+	return raw, nil
+}
+
 // SandboxTemplateName returns SANDBOX_TEMPLATE, the blueprint copied into
 // each Sandbox.
 func SandboxTemplateName() (string, error) {

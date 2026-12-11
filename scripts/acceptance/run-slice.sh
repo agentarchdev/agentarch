@@ -12,6 +12,11 @@
 #   5. the run key is gone and a second revoke returns 204
 #   6. the run's own trace carries the five dimensions in Langfuse, and a
 #      synthetic fake-key span reads [REDACTED]
+#   7. the run's card moved to the success column with one comment naming the
+#      run and the budget; a canceled run landed in the failure column; a move
+#      the board refused to confirm recorded board_move_unconfirmed: and left
+#      the card alone; and a workspace with no board objects failed by naming
+#      the missing object
 #
 # Every observed value is written to ledger/evidence/acceptance-<timestamp>.md.
 # The script exits non-zero if any check fails. It is re-runnable on a cluster
@@ -39,11 +44,16 @@ CP_PID=""
 LITELLM_PF_PID=""
 TEMPORAL_PF_PID=""
 LANGFUSE_PF_PID=""
+BOARD_STUB_PID=""
+BOARD_STUB_PORT=""
+BOARD_STUB_URL=""
 RUN_ID=""
 RUN_KEY=""
 RUN_ALIAS=""
 RUN_POD=""
 RUN_TRACE_ID=""
+# Extra runs the handoff check creates: canceled, unconfirmed, unconfigured.
+EXTRA_RUN_IDS=""
 RUN_STATUSES=()
 TIMELINE=""
 LITELLM_PORT=""
@@ -55,6 +65,12 @@ LANGFUSE_URL=""
 DEV_TOKEN=""
 INTERNAL_TOKEN=""
 LITELLM_MASTER_KEY=""
+# The board stub's fixed shape: one card, project 7, four Status options. The
+# workspace ConfigMap that bootstrap-secrets.sh writes names the same values.
+BOARD_PROJECT="7"
+BOARD_ITEM="PVTI_stub"
+BOARD_SUCCESS_COLUMN="Review"
+BOARD_FAILURE_COLUMN="Blocked"
 
 cleanup() {
   local rc=$?
@@ -64,7 +80,15 @@ cleanup() {
     kubectl -n control-plane delete sandbox "run-$RUN_ID" --ignore-not-found --wait=false >/dev/null 2>&1
     kubectl -n control-plane delete secret "run-$RUN_ID" --ignore-not-found >/dev/null 2>&1
   fi
+  local extra
+  if [ "${KEEP_RESOURCES:-0}" != "1" ]; then
+    for extra in ${EXTRA_RUN_IDS:-}; do
+      kubectl -n control-plane delete sandbox "run-$extra" --ignore-not-found --wait=false >/dev/null 2>&1
+      kubectl -n control-plane delete secret "run-$extra" --ignore-not-found >/dev/null 2>&1
+    done
+  fi
   stop_pid "$CP_PID"
+  stop_pid "$BOARD_STUB_PID"
   stop_pid "$LITELLM_PF_PID"
   stop_pid "$TEMPORAL_PF_PID"
   stop_pid "$LANGFUSE_PF_PID"
@@ -87,7 +111,7 @@ finish() {
     fi
     exit 1
   fi
-  record "**RESULT: PASS** — all six checks passed."
+  record "**RESULT: PASS** — all seven checks passed."
   record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
   exit 0
 }
@@ -143,6 +167,44 @@ start_forward() {
   else
     fail "port-forward $name did not become ready"
     tail -n 5 "$log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+}
+
+# start_board_stub builds and runs the in-memory GitHub Projects endpoint beside
+# the control plane.
+#
+# The control plane in this acceptance is a host process, so it cannot resolve
+# the cluster's *.svc names. The stub runs on the host for the same reason, and
+# it answers the same GraphQL shapes the adapter sends to GitHub, so the path
+# under test is the real one. The workspace Secret and ConfigMap the handoff
+# reads are the objects bootstrap-secrets.sh writes.
+start_board_stub() {
+  local name="agento-board-$WORKSPACE_ID" kind
+  for kind in secret configmap; do
+    if ! kubectl -n control-plane get "$kind" "$name" >/dev/null 2>&1; then
+      fail "$kind/$name is missing; make telemetry-install runs bootstrap-secrets.sh, which creates it"
+      return 1
+    fi
+  done
+  pass "board workspace objects $name present"
+
+  local bin="$ACCEPT_TMP/board-stub"
+  if ! go build -o "$bin" ./cmd/board-stub >"$ACCEPT_TMP/board-stub-build.log" 2>&1; then
+    fail "go build ./cmd/board-stub failed"
+    tail -n 20 "$ACCEPT_TMP/board-stub-build.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  BOARD_STUB_PORT=$(free_port)
+  BOARD_STUB_URL="http://127.0.0.1:$BOARD_STUB_PORT"
+  PORT="$BOARD_STUB_PORT" PROJECT_NUMBER="$BOARD_PROJECT" "$bin" \
+    >"$ACCEPT_TMP/board-stub.log" 2>&1 &
+  BOARD_STUB_PID=$!
+  if wait_for_http "$BOARD_STUB_URL/healthz" 20; then
+    pass "board stub listening on 127.0.0.1:$BOARD_STUB_PORT (project $BOARD_PROJECT)"
+  else
+    fail "board stub did not answer /healthz"
+    tail -n 10 "$ACCEPT_TMP/board-stub.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
     return 1
   fi
 }
@@ -234,6 +296,9 @@ preflight() {
     return 1
   fi
   pass "control-plane binary built from the working tree"
+  # The stub must be listening before the control plane starts: the control
+  # plane builds its board client from BOARD_API_URL at startup.
+  if ! start_board_stub; then return 1; fi
   local env_file="$ACCEPT_TMP/control-plane.env"
   umask 077
   {
@@ -254,6 +319,10 @@ preflight() {
     printf 'AGENT_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agento-otel-collector.control-plane.svc:4318'
     printf 'OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agento-otel-collector.control-plane.svc:4317'
     printf 'TELEMETRY_ALLOW_UNSCRUBBED=%s\n' false
+    # The board handoff. The stub is this script's own host process, so the
+    # control plane reaches it on loopback; nothing here needs a credential.
+    printf 'BOARD_PROVIDER=%s\n' github
+    printf 'BOARD_API_URL=%s\n' "$BOARD_STUB_URL"
   } >"$env_file"
   ( set -a; . "$env_file"; set +a; rm -f "$env_file"; exec "$cp_bin" ) >"$ACCEPT_TMP/control-plane.log" 2>&1 &
   CP_PID=$!
@@ -264,15 +333,16 @@ preflight() {
     tail -n 20 "$ACCEPT_TMP/control-plane.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
     return 1
   fi
-  note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Langfuse $LANGFUSE_PORT; control plane :$CP_PORT"
+  note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Langfuse $LANGFUSE_PORT, board stub $BOARD_STUB_PORT; control plane :$CP_PORT"
 }
 
 check_create() {
   section "Check 1 — create returns a key, a replay is stable, and reads hide it"
   local idem="acceptance-$ACCEPT_STAMP-$(openssl rand -hex 4)"
   local body
-  body=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s}' \
-    "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS")
+  body=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s,"external_ref":{"provider":"github","board":"%s","item":"%s"}}' \
+    "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS" \
+    "$BOARD_PROJECT" "$BOARD_ITEM")
   local code
   code=$(curl -sS -D "$ACCEPT_TMP/create.headers" -o "$ACCEPT_TMP/create.json" -w '%{http_code}' \
     -X POST "$API/v1/runs" \
@@ -308,6 +378,9 @@ check_create() {
   local location
   location=$(grep -i '^location:' "$ACCEPT_TMP/create.headers" | tr -d '\r' | awk '{print $2}' || true)
   assert_eq "$location" "/v1/runs/$RUN_ID" "Location header"
+  assert_eq "$(jq -r '.external_ref.item // empty' "$ACCEPT_TMP/create.json")" "$BOARD_ITEM" "create external_ref item"
+  assert_eq "$(jq -r '.external_ref.board // empty' "$ACCEPT_TMP/create.json")" "$BOARD_PROJECT" "create external_ref board"
+  assert_eq "$(jq -r '.external_ref.provider // empty' "$ACCEPT_TMP/create.json")" github "create external_ref provider"
   RUN_STATUSES=("$status")
   TIMELINE="t+0s create=$status"
   local replay_code
@@ -331,6 +404,8 @@ check_create() {
     assert_eq "$(jq -r 'has("key")' "$ACCEPT_TMP/read.json")" false "GET body has a key field"
     assert_eq "$(jq -r '.key // empty' "$ACCEPT_TMP/read.json")" "" "GET key value"
     assert_eq "$(jq -r '.key_alias // empty' "$ACCEPT_TMP/read.json")" "$RUN_ALIAS" "GET key_alias"
+    assert_eq "$(jq -r '.external_ref.item // empty' "$ACCEPT_TMP/read.json")" "$BOARD_ITEM" "GET external_ref item"
+    assert_eq "$(jq -r '.external_ref.provider // empty' "$ACCEPT_TMP/read.json")" github "GET external_ref provider"
     record_status "$(jq -r '.status // empty' "$ACCEPT_TMP/read.json")"
   fi
 }
@@ -769,6 +844,167 @@ print(json.dumps({
   note "ClickHouse synthetic output: $synth_output"
 }
 
+# board_state reads the stub's single card.
+board_state() {
+  curl -sS --max-time 5 "$BOARD_STUB_URL/_state" 2>/dev/null || true
+}
+
+# board_field prints one jq expression over the stub's card.
+board_field() {
+  board_state | jq -r "$1 // empty" 2>/dev/null || true
+}
+
+# board_reset puts the stub back to one card in Todo, with no comments and no
+# injected faults.
+board_reset() {
+  curl -sS --max-time 5 -X POST "$BOARD_STUB_URL/_reset" >/dev/null
+}
+
+# board_fail_move makes every move answer 504, the way GitHub ends a request it
+# gave up on: the mutation may or may not have applied.
+board_fail_move() {
+  curl -sS --max-time 5 -X POST "$BOARD_STUB_URL/_fail" -H 'Content-Type: application/json' \
+    -d '{"op":"move","code":504,"times":100}' >/dev/null
+}
+
+# create_board_run creates one run for workspace that names the acceptance card,
+# and prints its id. Each run here is a full run: the handoff only happens when
+# the workflow ends.
+create_board_run() {
+  local workspace="$1"
+  local idem="acceptance-board-$ACCEPT_STAMP-$(openssl rand -hex 4)"
+  local request code
+  request=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s,"external_ref":{"provider":"github","board":"%s","item":"%s"}}' \
+    "$workspace" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS" \
+    "$BOARD_PROJECT" "$BOARD_ITEM")
+  code=$(curl -sS -o "$ACCEPT_TMP/board-create.json" -w '%{http_code}' \
+    -X POST "$API/v1/runs" \
+    -H "Authorization: Bearer $DEV_TOKEN" \
+    -H "Idempotency-Key: $idem" \
+    -H 'Content-Type: application/json' \
+    -d "$request" || true)
+  if [ "$code" != 201 ]; then
+    fail "POST /v1/runs for $workspace returned HTTP $code"
+    detail "$(head -c 300 "$ACCEPT_TMP/board-create.json" 2>/dev/null || true)"
+    return 1
+  fi
+  jq -r '.id // empty' "$ACCEPT_TMP/board-create.json"
+}
+
+# await_run polls one run to a terminal status and sets LAST_STATUS and
+# LAST_BODY.
+await_run() {
+  local id="$1" code="" deadline=$(( $(date +%s) + RUN_TIMEOUT_SECONDS + 60 ))
+  LAST_STATUS=""
+  LAST_BODY="$ACCEPT_TMP/run-$id.json"
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    code=$(curl -sS -o "$LAST_BODY" -w '%{http_code}' \
+      "$API/v1/runs/$id" -H "Authorization: Bearer $DEV_TOKEN" || true)
+    if [ "$code" != 200 ]; then
+      fail "GET /v1/runs/$id returned HTTP $code"
+      return 1
+    fi
+    LAST_STATUS=$(jq -r '.status // empty' "$LAST_BODY")
+    case "$LAST_STATUS" in
+      succeeded | failed | canceled | budget_exhausted) return 0 ;;
+    esac
+    sleep 1
+  done
+  fail "run $id never reached a terminal status"
+  return 1
+}
+
+# await_card polls the stub until the card's column and comment count are what
+# the handoff should have produced, and sets CARD_COLUMN and CARD_COMMENTS.
+await_card() {
+  local column="$1" comments="$2" deadline=$(( $(date +%s) + 90 ))
+  CARD_COLUMN=""
+  CARD_COMMENTS=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    CARD_COLUMN=$(board_field '.column')
+    CARD_COMMENTS=$(board_field '.comments | length')
+    if [ "$CARD_COLUMN" = "$column" ] && [ "$CARD_COMMENTS" = "$comments" ]; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# card_comment prints the card's first comment, flattened onto one line.
+card_comment() {
+  board_state | jq -r '.comments[0] // ""' 2>/dev/null | tr '\n' ' ' || true
+}
+
+check_handoff() {
+  section "Check 7 — every terminal path lands its card; an unconfirmable move is recorded"
+  local comment code run_error budget
+  budget=$(printf '%.4f' "$BUDGET_USD")
+
+  # Result 2. The run from check 1 named a card, so its workflow moved the card
+  # and commented. The handoff runs in the terminal cleanup after the revoke, so
+  # poll the card rather than assume the two happen together.
+  await_card "$BOARD_SUCCESS_COLUMN" 1
+  assert_eq "$CARD_COLUMN" "$BOARD_SUCCESS_COLUMN" "successful run: card column"
+  assert_eq "$CARD_COMMENTS" 1 "successful run: comment count"
+  comment=$(card_comment)
+  assert_contains "$comment" "$RUN_ID" "successful run: comment names the run"
+  assert_contains "$comment" "succeeded" "successful run: comment names the outcome"
+  assert_contains "$comment" "$budget" "successful run: comment names the budget"
+  note "card column: $CARD_COLUMN; comments: $CARD_COMMENTS"
+  note "comment: $(printf '%s' "$comment" | cut -c1-240)"
+
+  # Result 3. A canceled run is terminal without succeeding, so it lands in the
+  # failure column and says canceled. The cancel arrives long before the pod can
+  # finish, which is what makes the outcome deterministic.
+  board_reset
+  local canceled_id
+  canceled_id=$(create_board_run "$WORKSPACE_ID") || return 1
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $canceled_id"
+  code=$(curl -sS -o /dev/null -w '%{http_code}' \
+    -X POST "$API/v1/runs/$canceled_id/cancel" \
+    -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 202 "canceled run: cancel HTTP"
+  await_run "$canceled_id" || return 1
+  assert_eq "$LAST_STATUS" canceled "canceled run: status"
+  await_card "$BOARD_FAILURE_COLUMN" 1
+  assert_eq "$CARD_COLUMN" "$BOARD_FAILURE_COLUMN" "canceled run: card column"
+  assert_eq "$CARD_COMMENTS" 1 "canceled run: comment count"
+  comment=$(card_comment)
+  assert_contains "$comment" "$canceled_id" "canceled run: comment names the run"
+  assert_contains "$comment" "canceled" "canceled run: comment names the outcome"
+  note "canceled run $canceled_id: card column $CARD_COLUMN, comments $CARD_COMMENTS"
+  note "comment: $(printf '%s' "$comment" | cut -c1-240)"
+
+  # Result 4. A move the board refuses to confirm. The card may or may not have
+  # moved, so the platform must say so rather than claim it landed.
+  board_reset
+  board_fail_move
+  local unconfirmed_id
+  unconfirmed_id=$(create_board_run "$WORKSPACE_ID") || return 1
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $unconfirmed_id"
+  await_run "$unconfirmed_id" || return 1
+  assert_eq "$LAST_STATUS" succeeded "unconfirmed move: run status"
+  run_error=$(jq -r '.error // empty' "$LAST_BODY")
+  assert_contains "$run_error" "board_move_unconfirmed:" "unconfirmed move: run error"
+  assert_eq "$(board_field '.column')" Todo "unconfirmed move: card column"
+  assert_eq "$(board_field '.comments | length')" 0 "unconfirmed move: comment count"
+  note "unconfirmed move: $(printf '%s' "$run_error" | cut -c1-240)"
+
+  # Result 5. A workspace with no board objects. The handoff must name the object
+  # that is missing, and the card must not be touched.
+  board_reset
+  local unconfigured_id
+  unconfigured_id=$(create_board_run "ws-unconfigured") || return 1
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $unconfigured_id"
+  await_run "$unconfigured_id" || return 1
+  run_error=$(jq -r '.error // empty' "$LAST_BODY")
+  assert_contains "$run_error" "board_move_unconfirmed:" "missing config: run error"
+  assert_contains "$run_error" "agento-board-ws-unconfigured" "missing config: object named"
+  assert_contains "$run_error" "ConfigMap" "missing config: object kind named"
+  assert_eq "$(board_field '.column')" Todo "missing config: card column"
+  assert_eq "$(board_field '.comments | length')" 0 "missing config: comment count"
+  note "missing config: $(printf '%s' "$run_error" | cut -c1-240)"
+}
+
 {
   printf '# Run API acceptance — %s\n\n' "$ACCEPT_STAMP"
   printf -- '- Host: `%s`\n' "$(hostname)"
@@ -778,6 +1014,8 @@ print(json.dumps({
   printf -- '- Run: workspace `%s`, project `%s`, spec `%s`, agent `%s`, model `%s`, budget `%s`, timeout `%ss`\n' \
     "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS"
   printf -- '- Control plane: host process on `:%s`; LiteLLM/Temporal/Langfuse through port-forwards.\n' "$CP_PORT"
+  printf -- '- Board: host stub for project `%s`, card `%s`; workspace objects `agento-board-%s`.\n' \
+    "$BOARD_PROJECT" "$BOARD_ITEM" "$WORKSPACE_ID"
   printf '\n'
 } | tee -a "$ACCEPT_TRANSCRIPT"
 
@@ -790,4 +1028,5 @@ check_model_call || true
 check_status || true
 check_revoke || true
 check_telemetry || true
+check_handoff || true
 finish

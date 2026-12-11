@@ -45,6 +45,16 @@ gatewayURL: http://agentgateway.agentgateway-system.svc/v1
 # agento-otel-collector (its chart fullnameOverride).
 agentOtelEndpoint: http://agento-otel-collector.control-plane.svc:4318
 
+# Board handoff. An empty provider disables it: a run with an external
+# reference then ends without a card, which is what a deployment with no
+# tracker runs. apiURL is the GitHub REST base; the adapter appends /graphql,
+# so a stub endpoint works the same way. The per-workspace Secret and
+# ConfigMap (agento-board-<workspace_id>) are not chart objects: they are
+# provisioned per team, and the control plane reads them at handoff time.
+board:
+  provider: ""
+  apiURL: "https://api.github.com"
+
 resources:
   requests:
     cpu: 100m

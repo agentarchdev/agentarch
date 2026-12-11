@@ -67,6 +67,12 @@ control-plane:
     namespace: default
     taskQueue: agento-runs
     worker: true
+  # Board handoff. An empty provider keeps it off. The per-workspace Secret and
+  # ConfigMap (agento-board-<workspace_id>) are provisioned per team, not by
+  # this chart; the control plane reads them at handoff time.
+  board:
+    provider: ""
+    apiURL: https://api.github.com
 
 # Vendored upstream chart (deploy/charts/agent-sandbox). The run adapter reads
 # the SandboxTemplate CRD in Phase 4, so the extensions controller must be on;

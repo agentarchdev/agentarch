@@ -25,12 +25,13 @@ These values are committed on purpose so a fresh clone can render a working loca
 ## Secrets the local stack mounts
 
 `make telemetry-install` runs `scripts/dev/bootstrap-secrets.sh`, which creates
-the four Secrets below. Keeping them in one idempotent script is what makes the
-acceptance reproducible from a fresh checkout instead of depending on Secrets
-someone created by hand. The script also creates the `control-plane` namespace
-if it is missing: `telemetry-prereqs` installs only cluster-scoped
-prerequisites, and the Helm passes have no `--create-namespace`, so nothing else
-in the documented install would.
+the Secrets below, plus the board Secret and its ConfigMap. Keeping them in one
+idempotent script is what makes the acceptance reproducible from a fresh
+checkout instead of depending on Secrets someone created by hand. The script
+also creates the `control-plane` namespace if it is missing:
+`telemetry-prereqs` installs only cluster-scoped prerequisites, and the Helm
+passes have no `--create-namespace`, so nothing else in the documented install
+would.
 
 | Secret | Keys | Source |
 | --- | --- | --- |
@@ -38,11 +39,22 @@ in the documented install would.
 | `agento-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `langfuse-init` | `LANGFUSE_INIT_ORG_*`, `LANGFUSE_INIT_PROJECT_*`, `LANGFUSE_INIT_USER_*` | Generated once (`pk-lf-`/`sk-lf-` keys). Langfuse's headless init consumes it through `langfuse.additionalEnvFrom`. |
 | `langfuse-otel-auth` | `LANGFUSE_OTLP_AUTH` | Always derived from `langfuse-init` as `base64(public:secret)`, so deleting this Secret repairs the exporter instead of leaving a stale pair. |
+| `agento-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
 
 The provider and Langfuse Secrets are created only when missing, so re-running
 the install keeps the running deployment's credentials stable. The first run
 needs `DEEPSEEK_API_KEY`; copy `dev/.env.example` to `dev/.env.local` and fill
 it in. No script prints a secret value.
+
+The board pair is re-applied on every run, like `agento-control-plane`: the
+stub accepts any token, so there is nothing to preserve. A workspace's objects
+are named `agento-board-<workspace_id>` in the platform namespace, and the
+handoff reads both at handoff time. The Secret carries either an App identity
+(`app_id`, `installation_id`, `private_key`, `webhook_secret`) or a static
+`token`, which wins when set. The ConfigMap of the same name carries
+`project_number`, `success_column`, and `failure_column`; it holds no secret
+material, which is why the mapping is a ConfigMap. The run-runtime Role grants
+`get`, `list`, and `watch` on ConfigMaps for exactly this read.
 
 If `langfuse-init` is missing while the Langfuse Postgres volume still exists,
 the bootstrap script stops instead of generating new keys: that database keeps

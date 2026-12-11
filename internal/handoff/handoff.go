@@ -1,0 +1,192 @@
+// Package handoff lands a finished run on its board card.
+//
+// It composes the three things a handoff needs: the workspace's mapping from
+// the cluster, a credential, and a board adapter. The run workflow calls it
+// through one activity, so the workflow never learns about GitHub, Secrets, or
+// installation tokens.
+//
+// Every mutation is treated as unconfirmed until the adapter reads the card
+// back, because no tracker offers a conditional write or an idempotency key.
+package handoff
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/bolacha/agento/internal/board"
+	"github.com/bolacha/agento/internal/board/githubapp"
+	"github.com/bolacha/agento/internal/boardconfig"
+)
+
+// ProviderGitHub is the only provider this slice supports.
+const ProviderGitHub = "github"
+
+// ErrPermanent marks a failure a retry cannot fix: configuration nobody has
+// created yet, a card or column the board does not have, or a mutation the
+// board did not confirm. The activity turns it into a non-retryable Temporal
+// error, so a run records the observation instead of retrying for minutes.
+var ErrPermanent = errors.New("handoff: permanent failure")
+
+// Request is one handoff.
+type Request struct {
+	// WorkspaceID selects the Secret and ConfigMap.
+	WorkspaceID string
+	// Provider names the tracker. Only github is supported in this slice.
+	Provider string
+	// Ref is the card the run was created for.
+	Ref board.ItemRef
+	// Status is the run's terminal status.
+	Status string
+	// RunID is the run's id. It is the marker a retried comment looks for.
+	RunID string
+	// BudgetUSD is what the run was allowed to spend.
+	BudgetUSD float64
+}
+
+// Outcome records what the handoff did, for the workflow log and for tests.
+type Outcome struct {
+	// Column is the column the card should now be in.
+	Column string
+	// Moved reports whether a move was attempted.
+	Moved bool
+	// Commented reports whether a comment was attempted.
+	Commented bool
+}
+
+// Tokens turns a workspace's credentials into a usable token.
+type Tokens interface {
+	Token(ctx context.Context, creds githubapp.Credentials) (string, error)
+}
+
+// Service performs handoffs. Its fields are interfaces so the workflow tests
+// can replace every dependency.
+type Service struct {
+	Configs  boardconfig.Provider
+	Tokens   Tokens
+	NewBoard func(ws boardconfig.Workspace, token string) board.Board
+}
+
+// Handoff resolves the workspace, moves the card, and comments on it.
+//
+// A card already in the target column is not moved again; the comment still
+// runs, because the adapter skips it when the marker is already present.
+//
+// Every error is either permanent (see ErrPermanent) or transient. A transient
+// error is worth another attempt; a permanent one is a fact to record, and the
+// activity says so to Temporal.
+func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
+	if req.Provider != ProviderGitHub {
+		return Outcome{}, permanentf("provider %q is not supported", req.Provider)
+	}
+	if s.Configs == nil || s.Tokens == nil || s.NewBoard == nil {
+		return Outcome{}, permanentf("service is not configured")
+	}
+
+	ws, err := s.Configs.Resolve(ctx, req.WorkspaceID)
+	if err != nil {
+		resolved := fmt.Errorf("resolve workspace %q: %w", req.WorkspaceID, err)
+		// Nobody can retry an object into existence; the owner has to create
+		// the Secret or ConfigMap the error names. Any other read failure is
+		// worth another attempt.
+		if errors.Is(err, boardconfig.ErrNotConfigured) {
+			return Outcome{}, permanent(resolved)
+		}
+		return Outcome{}, resolved
+	}
+	if ws.ProjectNumber != req.Ref.Board {
+		return Outcome{}, permanentf(
+			"card %s belongs to project %s, but workspace %q is configured for project %s",
+			req.Ref.Item, req.Ref.Board, req.WorkspaceID, ws.ProjectNumber,
+		)
+	}
+
+	column := ws.Column(req.Status)
+	if strings.TrimSpace(column) == "" {
+		return Outcome{}, permanentf("workspace %q has no column for status %q", req.WorkspaceID, req.Status)
+	}
+
+	// Credential minting stays retryable: GitHub answers 5xx for a busy
+	// installation as readily as it rejects a key, and the bound on attempts
+	// still ends the handoff.
+	token, err := s.Tokens.Token(ctx, githubapp.Credentials{
+		AppID:          ws.AppID,
+		InstallationID: ws.InstallationID,
+		PrivateKey:     ws.PrivateKey,
+		Token:          ws.Token,
+	})
+	if err != nil {
+		return Outcome{}, fmt.Errorf("credential for workspace %q: %w", req.WorkspaceID, err)
+	}
+
+	adapter := s.NewBoard(ws, token)
+	item, err := adapter.Read(ctx, req.Ref)
+	if err != nil {
+		return Outcome{}, classify(fmt.Errorf("read card %s: %w", req.Ref.Item, err))
+	}
+
+	outcome := Outcome{Column: column}
+	if item.Column != column {
+		if err := adapter.Move(ctx, req.Ref, column); err != nil {
+			return outcome, classify(fmt.Errorf("move card %s to %q: %w", req.Ref.Item, column, err))
+		}
+		outcome.Moved = true
+	}
+	if err := adapter.Comment(ctx, req.Ref, Body(req), req.RunID); err != nil {
+		return outcome, classify(fmt.Errorf("comment on card %s: %w", req.Ref.Item, err))
+	}
+	outcome.Commented = true
+	return outcome, nil
+}
+
+// classify marks an error permanent when another attempt cannot change it.
+//
+// The three board sentinels are that class: the adapter returns
+// ErrUnconfirmed only after reading the card back, so the observation is
+// final, and a missing card or column is a configuration fact. Anything else,
+// such as a transport failure before the read, is worth retrying.
+func classify(err error) error {
+	for _, sentinel := range []error{board.ErrUnconfirmed, board.ErrColumnAbsent, board.ErrItemAbsent} {
+		if errors.Is(err, sentinel) {
+			return permanent(err)
+		}
+	}
+	return err
+}
+
+// permanentf builds a permanent error whose message names what is wrong.
+func permanentf(format string, args ...any) error {
+	return permanent(fmt.Errorf(format, args...))
+}
+
+// permanent marks err as one a retry cannot fix. The marker stays out of the
+// message: a run's error field is read by a person, and "permanent failure"
+// tells them nothing the reason does not.
+func permanent(err error) error {
+	return permanentError{err: err}
+}
+
+type permanentError struct{ err error }
+
+func (e permanentError) Error() string { return e.err.Error() }
+
+func (e permanentError) Unwrap() error { return e.err }
+
+// Is lets errors.Is(err, ErrPermanent) answer true while leaving the wrapped
+// reason, and its own sentinel, intact.
+func (permanentError) Is(target error) bool { return target == ErrPermanent }
+
+// Body is the comment text. It names the run id because that id is also the
+// dedupe marker, and it names the cost because a person watching a board cares
+// what the work spent.
+func Body(req Request) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Agent run `%s` finished **%s**.\n\n", req.RunID, req.Status)
+	fmt.Fprintf(&b, "- Run: `%s`\n", req.RunID)
+	fmt.Fprintf(&b, "- Workspace: `%s`\n", req.WorkspaceID)
+	if req.BudgetUSD > 0 {
+		fmt.Fprintf(&b, "- Budget: $%.4f\n", req.BudgetUSD)
+	}
+	return b.String()
+}

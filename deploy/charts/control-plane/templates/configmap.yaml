@@ -2,6 +2,7 @@
 {{- $runtime := $global.runtime | default dict }}
 {{- $telemetry := $global.telemetry | default dict }}
 {{- $temporal := .Values.temporal | default dict }}
+{{- $board := .Values.board | default dict }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -27,3 +28,7 @@ data:
   TEMPORAL_NAMESPACE: {{ $temporal.namespace | default "default" | quote }}
   TEMPORAL_TASK_QUEUE: {{ $temporal.taskQueue | default "agento-runs" | quote }}
   WORKFLOW_WORKER: {{ dig "worker" true $temporal | quote }}
+  # An empty provider turns the board handoff off. The API URL is the REST
+  # base; the adapter appends /graphql, so a stub answers the same shape.
+  BOARD_PROVIDER: {{ dig "provider" "" $board | quote }}
+  BOARD_API_URL: {{ dig "apiURL" "https://api.github.com" $board | quote }}

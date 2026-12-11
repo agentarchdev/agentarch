@@ -1,0 +1,96 @@
+package workflow
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"go.temporal.io/sdk/temporal"
+
+	"github.com/bolacha/agento/internal/board"
+	"github.com/bolacha/agento/internal/handoff"
+	"github.com/bolacha/agento/internal/runs"
+)
+
+// HandoffRunner lands a finished run on its card. The control plane supplies
+// the real implementation; the workflow tests supply a fake.
+type HandoffRunner interface {
+	Handoff(ctx context.Context, req handoff.Request) (handoff.Outcome, error)
+}
+
+// HandoffRequest is the workflow's serializable view of one handoff. Workflow
+// history only holds plain values, so the activity input cannot carry the
+// handoff package's request type.
+type HandoffRequest struct {
+	WorkspaceID string  `json:"workspace_id"`
+	Provider    string  `json:"provider"`
+	Board       string  `json:"board"`
+	Item        string  `json:"item"`
+	Status      string  `json:"status"`
+	RunID       string  `json:"run_id"`
+	BudgetUSD   float64 `json:"budget_usd"`
+}
+
+// HandoffOutcome is what the activity reports back, for the workflow log and
+// for tests.
+type HandoffOutcome struct {
+	Column    string `json:"column"`
+	Moved     bool   `json:"moved"`
+	Commented bool   `json:"commented"`
+}
+
+// handoffRequest builds the activity input from the workflow input and the
+// status the run ended in.
+func handoffRequest(in Input, status runs.Status) HandoffRequest {
+	req := HandoffRequest{
+		WorkspaceID: in.WorkspaceID,
+		Status:      string(status),
+		RunID:       in.RunID,
+		BudgetUSD:   in.BudgetUSD,
+	}
+	if in.ExternalRef != nil {
+		req.Provider = in.ExternalRef.Provider
+		req.Board = in.ExternalRef.Board
+		req.Item = in.ExternalRef.Item
+	}
+	return req
+}
+
+// toHandoff translates the activity input into the handoff package's request.
+func (r HandoffRequest) toHandoff() handoff.Request {
+	return handoff.Request{
+		WorkspaceID: r.WorkspaceID,
+		Provider:    r.Provider,
+		Ref:         board.ItemRef{Board: r.Board, Item: r.Item},
+		Status:      r.Status,
+		RunID:       r.RunID,
+		BudgetUSD:   r.BudgetUSD,
+	}
+}
+
+// appendError adds an observation to a run's error without discarding an
+// earlier reason. A run that exhausted its budget and then failed to reach the
+// board shows both.
+func appendError(existing *string, addition string) *string {
+	addition = strings.TrimSpace(addition)
+	if addition == "" {
+		return existing
+	}
+	if existing == nil || strings.TrimSpace(*existing) == "" {
+		return &addition
+	}
+	combined := strings.TrimSpace(*existing) + "; " + addition
+	return &combined
+}
+
+// handoffReason returns the reason a run's error should show. Temporal wraps an
+// activity failure with its type and retryability, which says nothing to the
+// person reading the run; the application error's message does. A plain error,
+// such as the one a test fake returns, is used as it is.
+func handoffReason(err error) string {
+	var applicationErr *temporal.ApplicationError
+	if errors.As(err, &applicationErr) {
+		return applicationErr.Message()
+	}
+	return err.Error()
+}

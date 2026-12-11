@@ -287,3 +287,81 @@ checked against the tree on the same date and are not repeated in these tables.
 | U8 | Whether GitHub App installation tokens, Jira OAuth 2.0 app tokens, and Linear OAuth app tokens can be scoped to one team or board and produce an audit trail that names the agent. | Each provider's authentication, authorization, and audit-log docs, or a test action observed in the audit log. |
 | U9 | Webhook ordering guarantees for all three trackers, and whether GitHub automatically redelivers failed deliveries and for how long. | Provider webhook delivery docs, or an observed out-of-order or failed delivery. |
 | U10 | Whether each tracker can make a move plus a comment atomic, and whether any accepts an idempotency key or a delivery identifier that distinguishes "not applied" from "applied but unacknowledged". | The mutation and webhook docs, or a retry test after an induced timeout. |
+
+## Status on 2026-12-11
+
+The outbound half is implemented on GitHub Projects v2, in the working tree. A
+run carries an optional `external_ref` naming a project item. When the run
+reaches a terminal status, its workflow moves the card to the workspace's
+success or failure column, posts one comment naming the run id, the status, the
+workspace, and the budget, and reads each mutation back. The handoff runs after
+the run key is revoked, so a stalled board cannot keep a credential alive.
+
+| Half | State |
+| --- | --- |
+| Outbound move and comment | Implemented on GitHub Projects v2; exercised against a stub |
+| Live GitHub semantics | Unverified; no handoff against a real project |
+| Claim or lease on a card | Not built |
+| Webhook ingress and card-initiated runs | Not built; next phase |
+| Several projects per workspace | Not supported |
+
+This applies Option A narrowly: the tracker owns the card's column and the
+platform owns the run. The platform never infers a move from run state. If the
+read-back does not show the intended column, the run's `error` records
+`board_move_unconfirmed:` and the card stays where the board says it is. A
+workspace's mapping and credential live in one Secret and one ConfigMap, both
+named `agento-board-<workspace_id>`, read at handoff time. The Secret holds an
+App installation or a static token; the ConfigMap holds the project number and
+the two columns.
+
+### What the stub proves
+
+The automated proof is check 7 of `scripts/acceptance/run-slice.sh`. It starts
+`cmd/board-stub`, a host process built from this tree that answers the same
+GraphQL shapes the adapter sends, and drives real runs through the host control
+plane, the real workflow, the real adapter, and the real Kubernetes reads. The
+check records four outcomes: the card in the success column with one comment
+naming the run, the status, and the budget; a canceled run's card in the
+failure column with its own comment; an injected 504 on the move, which leaves
+`board_move_unconfirmed:` in the run's `error` and the card where it was; and a
+run for a workspace with no board objects, whose error names the missing
+`ConfigMap` and leaves the card alone. That covers the platform's path:
+validation, workspace resolution, column choice, the move, the comment, and the
+read-backs that confirm or refuse them. The transcript of a pass is written to
+`ledger/evidence/acceptance-<timestamp>.md`.
+
+What the stub cannot prove is GitHub's semantics: the live GraphQL schema and
+field ids, an App installation token against a real installation, the
+visibility of a comment immediately after it is posted, two concurrent writers
+on one item, and rate-limit responses. No handoff has run against a live GitHub
+project yet. The manual run with a real project number, item id, and credential
+is still pending.
+
+### The App credential question
+
+The per-workspace Secret accepts either an App installation or a static token, and this slice
+assumed the App. While writing the smoke runbook, research on 2026-12-11 found that GitHub's
+`ProjectV2Actor` union admits only `Team` and `User`, so a GitHub App cannot be a project
+collaborator; a 2026-04-17 community report shows an org-wide App install with Projects
+read/write returning `items.totalCount: 0`. An installation token may therefore not see a private
+project's items at all. That is documented behaviour plus one report, not something observed on
+this project, so the credential choice stays open: `docs/board-smoke.md` records the failure mode
+and the fallback, and the manual run decides between the two. If the App path fails, a workspace
+supplies a static token with project write, and the "one installation per team" answer in
+decision 5 becomes a person's token until the inbound phase revisits it. The adapter is unaffected
+either way: the credential is a Secret field, not a second code path.
+
+### What stays unbuilt
+
+The inbound half is the next phase and is deliberately not built. There is no
+claim or lease on a card, no webhook ingress, no signature verification, and no
+card-initiated run: nothing reads a card to start work. `webhook_secret` is
+part of the App key set because that phase will use it, but no outbound call
+reads it. The outbound half also does not create cards, and it does not write
+the run id onto the card as a field; the comment is the link in this direction.
+
+Q1 is settled for this adapter: the column is the `Status` single-select field.
+Q2 and Q10 are answered for GitHub (no precondition and no idempotency key, so
+a read-back is the only confirmation). Q3 and Q4 are partially answered by a
+per-workspace App installation or static token, with no rotation path. Q5, Q6,
+Q7, and Q9 remain open, and the Jira and Linear paths are untouched.
