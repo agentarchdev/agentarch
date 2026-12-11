@@ -142,10 +142,11 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 
 // classify marks an error permanent when another attempt cannot change it.
 //
-// The three board sentinels are that class: the adapter returns
-// ErrUnconfirmed only after reading the card back, so the observation is
-// final, and a missing card or column is a configuration fact. Anything else,
-// such as a transport failure before the read, is worth retrying.
+// The three board sentinels are that class. ErrUnconfirmed means a mutation
+// may have applied even though its response was lost, so the run's error
+// records the ambiguity rather than claiming an outcome; a missing card or
+// column is a configuration fact. Anything else, such as a transport failure
+// before a read, is worth retrying.
 func classify(err error) error {
 	for _, sentinel := range []error{board.ErrUnconfirmed, board.ErrColumnAbsent, board.ErrItemAbsent} {
 		if errors.Is(err, sentinel) {

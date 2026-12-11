@@ -71,7 +71,7 @@ func New(cfg Config, client doer) *Adapter {
 
 // Read returns the item's current column and whether it carries a comment.
 func (a *Adapter) Read(ctx context.Context, ref board.ItemRef) (board.Item, error) {
-	item, err := a.readProjectItem(ctx, ref)
+	item, err := a.readProjectItem(ctx, ref, readRequest)
 	if err != nil {
 		return board.Item{}, err
 	}
@@ -85,7 +85,7 @@ func (a *Adapter) Read(ctx context.Context, ref board.ItemRef) (board.Item, erro
 // Move resolves column to a single-select option, writes it, and confirms it by
 // reading the item's field value back.
 func (a *Adapter) Move(ctx context.Context, ref board.ItemRef, column string) error {
-	item, err := a.readProjectItem(ctx, ref)
+	item, err := a.readProjectItem(ctx, ref, readRequest)
 	if err != nil {
 		return err
 	}
@@ -105,11 +105,13 @@ func (a *Adapter) Move(ctx context.Context, ref board.ItemRef, column string) er
 	input.Input.ItemID = item.ID
 	input.Input.FieldID = field.ID
 	input.Input.Value.SingleSelectOptionID = optionID
-	if err := a.execute(ctx, updateFieldMutation, input, &struct{}{}); err != nil {
+	if err := a.execute(ctx, updateFieldMutation, input, &struct{}{}, mutationRequest); err != nil {
 		return err
 	}
 
-	after, err := a.readProjectItem(ctx, ref)
+	// The write may have landed even if this read cannot complete, so a
+	// timeout or 502 here is unconfirmed rather than a retryable read error.
+	after, err := a.readProjectItem(ctx, ref, mutationRequest)
 	if err != nil {
 		return err
 	}
@@ -123,7 +125,9 @@ func (a *Adapter) Move(ctx context.Context, ref board.ItemRef, column string) er
 // confirms the marker by reading the comments back. The marker makes a retried
 // handoff safe: a comment that landed despite a lost response is not repeated.
 func (a *Adapter) Comment(ctx context.Context, ref board.ItemRef, body, marker string) error {
-	item, err := a.readComments(ctx, ref)
+	// This read only decides whether to post; nothing has been mutated yet, so
+	// a failure stays retryable and a retry re-reads before posting.
+	item, err := a.readComments(ctx, ref, readRequest)
 	if err != nil {
 		return err
 	}
@@ -137,11 +141,13 @@ func (a *Adapter) Comment(ctx context.Context, ref board.ItemRef, body, marker s
 	var input addCommentVariables
 	input.Input.SubjectID = item.Content.ID
 	input.Input.Body = body
-	if err := a.execute(ctx, addCommentMutation, input, &struct{}{}); err != nil {
+	if err := a.execute(ctx, addCommentMutation, input, &struct{}{}, mutationRequest); err != nil {
 		return err
 	}
 
-	after, err := a.readComments(ctx, ref)
+	// The comment may have landed even if this confirmation read cannot
+	// complete, so a failure here is unconfirmed, not a retryable read error.
+	after, err := a.readComments(ctx, ref, mutationRequest)
 	if err != nil {
 		return err
 	}
@@ -152,19 +158,21 @@ func (a *Adapter) Comment(ctx context.Context, ref board.ItemRef, body, marker s
 }
 
 // readProjectItem reads the item, its project, the column field's options, and
-// the item's current field value.
-func (a *Adapter) readProjectItem(ctx context.Context, ref board.ItemRef) (itemNode, error) {
+// the item's current field value. kind says whether a failed request is
+// retryable or may have followed a mutation.
+func (a *Adapter) readProjectItem(ctx context.Context, ref board.ItemRef, kind requestKind) (itemNode, error) {
 	var data itemData
-	if err := a.execute(ctx, projectItemQuery, itemVariables{Item: ref.Item}, &data); err != nil {
+	if err := a.execute(ctx, projectItemQuery, itemVariables{Item: ref.Item}, &data, kind); err != nil {
 		return itemNode{}, err
 	}
 	return a.checkedItem(data.Item, ref)
 }
 
-// readComments reads the item's content and its comments.
-func (a *Adapter) readComments(ctx context.Context, ref board.ItemRef) (itemNode, error) {
+// readComments reads the item's content and its comments. kind says whether a
+// failed request is retryable or may have followed a mutation.
+func (a *Adapter) readComments(ctx context.Context, ref board.ItemRef, kind requestKind) (itemNode, error) {
 	var data itemData
-	if err := a.execute(ctx, itemCommentsQuery, itemVariables{Item: ref.Item}, &data); err != nil {
+	if err := a.execute(ctx, itemCommentsQuery, itemVariables{Item: ref.Item}, &data, kind); err != nil {
 		return itemNode{}, err
 	}
 	return a.checkedItem(data.Item, ref)
@@ -237,10 +245,25 @@ type response struct {
 	} `json:"errors"`
 }
 
-// execute posts one GraphQL operation. A lost, timed-out, or ambiguous
-// mutation is ErrUnconfirmed: the handler cannot tell whether GitHub applied
-// it, and returning nil would invent an outcome.
-func (a *Adapter) execute(ctx context.Context, query string, variables any, out any) error {
+// requestKind says whether a failed request may have changed the board.
+//
+// A readRequest is never ambiguous: nothing was mutated, so a timeout, 502, or
+// decode failure is a plain error a retry can fix. A mutationRequest may have
+// applied even when the response is lost, so those failures become
+// board.ErrUnconfirmed. The reads that confirm a mutation also pass
+// mutationRequest, because the mutation already happened by then.
+type requestKind int
+
+const (
+	readRequest requestKind = iota
+	mutationRequest
+)
+
+// execute posts one GraphQL operation. For a mutationRequest, a lost,
+// timed-out, or ambiguous response is ErrUnconfirmed: the handler cannot tell
+// whether GitHub applied it, and returning nil would invent an outcome. For a
+// readRequest the same failures stay plain and retryable.
+func (a *Adapter) execute(ctx context.Context, query string, variables any, out any, kind requestKind) error {
 	body, err := json.Marshal(request{Query: query, Variables: variables})
 	if err != nil {
 		return fmt.Errorf("github: encode request: %w", err)
@@ -256,10 +279,21 @@ func (a *Adapter) execute(ctx context.Context, query string, variables any, out 
 		req.Header.Set("Authorization", "Bearer "+a.token)
 	}
 
+	// ambiguous reports a failure whose effect cannot be established. Only a
+	// request that may have mutated the board is unconfirmed; the same
+	// failure on a read is a plain, retryable error.
+	ambiguous := func(format string, args ...any) error {
+		err := fmt.Errorf(format, args...)
+		if kind == mutationRequest {
+			return fmt.Errorf("%w: %v", board.ErrUnconfirmed, err)
+		}
+		return fmt.Errorf("github: %w", err)
+	}
+
 	resp, err := a.client.Do(req)
 	if err != nil {
 		if isTimeout(err) {
-			return fmt.Errorf("%w: %v", board.ErrUnconfirmed, err)
+			return ambiguous("request timed out: %v", err)
 		}
 		return fmt.Errorf("github: request failed: %w", err)
 	}
@@ -268,26 +302,26 @@ func (a *Adapter) execute(ctx context.Context, query string, variables any, out 
 	payload, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	switch {
 	case resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout:
-		return fmt.Errorf("%w: HTTP %d", board.ErrUnconfirmed, resp.StatusCode)
+		return ambiguous("HTTP %d", resp.StatusCode)
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return fmt.Errorf("github: HTTP %d: %s", resp.StatusCode, snippet(payload))
 	}
 	if readErr != nil {
-		return fmt.Errorf("%w: read response: %v", board.ErrUnconfirmed, readErr)
+		return ambiguous("read response: %v", readErr)
 	}
 
 	var envelope response
 	if err := json.Unmarshal(payload, &envelope); err != nil {
-		return fmt.Errorf("%w: decode response: %v", board.ErrUnconfirmed, err)
+		return ambiguous("decode response: %v", err)
 	}
 	if len(envelope.Errors) > 0 {
-		return fmt.Errorf("%w: %s", board.ErrUnconfirmed, envelope.Errors[0].Message)
+		return ambiguous("%s", envelope.Errors[0].Message)
 	}
 	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
-		return fmt.Errorf("%w: response carried no data", board.ErrUnconfirmed)
+		return ambiguous("response carried no data")
 	}
 	if err := json.Unmarshal(envelope.Data, out); err != nil {
-		return fmt.Errorf("%w: decode data: %v", board.ErrUnconfirmed, err)
+		return ambiguous("decode data: %v", err)
 	}
 	return nil
 }

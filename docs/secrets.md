@@ -18,7 +18,11 @@ subchart renders them from `control-plane.devSecrets` instead.
 
 CI enforces the convention: the `guard` job fails if the `local-dev` marker
 appears anywhere outside `deploy/values-local.yaml`, the root design-document
-`values-local.yaml`, and `docs/`.
+`values-local.yaml`, `scripts/dev/bootstrap-secrets.sh`, and `docs/`. The
+script is the local profile in shell form: it writes the same DEV ONLY
+literals into the cluster's Secrets because the local install disables the
+subchart that would render them, and it is never part of a shared-environment
+install.
 
 These values are committed on purpose so a fresh clone can render a working local chart. They must never be used on a cluster that holds real data. Production values set `existingSecret` to a pre-created Secret and leave `devSecrets` empty.
 

@@ -13,10 +13,11 @@
 #   6. the run's own trace carries the five dimensions in Langfuse, and a
 #      synthetic fake-key span reads [REDACTED]
 #   7. the run's card moved to the success column with one comment naming the
-#      run and the budget; a canceled run landed in the failure column; a move
-#      the board refused to confirm recorded board_move_unconfirmed: and left
-#      the card alone; and a workspace with no board objects failed by naming
-#      the missing object
+#      run and the budget; canceled and failed runs landed in the failure
+#      column; a move the board refused to confirm recorded
+#      board_move_unconfirmed: and left the card alone; and workspaces with no
+#      objects, a missing Secret, a missing key, or an undefined column failed
+#      by naming what was missing
 #
 # Every observed value is written to ledger/evidence/acceptance-<timestamp>.md.
 # The script exits non-zero if any check fails. It is re-runnable on a cluster
@@ -34,6 +35,10 @@ CP_PORT="${CP_PORT:-18080}"
 API="http://127.0.0.1:$CP_PORT"
 RUN_TIMEOUT_SECONDS="${RUN_TIMEOUT_SECONDS:-120}"
 BUDGET_USD="${BUDGET_USD:-0.10}"
+# A model absent from dev/litellm-config.yaml's model_list. LiteLLM rejects the
+# request before calling an upstream, so the runner exits 1 deterministically
+# instead of timing out. Check 7 uses it to drive a real failed run.
+UNKNOWN_MODEL="${UNKNOWN_MODEL:-agento-acceptance-unknown-model}"
 WORKSPACE_ID="ws-acceptance"
 PROJECT_ID="proj-acceptance"
 SPEC_ID="spec-acceptance"
@@ -52,8 +57,12 @@ RUN_KEY=""
 RUN_ALIAS=""
 RUN_POD=""
 RUN_TRACE_ID=""
-# Extra runs the handoff check creates: canceled, unconfirmed, unconfigured.
+# Extra runs the handoff check creates: canceled, failed, unconfirmed, and the
+# result-5 workspaces.
 EXTRA_RUN_IDS=""
+# Test-only board workspaces the handoff check creates. Each name is used for
+# both the Secret and the ConfigMap; cleanup removes both.
+EXTRA_BOARD_NAMES=""
 RUN_STATUSES=()
 TIMELINE=""
 LITELLM_PORT=""
@@ -85,6 +94,10 @@ cleanup() {
     for extra in ${EXTRA_RUN_IDS:-}; do
       kubectl -n control-plane delete sandbox "run-$extra" --ignore-not-found --wait=false >/dev/null 2>&1
       kubectl -n control-plane delete secret "run-$extra" --ignore-not-found >/dev/null 2>&1
+    done
+    for extra in ${EXTRA_BOARD_NAMES:-}; do
+      kubectl -n control-plane delete secret "$extra" --ignore-not-found >/dev/null 2>&1
+      kubectl -n control-plane delete configmap "$extra" --ignore-not-found >/dev/null 2>&1
     done
   fi
   stop_pid "$CP_PID"
@@ -235,6 +248,12 @@ preflight() {
   wait_workload deployment langfuse-worker 300
   wait_workload deployment agento-otel-collector 180
   wait_workload deployment temporal-frontend 240
+  # Starting a workflow needs the history and matching services, not just the
+  # frontend. The install restarts the Temporal pods, and a frontend that is
+  # ready before its history service makes POST /v1/runs fail with 500.
+  wait_workload deployment temporal-history 240
+  wait_workload deployment temporal-matching 240
+  wait_workload deployment temporal-worker 240
   wait_workload deployment agentgateway 180
   wait_workload statefulset langfuse-clickhouse-0-0 300
   local tpl
@@ -343,13 +362,31 @@ check_create() {
   body=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s,"external_ref":{"provider":"github","board":"%s","item":"%s"}}' \
     "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS" \
     "$BOARD_PROJECT" "$BOARD_ITEM")
-  local code
-  code=$(curl -sS -D "$ACCEPT_TMP/create.headers" -o "$ACCEPT_TMP/create.json" -w '%{http_code}' \
-    -X POST "$API/v1/runs" \
-    -H "Authorization: Bearer $DEV_TOKEN" \
-    -H "Idempotency-Key: $idem" \
-    -H 'Content-Type: application/json' \
-    -d "$body" || true)
+  # The install restarts the Temporal pods, and their readiness probe is only a
+  # TCP socket, so a start can fail with "could not start the run workflow"
+  # before the history service is serving. Retry that specific error against
+  # the same Idempotency-Key: the handler revokes the key and discards the run
+  # when the start fails, so the retry starts a fresh run. Any other failure is
+  # reported at once.
+  local code deadline=$(( $(date +%s) + 180 )) attempt=0
+  while :; do
+    code=$(curl -sS -D "$ACCEPT_TMP/create.headers" -o "$ACCEPT_TMP/create.json" -w '%{http_code}' \
+      -X POST "$API/v1/runs" \
+      -H "Authorization: Bearer $DEV_TOKEN" \
+      -H "Idempotency-Key: $idem" \
+      -H 'Content-Type: application/json' \
+      -d "$body" || true)
+    if [ "$code" = 201 ]; then break; fi
+    if [ "$code" = 500 ] &&
+      grep -q 'could not start the run workflow' "$ACCEPT_TMP/create.json" 2>/dev/null &&
+      [ "$(date +%s)" -lt "$deadline" ]; then
+      attempt=$((attempt + 1))
+      note "create returned 500 while Temporal started; retrying (attempt $attempt)"
+      sleep 5
+      continue
+    fi
+    break
+  done
   assert_eq "$code" 201 "POST /v1/runs HTTP"
   if [ "$code" != 201 ]; then
     if [ -s "$ACCEPT_TMP/create.json" ]; then
@@ -405,6 +442,7 @@ check_create() {
     assert_eq "$(jq -r '.key // empty' "$ACCEPT_TMP/read.json")" "" "GET key value"
     assert_eq "$(jq -r '.key_alias // empty' "$ACCEPT_TMP/read.json")" "$RUN_ALIAS" "GET key_alias"
     assert_eq "$(jq -r '.external_ref.item // empty' "$ACCEPT_TMP/read.json")" "$BOARD_ITEM" "GET external_ref item"
+    assert_eq "$(jq -r '.external_ref.board // empty' "$ACCEPT_TMP/read.json")" "$BOARD_PROJECT" "GET external_ref board"
     assert_eq "$(jq -r '.external_ref.provider // empty' "$ACCEPT_TMP/read.json")" github "GET external_ref provider"
     record_status "$(jq -r '.status // empty' "$ACCEPT_TMP/read.json")"
   fi
@@ -867,15 +905,45 @@ board_fail_move() {
     -d '{"op":"move","code":504,"times":100}' >/dev/null
 }
 
+# ensure_board_configmap creates one workspace's ConfigMap and records its name
+# for cleanup. It is idempotent so a re-run after a failed cleanup still works.
+ensure_board_configmap() {
+  local name="$1" success="$2"
+  # Delete first so a previous run cannot leave a stale key behind. These are
+  # test-only objects; the acceptance workspace's own objects are not touched.
+  kubectl -n control-plane delete configmap "$name" --ignore-not-found >/dev/null 2>&1
+  kubectl -n control-plane create configmap "$name" \
+    --from-literal=project_number="$BOARD_PROJECT" \
+    --from-literal=success_column="$success" \
+    --from-literal=failure_column="$BOARD_FAILURE_COLUMN" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  EXTRA_BOARD_NAMES="$EXTRA_BOARD_NAMES $name"
+}
+
+# ensure_board_secret creates one workspace's Secret from the extra
+# --from-literal arguments and records its name for cleanup. Callers pass the
+# key set the case needs: a static token, or App fields with one missing.
+ensure_board_secret() {
+  local name="$1"
+  shift
+  # Delete first so the key set is exactly what the case needs; apply alone
+  # would keep a token from an earlier run and change the failure under test.
+  kubectl -n control-plane delete secret "$name" --ignore-not-found >/dev/null 2>&1
+  kubectl -n control-plane create secret generic "$name" "$@" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  EXTRA_BOARD_NAMES="$EXTRA_BOARD_NAMES $name"
+}
+
 # create_board_run creates one run for workspace that names the acceptance card,
 # and prints its id. Each run here is a full run: the handoff only happens when
-# the workflow ends.
+# the workflow ends. Pass a model to override the run's model.
 create_board_run() {
   local workspace="$1"
+  local model="${2:-$MODEL}"
   local idem="acceptance-board-$ACCEPT_STAMP-$(openssl rand -hex 4)"
   local request code
   request=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s,"external_ref":{"provider":"github","board":"%s","item":"%s"}}' \
-    "$workspace" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS" \
+    "$workspace" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$model" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS" \
     "$BOARD_PROJECT" "$BOARD_ITEM")
   code=$(curl -sS -o "$ACCEPT_TMP/board-create.json" -w '%{http_code}' \
     -X POST "$API/v1/runs" \
@@ -914,6 +982,24 @@ await_run() {
   return 1
 }
 
+# await_handoff_error polls the run until its error contains want. The workflow
+# sets the run's execution status before its deferred handoff runs, so a poll
+# that stops at the status can observe the error a moment later. This waits for
+# the handoff itself instead of racing it.
+await_handoff_error() {
+  local id="$1" want="$2" deadline=$(( $(date +%s) + 60 )) error=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    error=$(jq -r '.error // empty' "$LAST_BODY" 2>/dev/null || true)
+    case "$error" in
+      *"$want"*) return 0 ;;
+    esac
+    sleep 1
+    curl -sS -o "$LAST_BODY" "$API/v1/runs/$id" \
+      -H "Authorization: Bearer $DEV_TOKEN" >/dev/null 2>&1 || true
+  done
+  return 1
+}
+
 # await_card polls the stub until the card's column and comment count are what
 # the handoff should have produced, and sets CARD_COLUMN and CARD_COMMENTS.
 await_card() {
@@ -935,14 +1021,14 @@ card_comment() {
 }
 
 check_handoff() {
-  section "Check 7 — every terminal path lands its card; an unconfirmable move is recorded"
+  section "Check 7 — a terminal run lands its card; an unconfirmable move and missing configuration are recorded"
   local comment code run_error budget
   budget=$(printf '%.4f' "$BUDGET_USD")
 
   # Result 2. The run from check 1 named a card, so its workflow moved the card
   # and commented. The handoff runs in the terminal cleanup after the revoke, so
   # poll the card rather than assume the two happen together.
-  await_card "$BOARD_SUCCESS_COLUMN" 1
+  await_card "$BOARD_SUCCESS_COLUMN" 1 || fail "successful run: card never reached $BOARD_SUCCESS_COLUMN with one comment"
   assert_eq "$CARD_COLUMN" "$BOARD_SUCCESS_COLUMN" "successful run: card column"
   assert_eq "$CARD_COMMENTS" 1 "successful run: comment count"
   comment=$(card_comment)
@@ -957,7 +1043,7 @@ check_handoff() {
   # finish, which is what makes the outcome deterministic.
   board_reset
   local canceled_id
-  canceled_id=$(create_board_run "$WORKSPACE_ID") || return 1
+  canceled_id=$(create_board_run "$WORKSPACE_ID") || { fail "canceled run: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $canceled_id"
   code=$(curl -sS -o /dev/null -w '%{http_code}' \
     -X POST "$API/v1/runs/$canceled_id/cancel" \
@@ -965,7 +1051,7 @@ check_handoff() {
   assert_eq "$code" 202 "canceled run: cancel HTTP"
   await_run "$canceled_id" || return 1
   assert_eq "$LAST_STATUS" canceled "canceled run: status"
-  await_card "$BOARD_FAILURE_COLUMN" 1
+  await_card "$BOARD_FAILURE_COLUMN" 1 || fail "canceled run: card never reached $BOARD_FAILURE_COLUMN with one comment"
   assert_eq "$CARD_COLUMN" "$BOARD_FAILURE_COLUMN" "canceled run: card column"
   assert_eq "$CARD_COMMENTS" 1 "canceled run: comment count"
   comment=$(card_comment)
@@ -974,28 +1060,52 @@ check_handoff() {
   note "canceled run $canceled_id: card column $CARD_COLUMN, comments $CARD_COMMENTS"
   note "comment: $(printf '%s' "$comment" | cut -c1-240)"
 
+  # Result 3. A real failure, not a cancellation. UNKNOWN_MODEL is absent from
+  # dev/litellm-config.yaml's model_list, so LiteLLM rejects the completion
+  # before any upstream call; wget exits non-zero and the runner exits 1 at
+  # once. That is a deterministic pod failure, not a timeout or a race.
+  board_reset
+  local failed_id
+  failed_id=$(create_board_run "$WORKSPACE_ID" "$UNKNOWN_MODEL") || { fail "failed run: creating the run failed"; return 1; }
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $failed_id"
+  await_run "$failed_id" || return 1
+  assert_eq "$LAST_STATUS" failed "failed run: status"
+  assert_not_contains "$(jq -r '.error // empty' "$LAST_BODY")" "board_move_unconfirmed:" "failed run: handoff completed"
+  await_card "$BOARD_FAILURE_COLUMN" 1 || fail "failed run: card never reached $BOARD_FAILURE_COLUMN with one comment"
+  assert_eq "$CARD_COLUMN" "$BOARD_FAILURE_COLUMN" "failed run: card column"
+  assert_eq "$CARD_COMMENTS" 1 "failed run: comment count"
+  comment=$(card_comment)
+  assert_contains "$comment" "$failed_id" "failed run: comment names the run"
+  assert_contains "$comment" "failed" "failed run: comment names the outcome"
+  note "failed run $failed_id: card column $CARD_COLUMN, comments $CARD_COMMENTS"
+  note "comment: $(printf '%s' "$comment" | cut -c1-240)"
+
   # Result 4. A move the board refuses to confirm. The card may or may not have
-  # moved, so the platform must say so rather than claim it landed.
+  # moved, so the platform must say so rather than claim it landed. The workflow
+  # writes the execution status before its deferred handoff, so wait for the
+  # error itself.
   board_reset
   board_fail_move
   local unconfirmed_id
-  unconfirmed_id=$(create_board_run "$WORKSPACE_ID") || return 1
+  unconfirmed_id=$(create_board_run "$WORKSPACE_ID") || { fail "unconfirmed move: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $unconfirmed_id"
   await_run "$unconfirmed_id" || return 1
   assert_eq "$LAST_STATUS" succeeded "unconfirmed move: run status"
+  await_handoff_error "$unconfirmed_id" "board_move_unconfirmed:" || fail "unconfirmed move: run error never appeared"
   run_error=$(jq -r '.error // empty' "$LAST_BODY")
   assert_contains "$run_error" "board_move_unconfirmed:" "unconfirmed move: run error"
   assert_eq "$(board_field '.column')" Todo "unconfirmed move: card column"
   assert_eq "$(board_field '.comments | length')" 0 "unconfirmed move: comment count"
   note "unconfirmed move: $(printf '%s' "$run_error" | cut -c1-240)"
 
-  # Result 5. A workspace with no board objects. The handoff must name the object
-  # that is missing, and the card must not be touched.
+  # Result 5a. A workspace with no board objects. The handoff must name the
+  # object that is missing, and the card must not be touched.
   board_reset
   local unconfigured_id
-  unconfigured_id=$(create_board_run "ws-unconfigured") || return 1
+  unconfigured_id=$(create_board_run "ws-unconfigured") || { fail "missing config: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $unconfigured_id"
   await_run "$unconfigured_id" || return 1
+  await_handoff_error "$unconfigured_id" "board_move_unconfirmed:" || fail "missing config: run error never appeared"
   run_error=$(jq -r '.error // empty' "$LAST_BODY")
   assert_contains "$run_error" "board_move_unconfirmed:" "missing config: run error"
   assert_contains "$run_error" "agento-board-ws-unconfigured" "missing config: object named"
@@ -1003,6 +1113,61 @@ check_handoff() {
   assert_eq "$(board_field '.column')" Todo "missing config: card column"
   assert_eq "$(board_field '.comments | length')" 0 "missing config: comment count"
   note "missing config: $(printf '%s' "$run_error" | cut -c1-240)"
+
+  # Result 5b. A ConfigMap with no Secret. The handoff must name the Secret,
+  # and the card must not be touched.
+  board_reset
+  ensure_board_configmap "agento-board-ws-nosecret" "$BOARD_SUCCESS_COLUMN"
+  local no_secret_id
+  no_secret_id=$(create_board_run "ws-nosecret") || { fail "missing secret: creating the run failed"; return 1; }
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $no_secret_id"
+  await_run "$no_secret_id" || return 1
+  await_handoff_error "$no_secret_id" "board_move_unconfirmed:" || fail "missing secret: run error never appeared"
+  run_error=$(jq -r '.error // empty' "$LAST_BODY")
+  assert_contains "$run_error" "board_move_unconfirmed:" "missing secret: run error"
+  assert_contains "$run_error" "agento-board-ws-nosecret" "missing secret: object named"
+  assert_contains "$run_error" "Secret" "missing secret: object kind named"
+  assert_eq "$(board_field '.column')" Todo "missing secret: card column"
+  assert_eq "$(board_field '.comments | length')" 0 "missing secret: comment count"
+  note "missing secret: $(printf '%s' "$run_error" | cut -c1-240)"
+
+  # Result 5c. A Secret that lacks a key the handoff needs. The App fields are
+  # partial, so Resolve stops at the first absent key and names it. The card
+  # must not be touched.
+  board_reset
+  ensure_board_configmap "agento-board-ws-nokey" "$BOARD_SUCCESS_COLUMN"
+  ensure_board_secret "agento-board-ws-nokey" \
+    --from-literal=app_id=1 --from-literal=installation_id=2
+  local no_key_id
+  no_key_id=$(create_board_run "ws-nokey") || { fail "missing key: creating the run failed"; return 1; }
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $no_key_id"
+  await_run "$no_key_id" || return 1
+  await_handoff_error "$no_key_id" "board_move_unconfirmed:" || fail "missing key: run error never appeared"
+  run_error=$(jq -r '.error // empty' "$LAST_BODY")
+  assert_contains "$run_error" "board_move_unconfirmed:" "missing key: run error"
+  assert_contains "$run_error" "agento-board-ws-nokey" "missing key: object named"
+  assert_contains "$run_error" "private_key" "missing key: key named"
+  assert_eq "$(board_field '.column')" Todo "missing key: card column"
+  assert_eq "$(board_field '.comments | length')" 0 "missing key: comment count"
+  note "missing key: $(printf '%s' "$run_error" | cut -c1-240)"
+
+  # Result 5d. A column the stub's project does not define. The run succeeds,
+  # so its handoff targets success_column; the adapter refuses to guess which
+  # option was meant, and the card stays where it was.
+  board_reset
+  ensure_board_configmap "agento-board-ws-badcolumn" "Deployed"
+  ensure_board_secret "agento-board-ws-badcolumn" --from-literal=token=local-dev-board-token
+  local bad_column_id
+  bad_column_id=$(create_board_run "ws-badcolumn") || { fail "absent column: creating the run failed"; return 1; }
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $bad_column_id"
+  await_run "$bad_column_id" || return 1
+  await_handoff_error "$bad_column_id" "board_move_unconfirmed:" || fail "absent column: run error never appeared"
+  run_error=$(jq -r '.error // empty' "$LAST_BODY")
+  assert_contains "$run_error" "board_move_unconfirmed:" "absent column: run error"
+  assert_contains "$run_error" "Deployed" "absent column: column named"
+  assert_eq "$(board_field '.column')" Todo "absent column: card column"
+  assert_eq "$(board_field '.comments | length')" 0 "absent column: comment count"
+  note "absent column: $(printf '%s' "$run_error" | cut -c1-240)"
 }
 
 {

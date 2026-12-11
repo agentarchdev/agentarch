@@ -290,12 +290,13 @@ checked against the tree on the same date and are not repeated in these tables.
 
 ## Status on 2026-12-11
 
-The outbound half is implemented on GitHub Projects v2, in the working tree. A
-run carries an optional `external_ref` naming a project item. When the run
-reaches a terminal status, its workflow moves the card to the workspace's
-success or failure column, posts one comment naming the run id, the status, the
-workspace, and the budget, and reads each mutation back. The handoff runs after
-the run key is revoked, so a stalled board cannot keep a credential alive.
+The outbound half is implemented on GitHub Projects v2 and committed in this
+repository. A run carries an optional `external_ref` naming a project item.
+When the run reaches a terminal status, its workflow moves the card to the
+workspace's success or failure column, posts one comment naming the run id, the
+status, the workspace, and the budget, and reads each mutation back. The
+handoff runs after the run key is revoked, so a stalled board cannot keep a
+credential alive.
 
 | Half | State |
 | --- | --- |
@@ -320,14 +321,31 @@ The automated proof is check 7 of `scripts/acceptance/run-slice.sh`. It starts
 `cmd/board-stub`, a host process built from this tree that answers the same
 GraphQL shapes the adapter sends, and drives real runs through the host control
 plane, the real workflow, the real adapter, and the real Kubernetes reads. The
-check records four outcomes: the card in the success column with one comment
-naming the run, the status, and the budget; a canceled run's card in the
-failure column with its own comment; an injected 504 on the move, which leaves
-`board_move_unconfirmed:` in the run's `error` and the card where it was; and a
-run for a workspace with no board objects, whose error names the missing
-`ConfigMap` and leaves the card alone. That covers the platform's path:
-validation, workspace resolution, column choice, the move, the comment, and the
-read-backs that confirm or refuse them. The transcript of a pass is written to
+check records seven handoff scenarios: a successful run whose card lands in
+`Review` with one comment naming the run, the status, and the budget; a canceled
+run in `Blocked` with its own comment; a failed run, made deterministic by a
+model the local proxy has no deployment for, in `Blocked` with its own comment
+and no `board_move_unconfirmed:`; an injected 504 on the move, which leaves
+`board_move_unconfirmed:` in the run's `error` and the card where it was; a
+workspace with no ConfigMap, whose error names
+`ConfigMap control-plane/agento-board-ws-unconfigured`; a workspace with no
+Secret, whose error names `Secret control-plane/agento-board-ws-nosecret`; and a
+workspace missing `private_key` or naming a success column the board does not
+define (`"Deployed"`), whose error names the key or the column. Each of the
+four error scenarios leaves the card where it was.
+
+Check 7 does not drive `budget_exhausted`. The workflow classifies only a
+failed pod as budget exhaustion, and the shell runner makes one model call;
+the proxy allows that first call at zero spend, so the pod succeeds and the run
+ends `succeeded`. The status is unit-tested, and the ordering is checked
+(`ClassifyBudget` runs before the terminal write and the handoff after it, so
+the handoff sees the final status), but no cluster run ends that way. The user
+accepted this gap on 2026-12-11T19:31Z.
+
+That covers the platform's path in those scenarios: workspace resolution,
+column choice, the move, the comment, and the read-backs that confirm or
+refuse them. The 422 contract cases are covered by check 1 and the handler
+tests, not by check 7. The transcript of a pass is written to
 `ledger/evidence/acceptance-<timestamp>.md`.
 
 What the stub cannot prove is GitHub's semantics: the live GraphQL schema and
@@ -336,6 +354,15 @@ visibility of a comment immediately after it is posted, two concurrent writers
 on one item, and rate-limit responses. No handoff has run against a live GitHub
 project yet. The manual run with a real project number, item id, and credential
 is still pending.
+
+### Limits
+
+- **GitHub records no audit entry for a project item edit.** The platform's own
+  run `error` and evidence records are the audit for who moved a card; there is
+  no GitHub audit entry for the edit to consult.
+- **GitHub's filter escaping is unobserved.** This adapter reads by item id and
+  does not filter, so the limit does not bite here; a future lookup that
+  filters on a field value has to settle it first.
 
 ### The App credential question
 

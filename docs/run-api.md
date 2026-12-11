@@ -184,6 +184,12 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
   reader uses to recognise the duplicate.
 - **One project per workspace.** The ConfigMap holds one `project_number`; a
   workspace that uses several projects is not supported.
+- **GitHub records no audit entry for a project item edit.** The platform's own
+  run `error` and its evidence records are the audit for who moved a card;
+  there is no GitHub audit entry for the edit to consult.
+- **GitHub's filter escaping is unobserved.** This adapter reads by item id and
+  does not filter, so the limit does not bite here; a future lookup that
+  filters on a field value has to settle it first.
 - **GitHub's semantics are unobserved.** No handoff has run against a live
   GitHub project. Concurrent-writer behaviour, read-after-write visibility for
   comments, and rate-limit responses are not recorded; the automated check
@@ -284,12 +290,20 @@ The seven checks, in order:
 | 4 | `GET` walked `pending → running → succeeded` | status timeline, `pod_name`, null `error` |
 | 5 | The key is gone and a second revoke returns 204 | first and second revoke `204`; `/key/info` `status=deleted`; `/v1/models` `401` |
 | 6 | The run's own trace is sliceable by five dimensions; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, LiteLLM spans in the same trace, and the Langfuse v2 five-dimension match; then a synthetic fake-key span read back with `[REDACTED]` |
-| 7 | Every terminal path lands its card; an unconfirmable move is recorded | the success card's column and comment count, and a comment naming the run, the status, and the budget; a canceled run's card in the failure column with its own comment; for an injected 504 on the move, `board_move_unconfirmed:` in `error` and the card still in its original column; for a workspace with no board objects, the missing object named in `error` and the card untouched |
+| 7 | Seven handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no ConfigMap: error names `ConfigMap control-plane/agento-board-ws-unconfigured`; no Secret: error names `Secret control-plane/agento-board-ws-nosecret`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
 
 Check 7 runs the handoff against `cmd/board-stub`, a host process built from
 this tree that answers the same GraphQL shapes the adapter sends to GitHub. It
 exercises the platform's path, not GitHub's semantics; no live GitHub project
 is involved.
+
+Check 7 does not drive `budget_exhausted`. The workflow classifies only a
+failed pod as budget exhaustion, and the shell runner makes one model call;
+the proxy allows that first call at zero spend, so the pod succeeds and the run
+ends `succeeded`. The status is unit-tested, and the ordering is checked
+(`ClassifyBudget` runs before the terminal write and the handoff after it, so
+the handoff sees the final status), but no cluster run ends that way. The user
+accepted this gap on 2026-12-11T19:31Z.
 
 The script writes `ledger/evidence/acceptance-<timestamp>.md` with the observed
 values, not only `PASS`, and exits non-zero if any check fails. It never writes

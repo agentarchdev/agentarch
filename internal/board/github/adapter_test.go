@@ -388,7 +388,7 @@ func TestCommentMissingReadBack(t *testing.T) {
 	}
 }
 
-func TestAmbiguousResponsesAreUnconfirmed(t *testing.T) {
+func TestMutationAmbiguousResponsesAreUnconfirmed(t *testing.T) {
 	tests := []struct {
 		name      string
 		responses []responseSpec
@@ -435,6 +435,78 @@ func TestAmbiguousResponsesAreUnconfirmed(t *testing.T) {
 	}
 }
 
+// A read never mutated anything, so the same ambiguous responses stay plain
+// and retryable. The run's error must not claim an unconfirmed move.
+func TestReadFailuresStayRetryable(t *testing.T) {
+	tests := []struct {
+		name      string
+		responses []responseSpec
+	}{
+		{
+			name:      "bad gateway",
+			responses: []responseSpec{{status: http.StatusBadGateway, body: `upstream`}},
+		},
+		{
+			name:      "gateway timeout",
+			responses: []responseSpec{{status: http.StatusGatewayTimeout, body: `timeout`}},
+		},
+		{
+			name:      "graphql error",
+			responses: []responseSpec{{body: graphqlError}},
+		},
+		{
+			name:      "empty response",
+			responses: []responseSpec{{body: `{"data":null}`}},
+		},
+		{
+			name:      "malformed envelope",
+			responses: []responseSpec{{body: `not json`}},
+		},
+		{
+			name:      "malformed data",
+			responses: []responseSpec{{body: `{"data":{"item":"not-an-object"}}`}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake, srv := newFakeServer(t, tt.responses...)
+			adapter := newAdapter(t, fake, srv)
+
+			_, err := adapter.Read(context.Background(), testRef)
+			if err == nil {
+				t.Fatal("Read() error = nil, want an error")
+			}
+			if errors.Is(err, board.ErrUnconfirmed) {
+				t.Fatalf("Read() error = %v, want a plain retryable error", err)
+			}
+		})
+	}
+}
+
+// timeoutTransport fails the nth request with a client timeout so a test can
+// time out one step of a multi-call operation.
+type timeoutTransport struct {
+	base      http.RoundTripper
+	timeoutAt int
+	calls     int
+}
+
+func (t *timeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.calls++
+	if t.calls == t.timeoutAt {
+		return nil, timeoutError{}
+	}
+	return t.base.RoundTrip(req)
+}
+
+func newTimeoutAdapter(srv *httptest.Server, timeoutAt int) *Adapter {
+	return New(
+		Config{Endpoint: srv.URL, Token: "token-1"},
+		&http.Client{Transport: &timeoutTransport{base: srv.Client().Transport, timeoutAt: timeoutAt}},
+	)
+}
+
 type timeoutDoer struct{}
 
 func (timeoutDoer) Do(*http.Request) (*http.Response, error) {
@@ -447,11 +519,63 @@ func (timeoutError) Error() string   { return "i/o timeout" }
 func (timeoutError) Timeout() bool   { return true }
 func (timeoutError) Temporary() bool { return true }
 
-func TestClientTimeoutIsUnconfirmed(t *testing.T) {
+func TestReadTimeoutIsRetryable(t *testing.T) {
 	adapter := New(Config{Endpoint: "https://example.invalid/graphql"}, timeoutDoer{})
 
-	if _, err := adapter.Read(context.Background(), testRef); !errors.Is(err, board.ErrUnconfirmed) {
-		t.Fatalf("Read() error = %v, want ErrUnconfirmed for a client timeout", err)
+	_, err := adapter.Read(context.Background(), testRef)
+	if err == nil {
+		t.Fatal("Read() error = nil, want an error")
+	}
+	if errors.Is(err, board.ErrUnconfirmed) {
+		t.Fatalf("Read() error = %v, want a plain retryable error for a client timeout", err)
+	}
+}
+
+func TestMutationTimeoutIsUnconfirmed(t *testing.T) {
+	t.Run("move mutation", func(t *testing.T) {
+		_, srv := newFakeServer(t, responseSpec{body: projectItemTodo})
+		adapter := newTimeoutAdapter(srv, 2)
+
+		if err := adapter.Move(context.Background(), testRef, "Done"); !errors.Is(err, board.ErrUnconfirmed) {
+			t.Fatalf("Move() error = %v, want ErrUnconfirmed when the mutation times out", err)
+		}
+	})
+
+	t.Run("move read-back", func(t *testing.T) {
+		_, srv := newFakeServer(t,
+			responseSpec{body: projectItemTodo},
+			responseSpec{body: updateFieldOK},
+		)
+		adapter := newTimeoutAdapter(srv, 3)
+
+		if err := adapter.Move(context.Background(), testRef, "Done"); !errors.Is(err, board.ErrUnconfirmed) {
+			t.Fatalf("Move() error = %v, want ErrUnconfirmed when the read-back times out", err)
+		}
+	})
+
+	t.Run("comment post", func(t *testing.T) {
+		_, srv := newFakeServer(t,
+			responseSpec{body: commentsNone},
+			responseSpec{body: addCommentOK},
+		)
+		adapter := newTimeoutAdapter(srv, 3)
+
+		if err := adapter.Comment(context.Background(), testRef, "handoff for run-1", "run-1"); !errors.Is(err, board.ErrUnconfirmed) {
+			t.Fatalf("Comment() error = %v, want ErrUnconfirmed when the confirmation read times out", err)
+		}
+	})
+}
+
+func TestCommentDedupeReadTimeoutIsRetryable(t *testing.T) {
+	_, srv := newFakeServer(t)
+	adapter := newTimeoutAdapter(srv, 1)
+
+	err := adapter.Comment(context.Background(), testRef, "handoff for run-1", "run-1")
+	if err == nil {
+		t.Fatal("Comment() error = nil, want an error")
+	}
+	if errors.Is(err, board.ErrUnconfirmed) {
+		t.Fatalf("Comment() error = %v, want a plain retryable error before any mutation", err)
 	}
 }
 
