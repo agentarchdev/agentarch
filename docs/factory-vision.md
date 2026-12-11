@@ -282,11 +282,11 @@ order the work makes sense in, not what the user has decided.
 
 | Phase | User-visible outcome | Gated on |
 | --- | --- | --- |
-| 1. A card starts a run | Move a card into a column; exactly one run appears, and the existing handoff stamps the card when it ends | D1, plus one live outbound handoff |
+| 1. A card starts a run | Move a card into a column; exactly one run appears, and the existing handoff stamps the card when it ends | D1 (decided), plus one live outbound handoff |
 | 2. The factory is a folder | Edit YAML, and the next run uses the new agent, skills, and MCP servers, with no Go change and no control-plane redeploy | D4 |
-| 3. Policy per column | Each column says what happens — an agent, an orchestrator, or nothing — and the factory honors it | D3 |
-| 4. A run belongs to a person | Spend and audit name the person who moved the card, and a person who leaves can be cut off | D2 |
-| 5. Slack is where people answer | A DM for one person, a channel message for the team, and open/approve buttons that resume exactly one run | D5 |
+| 3. Policy per column | Each column says what happens — an agent, an orchestrator, or nothing — and the factory honors it | D3 (decided) |
+| 4. A run belongs to a person | Spend and audit name the person who moved the card, and a person who leaves can be cut off | D2 (decided) |
+| 5. Slack is where people answer | A DM for one person, a channel message for the team, and open/approve buttons that resume exactly one run | D5 (decided) |
 
 ### Which of the three comes first, honestly
 
@@ -494,6 +494,10 @@ slice has never touched live GitHub, so a single by-hand handoff has to pass
 before inbound is built on the same path. If the App cannot see a private
 project, choose (c): a static token path, and then inbound.
 
+**Decided 2026-12-11T19:38Z: (a).** Inbound webhooks are the next phase, gated on
+one live outbound handoff. If that handoff shows an App cannot see a private
+project, the static-token path is settled before inbound is built on it.
+
 **Unblocks.** Phase 1, and the shape of the inbound route.
 
 ### D2. How does a board account become a platform principal?
@@ -508,6 +512,10 @@ is the workspace's — so (a) degrades into (b) cleanly when the board cannot na
 a person. That fallback matters because whether the board payload names the
 human is **(unverified)** (H1). (c) is the honest description of today and the
 one that forecloses per-person spend permanently.
+
+**Decided 2026-12-11T19:38Z: (a), with the actor carried on every run.** The run
+records who acted even when the key it used belongs to the workspace, so the
+fallback needs no contract change later.
 
 **Unblocks.** Phase 4, approval authority in Phase 5, revocation, and any future
 chargeback.
@@ -525,6 +533,10 @@ validation error when two enabled policies can match one card at the same
 priority, and "unconfigured means nothing, said once on the card". First-match
 on a file's order is easy to read and impossible to reason about once two teams
 edit one repository.
+
+**Decided 2026-12-11T19:38Z: (b).** Policies are keyed by the provider's column
+identity, carry an explicit priority, and an ambiguous match is a validation
+error rather than a silent order.
 
 **Unblocks.** Phase 3, and the schema Phase 2 must leave room for.
 
@@ -552,6 +564,9 @@ Anyone in the workspace, including a Slack channel click.
 model, which is where the team already administers access, and it gives the
 policy a field for "this column needs the design lead". (b) is the right default
 when a column names nobody. (c) makes approval a popularity contest.
+
+**Decided 2026-12-11T19:38Z: (a).** The policy names the person or group; board
+write access is the fallback when it names nobody.
 
 **Unblocks.** Phase 5, and the approval half of H2.
 
