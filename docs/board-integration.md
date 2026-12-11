@@ -351,9 +351,12 @@ tests, not by check 7. The transcript of a pass is written to
 What the stub cannot prove is GitHub's semantics: the live GraphQL schema and
 field ids, an App installation token against a real installation, the
 visibility of a comment immediately after it is posted, two concurrent writers
-on one item, and rate-limit responses. No handoff has run against a live GitHub
-project yet. The manual run with a real project number, item id, and credential
-is still pending.
+on one item, and rate-limit responses. One handoff has now run against a live
+GitHub project, on 2026-12-11T21:09Z, with a static token: it moved a card,
+read the column back, commented, read the comment back, and restored the
+column, so the schema, the field and option ids, and both read-backs are
+observed. The App installation path is still unobserved, and so are concurrent
+writers and rate limits. The record is `ledger/evidence/board-smoke-live.md`.
 
 ### Limits
 
