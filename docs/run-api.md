@@ -15,12 +15,20 @@ projects the workflow's `run` query, so `GET` needs no database.
 
 | Status | Meaning |
 | --- | --- |
-| `pending` | The run record exists; the workflow is creating the Sandbox. |
-| `running` | The Sandbox reported `Ready=True`. |
+| `pending` | The run record exists; the workflow is creating the Sandbox and waiting for it to be scheduled and become Ready. Startup time is not charged to `timeout_seconds`. |
+| `running` | The Sandbox reported `Ready=True`; the execution timeout starts here. |
 | `succeeded` | The pod exited successfully (`Finished=True`, reason `PodSucceeded`). |
-| `failed` | The pod failed, the Sandbox disappeared before a terminal condition, or the Sandbox could not be created or watched. |
+| `failed` | The pod failed, the Sandbox did not become ready within `RUN_STARTUP_TIMEOUT`, the Sandbox disappeared before a terminal condition, or the Sandbox could not be created or watched. |
 | `budget_exhausted` | The pod failed and LiteLLM reports spend at or above `max_budget`. |
 | `canceled` | Cancellation was requested, or the Sandbox was suspended. |
+
+`timeout_seconds` bounds execution from the moment the Sandbox reports
+`running`, not from the create request. The wait for Ready is bounded
+separately by `RUN_STARTUP_TIMEOUT` (default `15m`): an expired readiness
+budget ends `failed` with
+`agent sandbox did not become ready within the <budget> startup budget`, while
+any other observation failure keeps `could not observe the agent sandbox`. A
+run in `pending` is waiting on the platform; that is normal, not a stall.
 
 The workflow records `pending`, then `running`, then the terminal state.
 Budget exhaustion is classified before the terminal write, so a client sees
@@ -37,9 +45,9 @@ RunWorkflow(ctx, in)
   set query "run"
   status = pending
   CreateRun(ref)          # read key, sign claims, create Secret + Sandbox
-  WaitReady(ref)          # one activity, polls every 2s, heartbeats
+  WaitReady(ref)          # one activity, bounded by RUN_STARTUP_TIMEOUT
   status = running
-  AwaitFinished(ref)      # one activity, polls every 2s, heartbeats
+  AwaitFinished(ref)      # one activity, bounded by timeout_seconds from here
   status = terminal
   defer on a disconnected context:
     CancelRun(ref)        # canceled runs only; best effort
@@ -48,7 +56,10 @@ RunWorkflow(ctx, in)
 ```
 
 The two watch activities poll the runtime adapter's `Status` every two
-seconds and record a heartbeat on every poll. The adapter's condition mapping
+seconds and record a heartbeat on every poll. `WaitReady` covers scheduling,
+image pull, and node provisioning; it is bounded by `RUN_STARTUP_TIMEOUT`, not
+by the run's `timeout_seconds`. `AwaitFinished` starts after `running`, so the
+execution budget counts from Ready. The adapter's condition mapping
 (`Finished`, then `Suspended`, then `Ready`) stays the single source of truth;
 an informer would duplicate it and pull client-go into the workflow package.
 Because the loop is inside one activity per phase, workflow history stays at
@@ -337,6 +348,13 @@ boundary is documented in `ledger/evidence/phase6-telemetry.md`.
 
 These are the slice's real limits, not placeholders:
 
+- **Startup has its own budget.** A run can sit in `pending` while its Sandbox
+  is scheduled and started, up to `RUN_STARTUP_TIMEOUT` (default `15m`). That
+  time does not consume `timeout_seconds`, which starts at `running`. An
+  expired startup budget ends `failed` with
+  `agent sandbox did not become ready within the <budget> startup budget`;
+  other observation failures keep `could not observe the agent sandbox`. A
+  slow node is therefore a startup problem, not an agent failure.
 - **Temporal retention is three days.** The run workflow is the record; after
   the retention window the query target is gone and `GET /v1/runs/{id}`
   answers 404. Extend retention before relying on older runs.
@@ -373,7 +391,8 @@ The control plane reads:
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP listen port. Acceptance starts its own process on `:18080`. |
 | `LITELLM_URL` | empty | LiteLLM base URL. Empty keeps the key client stubbed; the chart uses `http://litellm:4000` in-cluster. |
-| `RUN_KEY_TTL` | `24h` | Key lifetime when a run sets no `timeout_seconds`. A run's `timeout_seconds` wins. |
+| `RUN_KEY_TTL` | `24h` | Default execution window when a run sets no `timeout_seconds`; the window starts at `running`. The key is minted at create, before the pod exists, so its lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `1m`: a pod can wait minutes to be scheduled. |
+| `RUN_STARTUP_TIMEOUT` | `15m` | Readiness budget for the Sandbox to report `Ready=True`. Chart key `control-plane.runStartupTimeout` (subchart `runStartupTimeout`). Startup time is not charged to `timeout_seconds`. |
 | `RUNTIME_MODE` | `sandbox` | Runtime adapter. `kagent` is accepted by parsing but not implemented. |
 | `BOARD_PROVIDER` | empty | Board handoff provider. Empty lands no cards. `github` is the only accepted value; any other value fails startup. |
 | `BOARD_API_URL` | `https://api.github.com` | Board API base. The adapter appends `/graphql`, and the App token source appends its installation token path. A stub endpoint works the same way. |
@@ -394,9 +413,11 @@ agent span, so the acceptance does not depend on an application-side switch.
 
 The chart exposes the Temporal values as `control-plane.temporal.hostPort`,
 `control-plane.temporal.namespace`, `control-plane.temporal.taskQueue`, and
-`control-plane.temporal.worker`. It renders the LiteLLM URL, key TTL, run
-runtime, gateway, and agent telemetry endpoints into the control-plane
-ConfigMap, which the Deployment consumes with `envFrom`. The board handoff is
+`control-plane.temporal.worker`, and the startup budget as
+`control-plane.runStartupTimeout` (subchart `runStartupTimeout`). It renders
+the LiteLLM URL, key TTL, startup budget, run runtime, gateway, and agent
+telemetry endpoints into the control-plane ConfigMap, which the Deployment
+consumes with `envFrom`. The board handoff is
 `control-plane.board.provider` and `control-plane.board.apiURL`; the
 per-workspace Secret and ConfigMap are not chart objects, because a team
 provisions them. `docs/secrets.md` lists the credential keys; the

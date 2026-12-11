@@ -195,6 +195,11 @@ func testInput() Input {
 
 func (e *testEnv) execute(t *testing.T, setup func(*testsuite.TestWorkflowEnvironment)) (runs.View, error) {
 	t.Helper()
+	return e.executeInput(t, testInput(), setup)
+}
+
+func (e *testEnv) executeInput(t *testing.T, in Input, setup func(*testsuite.TestWorkflowEnvironment)) (runs.View, error) {
+	t.Helper()
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
@@ -203,7 +208,7 @@ func (e *testEnv) execute(t *testing.T, setup func(*testsuite.TestWorkflowEnviro
 	if setup != nil {
 		setup(env)
 	}
-	env.ExecuteWorkflow(RunWorkflow, testInput())
+	env.ExecuteWorkflow(RunWorkflow, in)
 
 	workflowErr := env.GetWorkflowError()
 	var view runs.View
@@ -271,6 +276,65 @@ func TestRunWorkflowSucceeds(t *testing.T) {
 	if env.runtime.statusCalls < 4 {
 		t.Fatalf("status polls = %d, want at least 4", env.runtime.statusCalls)
 	}
+}
+
+func TestRunWorkflowStartupBudgetExpires(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending)
+	in := testInput()
+	// The readiness budget is tiny so the test does not wait; the run's own
+	// timeout is deliberately longer so the startup wait cannot be mistaken
+	// for the execution budget.
+	in.StartupTimeout = 50 * time.Millisecond
+	in.Timeout = time.Second
+
+	view, err := env.executeInput(t, in, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if view.Run.Error == nil {
+		t.Fatal("run error is nil, want the startup budget outcome")
+	}
+	if !strings.Contains(*view.Run.Error, "did not become ready") {
+		t.Fatalf("run error = %q, want it to say the sandbox did not become ready", *view.Run.Error)
+	}
+	if !strings.Contains(*view.Run.Error, in.StartupTimeout.String()) {
+		t.Fatalf("run error = %q, want it to name the %s startup budget", *view.Run.Error, in.StartupTimeout)
+	}
+	if strings.Contains(*view.Run.Error, "could not observe") {
+		t.Fatalf("run error = %q, want the startup outcome, not could not observe", *view.Run.Error)
+	}
+	assertHistory(t, view.StatusHistory, runs.StatusPending, runs.StatusFailed)
+	assertOneRevoke(t, env)
+}
+
+func TestRunWorkflowLateReadyInsideStartupBudget(t *testing.T) {
+	states := make([]sandbox.RunState, 0, 102)
+	for range 100 {
+		states = append(states, sandbox.RunPending)
+	}
+	states = append(states, sandbox.RunRunning, sandbox.RunSucceeded)
+	env := newTestEnv(t, states...)
+
+	in := testInput()
+	// Ready arrives after the run's execution timeout would have expired, but
+	// inside the startup budget: execution counts from Ready, so the run must
+	// still reach running and then succeed.
+	in.Timeout = 20 * time.Millisecond
+	in.StartupTimeout = 2 * time.Second
+
+	view, err := env.executeInput(t, in, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusSucceeded {
+		t.Fatalf("status = %q, want succeeded after a late Ready", view.Run.Status)
+	}
+	assertHistory(t, view.StatusHistory,
+		runs.StatusPending, runs.StatusRunning, runs.StatusSucceeded)
+	assertOneRevoke(t, env)
 }
 
 func TestRunWorkflowAgentFailure(t *testing.T) {

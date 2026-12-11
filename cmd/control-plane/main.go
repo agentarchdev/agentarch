@@ -269,6 +269,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	startupTimeout, err := config.RunStartupTimeout()
+	if err != nil {
+		return err
+	}
 	keys, err := buildKeyClient(logger)
 	if err != nil {
 		return err
@@ -354,7 +358,8 @@ func run(logger *slog.Logger) error {
 		Projection:       projection,
 		Keys:             keys,
 		KeyTTL:           keyTTL,
-		Workflow:         runworkflow.NewStarter(temporalClient, taskQueue),
+		StartupTimeout:   startupTimeout,
+		Workflow:         runworkflow.NewStarter(temporalClient, taskQueue, startupTimeout),
 		SandboxNamespace: namespace,
 		UserAuth:         userAuth,
 		InternalAuth:     auth.NewInternal(internalToken),

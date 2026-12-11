@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/converter"
@@ -47,6 +48,18 @@ func encodedView(t *testing.T, view View) converter.EncodedValue {
 		t.Fatalf("marshal view: %v", err)
 	}
 	return jsonValue{data: data}
+}
+
+// countingProjection records whether the fallback was consulted.
+type countingProjection struct {
+	calls int
+	run   Run
+	err   error
+}
+
+func (c *countingProjection) Get(context.Context, string) (Run, error) {
+	c.calls++
+	return c.run, c.err
 }
 
 func TestTemporalProjectionMapsQueryResult(t *testing.T) {
@@ -153,12 +166,74 @@ func TestTemporalProjectionFallsBackWhenQueryNeverBecomesReady(t *testing.T) {
 	}
 }
 
-func TestTemporalProjectionFallbackUnknownRun(t *testing.T) {
-	client := &fakeQueryClient{err: serviceerror.NewQueryFailed("query handler not registered")}
-	projection := &TemporalProjection{Client: client, Attempts: 3, RetryDelay: 0, Fallback: NewMemoryStore()}
+func TestTemporalProjectionNotFoundDoesNotFallBack(t *testing.T) {
+	run := testRun("run-1")
+	fallback := &countingProjection{run: run}
+	client := &fakeQueryClient{err: serviceerror.NewNotFound("workflow not found")}
+	projection := &TemporalProjection{
+		Client: client, Attempts: 3, RetryDelay: 0,
+		Fallback: fallback, FallbackWindow: DefaultFallbackWindow,
+	}
 
-	if _, err := projection.Get(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
+	if _, err := projection.Get(context.Background(), run.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Get() error = %v, want ErrNotFound", err)
+	}
+	if fallback.calls != 0 {
+		t.Fatalf("fallback calls = %d, want 0 for a not-found query", fallback.calls)
+	}
+}
+
+func TestTemporalProjectionFallbackSkipsStaleRecord(t *testing.T) {
+	run := testRun("run-1")
+	run.CreatedAt = time.Now().Add(-2 * DefaultFallbackWindow)
+	run.UpdatedAt = run.CreatedAt
+	store := NewMemoryStore()
+	if _, err := store.Create(context.Background(), run, "idem-1", "hash", func(context.Context) (string, error) {
+		return "sk-1", nil
+	}); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+
+	client := &fakeQueryClient{err: serviceerror.NewQueryFailed("query handler not registered")}
+	projection := &TemporalProjection{
+		Client: client, Attempts: 3, RetryDelay: 0,
+		Fallback: store, FallbackWindow: DefaultFallbackWindow,
+	}
+
+	got, err := projection.Get(context.Background(), run.ID)
+	if err == nil {
+		t.Fatalf("Get() = %+v, want the query error for a stale create record", got)
+	}
+	if errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get() error = %v, want the query error, not ErrNotFound", err)
+	}
+	if got.ID != "" {
+		t.Fatalf("Get() id = %q, want no stale run", got.ID)
+	}
+}
+
+func TestTemporalProjectionFallbackSkipsTerminalRecord(t *testing.T) {
+	run := testRun("run-1")
+	run.Status = StatusSucceeded
+	store := NewMemoryStore()
+	if _, err := store.Create(context.Background(), run, "idem-1", "hash", func(context.Context) (string, error) {
+		return "sk-1", nil
+	}); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+
+	client := &fakeQueryClient{err: serviceerror.NewQueryFailed("query handler not registered")}
+	projection := &TemporalProjection{
+		Client: client, Attempts: 3, RetryDelay: 0,
+		Fallback: store, FallbackWindow: DefaultFallbackWindow,
+	}
+
+	got, err := projection.Get(context.Background(), run.ID)
+	if err == nil {
+		t.Fatalf("Get() = %+v, want the query error for a terminal create record", got)
+	}
+	if got.ID != "" {
+		t.Fatalf("Get() id = %q, want no stale run", got.ID)
 	}
 }
 

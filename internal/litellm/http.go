@@ -68,7 +68,16 @@ func NewHTTPClient(baseURL, masterKey string) (*HTTPClient, error) {
 	return &HTTPClient{
 		baseURL:   strings.TrimRight(parsed.String(), "/"),
 		masterKey: masterKey,
-		client:    &http.Client{Timeout: defaultTimeout},
+		client: &http.Client{
+			Timeout: defaultTimeout,
+			// These are one-off management calls, so a pooled connection is a
+			// liability rather than a saving. The proxy's uvicorn closes idle
+			// keep-alive sockets after about five seconds, and Go does not
+			// replay a POST with a body on a dead reused connection: the mint
+			// or revoke then fails with EOF, and a revoke EOF leaves the key
+			// alive past its run.
+			Transport: &http.Transport{DisableKeepAlives: true},
+		},
 	}, nil
 }
 

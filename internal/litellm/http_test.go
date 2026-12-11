@@ -440,3 +440,22 @@ func TestNewHTTPClientValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestNewHTTPClientDisablesKeepAlives pins the transport that prevents a
+// stale reused connection from failing a mint or revoke with EOF. The revoke
+// gap is the whole run, uvicorn closes idle keep-alive sockets after about
+// five seconds, and Go does not replay a POST with a body on a dead connection;
+// restoring the pool as a performance saving would bring the key leak back.
+func TestNewHTTPClientDisablesKeepAlives(t *testing.T) {
+	client, err := NewHTTPClient("http://localhost:4000", testMasterKey)
+	if err != nil {
+		t.Fatalf("NewHTTPClient() unexpected error: %v", err)
+	}
+	transport, ok := client.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport with keep-alives disabled", client.client.Transport)
+	}
+	if !transport.DisableKeepAlives {
+		t.Fatal("keep-alives are enabled: a connection pooled across a run can be closed by the proxy, and a revoke's POST is not replayed")
+	}
+}

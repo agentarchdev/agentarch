@@ -20,6 +20,11 @@ const DefaultMetaAgentPort = 8081
 // DefaultRunKeyTTL is the virtual-key lifetime when RUN_KEY_TTL is unset.
 const DefaultRunKeyTTL = 24 * time.Hour
 
+// DefaultRunStartupTimeout is how long a run may wait for its Sandbox to
+// become ready when RUN_STARTUP_TIMEOUT is unset. It is separate from the
+// run's own timeout_seconds, which measures execution from Ready.
+const DefaultRunStartupTimeout = 15 * time.Minute
+
 // Defaults for the run runtime and the claims token.
 const (
 	DefaultSandboxNamespace  = "control-plane"
@@ -110,6 +115,23 @@ func RunKeyTTL() (time.Duration, error) {
 		return 0, fmt.Errorf("invalid RUN_KEY_TTL %q: must be a positive duration such as 24h", raw)
 	}
 	return ttl, nil
+}
+
+// RunStartupTimeout returns RUN_STARTUP_TIMEOUT, or
+// DefaultRunStartupTimeout when it is unset. It rejects values that are not a
+// positive duration.
+func RunStartupTimeout() (time.Duration, error) {
+	raw := os.Getenv("RUN_STARTUP_TIMEOUT")
+	if raw == "" {
+		return DefaultRunStartupTimeout, nil
+	}
+	timeout, err := time.ParseDuration(raw)
+	if err != nil || timeout <= 0 {
+		return 0, fmt.Errorf(
+			"invalid RUN_STARTUP_TIMEOUT %q: must be a positive duration such as 15m", raw,
+		)
+	}
+	return timeout, nil
 }
 
 // DevAuthToken returns CONTROL_PLANE_DEV_AUTH_TOKEN. An empty value disables

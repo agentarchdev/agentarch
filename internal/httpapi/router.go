@@ -28,6 +28,9 @@ type Deps struct {
 	// KeyTTL is the virtual-key lifetime used when a run sets no timeout.
 	// Zero leaves the request without a duration.
 	KeyTTL time.Duration
+	// StartupTimeout is the platform's readiness budget. A run's key is
+	// minted before its pod exists, so its lifetime includes this budget.
+	StartupTimeout time.Duration
 	// Workflow starts and cancels the run workflow. The workflow owns run
 	// creation, every status transition, and revocation.
 	Workflow runs.Workflow
@@ -45,7 +48,7 @@ type Deps struct {
 // New builds the run API router. Register /healthz and /version on the
 // returned mux; they are intentionally outside auth.
 func New(d Deps) *http.ServeMux {
-	h := &handlers{deps: d}
+	h := &handlers{deps: d, locks: newKeyLocks()}
 	mux := http.NewServeMux()
 	mux.Handle("POST /v1/runs", requireAuth(d.UserAuth, http.HandlerFunc(h.createRun)))
 	mux.Handle("GET /v1/runs/{run_id}", requireAuth(d.UserAuth, http.HandlerFunc(h.getRun)))

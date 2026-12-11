@@ -156,6 +156,44 @@ func TestRunKeyTTL(t *testing.T) {
 	}
 }
 
+func TestRunStartupTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "unset uses 15m", env: "", want: DefaultRunStartupTimeout},
+		{name: "valid override", env: "2m", want: 2 * time.Minute},
+		{name: "zero is invalid", env: "0s", wantErr: true},
+		{name: "negative is invalid", env: "-1m", wantErr: true},
+		{name: "non-duration is invalid", env: "soon", wantErr: true},
+		{name: "bare number is invalid", env: "900", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("RUN_STARTUP_TIMEOUT", tt.env)
+			got, err := RunStartupTimeout()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("RunStartupTimeout() with RUN_STARTUP_TIMEOUT=%q: want error, got %v", tt.env, got)
+				}
+				if !strings.Contains(err.Error(), "RUN_STARTUP_TIMEOUT") {
+					t.Fatalf("error does not name the field: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RunStartupTimeout() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("RunStartupTimeout() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestLiteLLMMasterKey(t *testing.T) {
 	t.Run("unset is empty", func(t *testing.T) {
 		t.Setenv("LITELLM_MASTER_KEY", "")

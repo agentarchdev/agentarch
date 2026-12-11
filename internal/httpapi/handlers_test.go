@@ -24,6 +24,8 @@ const (
 	internalToken = "internal-token"
 	testRunID     = "11111111-1111-4111-8111-111111111111"
 	validBody     = `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder","model":"deepseek-chat"}`
+	// testStartupTimeout mirrors the chart's RUN_STARTUP_TIMEOUT default.
+	testStartupTimeout = 15 * time.Minute
 )
 
 type fakeKeys struct {
@@ -85,13 +87,33 @@ type fakeWorkflow struct {
 	starts    []runs.StartRequest
 	cancels   []string
 	startErr  error
+	startErrs []error
 	cancelErr error
+	// startEntered and startRelease hold the first Start inside the workflow
+	// call, so a test can drive a concurrent replay while it is in flight.
+	startEntered chan struct{}
+	startRelease chan struct{}
+	startOnce    sync.Once
 }
 
 func (f *fakeWorkflow) Start(_ context.Context, req runs.StartRequest) error {
+	f.startOnce.Do(func() {
+		if f.startEntered != nil {
+			close(f.startEntered)
+		}
+		if f.startRelease != nil {
+			<-f.startRelease
+		}
+	})
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.startErr != nil {
+	if len(f.startErrs) > 0 {
+		err := f.startErrs[0]
+		f.startErrs = f.startErrs[1:]
+		if err != nil {
+			return err
+		}
+	} else if f.startErr != nil {
 		return f.startErr
 	}
 	f.starts = append(f.starts, req)
@@ -129,10 +151,20 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	return newHarnessWithTTL(t, 0)
+	return newHarnessWithOptions(t, 0, testStartupTimeout)
 }
 
 func newHarnessWithTTL(t *testing.T, keyTTL time.Duration) *harness {
+	t.Helper()
+	return newHarnessWithOptions(t, keyTTL, testStartupTimeout)
+}
+
+func newHarnessWithStartup(t *testing.T, startup time.Duration) *harness {
+	t.Helper()
+	return newHarnessWithOptions(t, 0, startup)
+}
+
+func newHarnessWithOptions(t *testing.T, keyTTL, startup time.Duration) *harness {
 	t.Helper()
 
 	userAuth, err := auth.NewDev(userToken, "development")
@@ -143,13 +175,14 @@ func newHarnessWithTTL(t *testing.T, keyTTL time.Duration) *harness {
 	keys := &fakeKeys{}
 	runWorkflow := &fakeWorkflow{}
 	handler := httpapi.New(httpapi.Deps{
-		Store:        store,
-		Projection:   store,
-		Keys:         keys,
-		KeyTTL:       keyTTL,
-		Workflow:     runWorkflow,
-		UserAuth:     userAuth,
-		InternalAuth: auth.NewInternal(internalToken),
+		Store:          store,
+		Projection:     store,
+		Keys:           keys,
+		KeyTTL:         keyTTL,
+		StartupTimeout: startup,
+		Workflow:       runWorkflow,
+		UserAuth:       userAuth,
+		InternalAuth:   auth.NewInternal(internalToken),
 	})
 	return &harness{handler: handler, store: store, keys: keys, workflow: runWorkflow}
 }
@@ -645,12 +678,14 @@ func TestCreateRunKeyDuration(t *testing.T) {
 		if len(requests) != 1 {
 			t.Fatalf("mint calls = %d, want 1", len(requests))
 		}
-		if requests[0].Duration != 90*time.Minute {
-			t.Fatalf("mint duration = %v, want the configured 1h30m", requests[0].Duration)
+		// The default startup budget (15m) plus the configured execution
+		// timeout (1h30m) plus the one-minute scheduling margin.
+		if want := 15*time.Minute + 90*time.Minute + time.Minute; requests[0].Duration != want {
+			t.Fatalf("mint duration = %v, want %v", requests[0].Duration, want)
 		}
 	})
 
-	t.Run("an explicit timeout sets the key duration", func(t *testing.T) {
+	t.Run("an explicit timeout sets the execution window", func(t *testing.T) {
 		h := newHarnessWithTTL(t, 90*time.Minute)
 		body := `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder","model":"deepseek-chat","timeout_seconds":120}`
 		rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-timeout")
@@ -661,10 +696,48 @@ func TestCreateRunKeyDuration(t *testing.T) {
 		if len(requests) != 1 {
 			t.Fatalf("mint calls = %d, want 1", len(requests))
 		}
-		if requests[0].Duration != 2*time.Minute {
-			t.Fatalf("mint duration = %v, want the run timeout 2m", requests[0].Duration)
+		if want := 15*time.Minute + 2*time.Minute + time.Minute; requests[0].Duration != want {
+			t.Fatalf("mint duration = %v, want %v", requests[0].Duration, want)
+		}
+		started := h.workflow.started()
+		if len(started) != 1 || started[0].Timeout != 2*time.Minute {
+			t.Fatalf("workflow timeouts = %v, want the 2m execution window", timeouts(started))
 		}
 	})
+}
+
+func TestCreateRunKeyLifetimeCoversStartup(t *testing.T) {
+	const startup = 5 * time.Minute
+	h := newHarnessWithStartup(t, startup)
+	body := `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder","model":"deepseek-chat","timeout_seconds":120}`
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-startup")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+
+	requests := h.keys.generateRequests()
+	if len(requests) != 1 {
+		t.Fatalf("mint calls = %d, want 1", len(requests))
+	}
+	if want := startup + 2*time.Minute + time.Minute; requests[0].Duration != want {
+		t.Fatalf("mint duration = %v, want startup %v + execution 2m + margin 1m = %v", requests[0].Duration, startup, want)
+	}
+
+	// The longer key must not lengthen the run: the workflow still gets the
+	// execution timeout alone, counted from running.
+	started := h.workflow.started()
+	if len(started) != 1 || started[0].Timeout != 2*time.Minute {
+		t.Fatalf("workflow timeouts = %v, want the 2m execution window", timeouts(started))
+	}
+}
+
+func timeouts(started []runs.StartRequest) []time.Duration {
+	out := make([]time.Duration, len(started))
+	for i, start := range started {
+		out[i] = start.Timeout
+	}
+	return out
 }
 
 func TestCreateRunKeyMintingFailure(t *testing.T) {
@@ -710,6 +783,63 @@ func TestCreateRunWorkflowStartFailureRevokesKey(t *testing.T) {
 	}
 	if got := len(h.workflow.started()); got != 1 {
 		t.Fatalf("workflow starts = %d, want 1 after the retry", got)
+	}
+}
+
+func TestCreateRunConcurrentReplayNeverReturnsUnownedRun(t *testing.T) {
+	h := newHarness(t)
+	h.workflow.startEntered = make(chan struct{})
+	h.workflow.startRelease = make(chan struct{})
+	// Only the first start fails; the retry must mint and start its own run.
+	h.workflow.startErrs = []error{errors.New("temporal unavailable")}
+
+	firstCh := make(chan *httptest.ResponseRecorder, 1)
+	secondCh := make(chan *httptest.ResponseRecorder, 1)
+
+	go func() {
+		firstCh <- h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-concurrent")
+	}()
+	select {
+	case <-h.workflow.startEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first create never reached Workflow.Start")
+	}
+
+	go func() {
+		secondCh <- h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-concurrent")
+	}()
+
+	// The replay must wait for the first attempt's outcome or answer only for
+	// a run whose workflow exists. Under the old code it answered 201 here,
+	// while the first Start was still blocked.
+	var early *httptest.ResponseRecorder
+	select {
+	case early = <-secondCh:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(h.workflow.startRelease)
+
+	first := <-firstCh
+	second := early
+	if second == nil {
+		second = <-secondCh
+	}
+
+	if early != nil {
+		t.Fatal("the replay answered while the first create was still inside Workflow.Start")
+	}
+	if first.Code != http.StatusInternalServerError {
+		t.Fatalf("first create status = %d, want 500; body %s", first.Code, first.Body.String())
+	}
+	if second.Code != http.StatusCreated {
+		t.Fatalf("retry status = %d, want 201; body %s", second.Code, second.Body.String())
+	}
+	started := h.workflow.started()
+	if len(started) != 1 {
+		t.Fatalf("workflow starts = %d, want 1 (the retry's run)", len(started))
+	}
+	if got := decode(t, second)["id"]; got != started[0].Run.ID {
+		t.Fatalf("201 run id = %v, want the started run %q", got, started[0].Run.ID)
 	}
 }
 

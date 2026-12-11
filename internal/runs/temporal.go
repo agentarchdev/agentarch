@@ -19,31 +19,41 @@ type QueryClient interface {
 // TemporalProjection reads run status from the run workflow.
 //
 // A freshly started workflow may not have registered its query handler yet,
-// and a run that was just created can be read before its first workflow task
-// runs. Get retries those two cases briefly and then, when a Fallback is
-// configured, answers from it. The store holds the create record, so a GET
-// immediately after POST returns the pending run instead of a 500.
+// so the first reads after create can fail with a not-ready query. Get retries
+// that briefly and then, when the store still holds a recent, non-terminal
+// create record, answers from it. A query that reports NotFound is always
+// ErrNotFound: once a workflow's history ages out, the create record must not
+// turn the documented 404 into a stale 200.
 type TemporalProjection struct {
 	Client QueryClient
 	// Attempts is the number of query attempts. Values below 1 mean 1.
 	Attempts int
 	// RetryDelay is the pause between attempts.
 	RetryDelay time.Duration
-	// Fallback answers when the query is still not ready after the attempts.
-	// It is consulted only for a not-ready or not-found query answer, never
-	// for an unreadable or failed query. A nil Fallback keeps the old error.
+	// Fallback answers a query that is still not ready after the attempts. It
+	// is consulted only for a not-ready query answer, never for a not-found
+	// or unreadable one, and only when the stored run is non-terminal and
+	// within FallbackWindow. A nil Fallback keeps the query error.
 	Fallback Projection
+	// FallbackWindow bounds how old a stored create record may be for the
+	// fallback to answer it. Values below 1 mean DefaultFallbackWindow.
+	FallbackWindow time.Duration
 }
+
+// DefaultFallbackWindow is the narrow window between a create response and
+// the workflow's first task that the store can honestly answer.
+const DefaultFallbackWindow = 30 * time.Second
 
 var _ Projection = (*TemporalProjection)(nil)
 
 // NewTemporalProjection returns a projection with the production retry
-// settings: three attempts, 25ms apart.
+// settings: three attempts, 25ms apart, and a 30s fallback window.
 func NewTemporalProjection(client QueryClient) *TemporalProjection {
 	return &TemporalProjection{
-		Client:     client,
-		Attempts:   3,
-		RetryDelay: 25 * time.Millisecond,
+		Client:         client,
+		Attempts:       3,
+		RetryDelay:     25 * time.Millisecond,
+		FallbackWindow: DefaultFallbackWindow,
 	}
 }
 
@@ -62,7 +72,7 @@ func (p *TemporalProjection) Get(ctx context.Context, id string) (Run, error) {
 	}
 
 	var lastErr error
-	retryable := false
+	notReady := false
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 && p.RetryDelay > 0 {
 			if err := wait(ctx, p.RetryDelay); err != nil {
@@ -80,26 +90,35 @@ func (p *TemporalProjection) Get(ctx context.Context, id string) (Run, error) {
 			return view.Run, nil
 		case isNotFound(err):
 			lastErr = ErrNotFound
-			retryable = true
 		case isQueryNotReady(err):
 			lastErr = fmt.Errorf("runs: query run %q: %w", id, err)
-			retryable = true
+			notReady = true
 		default:
 			return Run{}, fmt.Errorf("runs: query run %q: %w", id, err)
 		}
 	}
 
-	if retryable && p.Fallback != nil {
-		run, err := p.Fallback.Get(ctx, id)
-		if err == nil {
+	if notReady && p.Fallback != nil {
+		if run, err := p.Fallback.Get(ctx, id); err == nil && p.fallbackApplies(run) {
 			return run, nil
-		}
-		if errors.Is(err, ErrNotFound) {
-			return Run{}, ErrNotFound
 		}
 	}
 
 	return Run{}, lastErr
+}
+
+// fallbackApplies reports whether the stored create record is still the run
+// the client is asking about: non-terminal and young enough to be the gap
+// before the workflow's first task.
+func (p *TemporalProjection) fallbackApplies(run Run) bool {
+	if run.Status.Terminal() || run.CreatedAt.IsZero() {
+		return false
+	}
+	window := p.FallbackWindow
+	if window <= 0 {
+		window = DefaultFallbackWindow
+	}
+	return time.Since(run.CreatedAt) <= window
 }
 
 func isNotFound(err error) bool {

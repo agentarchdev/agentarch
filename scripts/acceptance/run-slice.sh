@@ -49,6 +49,9 @@ CP_PID=""
 LITELLM_PF_PID=""
 TEMPORAL_PF_PID=""
 LANGFUSE_PF_PID=""
+# How many times ensure_forward had to replace a dead forward; recorded in the
+# transcript so a pass that needed a recovery is not read as a clean one.
+PF_RESTARTS=0
 BOARD_STUB_PID=""
 BOARD_STUB_PORT=""
 BOARD_STUB_URL=""
@@ -113,6 +116,7 @@ trap 'exit 130' INT TERM
 
 finish() {
   section "Result"
+  record "Port-forward restarts (ensure_forward): $PF_RESTARTS"
   if [ "$ACCEPT_FAIL" -ne 0 ]; then
     record "**RESULT: FAIL** — one or more checks failed."
     record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
@@ -182,6 +186,51 @@ start_forward() {
     tail -n 5 "$log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
     return 1
   fi
+}
+
+# forward_ok probes the local end of a port-forward. A kubectl port-forward can
+# die while its local listener still accepts connections, so the path is probed
+# rather than the socket: an HTTP request for LiteLLM and Langfuse, a connect
+# for Temporal. An EOF here is the same failure a create's key mint once hit.
+forward_ok() {
+  local name="$1" port="$2"
+  case "$name" in
+    litellm) curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/health/readiness" 2>/dev/null ;;
+    langfuse) curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/api/public/ready" 2>/dev/null ;;
+    temporal) port_open "$port" ;;
+  esac
+}
+
+# ensure_forward makes sure a forward is carrying traffic, restarting it when
+# it is not. A healthy forward is left alone, so the helper is idempotent. The
+# PF_PID variables are the only owner of each process: the restart stops the
+# recorded PID before start_forward records the new one, so nothing leaks.
+ensure_forward() {
+  local name="$1" ns="$2" svc="$3" mapping="$4"
+  local port="${mapping%%:*}" pid
+  case "$name" in
+    litellm) pid="$LITELLM_PF_PID" ;;
+    temporal) pid="$TEMPORAL_PF_PID" ;;
+    langfuse) pid="$LANGFUSE_PF_PID" ;;
+    *) fail "ensure_forward: unknown forward $name"; return 1 ;;
+  esac
+  if forward_ok "$name" "$port"; then
+    return 0
+  fi
+  if [ -n "$pid" ]; then
+    note "port-forward $name stopped answering; restarting"
+    stop_pid "$pid"
+    PF_RESTARTS=$((PF_RESTARTS + 1))
+  else
+    note "port-forward $name is not running; starting it"
+    PF_RESTARTS=$((PF_RESTARTS + 1))
+  fi
+  case "$name" in
+    litellm) LITELLM_PF_PID="" ;;
+    temporal) TEMPORAL_PF_PID="" ;;
+    langfuse) LANGFUSE_PF_PID="" ;;
+  esac
+  start_forward "$ns" "$svc" "$mapping" "$name"
 }
 
 # start_board_stub builds and runs the in-memory GitHub Projects endpoint beside
@@ -370,6 +419,12 @@ check_create() {
   # reported at once.
   local code deadline=$(( $(date +%s) + 180 )) attempt=0
   while :; do
+    # The mint and the start both cross a port-forward. Probe them before every
+    # attempt, including the retry: the last acceptance's first attempt failed
+    # on the Temporal start race, and its retry then hit a dead LiteLLM
+    # forward as an EOF.
+    ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || return 1
+    ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || return 1
     code=$(curl -sS -D "$ACCEPT_TMP/create.headers" -o "$ACCEPT_TMP/create.json" -w '%{http_code}' \
       -X POST "$API/v1/runs" \
       -H "Authorization: Bearer $DEV_TOKEN" \
@@ -585,6 +640,7 @@ check_model_call() {
 
 check_status() {
   section "Check 4 — GET walked pending -> running -> succeeded"
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
   local deadline=$(( $(date +%s) + RUN_TIMEOUT_SECONDS + 30 ))
   local body="$ACCEPT_TMP/status.json" status="" code=""
   while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -625,6 +681,8 @@ check_status() {
 
 check_revoke() {
   section "Check 5 — the key is gone and a second revoke returns 204"
+  ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
   local r1 r2
   r1=$(curl -sS -o "$ACCEPT_TMP/revoke1.json" -w '%{http_code}' \
     -X POST "$API/v1/internal/runs/$RUN_ID/revoke" \
@@ -659,6 +717,7 @@ check_revoke() {
 
 check_telemetry() {
   section "Check 6 — the run's own trace carries the five dimensions; a fake key reads [REDACTED]"
+  ensure_forward langfuse control-plane langfuse-web "$LANGFUSE_PORT:3000" || true
   local ch_pw=""
   ch_pw=$(kget_secret control-plane langfuse-clickhouse-auth password || true)
   if [ -z "$ch_pw" ]; then
@@ -1025,6 +1084,8 @@ card_comment() {
 
 check_handoff() {
   section "Check 7 — a terminal run lands its card; an unconfirmable move and missing configuration are recorded"
+  ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
   local comment code run_error budget
   budget=$(printf '%.4f' "$BUDGET_USD")
 

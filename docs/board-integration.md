@@ -363,6 +363,15 @@ is still pending.
 - **GitHub's filter escaping is unobserved.** This adapter reads by item id and
   does not filter, so the limit does not bite here; a future lookup that
   filters on a field value has to settle it first.
+- **A reused connection to GitHub can fail once.** The adapter uses Go's
+  default transport, which keeps an idle connection for 90 seconds while
+  GitHub's edge closes its own earlier, so a mutation can find the socket
+  already closed and come back as a transport error rather than a response. It
+  is retryable, and both `Move` and `Comment` re-read before acting, so a retry
+  cannot move a card twice or post its comment twice; if the retries run out,
+  the run records `board_move_unconfirmed:` and the card is left as observed.
+  The window is narrow but unmeasured. A transport with an idle timeout shorter
+  than GitHub's, or with keep-alives off, would remove it.
 
 ### The App credential question
 

@@ -299,7 +299,10 @@ components:
         timeout_seconds:
           type: integer
           minimum: 1
-          description: Wall-clock limit before the run is failed and its key revoked.
+          description: >-
+            Execution limit, counted from when the sandbox reports running.
+            Waiting for the sandbox to start is bounded separately by the
+            platform's startup budget, not by this field.
         external_ref:
           $ref: '#/components/schemas/ExternalRef'
     Problem:

@@ -25,6 +25,9 @@ containerPort: 8080
 litellmURL: ""
 # Virtual-key lifetime used when a run sets no timeout.
 runKeyTTL: 24h
+# How long a run may wait for its Sandbox to become ready. Separate from the
+# run's timeout_seconds, which measures execution from Ready.
+runStartupTimeout: 15m
 
 # Temporal frontend for run workflows. The workflow is the run record, so
 # replicaCount above must stay 1 while the store is in memory. worker runs the

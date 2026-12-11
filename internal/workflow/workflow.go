@@ -35,6 +35,11 @@ const (
 	// failure retries without a total-attempt limit, so revocation keeps
 	// trying until the key is gone.
 	RevokeTimeout = time.Minute
+
+	// DefaultStartupTimeout is the readiness budget used when the input
+	// carries none: 15 minutes, matching the control plane's
+	// RUN_STARTUP_TIMEOUT default. It is separate from a run's timeout.
+	DefaultStartupTimeout = 15 * time.Minute
 )
 
 // Input is the workflow's serializable input.
@@ -56,6 +61,9 @@ type Input struct {
 	CreatedAt   time.Time         `json:"created_at"`
 	Namespace   string            `json:"namespace"`
 	Timeout     time.Duration     `json:"timeout"`
+	// StartupTimeout is how long the Sandbox may take to become ready. It is
+	// platform configuration, so it is not part of the run's public timeout.
+	StartupTimeout time.Duration `json:"startup_timeout"`
 }
 
 // InputFromRequest builds the workflow input from the control plane's start
@@ -103,6 +111,11 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		// The handler always sets a timeout; this keeps a direct start or an
 		// older caller bounded too.
 		in.Timeout = 24 * time.Hour
+	}
+	if in.StartupTimeout <= 0 {
+		// The starter always sets the platform's startup budget; this keeps a
+		// direct start or an older caller bounded too.
+		in.StartupTimeout = DefaultStartupTimeout
 	}
 
 	view = runs.View{
@@ -240,23 +253,30 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		view.Run.PodName = ref.Name
 	}
 
-	watchCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
-		StartToCloseTimeout: in.Timeout + time.Minute,
-		HeartbeatTimeout:    HeartbeatTimeout,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:    time.Second,
-			BackoffCoefficient: 2,
-			MaximumInterval:    30 * time.Second,
-		},
+	watchRetry := &temporal.RetryPolicy{
+		InitialInterval:    time.Second,
+		BackoffCoefficient: 2,
+		MaximumInterval:    30 * time.Second,
+	}
+
+	// The startup budget is the readiness budget: WaitReady polls until this
+	// activity times out. ScheduleToClose also caps retries, so a worker
+	// restart cannot extend the budget. The run's execution timeout does not
+	// apply here; scheduling and image pulls are not the agent's execution.
+	startupCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
+		StartToCloseTimeout:    in.StartupTimeout,
+		ScheduleToCloseTimeout: in.StartupTimeout,
+		HeartbeatTimeout:       HeartbeatTimeout,
+		RetryPolicy:            watchRetry,
 	})
 
 	var readyState sandbox.RunState
-	if readyErr := sdkworkflow.ExecuteActivity(watchCtx, (*Activities).WaitReady, ref).Get(watchCtx, &readyState); readyErr != nil {
+	if readyErr := sdkworkflow.ExecuteActivity(startupCtx, (*Activities).WaitReady, ref).Get(startupCtx, &readyState); readyErr != nil {
 		if temporal.IsCanceledError(ctx.Err()) {
 			return view, nil
 		}
 		setStatus(runs.StatusFailed)
-		view.Run.Error = errorPtr("could not observe the agent sandbox")
+		view.Run.Error = errorPtr(startupFailure(readyErr, in.StartupTimeout))
 		sdkworkflow.GetLogger(ctx).Error("wait for run sandbox", "error", readyErr)
 		return view, nil
 	}
@@ -265,9 +285,17 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	// public sequence is still pending, running, terminal.
 	setStatus(runs.StatusRunning)
 
+	// Execution counts from Ready: the run's timeout plus the existing
+	// observation margin bounds AwaitFinished from here, not from create.
+	execCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
+		StartToCloseTimeout: in.Timeout + time.Minute,
+		HeartbeatTimeout:    HeartbeatTimeout,
+		RetryPolicy:         watchRetry,
+	})
+
 	final := readyState
 	if !final.Terminal() {
-		if finalErr := sdkworkflow.ExecuteActivity(watchCtx, (*Activities).AwaitFinished, ref).Get(watchCtx, &final); finalErr != nil {
+		if finalErr := sdkworkflow.ExecuteActivity(execCtx, (*Activities).AwaitFinished, ref).Get(execCtx, &final); finalErr != nil {
 			if temporal.IsCanceledError(ctx.Err()) {
 				return view, nil
 			}
@@ -327,17 +355,44 @@ func errorPtr(message string) *string {
 	return &message
 }
 
+// startupFailure describes a WaitReady failure. A startup-budget timeout is
+// its own outcome: the node or image never came up, which a reader must be
+// able to tell apart from the agent crashing. Other observation failures
+// keep the generic message.
+func startupFailure(err error, budget time.Duration) string {
+	var timeoutErr *temporal.TimeoutError
+	if errors.As(err, &timeoutErr) {
+		switch timeoutErr.TimeoutType() {
+		case enumspb.TIMEOUT_TYPE_START_TO_CLOSE, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE:
+			return fmt.Sprintf(
+				"agent sandbox did not become ready within the %s startup budget", budget,
+			)
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf(
+			"agent sandbox did not become ready within the %s startup budget", budget,
+		)
+	}
+	return "could not observe the agent sandbox"
+}
+
 // Starter starts and cancels run workflows through Temporal.
 type Starter struct {
-	client    client.Client
-	taskQueue string
+	client         client.Client
+	taskQueue      string
+	startupTimeout time.Duration
 }
 
 var _ runs.Workflow = (*Starter)(nil)
 
-// NewStarter returns a workflow starter on taskQueue.
-func NewStarter(client client.Client, taskQueue string) *Starter {
-	return &Starter{client: client, taskQueue: taskQueue}
+// NewStarter returns a workflow starter on taskQueue. startupTimeout is the
+// platform's readiness budget and must be positive; zero uses the default.
+func NewStarter(client client.Client, taskQueue string, startupTimeout time.Duration) *Starter {
+	if startupTimeout <= 0 {
+		startupTimeout = DefaultStartupTimeout
+	}
+	return &Starter{client: client, taskQueue: taskQueue, startupTimeout: startupTimeout}
 }
 
 // Start implements runs.Workflow.
@@ -363,7 +418,9 @@ func (s *Starter) Start(ctx context.Context, req runs.StartRequest) error {
 			"budget_usd": req.Run.BudgetUSD,
 		},
 	}
-	if _, err := s.client.ExecuteWorkflow(ctx, options, RunWorkflow, InputFromRequest(req)); err != nil {
+	input := InputFromRequest(req)
+	input.StartupTimeout = s.startupTimeout
+	if _, err := s.client.ExecuteWorkflow(ctx, options, RunWorkflow, input); err != nil {
 		var started *serviceerror.WorkflowExecutionAlreadyStarted
 		if errors.As(err, &started) {
 			// The workflow id is the run id, so a repeated start is a retry,

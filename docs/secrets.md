@@ -75,7 +75,8 @@ run starts.
 | --- | --- | --- |
 | `LITELLM_MASTER_KEY` | Secret key `litellmMasterKey` | Admin credential for `/key/*`. Empty leaves the key client stubbed. |
 | `LITELLM_URL` | ConfigMap `LITELLM_URL` | LiteLLM base URL. Empty keeps the stub; the compose proxy is `http://localhost:4000` from the host. |
-| `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h`; used when a run sets no `timeout_seconds`. |
+| `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds`. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `1m`, because the key is minted before the pod exists. |
+| `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
 
