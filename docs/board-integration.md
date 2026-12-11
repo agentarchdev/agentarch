@@ -301,7 +301,7 @@ credential alive.
 | Half | State |
 | --- | --- |
 | Outbound move and comment | Implemented on GitHub Projects v2; exercised against a stub |
-| Live GitHub semantics | Unverified; no handoff against a real project |
+| Live GitHub semantics | Proven with a static token on 2026-12-11; the App installation path is unverified |
 | Claim or lease on a card | Not built |
 | Webhook ingress and card-initiated runs | Not built; next phase |
 | Several projects per workspace | Not supported |
@@ -385,7 +385,8 @@ collaborator; a 2026-04-17 community report shows an org-wide App install with P
 read/write returning `items.totalCount: 0`. An installation token may therefore not see a private
 project's items at all. That is documented behaviour plus one report, not something observed on
 this project, so the credential choice stays open: `docs/board-smoke.md` records the failure mode
-and the fallback, and the manual run decides between the two. If the App path fails, a workspace
+and the fallback. The manual run on 2026-12-11T21:09Z used a static token, so it proved the
+fallback rather than the App and did not settle the question. If the App path fails, a workspace
 supplies a static token with project write, and the "one installation per team" answer in
 decision 5 becomes a person's token until the inbound phase revisits it. The adapter is unaffected
 either way: the credential is a Secret field, not a second code path.

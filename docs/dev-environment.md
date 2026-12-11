@@ -132,7 +132,7 @@ The script runs `make telemetry-prereqs` and `make telemetry-install` again
 (idempotent), waits for the workloads, port-forwards the in-cluster LiteLLM,
 Temporal, and Langfuse on free local ports, builds `cmd/control-plane`, and
 starts it on `:18080` with the run worker. It then creates a run and checks the
-six results in order. The generated transcript is
+seven results in order. The generated transcript is
 `ledger/evidence/acceptance-<timestamp>.md`; it records observed values, not
 only PASS. The host process is stopped and the run's Sandbox and Secret are
 deleted on exit (set `KEEP_RESOURCES=1` to keep them for debugging).
