@@ -1814,14 +1814,25 @@ check_board_delivery() {
   python3 - "$BOARD_PROJECT" "$BOARD_ITEM" "$BOARD_STAGE_COLUMN" >"$payload" <<'PY'
 import json, sys
 project, item, column = sys.argv[1:4]
+# The shape a real GitHub delivery uses: the project number is nested in the
+# change as a JSON number, the issue behind the card is a sibling
+# content_node_id, and each option carries an id and a name. See
+# internal/webhook/testdata/projects_v2_item.edited.json.
 print(json.dumps({
     "action": "edited",
-    "project_number": project,
     "projects_v2_item": {
         "node_id": item,
-        "content": {"node_id": "I_" + item.removeprefix("PVTI_")},
+        "project_node_id": "PVT_stub",
+        "content_node_id": "I_" + item.removeprefix("PVTI_"),
+        "content_type": "Issue",
     },
-    "changes": {"field_value": {"field_name": "Status", "from": "Todo", "to": column}},
+    "changes": {"field_value": {
+        "field_name": "Status",
+        "field_type": "single_select",
+        "project_number": int(project),
+        "from": {"id": "OPT_todo", "name": "Todo"},
+        "to": {"id": "OPT_" + column.lower().replace(" ", "_"), "name": column},
+    }},
     "sender": {"login": "acceptance"},
 }, separators=(",", ":")))
 PY
@@ -1840,9 +1851,18 @@ import json, sys
 project, item, column = sys.argv[1:4]
 print(json.dumps({
     "action": "edited",
-    "project_number": str(int(project) + 92),
-    "projects_v2_item": {"node_id": item, "content": {"node_id": "I_unknown"}},
-    "changes": {"field_value": {"field_name": "Status", "from": "Todo", "to": column}},
+    "projects_v2_item": {
+        "node_id": item,
+        "project_node_id": "PVT_stub",
+        "content_node_id": "I_unknown",
+        "content_type": "Issue",
+    },
+    "changes": {"field_value": {
+        "field_name": "Status",
+        "project_number": int(project) + 92,
+        "from": {"id": "OPT_todo", "name": "Todo"},
+        "to": {"id": "OPT_unknown", "name": column},
+    }},
     "sender": {"login": "acceptance"},
 }, separators=(",", ":")))
 PY

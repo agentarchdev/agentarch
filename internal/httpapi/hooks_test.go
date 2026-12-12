@@ -272,3 +272,24 @@ func TestHookReportsASignalFailure(t *testing.T) {
 		t.Fatalf("status = %d, want 500", response.Code)
 	}
 }
+
+// An organization webhook sends `ping` when it is created. A verified event the
+// board does not act on is accepted: answering 400 marks a healthy hook as
+// failing in the organization's delivery log, which is what a real delivery
+// showed before this was handled.
+func TestHookAcceptsAVerifiedEventItDoesNotActOn(t *testing.T) {
+	h, starter, _ := hookHarness(t, nil)
+	body := `{"zen":"Keep it logically awesome.","hook_id":724329741,"hook":{"type":"Organization"}}`
+	request := httptest.NewRequest("POST", "/v1/hooks/github", strings.NewReader(body))
+	request.Header.Set(webhook.SignatureHeader, webhook.Sign([]byte(hookSecret), []byte(body)))
+	request.Header.Set(webhook.DeliveryHeader, "ping-delivery")
+	request.Header.Set(webhook.EventHeader, "ping")
+	recorder := httptest.NewRecorder()
+	h.handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+	if starter.count() != 0 {
+		t.Fatalf("signalled %d cards for a ping, want none", starter.count())
+	}
+}

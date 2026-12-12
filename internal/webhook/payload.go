@@ -10,21 +10,21 @@ import (
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
 )
 
-// Limitation: the field names below follow GitHub's documented
-// `projects_v2_item` event, but no recorded delivery has been observed yet, so
-// the mapping is unverified. Two things are the platform's own and must be
-// confirmed before this reaches a real installation:
+// The field names below were confirmed against a recorded GitHub delivery on
+// 2026-12-12 (see testdata/projects_v2_item.edited.json). Two of them are not
+// where the first reading of the documentation put them:
 //
-//   - ProjectNumber: GitHub's payload names a project node id, while the board
-//     route is keyed by project number. Slice 1 accepts an explicit
-//     project_number and the route key is that value.
-//   - StatusColumn: the column name arrives as either a string or an object
-//     with an id and a name. FieldValue accepts both, and the stage policy
-//     matches on the name.
+//   - The project number is not a top-level field. GitHub sends it inside the
+//     change: changes.field_value.project_number, as a JSON number. A top-level
+//     project_number is still accepted for hand-written payloads, but a real
+//     delivery only carries the nested one.
+//   - The issue behind a card is content_node_id, a sibling of the item's
+//     node_id, not an object. It is never used as the item: a later board read
+//     or move addresses the item node, and the two are different nodes.
 //
-// Until a real payload is recorded, the acceptance harness posts this shape
-// itself, so the check proves the route, the signature, the dedupe, the route
-// lookup and the signal — not GitHub's field names.
+// The delivery also carries changes.field_value.field_name ("Status"), the
+// option ids GitHub calls from.id and to.id, and sender.login, all of which are
+// read here.
 
 // Payload is the subset of a `projects_v2_item` webhook the platform reads.
 type Payload struct {
@@ -38,14 +38,45 @@ type Payload struct {
 	} `json:"projects_v2_item"`
 	Changes struct {
 		FieldValue struct {
-			FieldName string     `json:"field_name"`
-			From      FieldValue `json:"from"`
-			To        FieldValue `json:"to"`
+			FieldName     string        `json:"field_name"`
+			ProjectNumber NumericString `json:"project_number"`
+			From          FieldValue    `json:"from"`
+			To            FieldValue    `json:"to"`
 		} `json:"field_value"`
 	} `json:"changes"`
 	Sender struct {
 		Login string `json:"login"`
 	} `json:"sender"`
+}
+
+// NumericString is an id GitHub sends as a JSON number in one place and as a
+// string in another. The digits are kept as they arrived: an id is compared,
+// never computed with.
+type NumericString string
+
+// UnmarshalJSON accepts a JSON number or a JSON string and rejects anything
+// else, so a shape change fails loudly instead of decoding to zero.
+func (n *NumericString) UnmarshalJSON(raw []byte) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	text := trimmed
+	if strings.HasPrefix(trimmed, `"`) {
+		var quoted string
+		if err := json.Unmarshal(raw, &quoted); err != nil {
+			return err
+		}
+		text = quoted
+	} else {
+		var number json.Number
+		if err := json.Unmarshal(raw, &number); err != nil {
+			return err
+		}
+		text = number.String()
+	}
+	*n = NumericString(strings.TrimSpace(text))
+	return nil
 }
 
 // FieldValue is a single-select option as a webhook reports it: a bare name or
@@ -117,13 +148,19 @@ func (GitHub) Decode(deliveryID string, body []byte, now time.Time) (Result, err
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return Result{}, fmt.Errorf("webhook: decode payload: %w", err)
 	}
+	// A real delivery names the project only inside the change; the top-level
+	// field is for hand-written payloads.
 	project := strings.TrimSpace(payload.ProjectNumber)
 	if project == "" {
-		return Result{}, errors.New("webhook: project_number is required")
+		project = strings.TrimSpace(string(payload.Changes.FieldValue.ProjectNumber))
+	}
+	if project == "" {
+		return Result{}, errors.New("webhook: the delivery names no project number")
 	}
 	// The project item is the board's own id, and it is the id a later read or
 	// move addresses. content.node_id is the issue or pull request behind the
-	// card, which is a different node, so it is only the fallback.
+	// card, which is a different node, so it is only the fallback for a payload
+	// that carries no item id at all.
 	item := strings.TrimSpace(payload.ProjectsV2Item.NodeID)
 	if item == "" {
 		item = strings.TrimSpace(payload.ProjectsV2Item.Content.NodeID)
