@@ -191,10 +191,10 @@ func TestBoardChangeMovesTheDigest(t *testing.T) {
 	}
 }
 
-// The workspace the platform ships must keep its current digest. This is the
-// untouched-tree guarantee: every new field is optional and omitted from the
-// payload when absent.
-func TestUntouchedAcceptanceWorkspaceKeepsItsDigest(t *testing.T) {
+// The workspace the platform ships has a pinned digest, so an accidental
+// change to the tree or to the snapshot payload shows up here. A deliberate
+// change to the fixture updates the value with its reason.
+func TestShippedAcceptanceWorkspaceKeepsItsDigest(t *testing.T) {
 	tree, err := Load("../../factory", LoadOptions{})
 	if err != nil {
 		t.Fatalf("Load(../../factory) unexpected error: %v", err)
@@ -212,12 +212,12 @@ func TestUntouchedAcceptanceWorkspaceKeepsItsDigest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
 	}
-	// The catalogue image is digest-pinned, which is a real content
-	// change and moves the shipped workspace's version once. The AgentArch
-	// rename moved the instruction text once more. The deepseek-flash switch
-	// moved the catalogue and the shipped workspace's model once. New
-	// optional fields must not move it again.
-	const want = "ee3b0a0716e349761dabf49156c245bf35aad6eda34c96c41bc7bee6eaa1397f"
+	// The pin moves only with a deliberate change: the catalogue image was
+	// digest-pinned, the AgentArch rename changed the instruction text, the
+	// deepseek-flash switch changed the catalogue and model, and the acceptance
+	// fixture gained its board mapping and run policy. An accidental edit to
+	// the tree or to the snapshot payload must fail this test.
+	const want = "073ce02436de057365a3a98e88d2bcedba7edd3487334cae6e98bcd7ebedae06"
 	if snapshot.Version != want {
 		t.Fatalf("ws-acceptance digest = %s, want %s (the untouched tree must not move)", snapshot.Version, want)
 	}

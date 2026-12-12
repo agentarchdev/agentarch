@@ -1,5 +1,7 @@
 # Platform-owned catalogue. A team file may name what appears here and nothing
-# else: images, credentials, and model allowance stay with the platform.
+# else: credentials and the model allowance stay with the platform, and a
+# workspace's runtime.yaml may replace a bundle's image only with a digest from
+# a registry in ALLOWED_IMAGE_REGISTRIES.
 bundles:
   stub-shell:
     # The acceptance runner. A real bundle pins a versioned runner image and

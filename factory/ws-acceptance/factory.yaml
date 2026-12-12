@@ -1,3 +1,23 @@
 # Workspace defaults. An agent file overrides either value.
 runtime: stub-shell
 model: deepseek-flash
+
+# The acceptance's board stub: project 7, with Review on success and Blocked on
+# failure. The credential stays in the platform-owned Secret; this file never
+# names one.
+board:
+  provider: github
+  project_number: "7"
+  success_column: Review
+  failure_column: Blocked
+
+# Bounds for every run in this workspace. No approval gate: the acceptance
+# drives create -> running -> terminal without a person in the loop. The
+# platform ceilings are the defaults, 86400 seconds and $50.
+policy:
+  timeout:
+    default_seconds: 900
+    max_seconds: 7200
+  budget_usd:
+    default: 1.00
+    max: 10.00
