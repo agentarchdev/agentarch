@@ -1,4 +1,4 @@
-package httpapi
+package runcreate
 
 import (
 	"fmt"
@@ -53,7 +53,7 @@ func (r *policyRefusal) Error() string { return r.problem }
 func computePolicy(
 	workspace string,
 	policy *factory.Policy,
-	req createRequest,
+	req Request,
 	fallbackTimeout time.Duration,
 	ceilings policyCeilings,
 	bundleCap int,

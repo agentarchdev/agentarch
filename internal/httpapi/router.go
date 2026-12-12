@@ -15,6 +15,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -68,7 +69,20 @@ type Deps struct {
 // New builds the run API router. Register /healthz and /version on the
 // returned mux; they are intentionally outside auth.
 func New(d Deps) *http.ServeMux {
-	h := &handlers{deps: d, locks: newKeyLocks()}
+	h := &handlers{deps: d, create: runcreate.New(runcreate.Deps{
+		Store:                   d.Store,
+		Projection:              d.Projection,
+		Keys:                    d.Keys,
+		Workflow:                d.Workflow,
+		Factory:                 d.Factory,
+		Repositories:            d.Repositories,
+		SandboxNamespace:        d.SandboxNamespace,
+		KeyTTL:                  d.KeyTTL,
+		StartupTimeout:          d.StartupTimeout,
+		PolicyMaxTimeoutSeconds: d.PolicyMaxTimeoutSeconds,
+		PolicyMaxBudgetUSD:      d.PolicyMaxBudgetUSD,
+		Logger:                  d.Logger,
+	})}
 	mux := http.NewServeMux()
 	mux.Handle("POST /v1/runs", instrument(
 		d.Metrics, "createRun", requireAuth(d.UserAuth, http.HandlerFunc(h.createRun)),
