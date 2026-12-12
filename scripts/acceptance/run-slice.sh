@@ -18,6 +18,18 @@
 #      board_move_unconfirmed: and left the card alone; and workspaces with no
 #      objects, a missing Secret, a missing key, or an undefined column failed
 #      by naming what was missing
+#   8. a bad definition is rejected by the shared validator with the file and
+#      field named, sync leaves no pointer behind, and a create naming an
+#      undefined agent is rejected before a Sandbox exists
+#   9. a run without model uses the agent's default and records
+#      model_source=agent and its config_version
+#  10. an explicit model records model_source=request
+#  11. a definition changed between two runs produces a new config_version
+#      while the first run keeps the version it started with, with no restart
+#
+# Checks 8-11 drive a host-side factory source directory that the control
+# plane's own sync loop reads, so the change reaches a run the way a merged
+# commit does.
 #
 # Every observed value is written to ledger/evidence/acceptance-<timestamp>.md.
 # The script exits non-zero if any check fails. It is re-runnable on a cluster
@@ -64,6 +76,7 @@ RUN_KEY=""
 RUN_ALIAS=""
 RUN_POD=""
 RUN_TRACE_ID=""
+RUN_CONFIG_VERSION=""
 # Extra runs the handoff check creates: canceled, failed, unconfirmed, and the
 # result-5 workspaces.
 EXTRA_RUN_IDS=""
@@ -87,6 +100,11 @@ BOARD_PROJECT="7"
 BOARD_ITEM="PVTI_stub"
 BOARD_SUCCESS_COLUMN="Review"
 BOARD_FAILURE_COLUMN="Blocked"
+# The test-only workspace snapshots the checks need. ws-acceptance already
+# exists in the repository tree; these cover check 7's board failures and the
+# team-config checks. They are deleted on exit so a rerun starts clean.
+EXTRA_FACTORY_WORKSPACES="ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn"
+FACTORYCTL_BIN=""
 
 cleanup() {
   local rc=$?
@@ -107,7 +125,15 @@ cleanup() {
       kubectl -n control-plane delete configmap "$extra" --ignore-not-found >/dev/null 2>&1
     done
   fi
+  # Stop the control plane before deleting the test-only factory snapshots:
+  # its sync loop would republish a snapshot it still sees in the source
+  # directory. The repository's own ws-acceptance snapshots stay.
   stop_pid "$CP_PID"
+  if [ "${KEEP_RESOURCES:-0}" != "1" ]; then
+    for extra in ${EXTRA_FACTORY_WORKSPACES:-}; do
+      kubectl -n control-plane delete configmap -l "agento/factory.workspace=$extra" --ignore-not-found >/dev/null 2>&1
+    done
+  fi
   stop_pid "$BOARD_STUB_PID"
   stop_pid "$LITELLM_PF_PID"
   stop_pid "$TEMPORAL_PF_PID"
@@ -132,7 +158,7 @@ finish() {
     fi
     exit 1
   fi
-  record "**RESULT: PASS** — all seven checks passed."
+  record "**RESULT: PASS** — all eleven checks passed."
   record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
   exit 0
 }
@@ -300,6 +326,124 @@ start_board_stub() {
   fi
 }
 
+# prepare_factory_source writes the directory the control plane's sync loop
+# reads. ws-acceptance mirrors the repository tree; the rest are test-only
+# workspaces for check 7's board failures and checks 9-11.
+prepare_factory_source() {
+  local root="$ACCEPT_TMP/factory" ws instructions
+  rm -rf "$root"
+  mkdir -p "$root"
+  cp -R "$ACCEPT_ROOT/factory/." "$root/"
+  for ws in ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn; do
+    instructions="Reply with exactly: agento-run-ok"
+    if [ "$ws" = ws-teamconfig ]; then
+      instructions="Reply with exactly: team-config-v1"
+    fi
+    mkdir -p "$root/$ws/agents"
+    printf 'runtime: stub-shell\nmodel: deepseek-chat\n' >"$root/$ws/factory.yaml"
+    {
+      printf 'agent: agent-acceptance\n'
+      printf 'runtime: stub-shell\n'
+      printf 'model: deepseek-chat\n'
+      printf 'skills:\n  - go-testing\n'
+      printf 'instructions: |\n  %s\n' "$instructions"
+    } >"$root/$ws/agents/agent-acceptance.yaml"
+  done
+}
+
+# wait_factory_pointer blocks until the workspace has a pointer with a version.
+wait_factory_pointer() {
+  local ws="$1" timeout="${2:-60}"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ -n "$(kubectl -n control-plane get configmap "agento-factory-$ws" \
+      -o jsonpath='{.data.version}' 2>/dev/null || true)" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# wait_factory_version blocks until the workspace's pointer version differs
+# from the value a run recorded, which is what a merged change produces.
+wait_factory_version() {
+  local ws="$1" old="$2" timeout="${3:-60}" deadline current
+  deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    current=$(kubectl -n control-plane get configmap "agento-factory-$ws" \
+      -o jsonpath='{.data.version}' 2>/dev/null || true)
+    if [ -n "$current" ] && [ "$current" != "$old" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# sandbox_env_value reads one literal env value from the Sandbox's copied pod
+# template. It needs no Ready pod, only the object the workflow created.
+sandbox_env_value() {
+  kubectl -n control-plane get sandbox "$1" -o json 2>/dev/null |
+    jq -r --arg name "$2" \
+      '.spec.podTemplate.spec.containers[0].env[] | select(.name == $name) | .value // empty' \
+      2>/dev/null | head -n 1
+}
+
+wait_sandbox() {
+  local name="$1" timeout="${2:-60}"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if kubectl -n control-plane get sandbox "$name" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# create_team_run creates a run and prints "id<TAB>config_version<TAB>model_source".
+create_team_run() {
+  local workspace="$1" agent="$2" model="${3:-}" idem request code
+  idem="acceptance-team-$ACCEPT_STAMP-$(openssl rand -hex 4)"
+  if [ -n "$model" ]; then
+    request=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s}' \
+      "$workspace" "$PROJECT_ID" "$SPEC_ID" "$agent" "$model" "$BUDGET_USD" 30)
+  else
+    request=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","budget_usd":%s,"timeout_seconds":%s}' \
+      "$workspace" "$PROJECT_ID" "$SPEC_ID" "$agent" "$BUDGET_USD" 30)
+  fi
+  code=$(curl -sS -o "$ACCEPT_TMP/team-create.json" -w '%{http_code}' \
+    -X POST "$API/v1/runs" \
+    -H "Authorization: Bearer $DEV_TOKEN" \
+    -H "Idempotency-Key: $idem" \
+    -H 'Content-Type: application/json' \
+    -d "$request" || true)
+  if [ "$code" != 201 ]; then
+    fail "POST /v1/runs for $workspace/$agent returned HTTP $code"
+    detail "$(head -c 300 "$ACCEPT_TMP/team-create.json" 2>/dev/null || true)"
+    return 1
+  fi
+  jq -r '[.id, (.config_version // ""), (.model_source // "")] | @tsv' "$ACCEPT_TMP/team-create.json"
+}
+
+# cancel_and_await stops a run and waits for its terminal read. It accepts an
+# already-terminal run so a fast failure is not reported as a cancel failure.
+cancel_and_await() {
+  local id="$1" code
+  code=$(curl -sS -o /dev/null -w '%{http_code}' \
+    -X POST "$API/v1/runs/$id/cancel" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  case "$code" in
+    202) pass "run $id cancellation accepted" ;;
+    409) note "run $id was already terminal" ;;
+    *)
+      fail "run $id cancel returned HTTP $code"
+      return 1
+      ;;
+  esac
+  await_run "$id" || true
+}
+
 preflight() {
   section "Preflight"
   require_cmd kubectl helm curl jq make go python3 openssl base64 git || return 1
@@ -394,6 +538,22 @@ preflight() {
     return 1
   fi
   pass "control-plane binary built from the working tree"
+  FACTORYCTL_BIN="$ACCEPT_TMP/factoryctl"
+  if ! go build -o "$FACTORYCTL_BIN" ./cmd/factoryctl >"$ACCEPT_TMP/factoryctl-build.log" 2>&1; then
+    fail "go build ./cmd/factoryctl failed"
+    tail -n 20 "$ACCEPT_TMP/factoryctl-build.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  pass "factoryctl binary built from the working tree"
+  if ! "$FACTORYCTL_BIN" validate --source "$ACCEPT_ROOT/factory" \
+    >"$ACCEPT_TMP/factory-validate.log" 2>&1; then
+    fail "factoryctl validate rejected the repository factory tree"
+    tail -n 20 "$ACCEPT_TMP/factory-validate.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  pass "repository factory tree validates"
+  prepare_factory_source
+  pass "factory source prepared for the control-plane sync loop"
   # The stub must be listening before the control plane starts: the control
   # plane builds its board client from BOARD_API_URL at startup.
   if ! start_board_stub; then return 1; fi
@@ -417,6 +577,11 @@ preflight() {
     printf 'GATEWAY_URL=%s\n' 'http://agentgateway.agentgateway-system.svc/v1'
     printf 'AGENT_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agento-otel-collector.control-plane.svc:4318'
     printf 'OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agento-otel-collector.control-plane.svc:4317'
+    # The control plane's own sync loop reads this directory. The sidecar is
+    # replaced by a host directory for the acceptance, but the code path is the
+    # same one a deployed git-sync sidecar feeds.
+    printf 'FACTORY_SOURCE_DIR=%s\n' "$ACCEPT_TMP/factory"
+    printf 'FACTORY_SYNC_INTERVAL=%s\n' 2s
     printf 'TELEMETRY_ALLOW_UNSCRUBBED=%s\n' false
     # The board handoff. The stub is this script's own host process, so the
     # control plane reaches it on loopback; nothing here needs a credential.
@@ -432,6 +597,16 @@ preflight() {
     tail -n 20 "$ACCEPT_TMP/control-plane.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
     return 1
   fi
+  local factory_ws
+  for factory_ws in ws-acceptance ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn; do
+    if wait_factory_pointer "$factory_ws" 60; then
+      pass "factory pointer for $factory_ws"
+    else
+      fail "factory sync did not publish $factory_ws"
+      tail -n 20 "$ACCEPT_TMP/control-plane.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+      return 1
+    fi
+  done
   note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Langfuse $LANGFUSE_PORT, board stub $BOARD_STUB_PORT; control plane :$CP_PORT"
 }
 
@@ -484,11 +659,18 @@ check_create() {
   RUN_KEY=$(jq -r '.key // empty' "$ACCEPT_TMP/create.json")
   RUN_ALIAS=$(jq -r '.key_alias // empty' "$ACCEPT_TMP/create.json")
   RUN_POD=$(jq -r '.pod_name // empty' "$ACCEPT_TMP/create.json")
+  RUN_CONFIG_VERSION=$(jq -r '.config_version // empty' "$ACCEPT_TMP/create.json")
   local status
   status=$(jq -r '.status // empty' "$ACCEPT_TMP/create.json")
   assert_eq "$status" pending "create status"
   assert_eq "$RUN_POD" "run-$RUN_ID" "create pod_name"
   assert_eq "$RUN_ALIAS" "run-$RUN_ID" "create key_alias"
+  assert_eq "$(jq -r '.model_source // empty' "$ACCEPT_TMP/create.json")" request "create model_source"
+  if [ -n "$RUN_CONFIG_VERSION" ]; then
+    pass "create config_version: $RUN_CONFIG_VERSION"
+  else
+    fail "create returned no config_version"
+  fi
   if [ -z "$RUN_ID" ]; then
     fail "create returned no run id"
     return 1
@@ -530,6 +712,8 @@ check_create() {
     assert_eq "$(jq -r '.external_ref.item // empty' "$ACCEPT_TMP/read.json")" "$BOARD_ITEM" "GET external_ref item"
     assert_eq "$(jq -r '.external_ref.board // empty' "$ACCEPT_TMP/read.json")" "$BOARD_PROJECT" "GET external_ref board"
     assert_eq "$(jq -r '.external_ref.provider // empty' "$ACCEPT_TMP/read.json")" github "GET external_ref provider"
+    assert_eq "$(jq -r '.config_version // empty' "$ACCEPT_TMP/read.json")" "$RUN_CONFIG_VERSION" "GET config_version"
+    assert_eq "$(jq -r '.model_source // empty' "$ACCEPT_TMP/read.json")" request "GET model_source"
     record_status "$(jq -r '.status // empty' "$ACCEPT_TMP/read.json")"
   fi
 }
@@ -599,6 +783,10 @@ PY
   assert_contains "$env_names" "AGENTO_OTEL_RESOURCE" "pod env"
   assert_contains "$env_names" "AGENTO_OTEL_SPAN_ATTRS" "pod env"
   assert_contains "$env_names" "AGENTO_MODEL" "pod env"
+  assert_contains "$env_names" "AGENTO_RUNTIME" "pod env"
+  assert_contains "$env_names" "AGENTO_CONFIG_VERSION" "pod env"
+  assert_contains "$env_names" "AGENTO_INSTRUCTIONS" "pod env"
+  assert_contains "$env_names" "AGENTO_SKILLS" "pod env"
   assert_contains "$env_names" "OTEL_EXPORTER_OTLP_ENDPOINT" "pod env"
   assert_eq "$provider_names" "" "provider-key env names"
   assert_eq "$literal_sk" no "literal sk- values in the pod spec"
@@ -1299,6 +1487,184 @@ check_handoff() {
   note "absent column: $(printf '%s' "$run_error" | cut -c1-240)"
 }
 
+check_factory_validation() {
+  section "Check 8 — a bad definition names its file and field, sync leaves the pointer, and an undefined agent is rejected before a Sandbox"
+  local ws="ws-teamconfig" bad="$ACCEPT_TMP/bad-factory" code out before after
+  local pointer="agento-factory-$ws"
+  rm -rf "$bad"
+  cp -R "$ACCEPT_TMP/factory" "$bad"
+  # An unknown key at the top level of one agent file. The loader is strict, so
+  # this is the same rejection an author's typo gets in CI.
+  printf 'unknown_field: true\n' >>"$bad/$ws/agents/agent-acceptance.yaml"
+
+  before=$(kubectl -n control-plane get configmap "$pointer" -o jsonpath='{.data.version}' 2>/dev/null || true)
+  if [ -z "$before" ]; then
+    fail "workspace $ws has no pointer to compare against"
+    return 1
+  fi
+
+  code=0
+  out=$("$FACTORYCTL_BIN" validate --source "$bad" 2>&1) || code=$?
+  if [ "$code" -ne 0 ]; then
+    pass "validator rejected the bad tree (exit $code)"
+  else
+    fail "validator accepted a tree with an unknown field"
+  fi
+  assert_contains "$out" "$ws/agents/agent-acceptance.yaml" "validator names the file"
+  assert_contains "$out" "unknown_field" "validator names the field"
+  note "validator: $(printf '%s' "$out" | head -n 1)"
+
+  code=0
+  out=$("$FACTORYCTL_BIN" sync --source "$bad" --namespace control-plane 2>&1) || code=$?
+  if [ "$code" -ne 0 ]; then
+    pass "sync refused the bad tree (exit $code)"
+  else
+    fail "sync accepted a tree with an unknown field"
+  fi
+  note "sync: $(printf '%s' "$out" | tail -n 1)"
+  after=$(kubectl -n control-plane get configmap "$pointer" -o jsonpath='{.data.version}' 2>/dev/null || true)
+  assert_eq "$after" "$before" "pointer version after a rejected sync"
+
+  # An agent the current snapshot does not define. The handler resolves the
+  # agent before it mints an id or a key, so the request fails and no Sandbox
+  # can exist for it.
+  local body before_sandboxes after_sandboxes
+  body=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","budget_usd":%s,"timeout_seconds":%s}' \
+    "$ws" "$PROJECT_ID" "$SPEC_ID" "agent-not-in-snapshot" "$BUDGET_USD" 30)
+  before_sandboxes=$(kubectl -n control-plane get sandbox -o name 2>/dev/null | wc -l | tr -d ' ' || true)
+  code=$(curl -sS -o "$ACCEPT_TMP/undefined-agent.json" -w '%{http_code}' \
+    -X POST "$API/v1/runs" \
+    -H "Authorization: Bearer $DEV_TOKEN" \
+    -H "Idempotency-Key: acceptance-undefined-$ACCEPT_STAMP" \
+    -H 'Content-Type: application/json' \
+    -d "$body" || true)
+  assert_eq "$code" 422 "undefined agent create HTTP"
+  local rejection
+  rejection=$(jq -r '.detail // empty' "$ACCEPT_TMP/undefined-agent.json" 2>/dev/null || true)
+  assert_contains "$rejection" "agent-not-in-snapshot" "rejection names the agent"
+  assert_contains "$rejection" "not defined in factory snapshot" "rejection names the snapshot"
+  assert_contains "$rejection" "$before" "rejection names the snapshot version"
+  note "rejection: $(printf '%s' "$rejection" | cut -c1-240)"
+  sleep 2
+  after_sandboxes=$(kubectl -n control-plane get sandbox -o name 2>/dev/null | wc -l | tr -d ' ' || true)
+  assert_eq "$after_sandboxes" "$before_sandboxes" "Sandbox count after a rejected create"
+}
+
+check_default_model() {
+  section "Check 9 — a run without model uses the agent's default and records model_source=agent"
+  local ws="ws-teamconfig" line id version source code pointer
+  line=$(create_team_run "$ws" "$AGENT") || return 1
+  read -r id version source <<<"$line"
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $id"
+  assert_eq "$source" agent "create model_source"
+  pointer=$(kubectl -n control-plane get configmap "agento-factory-$ws" -o jsonpath='{.data.version}' 2>/dev/null || true)
+  assert_eq "$version" "$pointer" "create config_version is the workspace's current digest"
+  if [ -z "$version" ]; then
+    fail "create recorded no config_version"
+    return 1
+  fi
+
+  wait_sandbox "run-$id" 60 || fail "Sandbox for run $id never appeared"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTO_MODEL)" "deepseek-chat" "pod AGENTO_MODEL from the agent default"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTO_CONFIG_VERSION)" "$version" "pod AGENTO_CONFIG_VERSION"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTO_INSTRUCTIONS)" "Reply with exactly: team-config-v1" "pod AGENTO_INSTRUCTIONS"
+  assert_contains "$(sandbox_env_value "run-$id" AGENTO_SKILLS)" "go-testing" "pod AGENTO_SKILLS"
+  note "run $id: model deepseek-chat from the agent, version $version"
+
+  code=$(curl -sS -o "$ACCEPT_TMP/default-model.json" -w '%{http_code}' \
+    "$API/v1/runs/$id" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET default-model run HTTP"
+  if [ "$code" = 200 ]; then
+    assert_eq "$(jq -r '.config_version // empty' "$ACCEPT_TMP/default-model.json")" "$version" "GET config_version"
+    assert_eq "$(jq -r '.model_source // empty' "$ACCEPT_TMP/default-model.json")" agent "GET model_source"
+  fi
+  cancel_and_await "$id"
+}
+
+check_model_override() {
+  section "Check 10 — an explicit model records model_source=request"
+  local ws="ws-teamconfig" line id version source code
+  line=$(create_team_run "$ws" "$AGENT" deepseek-chat) || return 1
+  read -r id version source <<<"$line"
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $id"
+  assert_eq "$source" request "create model_source"
+  if [ -n "$version" ]; then
+    pass "create recorded config version $version"
+  else
+    fail "create recorded no config_version"
+  fi
+  wait_sandbox "run-$id" 60 || fail "Sandbox for run $id never appeared"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTO_MODEL)" "deepseek-chat" "pod AGENTO_MODEL from the request"
+  code=$(curl -sS -o "$ACCEPT_TMP/override.json" -w '%{http_code}' \
+    "$API/v1/runs/$id" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET overridden-model run HTTP"
+  if [ "$code" = 200 ]; then
+    assert_eq "$(jq -r '.model_source // empty' "$ACCEPT_TMP/override.json")" request "GET model_source"
+  fi
+  cancel_and_await "$id"
+}
+
+check_config_version_rollout() {
+  section "Check 11 — a merged definition change versions the next run and the first run stays pinned"
+  local ws="ws-teamconfig"
+  local source="$ACCEPT_TMP/factory/$ws/agents/agent-acceptance.yaml"
+  local first line first_id first_version second second_id second_version pointer code
+
+  first=$(create_team_run "$ws" "$AGENT") || return 1
+  read -r first_id first_version _ <<<"$first"
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $first_id"
+  if [ -z "$first_version" ]; then
+    fail "first run recorded no config_version"
+    return 1
+  fi
+  wait_sandbox "run-$first_id" 60 || fail "Sandbox for the first run never appeared"
+  assert_eq "$(sandbox_env_value "run-$first_id" AGENTO_INSTRUCTIONS)" "Reply with exactly: team-config-v1" "first run instructions"
+
+  # The change a merged pull request makes to the workspace tree. The control
+  # plane's sync loop notices it on its own; nothing is restarted or applied.
+  python3 - "$source" <<'PY'
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text.replace("team-config-v1", "team-config-v2"))
+PY
+  if wait_factory_version "$ws" "$first_version" 90; then
+    pass "sync published a new version for $ws"
+  else
+    fail "sync did not publish a new version for $ws"
+    return 1
+  fi
+  pointer=$(kubectl -n control-plane get configmap "agento-factory-$ws" -o jsonpath='{.data.version}' 2>/dev/null || true)
+  note "version moved $first_version -> $pointer"
+  assert_eq "$(kill -0 "$CP_PID" 2>/dev/null && echo alive)" alive "control plane stayed up"
+
+  second=$(create_team_run "$ws" "$AGENT") || return 1
+  read -r second_id second_version _ <<<"$second"
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $second_id"
+  assert_eq "$second_version" "$pointer" "second run uses the new version"
+  if [ "$second_version" != "$first_version" ]; then
+    pass "second run version differs from the first"
+  else
+    fail "second run reused the first run's version"
+  fi
+  wait_sandbox "run-$second_id" 60 || fail "Sandbox for the second run never appeared"
+  assert_eq "$(sandbox_env_value "run-$second_id" AGENTO_INSTRUCTIONS)" "Reply with exactly: team-config-v2" "second run instructions"
+
+  # The first run's record is the version it started with, not the workspace's
+  # current one. That is what makes an in-flight run reproducible.
+  code=$(curl -sS -o "$ACCEPT_TMP/pinned.json" -w '%{http_code}' \
+    "$API/v1/runs/$first_id" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET the first run HTTP"
+  if [ "$code" = 200 ]; then
+    assert_eq "$(jq -r '.config_version // empty' "$ACCEPT_TMP/pinned.json")" "$first_version" "first run still names its version"
+  fi
+  cancel_and_await "$first_id"
+  cancel_and_await "$second_id"
+}
+
 {
   printf '# Run API acceptance — %s\n\n' "$ACCEPT_STAMP"
   printf -- '- Host: `%s`\n' "$(hostname)"
@@ -1323,4 +1689,8 @@ check_status || true
 check_revoke || true
 check_telemetry || true
 check_handoff || true
+check_factory_validation || true
+check_default_model || true
+check_model_override || true
+check_config_version_rollout || true
 finish

@@ -50,6 +50,24 @@ design documents at the root; it is not what `deploy/` installs.
   unverified. See [docs/board-smoke.md](docs/board-smoke.md) and
   [ledger/evidence/board-smoke-live.md](ledger/evidence/board-smoke-live.md).
 
+**Team-owned configuration**
+
+- Each workspace owns an agent folder under `factory/<workspace>/`: a
+  `factory.yaml` with defaults and one file per agent. `factory/catalog.yaml`
+  is platform-owned and lists the runtime bundles, models, and skills a team
+  may name.
+- One loader validates the tree in CI, in `make factory-validate`, and in the
+  platform. It rejects unknown keys, unresolved references, and oversized
+  instructions, naming the file and the field and returning every finding.
+- `factoryctl sync` (and the control plane's watcher) publishes each workspace
+  as an immutable, digest-versioned ConfigMap plus a pointer. A merged change
+  reaches the next run with no restart.
+- A create resolves its agent from the workspace's current snapshot before it
+  mints a key or creates a pod, records `config_version`, and defaults an
+  omitted `model` to the agent's (`model_source=agent`) or records an explicit
+  one (`model_source=request`). An in-flight run keeps its version. See
+  [docs/team-config.md](docs/team-config.md).
+
 **Chart and tooling**
 
 - `deploy/` is the runnable umbrella chart. It vendors agent-sandbox and pulls
@@ -85,6 +103,7 @@ built.
 ├── api/openapi/control-plane.yaml   # Frozen Run API contract
 ├── cmd/
 │   ├── control-plane/               # Run API and Temporal worker
+│   ├── factoryctl/                  # Validate and publish team-owned definitions
 │   ├── board-stub/                  # In-memory GitHub Projects double
 │   ├── board-smoke/                 # One-shot live GitHub board check
 │   └── meta-agent/                  # Liveness/version stub only
@@ -96,6 +115,7 @@ built.
 │   └── values-local.yaml            # Profile used by the local install
 ├── dev/                             # Compose LiteLLM and .env.example
 ├── docs/                            # Run API, dev environment, secrets, board
+├── factory/                         # Team-owned agent definitions and catalogue
 ├── scripts/                         # Acceptance, OpenAPI check, dev helpers
 ├── ledger/                          # Evidence and promise records
 ├── Makefile
@@ -256,6 +276,7 @@ OpenAPI parse and invariants. It does not run `make dev-up` or the acceptance.
 ## Where to read more
 
 - [Run API behavior and limits](docs/run-api.md)
+- [Team-owned agent configuration](docs/team-config.md)
 - [Local development environment](docs/dev-environment.md)
 - [Secrets and environment variables](docs/secrets.md)
 - [Board integration scope and status](docs/board-integration.md)

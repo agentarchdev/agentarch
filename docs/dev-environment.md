@@ -156,12 +156,40 @@ make acceptance
 
 The script runs `make telemetry-prereqs` and `make telemetry-install` again
 (idempotent), waits for the workloads, port-forwards the in-cluster LiteLLM,
-Temporal, and Langfuse on free local ports, builds `cmd/control-plane`, and
-starts it on `:18080` with the run worker. It then creates a run and checks the
-seven results in order. The generated transcript is
-`ledger/evidence/acceptance-<timestamp>.md`; it records observed values, not
-only PASS. The host process is stopped and the run's Sandbox and Secret are
-deleted on exit (set `KEEP_RESOURCES=1` to keep them for debugging).
+Temporal, and Langfuse on free local ports, builds `cmd/control-plane` and
+`cmd/factoryctl`, and starts the control plane on `:18080` with the run worker.
+It writes a temporary factory source tree (the repository's `factory/` plus
+workspaces for the board-failure and configuration checks), starts the control
+plane's sync loop against it, creates a run, and checks the eleven results in
+order: the seven run-slice results and four for team-owned configuration. The
+generated transcript is `ledger/evidence/acceptance-<timestamp>.md`; it records
+observed values, not only PASS. The host process is stopped, the run's Sandbox
+and Secret are deleted, and the test-only factory snapshots are removed on exit
+(set `KEEP_RESOURCES=1` to keep them for debugging).
+
+## Team-owned configuration
+
+Agent definitions live in `factory/`: `catalog.yaml` is platform-owned, and
+each workspace has a folder with `factory.yaml` and `agents/<agent>.yaml`.
+`docs/team-config.md` describes the schema and the ownership split.
+
+```sh
+make factory-validate    # the loader CI and the platform run
+make factory-sync        # publish the tree to the cluster
+kubectl -n control-plane get configmap -l agento/factory=pointer
+```
+
+`make factory-sync` writes one immutable snapshot per workspace version plus a
+pointer. A run resolves its agent from the current pointer at create, records
+`config_version`, and keeps it for the run's lifetime.
+
+The deployed control plane does the same on an interval: with
+`FACTORY_SOURCE_DIR` set, it re-reads that directory every
+`FACTORY_SYNC_INTERVAL` (default 30s) and moves the pointer when the tree
+validates. The chart's optional `control-plane.factory.gitSync` sidecar
+refreshes the directory from a Git remote, so a merged change reaches the next
+run without a deploy. `make acceptance` uses a host directory for the same
+code path.
 
 ## Optional compose LiteLLM
 
