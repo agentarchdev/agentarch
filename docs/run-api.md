@@ -16,6 +16,7 @@ projects the workflow's `run` query, so `GET` needs no database.
 | Status | Meaning |
 | --- | --- |
 | `pending` | The run record exists; the workflow is creating the Sandbox and waiting for it to be scheduled and become Ready. Startup time is not charged to `timeout_seconds`. |
+| `waiting_for_approval` | The workspace policy requires approval. The workflow waits for a decision or the approval window; no Sandbox exists yet. |
 | `running` | The Sandbox reported `Ready=True`; the execution timeout starts here. |
 | `succeeded` | The pod exited successfully (`Finished=True`, reason `PodSucceeded`). |
 | `failed` | The pod failed, the Sandbox did not become ready within `RUN_STARTUP_TIMEOUT`, the Sandbox disappeared before a terminal condition, or the Sandbox could not be created or watched. |
@@ -37,6 +38,71 @@ The workflow records `pending`, then `running`, then the terminal state.
 Budget exhaustion is classified before the terminal write, so a client sees
 `budget_exhausted` rather than a transient `failed`.
 
+## Policy and approval
+
+Create reads the workspace snapshot's `policy:` block and computes the
+effective values once, before any key is minted:
+
+- `timeout_seconds` comes from the request; an omitted value takes
+  `policy.timeout.default_seconds`, and without one `RUN_KEY_TTL` applies.
+- `budget_usd` comes from the request; an omitted value takes
+  `policy.budget_usd.default`, and without one the key has no cap.
+- A supplied value above the workspace's `max_seconds` / `max` is refused with
+  `422`, never clamped: a caller that asked for two hours and silently got one
+  has been lied to. The message names the workspace and the cap, for example
+  `timeout_seconds 7200 exceeds workspace "ws-alpha" policy max_seconds 3600`.
+- The effective values are also checked against the platform ceilings
+  (`POLICY_MAX_TIMEOUT_SECONDS`, default `86400`, and `POLICY_MAX_BUDGET_USD`,
+  default `50`). Publish rejects a tree whose cap exceeds them; create checks
+  the effective value too, so a snapshot written by an older release cannot
+  grant an unbounded run. A value above the ceiling is
+  `timeout_seconds 100000 exceeds the platform ceiling 86400`.
+
+The effective values go on the run record (`timeout_seconds` is read-only;
+`budget_usd` already existed), into the start request, and into the key's
+`max_budget`. The workflow receives numbers, never the tree, so a merge during
+the run cannot change it. A policy refusal creates no run: there is no run id
+to look up, so the record is the `422`, one `policy_rejected` create outcome,
+and one log line naming the workspace, field, requested value, and allowed
+value.
+
+When `policy.approval.required` is true, the workflow sets
+`waiting_for_approval` before `CreateRun` and waits on the approval signal or
+a timer. A decision arrives at:
+
+```text
+POST /v1/runs/{run_id}/approval
+{"decision": "approve" | "reject", "reason": "..."}
+```
+
+`approve` continues. `reject` ends `canceled` with
+`rejected by an approver: <reason>`; an expired window ends `canceled` with
+`approval timed out after <window>`. The deferred revoke and board handoff run
+on both paths, exactly as for cancellation. The endpoint answers `202` with
+the run's current state, `404` for an unknown run, `409` when the run is
+terminal or already running, and `422` for a malformed body. The workflow
+ignores the signal when the workspace has no gate.
+
+`approved_by` is always empty: the user verifier is a static bearer token with
+no subject, so any holder of the user token can approve and the platform
+cannot name the approver. The audit claim is only "someone holding the user
+token"; Keycloak is the prerequisite for the gate to mean a person.
+
+The key's lifetime includes the approval window because the key is minted
+before the run waits: `approval.timeout_seconds + RUN_STARTUP_TIMEOUT +
+timeout_seconds + 4m` (`internal/runs/lifetime.go`). Without it, a long
+approval would expire the key before the pod ever starts.
+
+## Run provenance
+
+A run pins `config_version` (the snapshot digest) and, when the snapshot has
+provenance annotations, `config_source` with the checkout's `repository` and
+`commit`. The snapshot can be pruned by retention; the run record cannot, so
+the pair answers "which repository and commit produced this run" for its whole
+life. A snapshot published before provenance existed has no annotations; the
+field is omitted rather than filled with invented values. Both fields are
+read-only and the create body never accepts them.
+
 ## Workflow
 
 The Temporal workflow ID is the run ID. Its memo carries `pod_name` and
@@ -47,6 +113,10 @@ sequence, for diagnostics.
 RunWorkflow(ctx, in)
   set query "run"
   status = pending
+  if policy requires approval:
+    status = waiting_for_approval
+    wait for the approval signal or the approval window
+    reject or timeout -> status = canceled, cleanup
   CreateRun(ref)          # read key, sign claims, create Secret + Sandbox
   WaitReady(ref)          # one activity, bounded by RUN_STARTUP_TIMEOUT
   status = running
@@ -77,7 +147,10 @@ runs.
 ## Key handling
 
 `POST /v1/runs` mints the virtual key before starting the workflow, because
-the key is returned exactly once in the 201 response. If the workflow cannot be
+the key is returned exactly once in the 201 response. Its lifetime is the
+startup budget plus the execution window plus the 3m create/scheduling margin
+plus 1m for the revoke, and the approval window when the workspace has a gate.
+If the workflow cannot be
 started, the handler revokes that key inline and answers 500. Once the key is
 gone it discards the run and its idempotency record, so a retry with the same
 `Idempotency-Key` starts a fresh run instead of replaying one that no workflow
@@ -449,7 +522,7 @@ The control plane reads:
 | `AGENTO_ENV` | `development` | One of `development`, `staging`, `production`, case-insensitive. `production` turns on the guards: it refuses to start without a claims signing key or with a dev auth token set. |
 | `LITELLM_URL` | empty | LiteLLM base URL. Empty keeps the key client stubbed. The chart leaves it empty; an in-cluster operator sets `http://litellm:4000`, the Service the chart's LiteLLM subchart renders. |
 | `LITELLM_MASTER_KEY` | empty | Admin credential for `/key/*`, read from Secret key `litellmMasterKey`. Empty leaves the key client stubbed. |
-| `RUN_KEY_TTL` | `24h` | Default execution window when a run sets no `timeout_seconds`; the window starts at `running`. The key is minted at create, before the pod exists, so its lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m`: a 3m create-and-scheduling margin plus 1m so the revoke still authenticates (`internal/runs/lifetime.go`). |
+| `RUN_KEY_TTL` | `24h` | Default execution window when a run sets no `timeout_seconds` and the workspace policy declares no default; the window starts at `running`. The key is minted at create, before the pod exists, so its lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m`: a 3m create-and-scheduling margin plus 1m so the revoke still authenticates. An approval gate adds its window (`internal/runs/lifetime.go`). |
 | `RUN_STARTUP_TIMEOUT` | `15m` | Readiness budget for the Sandbox to report `Ready=True`. Chart key `control-plane.runStartupTimeout` (subchart `runStartupTimeout`). Startup time is not charged to `timeout_seconds`. |
 | `RUNTIME_MODE` | `sandbox` | Runtime adapter. `kagent` is accepted by parsing but not implemented. |
 | `BOARD_PROVIDER` | empty | Board handoff provider. Empty lands no cards. `github` is the only accepted value; any other value fails startup. |

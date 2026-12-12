@@ -430,18 +430,20 @@ func run(logger *slog.Logger) error {
 	projection.Metrics = metricSet
 
 	mux := httpapi.New(httpapi.Deps{
-		Store:            store,
-		Projection:       projection,
-		Keys:             keys,
-		KeyTTL:           keyTTL,
-		StartupTimeout:   startupTimeout,
-		Workflow:         runworkflow.NewStarter(temporalClient, taskQueue, startupTimeout),
-		SandboxNamespace: namespace,
-		Factory:          factoryReader,
-		UserAuth:         userAuth,
-		InternalAuth:     auth.NewInternal(internalToken),
-		Logger:           logger,
-		Metrics:          metricSet,
+		Store:                   store,
+		Projection:              projection,
+		Keys:                    keys,
+		KeyTTL:                  keyTTL,
+		StartupTimeout:          startupTimeout,
+		PolicyMaxTimeoutSeconds: factoryPolicyTimeout,
+		PolicyMaxBudgetUSD:      factoryPolicyBudget,
+		Workflow:                runworkflow.NewStarter(temporalClient, taskQueue, startupTimeout),
+		SandboxNamespace:        namespace,
+		Factory:                 factoryReader,
+		UserAuth:                userAuth,
+		InternalAuth:            auth.NewInternal(internalToken),
+		Logger:                  logger,
+		Metrics:                 metricSet,
 	})
 
 	// The public half of the claims key, for any workload that verifies a

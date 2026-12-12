@@ -358,6 +358,52 @@ def check(doc) -> list[str]:
                 "#/components/schemas/ExternalRef"
             )
 
+    # 9. The approval gate is in the contract, and the read-only policy and
+    # audit fields never become create inputs.
+    run_create_properties, _ = _collect(schemas.get("RunCreate", {}), doc)
+    for name in ("config_source", "approved_by"):
+        property_ = run_properties.get(name)
+        if property_ is None:
+            errors.append(f"Run does not define {name}")
+            continue
+        if property_.get("readOnly") is not True:
+            errors.append(f"Run.{name} must be readOnly")
+        if name in run_create_properties:
+            errors.append(f"RunCreate must not accept {name}")
+
+    sources = run_properties.get("config_source", {}).get("properties", {})
+    for member in ("repository", "commit"):
+        if member not in sources:
+            errors.append(f"Run.config_source does not define {member}")
+
+    timeout = run_properties.get("timeout_seconds", {})
+    if not timeout:
+        errors.append("Run does not define timeout_seconds")
+    elif timeout.get("readOnly") is not True:
+        errors.append("Run.timeout_seconds must be readOnly")
+
+    approval = doc["paths"].get("/v1/runs/{run_id}/approval", {}).get("post")
+    if approval is None:
+        errors.append("POST /v1/runs/{run_id}/approval must exist")
+    else:
+        schema = approval.get("requestBody", {}).get("content", {}).get(
+            "application/json", {}
+        ).get("schema", {})
+        if schema.get("$ref") != "#/components/schemas/RunApproval":
+            errors.append(
+                "POST /v1/runs/{run_id}/approval must reference "
+                "#/components/schemas/RunApproval"
+            )
+        decision = schemas.get("RunApproval", {}).get("properties", {}).get("decision", {})
+        if decision.get("enum") != ["approve", "reject"]:
+            errors.append(
+                "RunApproval.decision must enumerate approve and reject, "
+                f"got {decision.get('enum')!r}"
+            )
+        parameters = approval.get("parameters", [])
+        if not any(param.get("$ref") == "#/components/parameters/RunID" for param in parameters):
+            errors.append("POST /v1/runs/{run_id}/approval must declare the RunID parameter")
+
     return errors
 
 
@@ -376,7 +422,7 @@ def main() -> int:
             print(f"  - {error}", file=sys.stderr)
         return 1
 
-    print("check_openapi: ok (8 invariant groups)")
+    print("check_openapi: ok (9 invariant groups)")
     return 0
 
 

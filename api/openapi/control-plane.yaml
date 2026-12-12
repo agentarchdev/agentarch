@@ -66,7 +66,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '422':
-          description: The request body failed validation.
+          description: |
+            The request body failed validation, or the workspace policy
+            refused the requested timeout or budget above its cap.
           content:
             application/problem+json:
               schema:
@@ -116,6 +118,55 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '409':
           description: The run already reached a terminal state.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/runs/{run_id}/approval:
+    post:
+      operationId: approveRun
+      summary: Answer a run's approval request
+      description: |
+        Signals an approval decision to a run waiting for one. The run workflow
+        is the only writer of run state: approve lets it create the agent
+        Sandbox, reject ends the run canceled. A run whose workspace policy has
+        no approval gate ignores the signal. `approved_by` stays empty: the
+        user verifier is a static bearer token with no subject, so any holder
+        of the user token can approve and the platform cannot name the approver
+        until Keycloak supplies a subject.
+      tags:
+        - runs
+      parameters:
+        - $ref: '#/components/parameters/RunID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunApproval'
+      responses:
+        '202':
+          description: Decision delivered. The workflow applies it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '404':
+          description: No run with that id is visible to the caller.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: |
+            The run already reached a terminal state, or it is no longer
+            waiting for approval.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: The request body failed validation.
           content:
             application/problem+json:
               schema:
@@ -211,6 +262,15 @@ components:
           type: number
           format: double
           minimum: 0
+          description: Cap for this run after the workspace policy's default applied.
+        timeout_seconds:
+          type: integer
+          minimum: 1
+          readOnly: true
+          description: |
+            The effective execution window, after the workspace policy's
+            timeout.default_seconds applied. It counts from the moment the
+            Sandbox reports running, not from the create request.
         error:
           type:
             - string
@@ -225,6 +285,30 @@ components:
             Digest of the factory snapshot the run resolved at create. The run
             keeps this version for its whole life, so a later edit cannot
             change it.
+        config_source:
+          type: object
+          readOnly: true
+          description: |
+            The repository and commit the run's factory snapshot came from,
+            pinned at create so the run stays auditable after its snapshot is
+            pruned by retention. Omitted when the snapshot carries no
+            provenance, as one published before provenance existed does; the
+            platform never invents values.
+          properties:
+            repository:
+              type: string
+              description: The checkout's origin remote, with credentials removed.
+            commit:
+              type: string
+              description: The full commit hash the snapshot was published from.
+        approved_by:
+          type: string
+          readOnly: true
+          description: |
+            The approver's identity. Always empty today: the user verifier is a
+            static bearer token with no subject, so any holder of the user
+            token can approve and the platform cannot say who did. Populated
+            when Keycloak supplies a subject.
         model_source:
           type: string
           readOnly: true
@@ -303,16 +387,44 @@ components:
           type: number
           format: double
           exclusiveMinimum: 0
-          description: Hard cap for this run. Defaults to the project cap.
+          description: |
+            Hard cap for this run. Omitted, the workspace policy's
+            budget_usd.default applies; without one the key has no cap. A value
+            above the workspace's budget_usd.max is refused with 422, never
+            clamped.
         timeout_seconds:
           type: integer
           minimum: 1
-          description: >-
+          description: |
             Execution limit, counted from when the sandbox reports running.
             Waiting for the sandbox to start is bounded separately by the
-            platform's startup budget, not by this field.
+            platform's startup budget, not by this field. Omitted, the
+            workspace policy's timeout.default_seconds applies; without one
+            the platform's RUN_KEY_TTL window applies. A value above the
+            workspace's timeout.max_seconds is refused with 422, never
+            clamped.
         external_ref:
           $ref: '#/components/schemas/ExternalRef'
+    RunApproval:
+      type: object
+      additionalProperties: false
+      required:
+        - decision
+      properties:
+        decision:
+          type: string
+          enum:
+            - approve
+            - reject
+          description: |
+            approve lets the workflow create the agent Sandbox. reject ends the
+            run canceled with the reason recorded in the run's error.
+        reason:
+          type: string
+          description: |
+            The approver's own words. A rejection records
+            `rejected by an approver: <reason>`; an approval is not part of the
+            run record today.
     Problem:
       type: object
       description: RFC 9457 problem details.

@@ -44,21 +44,22 @@ is not a team artifact.
 | Skills | Names the bundle already ships; no skill content |
 | Workspace defaults | `runtime` and `model` for its agents |
 | Team | No entity; the workspace folder is the unit |
-| Project and board settings | No; project number, columns, and token live in the workspace's ConfigMap and Secret |
-| Per-team run policy | No |
+| Project and board settings | YAML and snapshot shipped; the run pins the mapping at create |
+| Per-team run policy | YAML and snapshot shipped; create enforces timeout and budget bounds, and the workflow runs an approval gate |
 | A runtime image pinned by a team | No |
 | Skill content | No |
 | MCP servers | No field |
 | Workflows | No; the run workflow is platform code |
 
-These capabilities are **specified but not shipped** in this slice: project
-and board settings, per-team run policy (timeout, budget cap, approval gate),
-runtimes a team pins by digest, skill content, and MCP servers. The loader does
-not accept them: a file naming them fails validation with the file and field.
-Their specification is kept outside this repository; it is proposed, not
-approved, and nothing in this repository depends on it. Until it is approved
-and implemented, these capabilities must not be treated as available from the
-tree, the CLI, or the chart.
+These capabilities are **specified in an approved design**: project and board
+settings, per-team run policy (timeout, budget cap, approval gate), runtimes a
+team pins by digest, skill content, and MCP servers. The loader, snapshot and
+publish layer accept all five; their control-plane and runtime behaviour lands
+in phases. Per-team policy is enforced: create computes the effective timeout
+and budget, refuses an over-cap request with `422`, and the workflow waits for
+an approval decision when the workspace requires one
+([Run API › Policy and approval](run-api.md#policy-and-approval)). Do not treat
+a capability as available from the tree, CLI, or chart until its phase ships.
 
 The source tree is:
 

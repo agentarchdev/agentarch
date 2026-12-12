@@ -72,13 +72,16 @@ func (req createRequest) validate() error {
 }
 
 // resolvedAgent is what a create pinned: the agent definition, the model the
-// run will ask for, the board mapping, and the version that produced it.
+// run will ask for, the workspace policy, the board mapping, the provenance,
+// and the version that produced it.
 type resolvedAgent struct {
 	definition  runs.AgentConfig
 	model       string
 	modelSource string
 	version     string
 	board       *factory.BoardSettings
+	policy      *factory.Policy
+	provenance  factory.Provenance
 }
 
 // boardConfig copies the workspace's board mapping into the run's start
@@ -134,6 +137,8 @@ func (h *handlers) resolveAgent(ctx context.Context, req createRequest) (resolve
 		modelSource: "agent",
 		version:     snapshot.Version,
 		board:       snapshot.Settings.Board,
+		policy:      snapshot.Settings.Policy,
+		provenance:  snapshot.Provenance,
 	}
 	if req.Model != nil {
 		resolved.model = *req.Model
@@ -253,6 +258,42 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The workspace policy bounds this run. The effective values are computed
+	// once, here, so the record, the start request, and the key's cap cannot
+	// disagree. A refusal creates no run, mints no key, and starts no
+	// workflow: there is no run id to look up, so the outcome metric and this
+	// log line are the record.
+	plan, err := computePolicy(
+		req.WorkspaceID, resolved.policy, req, h.deps.KeyTTL,
+		policyCeilings{
+			TimeoutSeconds: h.deps.PolicyMaxTimeoutSeconds,
+			BudgetUSD:      h.deps.PolicyMaxBudgetUSD,
+		},
+	)
+	if err != nil {
+		var refused *policyRefusal
+		if !errors.As(err, &refused) {
+			outcome = "error"
+			if h.deps.Logger != nil {
+				h.deps.Logger.Error("resolve run policy failed",
+					"workspace_id", req.WorkspaceID, "error", err)
+			}
+			writeProblem(w, r, http.StatusInternalServerError, "could not resolve the workspace policy")
+			return
+		}
+		outcome = "policy_rejected"
+		if h.deps.Logger != nil {
+			h.deps.Logger.Warn("run create refused by workspace policy",
+				"workspace_id", req.WorkspaceID,
+				"field", refused.field,
+				"requested", refused.requested,
+				"allowed", refused.allowed,
+			)
+		}
+		writeProblem(w, r, http.StatusUnprocessableEntity, refused.problem)
+		return
+	}
+
 	// A run's card must belong to the project the workspace is configured for.
 	// Checking here, before a key is minted and before any pod exists, turns a
 	// handoff-time surprise into a create-time refusal. The workspace's
@@ -292,10 +333,16 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		Status:      runs.StatusPending,
 		KeyAlias:    "run-" + id,
 		ExternalRef: req.ExternalRef,
+		// The effective policy values travel with the run, so a read shows the
+		// execution window and cap the run actually got.
+		TimeoutSeconds: plan.TimeoutSeconds,
+		BudgetUSD:      plan.BudgetUSD,
 		// The resolved snapshot and the model decision travel with the run,
 		// so a read shows which definition produced it and whether the
-		// request overrode the agent's default.
+		// request overrode the agent's default. ConfigSource keeps a run
+		// auditable after its snapshot is pruned.
 		ConfigVersion: resolved.version,
+		ConfigSource:  configSource(resolved.provenance),
 		ModelSource:   resolved.modelSource,
 		Definition:    resolved.definition,
 		// The adapter names the Sandbox and its pod run-<id>. Setting it here
@@ -305,27 +352,19 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	var timeout time.Duration
-	if req.BudgetUSD != nil {
-		run.BudgetUSD = *req.BudgetUSD
-	}
-	if req.TimeoutSeconds != nil {
-		timeout = time.Duration(*req.TimeoutSeconds) * time.Second
-	}
-
-	if timeout <= 0 {
-		timeout = h.deps.KeyTTL
-	}
-	if timeout <= 0 {
-		// A run with neither a timeout nor a configured TTL still needs a
-		// bounded pod and token. The chart always sets RUN_KEY_TTL.
-		timeout = 24 * time.Hour
-	}
 
 	// The key is minted before the pod exists, so it gets the Sandbox
 	// lifetime plus a minute for the revoke to authenticate after the pod's
-	// deadline. timeout_seconds still measures execution from running.
-	keyDuration := runs.KeyLifetime(h.deps.StartupTimeout, timeout)
+	// deadline. A workspace approval gate holds the run before CreateRun, so
+	// the key's lifetime also includes that window; otherwise a long approval
+	// would expire the key before the pod ever starts. timeout_seconds still
+	// measures execution from running.
+	keyDuration := runs.KeyLifetime(h.deps.StartupTimeout, plan.Timeout)
+	if plan.ApprovalTimeout > 0 {
+		keyDuration = runs.KeyLifetimeWithApproval(
+			h.deps.StartupTimeout, plan.Timeout, plan.ApprovalTimeout,
+		)
+	}
 
 	creation, err = h.deps.Store.Create(
 		r.Context(),
@@ -365,10 +404,11 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 			namespace = defaultSandboxNamespace
 		}
 		if err := h.deps.Workflow.Start(r.Context(), runs.StartRequest{
-			Run:       creation.Run,
-			Namespace: namespace,
-			Timeout:   timeout,
-			Board:     resolved.boardConfig(),
+			Run:             creation.Run,
+			Namespace:       namespace,
+			Timeout:         plan.Timeout,
+			ApprovalTimeout: plan.ApprovalTimeout,
+			Board:           resolved.boardConfig(),
 		}); err != nil {
 			// No workflow will own this key, so revoke it now. Only drop the
 			// record once the key is gone: an unrecovered key must stay
@@ -442,6 +482,102 @@ func (h *handlers) cancelRun(w http.ResponseWriter, r *http.Request) {
 	} else if err != nil {
 		writeProblem(w, r, http.StatusInternalServerError, "could not cancel the run")
 		return
+	}
+	writeJSON(w, http.StatusAccepted, run)
+}
+
+// approvalRequest mirrors the contract's RunApproval. The reason is the
+// caller's own words and is only recorded in the run's terminal error.
+type approvalRequest struct {
+	Decision runs.ApprovalDecision `json:"decision"`
+	Reason   string                `json:"reason"`
+}
+
+func (req approvalRequest) validate() error {
+	switch {
+	case req.Decision == "":
+		return errors.New("decision is required")
+	case !req.Decision.Valid():
+		return fmt.Errorf("decision must be approve or reject, got %q", req.Decision)
+	default:
+		return nil
+	}
+}
+
+// approveRun signals an approval decision to a run waiting for one.
+//
+// The user verifier is a static bearer token with no subject, so the platform
+// cannot say who approved: any holder of the user token can answer, and the
+// run records approved_by as empty. The endpoint is the platform's; the tree
+// only decides whether a gate exists and how long it waits.
+func (h *handlers) approveRun(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil {
+		writeProblem(w, r, http.StatusUnprocessableEntity, "request body could not be read")
+		return
+	}
+	if len(body) > maxBodyBytes {
+		writeProblem(w, r, http.StatusUnprocessableEntity, "request body exceeds 1 MiB")
+		return
+	}
+
+	var req approvalRequest
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeProblem(w, r, http.StatusUnprocessableEntity, fmt.Sprintf("invalid request body: %v", err))
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeProblem(w, r, http.StatusUnprocessableEntity, "request body must contain exactly one JSON object")
+		return
+	}
+	if err := req.validate(); err != nil {
+		writeProblem(w, r, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+
+	run, err := h.deps.Projection.Get(r.Context(), r.PathValue("run_id"))
+	if errors.Is(err, runs.ErrNotFound) {
+		writeProblem(w, r, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		if h.deps.Logger != nil {
+			h.deps.Logger.Error("read run failed", "run_id", r.PathValue("run_id"), "error", err)
+		}
+		writeProblem(w, r, http.StatusInternalServerError, "could not read the run")
+		return
+	}
+	if run.Status.Terminal() {
+		writeProblem(w, r, http.StatusConflict, "run already reached a terminal state")
+		return
+	}
+	// Pending covers the short window before the workflow's first task sets
+	// waiting_for_approval; Temporal buffers the signal. A running run has
+	// already passed the gate, and a signal would be ignored, so say so.
+	switch run.Status {
+	case runs.StatusPending, runs.StatusWaitingForApproval:
+	default:
+		writeProblem(w, r, http.StatusConflict, "run is not waiting for approval")
+		return
+	}
+
+	// The workflow is the only writer of the terminal state; this endpoint
+	// only delivers the decision.
+	if err := h.deps.Workflow.Approve(r.Context(), run.ID, req.Decision, req.Reason); errors.Is(err, runs.ErrNotFound) {
+		writeProblem(w, r, http.StatusNotFound, "run not found")
+		return
+	} else if err != nil {
+		if h.deps.Logger != nil {
+			h.deps.Logger.Error("signal approval failed", "run_id", run.ID, "error", err)
+		}
+		writeProblem(w, r, http.StatusInternalServerError, "could not signal the approval")
+		return
+	}
+	if h.deps.Logger != nil {
+		h.deps.Logger.Info("run approval signalled",
+			"run_id", run.ID, "decision", req.Decision)
 	}
 	writeJSON(w, http.StatusAccepted, run)
 }

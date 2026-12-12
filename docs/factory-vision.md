@@ -22,7 +22,7 @@ runs.
 | Capability the vision names | What exists | Citation |
 | --- | --- | --- |
 | A run the platform owns end to end | Seven statuses, a Temporal workflow, one pod per run, a revoked key at the end | `internal/runs/runs.go:27-33`, `RunWorkflow`, `internal/workflow/workflow.go:138-371` |
-| A contract for starting and watching a run | Four routes: create, read, cancel, internal revoke | `internal/httpapi/router.go:62-73` |
+| A contract for starting and watching a run | Five routes: create, read, cancel, approval, internal revoke | `internal/httpapi/router.go` |
 | A card a run belongs to | `ExternalRef {provider, board, item}`, accepted only at create; a replay with a different reference is a 409 | `internal/runs/runs.go:51-55`, `api/openapi/control-plane.yaml:237-259`, `docs/run-api.md`, Board handoff |
 | An outcome landed on the board | Move to a column, then a comment, each read back; after key revoke; failure becomes `board_move_unconfirmed:` in `error` | `internal/workflow/workflow.go:235-249`, `internal/handoff/handoff.go:79-157` |
 | A board connection per workspace | Secret `agento-board-<workspace_id>` (App identity or static token) and a ConfigMap (project, success and failure columns) | `internal/boardconfig/config.go:27-98`, `internal/boardconfig/k8s.go:29-102` |
@@ -30,7 +30,7 @@ runs.
 | A principal that acts | One static dev bearer token, constant-time compared; it refuses to start in production; no user, no roles | `internal/auth/auth.go:45-76` |
 | Attribution on a run | Claims carry run, workspace, project, spec, and agent; five telemetry attributes name the same fields plus the key alias | `internal/claims/jwt.go:42-46`, `internal/sandbox/k8s/adapter.go:353-373` |
 | A key that belongs to someone | One key per run, alias `run-<id>`; `GenerateRequest.UserID` exists and the caller leaves it empty | `internal/httpapi/runs.go:255`, `internal/httpapi/runs.go:298-303`, `internal/litellm/litellm.go:32-33` |
-| A state for "someone must answer" | `waiting_for_approval` is in the contract and no workflow path writes it | `internal/runs/runs.go:29`, `api/openapi/control-plane.yaml:193`, `docs/harness-support.md:407-410` |
+| A state for "someone must answer" | `waiting_for_approval` is written while a workspace's approval gate waits before the Sandbox exists; no in-pod harness prompt maps to it | `internal/workflow/approval.go`, `api/openapi/control-plane.yaml`, `docs/run-api.md` |
 | Proof the handoff works | Eleven acceptance checks; the seventh runs the handoff against `cmd/board-stub` | `scripts/acceptance/run-slice.sh`, `docs/run-api.md`, End-to-end acceptance |
 
 The shape of the gap is narrow and specific. Everything the slice does is
@@ -405,9 +405,10 @@ documented precedence rule; a defined unconfigured-column behavior; a version pi
 so a run finishes under the configuration it started with; the action set on the
 board, which today is read, move, and comment only
 (`internal/board/board.go:39-45`); and a wait state for "a person must answer".
-`waiting_for_approval` exists in the contract and is never written
-(`internal/runs/runs.go:29`, `docs/harness-support.md:407-410`), so this is the
-phase that gives it a writer and a resume path.
+`waiting_for_approval` now has a writer for the platform approval gate before
+`CreateRun` ([Run API › Policy and approval](run-api.md#policy-and-approval)),
+so the remaining gap in this phase is the resume path from a card: a signal
+named by the run rather than a caller polling the API.
 
 **Acceptance.** Two policies matching one column resolve by the documented rule,
 not by file order, and the resolution is visible on the run. A card in an
@@ -668,8 +669,8 @@ replaced for the other's reasons.
 artifact, ask a person — ship in the base image, versioned with the API and
 backed by a small CLI, so the prose calls the CLI instead of quoting a request
 shape. The OpenAPI checker should assert that the endpoints a skill names still
-exist: it already holds the contract to eight invariant groups
-(`scripts/check_openapi.py:273-358`, `:379`), and the routes a skill would name
+exist: it already holds the contract to nine invariant groups
+(`scripts/check_openapi.py`), and the routes a skill would name
 are the three user-facing ones (`api/openapi/control-plane.yaml:24`, `:74`,
 `:95`) with the internal revoke route beside them (`:123`). Operator skills — write an
 agent definition, read a failed run, choose a column policy — are the kind of

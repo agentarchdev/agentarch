@@ -71,6 +71,16 @@ type Input struct {
 	CreatedAt time.Time         `json:"created_at"`
 	Namespace string            `json:"namespace"`
 	Timeout   time.Duration     `json:"timeout"`
+	// TimeoutSeconds is the execution window as the run record reports it.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
+	// ApprovalTimeout is the approval window pinned at create. Zero means
+	// the workspace has no approval gate.
+	ApprovalTimeout time.Duration `json:"approval_timeout,omitempty"`
+	// ConfigSource is the checkout the snapshot came from, copied at create.
+	ConfigSource *runs.ConfigSource `json:"config_source,omitempty"`
+	// ApprovedBy names the approver once the platform can identify a person.
+	// It stays empty today.
+	ApprovedBy string `json:"approved_by,omitempty"`
 	// ConfigVersion is the factory snapshot the create resolved.
 	ConfigVersion string `json:"config_version,omitempty"`
 	// ModelSource records whether the agent's default or the request chose
@@ -88,23 +98,27 @@ type Input struct {
 // request.
 func InputFromRequest(req runs.StartRequest) Input {
 	return Input{
-		RunID:         req.Run.ID,
-		WorkspaceID:   req.Run.WorkspaceID,
-		ProjectID:     req.Run.ProjectID,
-		SpecID:        req.Run.SpecID,
-		Agent:         req.Run.Agent,
-		Model:         req.Run.Model,
-		KeyAlias:      req.Run.KeyAlias,
-		PodName:       req.Run.PodName,
-		BudgetUSD:     req.Run.BudgetUSD,
-		ExternalRef:   req.Run.ExternalRef,
-		Board:         req.Board,
-		CreatedAt:     req.Run.CreatedAt,
-		Namespace:     req.Namespace,
-		Timeout:       req.Timeout,
-		ConfigVersion: req.Run.ConfigVersion,
-		ModelSource:   req.Run.ModelSource,
-		Definition:    req.Run.Definition,
+		RunID:           req.Run.ID,
+		WorkspaceID:     req.Run.WorkspaceID,
+		ProjectID:       req.Run.ProjectID,
+		SpecID:          req.Run.SpecID,
+		Agent:           req.Run.Agent,
+		Model:           req.Run.Model,
+		KeyAlias:        req.Run.KeyAlias,
+		PodName:         req.Run.PodName,
+		BudgetUSD:       req.Run.BudgetUSD,
+		ExternalRef:     req.Run.ExternalRef,
+		Board:           req.Board,
+		CreatedAt:       req.Run.CreatedAt,
+		Namespace:       req.Namespace,
+		Timeout:         req.Timeout,
+		TimeoutSeconds:  req.Run.TimeoutSeconds,
+		ApprovalTimeout: req.ApprovalTimeout,
+		ConfigSource:    req.Run.ConfigSource,
+		ApprovedBy:      req.Run.ApprovedBy,
+		ConfigVersion:   req.Run.ConfigVersion,
+		ModelSource:     req.Run.ModelSource,
+		Definition:      req.Run.Definition,
 	}
 }
 
@@ -119,22 +133,25 @@ func (in Input) Lifetime() time.Duration {
 
 func (in Input) run() runs.Run {
 	return runs.Run{
-		ID:            in.RunID,
-		WorkspaceID:   in.WorkspaceID,
-		ProjectID:     in.ProjectID,
-		SpecID:        in.SpecID,
-		Agent:         in.Agent,
-		Model:         in.Model,
-		Status:        runs.StatusPending,
-		KeyAlias:      in.KeyAlias,
-		PodName:       in.PodName,
-		BudgetUSD:     in.BudgetUSD,
-		ExternalRef:   in.ExternalRef,
-		ConfigVersion: in.ConfigVersion,
-		ModelSource:   in.ModelSource,
-		Definition:    in.Definition,
-		CreatedAt:     in.CreatedAt,
-		UpdatedAt:     in.CreatedAt,
+		ID:             in.RunID,
+		WorkspaceID:    in.WorkspaceID,
+		ProjectID:      in.ProjectID,
+		SpecID:         in.SpecID,
+		Agent:          in.Agent,
+		Model:          in.Model,
+		Status:         runs.StatusPending,
+		KeyAlias:       in.KeyAlias,
+		PodName:        in.PodName,
+		BudgetUSD:      in.BudgetUSD,
+		ExternalRef:    in.ExternalRef,
+		TimeoutSeconds: in.TimeoutSeconds,
+		ConfigSource:   in.ConfigSource,
+		ApprovedBy:     in.ApprovedBy,
+		ConfigVersion:  in.ConfigVersion,
+		ModelSource:    in.ModelSource,
+		Definition:     in.Definition,
+		CreatedAt:      in.CreatedAt,
+		UpdatedAt:      in.CreatedAt,
 	}
 }
 
@@ -271,6 +288,31 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	// Creation belongs to the workflow. The handler has already minted the
 	// key and stored the run; CreateRun reads the key, signs the claims, and
 	// asks the adapter for the Sandbox.
+	//
+	// A workspace that requires approval waits here before anything is
+	// created. The window is pinned at create, so a mid-run merge cannot
+	// lengthen or shorten it. A reject or an expired window ends the run
+	// canceled, and the deferred revoke and handoff still run as for cancel.
+	if in.ApprovalTimeout > 0 {
+		setStatus(runs.StatusWaitingForApproval)
+		outcome := awaitApproval(ctx, in.ApprovalTimeout)
+		if temporal.IsCanceledError(ctx.Err()) {
+			return view, nil
+		}
+		switch {
+		case outcome.Decided && outcome.Decision == runs.ApprovalReject:
+			setStatus(runs.StatusCanceled)
+			view.Run.Error = errorPtr(approvalRejectionError(outcome.Reason))
+			sdkworkflow.GetLogger(ctx).Info("run rejected by an approver", "reason", outcome.Reason)
+			return view, nil
+		case outcome.TimedOut:
+			setStatus(runs.StatusCanceled)
+			view.Run.Error = errorPtr(approvalTimeoutError(in.ApprovalTimeout))
+			sdkworkflow.GetLogger(ctx).Info("run approval timed out", "window", in.ApprovalTimeout)
+			return view, nil
+		}
+	}
+
 	createCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
 		StartToCloseTimeout: CreateRunTimeout,
 		// The adapter's Create is not idempotent at the API-server level.
@@ -534,4 +576,30 @@ func (s *Starter) Cancel(ctx context.Context, runID string) error {
 		return fmt.Errorf("workflow: cancel run %q: %w", runID, err)
 	}
 	return nil
+}
+
+// Approve implements runs.Workflow. The signal is buffered by Temporal, so a
+// decision sent before the workflow starts waiting is not lost. A workflow
+// with no approval gate ignores it.
+func (s *Starter) Approve(
+	ctx context.Context, runID string, decision runs.ApprovalDecision, reason string,
+) error {
+	if s == nil || s.client == nil {
+		return errors.New("workflow: starter has no Temporal client")
+	}
+	if !decision.Valid() {
+		return fmt.Errorf("workflow: invalid approval decision %q", decision)
+	}
+	err := s.client.SignalWorkflow(ctx, runID, "", runs.ApprovalSignalName, ApprovalSignal{
+		Decision: decision,
+		Reason:   reason,
+	})
+	if err == nil {
+		return nil
+	}
+	var notFound *serviceerror.NotFound
+	if errors.As(err, &notFound) {
+		return runs.ErrNotFound
+	}
+	return fmt.Errorf("workflow: signal approval for run %q: %w", runID, err)
 }

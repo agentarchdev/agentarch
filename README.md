@@ -15,10 +15,11 @@ design documents at the root; it is not what `deploy/` installs.
 
 - `cmd/control-plane` serves the frozen contract in
   `api/openapi/control-plane.yaml`: `POST /v1/runs`, `GET /v1/runs/{run_id}`,
-  cancel, and the internal revoke route.
+  cancel, approval, and the internal revoke route.
 - A Temporal workflow is the only writer of `Run.status`. It creates one
   Sandbox from the `agent-run` SandboxTemplate and walks the run through
-  `pending`, `running`, and a terminal state.
+  `pending`, `waiting_for_approval` when the workspace policy requires it,
+  `running`, and a terminal state.
 - Startup has its own budget (`RUN_STARTUP_TIMEOUT`, default `15m`).
   `timeout_seconds` counts execution from the moment the Sandbox reports
   `running`. In the normal path the workflow revokes the key at the terminal
@@ -26,7 +27,12 @@ design documents at the root; it is not what `deploy/` installs.
   documented exception. The key's lifetime is startup plus the execution
   window plus four minutes: a three-minute margin for create and scheduling
   before the readiness clock starts, and one minute so the revoke still
-  authenticates after the pod's deadline (`internal/runs/lifetime.go`).
+  authenticates after the pod's deadline (`internal/runs/lifetime.go`); an
+  approval gate adds its window.
+- Create applies the workspace's `policy:` defaults and caps and refuses an
+  over-cap request with `422` instead of clamping it. Each run records the
+  effective `timeout_seconds`, `budget_usd`, and its snapshot's
+  `config_source` (repository and commit).
 - Budget exhaustion is classified from LiteLLM spend before the terminal write.
   The behavior and its limits are in [docs/run-api.md](docs/run-api.md).
 

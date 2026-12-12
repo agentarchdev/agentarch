@@ -20,6 +20,10 @@ import (
 // and the Temporal projection both use it.
 const QueryName = "run"
 
+// ApprovalSignalName is the Temporal signal that carries an approval decision
+// to a run waiting for one. The HTTP endpoint and the workflow share it.
+const ApprovalSignalName = "approval"
+
 // Status is a run state from the contract's Run.status enum.
 type Status string
 
@@ -42,6 +46,29 @@ func (s Status) Terminal() bool {
 	default:
 		return false
 	}
+}
+
+// ApprovalDecision is a caller's answer to an approval-gated run.
+type ApprovalDecision string
+
+const (
+	// ApprovalApprove lets the workflow create the Sandbox.
+	ApprovalApprove ApprovalDecision = "approve"
+	// ApprovalReject ends the run canceled.
+	ApprovalReject ApprovalDecision = "reject"
+)
+
+// Valid reports whether the decision is one the workflow understands.
+func (d ApprovalDecision) Valid() bool {
+	return d == ApprovalApprove || d == ApprovalReject
+}
+
+// ConfigSource pins where a run's factory snapshot came from. It is copied
+// from the snapshot's provenance annotations at create, so a run stays
+// auditable after its snapshot is pruned from the cluster.
+type ConfigSource struct {
+	Repository string `json:"repository,omitempty"`
+	Commit     string `json:"commit,omitempty"`
 }
 
 // ExternalRef names the board item a run belongs to.
@@ -91,6 +118,19 @@ type Run struct {
 	BudgetUSD   float64      `json:"budget_usd,omitempty"`
 	ExternalRef *ExternalRef `json:"external_ref,omitempty"`
 	Error       *string      `json:"error,omitempty"`
+	// TimeoutSeconds is the execution window the run was created with, after
+	// the workspace policy's default applied. It is read-only and counts from
+	// the moment the Sandbox reports running.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
+	// ConfigSource is the checkout the run's snapshot came from. It is nil
+	// when the snapshot carried no provenance (an older snapshot), never an
+	// invented value.
+	ConfigSource *ConfigSource `json:"config_source,omitempty"`
+	// ApprovedBy names the approval, once the platform can identify a person.
+	// It stays empty while the user verifier is a static bearer token with no
+	// subject; the audit claim is only that someone holding that token
+	// approved.
+	ApprovedBy string `json:"approved_by,omitempty"`
 	// ConfigVersion is the factory snapshot digest the run resolved at create.
 	ConfigVersion string `json:"config_version,omitempty"`
 	// ModelSource is "agent" when the agent's default applied and "request"
@@ -163,7 +203,9 @@ type Projection interface {
 // run is created.
 type StartRequest struct {
 	// Run is the immutable run record. Status is pending; the workflow owns
-	// every transition after this point.
+	// every transition after this point. It carries the effective budget
+	// (Run.BudgetUSD) and execution window (Run.TimeoutSeconds) the create
+	// computed, so the workflow never reads the policy tree.
 	Run Run
 	// Namespace is where the run's Sandbox lives.
 	Namespace string
@@ -173,6 +215,11 @@ type StartRequest struct {
 	// the workspace declares none. The workflow carries it, so a merge during
 	// the run cannot change where the card lands.
 	Board *BoardConfig
+	// ApprovalTimeout is how long the workflow waits for an approval decision
+	// before it cancels the run. Zero means the workspace has no approval
+	// gate. The window is a number, not the tree: a mid-run merge cannot
+	// change an in-flight run.
+	ApprovalTimeout time.Duration
 }
 
 // BoardConfig is a workspace's board mapping copied into a run at create.
@@ -204,6 +251,9 @@ type Workflow interface {
 	Start(ctx context.Context, req StartRequest) error
 	// Cancel requests cancellation of the workflow named by runID.
 	Cancel(ctx context.Context, runID string) error
+	// Approve signals an approval decision to the workflow named by runID.
+	// The workflow ignores it when the run has no approval gate.
+	Approve(ctx context.Context, runID string, decision ApprovalDecision, reason string) error
 }
 
 // View is the run workflow's query result.

@@ -390,24 +390,25 @@ inspecting the key object.
 
 ### What breaks
 
-The OpenAPI checker does not currently inspect `RunCreate`'s fields. It prints
-eight invariant groups: the create response, the absence of a key on read, no
-request-only field in a response, the exact seven-state status enum, the
-required `Idempotency-Key`, the revoke semantics, the closed required
-`ExternalRef`, and `external_ref`'s `$ref` in both `RunCreate` and `Run`
-(`scripts/check_openapi.py:273-358`). An additive optional field passes it
+The OpenAPI checker does not exhaustively inspect `RunCreate`'s fields. It
+prints nine invariant groups: the create response, the absence of a key on
+read, no request-only field in a response, the exact seven-state status enum,
+the required `Idempotency-Key`, the revoke semantics, the closed required
+`ExternalRef`, `external_ref`'s `$ref` in both `RunCreate` and `Run`, and the
+read-only policy/audit fields plus the approval route
+(`scripts/check_openapi.py`). An additive optional field passes it
 unchanged. What rejects the field today is the schema's
-`additionalProperties: false` (`api/openapi/control-plane.yaml:275`) and the
-handler's `DisallowUnknownFields` (`internal/httpapi/runs.go:176`). Both must
-change in the same release.
+`additionalProperties: false` and the handler's `DisallowUnknownFields`
+(`internal/httpapi/runs.go`). Both must change in the same release.
 
 If `harness` becomes required rather than optional, the checker still passes,
 but generated clients, the acceptance body, and every external caller break.
-The status enum check (`scripts/check_openapi.py:303-306`) does not change
-unless a harness introduces a new state. `waiting_for_approval` is already in
-the enum (`api/openapi/control-plane.yaml:193`) and in the run model
-(`internal/runs/runs.go:29`), but no workflow path sets it, so a harness that
-waits for approval would block rather than report that state.
+The status enum check does not change unless a harness introduces a new state.
+`waiting_for_approval` is already in the enum
+(`api/openapi/control-plane.yaml`) and in the run model
+(`internal/runs/runs.go`), and the workflow now writes it while a workspace's
+approval gate waits before `CreateRun`. A harness that waits for a person
+*inside the pod* is still a different gate and does not report this state.
 
 The key scoping change is visible to callers: today a key for `deepseek-chat`
 cannot call anything else, and after the change a group name would be accepted
@@ -427,8 +428,9 @@ All three real harnesses can pause for approval before a tool call. Claude Code
 has a non-interactive mode (`-p`) `[V1]`; Codex has `approval_policy = "never"`
 for non-interactive runs `[V4]`; opencode has ordered `allow`/`deny`/`ask`
 permission rules and defaults to `ask` when none match `[V10]`. The platform's
-approval gate is out of scope: the contract carries `waiting_for_approval`
-(`api/openapi/control-plane.yaml:193`), but the workflow never writes it and the
+approval gate is the one before `CreateRun`, owned by the control plane: it is
+in scope and shipped (see `docs/run-api.md`, "Policy and approval"). An
+in-pod harness approval mode is a different, still out-of-scope gate: the
 runtime state is narrower than the public status
 (`internal/sandbox/agentrun.go:70-80`).
 
@@ -438,9 +440,11 @@ terminal and the control plane cannot answer the prompt.
 
 Recommendation: run every harness in its non-interactive, auto-approve mode
 inside the pod, and treat the control plane's approval gate as the only human
-boundary. That matches the current slice. Mapping a harness prompt to
-`waiting_for_approval` is a later feature that needs a workflow signal, not a
-harness setting.
+boundary. That gate is shipped: it sets `waiting_for_approval` and waits for
+`POST /v1/runs/{run_id}/approval` before the Sandbox exists
+(`docs/run-api.md`, "Policy and approval"). Mapping a prompt *inside* the pod
+to that state is still a later feature; it needs the harness to surface the
+prompt to the platform, not a harness setting.
 
 ### Telemetry variance
 

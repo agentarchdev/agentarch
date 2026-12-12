@@ -92,7 +92,7 @@ run starts.
 | `FACTORY_SOURCE_DIR` | ConfigMap `FACTORY_SOURCE_DIR` | Directory of team definitions for the in-process sync; empty disables it in favour of `factoryctl sync`. |
 | `FACTORY_SYNC_INTERVAL` | ConfigMap `FACTORY_SYNC_INTERVAL` | Republish interval for the in-process sync; default `30s`. |
 | `FACTORY_WORKSPACES` | ConfigMap `FACTORY_WORKSPACES` | Comma-separated publication allow-list. Empty publishes nothing. |
-| `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds`. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m` (a 3m create-and-scheduling margin plus 1m for the revoke), because the key is minted before the pod exists (`internal/runs/lifetime.go`). |
+| `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds` and the workspace policy declares no default. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m` (a 3m create-and-scheduling margin plus 1m for the revoke), plus the workspace's approval window when its policy requires approval, because the key is minted before the pod exists (`internal/runs/lifetime.go`). |
 | `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |

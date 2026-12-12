@@ -1,10 +1,12 @@
 package httpapi_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -87,17 +89,26 @@ func (f *fakeKeys) generateRequests() []litellm.GenerateRequest {
 }
 
 type fakeWorkflow struct {
-	mu        sync.Mutex
-	starts    []runs.StartRequest
-	cancels   []string
-	startErr  error
-	startErrs []error
-	cancelErr error
+	mu         sync.Mutex
+	starts     []runs.StartRequest
+	cancels    []string
+	approvals  []approvalCall
+	startErr   error
+	startErrs  []error
+	cancelErr  error
+	approveErr error
 	// startEntered and startRelease hold the first Start inside the workflow
 	// call, so a test can drive a concurrent replay while it is in flight.
 	startEntered chan struct{}
 	startRelease chan struct{}
 	startOnce    sync.Once
+}
+
+// approvalCall is one decision the handler delivered.
+type approvalCall struct {
+	RunID    string
+	Decision runs.ApprovalDecision
+	Reason   string
 }
 
 func (f *fakeWorkflow) Start(_ context.Context, req runs.StartRequest) error {
@@ -146,6 +157,26 @@ func (f *fakeWorkflow) canceled() []string {
 	return append([]string(nil), f.cancels...)
 }
 
+func (f *fakeWorkflow) Approve(
+	_ context.Context, runID string, decision runs.ApprovalDecision, reason string,
+) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.approveErr != nil {
+		return f.approveErr
+	}
+	f.approvals = append(f.approvals, approvalCall{
+		RunID: runID, Decision: decision, Reason: reason,
+	})
+	return nil
+}
+
+func (f *fakeWorkflow) approvalCalls() []approvalCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]approvalCall(nil), f.approvals...)
+}
+
 type harness struct {
 	handler  http.Handler
 	store    *runs.MemoryStore
@@ -153,6 +184,7 @@ type harness struct {
 	workflow *fakeWorkflow
 	metrics  *metrics.Metrics
 	factory  *fakeFactory
+	logs     *bytes.Buffer
 }
 
 // fakeFactory serves one snapshot. The zero value is not usable; newFakeFactory
@@ -241,6 +273,20 @@ func (f *fakeFactory) setBoard(board *factory.BoardSettings) {
 	f.snapshot.Settings.Board = board
 }
 
+// setPolicy simulates a team adding or changing policy: in factory.yaml.
+func (f *fakeFactory) setPolicy(policy *factory.Policy) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapshot.Settings.Policy = policy
+}
+
+// setProvenance simulates a snapshot published from a git checkout.
+func (f *fakeFactory) setProvenance(provenance factory.Provenance) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapshot.Provenance = provenance
+}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	return newHarnessWithOptions(t, 0, testStartupTimeout)
@@ -258,6 +304,16 @@ func newHarnessWithStartup(t *testing.T, startup time.Duration) *harness {
 
 func newHarnessWithOptions(t *testing.T, keyTTL, startup time.Duration) *harness {
 	t.Helper()
+	return newHarnessWithDeps(t, func(d *httpapi.Deps) {
+		d.KeyTTL = keyTTL
+		d.StartupTimeout = startup
+	})
+}
+
+// newHarnessWithDeps builds the handler with the defaults a test normally
+// wants, then lets the caller change them.
+func newHarnessWithDeps(t *testing.T, mutate func(*httpapi.Deps)) *harness {
+	t.Helper()
 
 	userAuth, err := auth.NewDev(userToken, "development")
 	if err != nil {
@@ -268,21 +324,26 @@ func newHarnessWithOptions(t *testing.T, keyTTL, startup time.Duration) *harness
 	runWorkflow := &fakeWorkflow{}
 	metricSet := metrics.New()
 	factoryProvider := newFakeFactory()
-	handler := httpapi.New(httpapi.Deps{
+	logs := &bytes.Buffer{}
+	deps := httpapi.Deps{
 		Store:          store,
 		Projection:     store,
 		Keys:           keys,
-		KeyTTL:         keyTTL,
-		StartupTimeout: startup,
+		StartupTimeout: testStartupTimeout,
 		Workflow:       runWorkflow,
 		Factory:        factoryProvider,
 		UserAuth:       userAuth,
 		InternalAuth:   auth.NewInternal(internalToken),
+		Logger:         slog.New(slog.NewJSONHandler(logs, nil)),
 		Metrics:        metricSet,
-	})
+	}
+	if mutate != nil {
+		mutate(&deps)
+	}
+	handler := httpapi.New(deps)
 	return &harness{
 		handler: handler, store: store, keys: keys, workflow: runWorkflow,
-		metrics: metricSet, factory: factoryProvider,
+		metrics: metricSet, factory: factoryProvider, logs: logs,
 	}
 }
 
@@ -1344,4 +1405,443 @@ func histogramSamples(t *testing.T, m *metrics.Metrics, name string) uint64 {
 	}
 	t.Fatalf("metric family %q not found", name)
 	return 0
+}
+
+// withFields appends JSON members to the minimal valid create body.
+func withFields(fields string) string {
+	return bodyWithoutModel[:len(bodyWithoutModel)-1] + "," + fields + "}"
+}
+
+func TestCreateRunPolicyEffectiveDefaults(t *testing.T) {
+	h := newHarness(t)
+	h.factory.setPolicy(&factory.Policy{
+		Timeout:   &factory.TimeoutPolicy{DefaultSeconds: ptr(300), MaxSeconds: ptr(3600)},
+		BudgetUSD: &factory.BudgetPolicy{Default: ptr(0.25), Max: ptr(2.0)},
+	})
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-policy-defaults")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	created := decode(t, rec)
+	if created["timeout_seconds"] != float64(300) {
+		t.Fatalf("timeout_seconds = %v, want the workspace default 300", created["timeout_seconds"])
+	}
+	if created["budget_usd"] != 0.25 {
+		t.Fatalf("budget_usd = %v, want the workspace default 0.25", created["budget_usd"])
+	}
+
+	starts := h.workflow.started()
+	if len(starts) != 1 {
+		t.Fatalf("workflow starts = %d, want 1", len(starts))
+	}
+	start := starts[0]
+	if start.Timeout != 5*time.Minute {
+		t.Fatalf("start timeout = %v, want 5m", start.Timeout)
+	}
+	if start.Run.TimeoutSeconds != 300 || start.Run.BudgetUSD != 0.25 {
+		t.Fatalf("start run = %d/%v, want the effective 300/0.25",
+			start.Run.TimeoutSeconds, start.Run.BudgetUSD)
+	}
+	if start.ApprovalTimeout != 0 {
+		t.Fatalf("approval timeout = %v, want no gate", start.ApprovalTimeout)
+	}
+
+	requests := h.keys.generateRequests()
+	if len(requests) != 1 || requests[0].MaxBudget != 0.25 {
+		t.Fatalf("key requests = %+v, want the effective budget as the cap", requests)
+	}
+	// Startup (15m) + execution (5m) + the 3m create/scheduling margin + 1m
+	// for the revoke.
+	if want := testStartupTimeout + 5*time.Minute + 4*time.Minute; requests[0].Duration != want {
+		t.Fatalf("key duration = %v, want %v", requests[0].Duration, want)
+	}
+
+	// A read echoes the effective values, not the policy tree.
+	read := h.do(t, "GET", "/v1/runs/"+created["id"].(string), userToken, "", "")
+	if read.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", read.Code)
+	}
+	echoed := decode(t, read)
+	if echoed["timeout_seconds"] != float64(300) || echoed["budget_usd"] != 0.25 {
+		t.Fatalf("GET timeout/budget = %v/%v, want 300/0.25",
+			echoed["timeout_seconds"], echoed["budget_usd"])
+	}
+}
+
+// A supplied value above the workspace cap is refused, never clamped, and a
+// refusal creates no run: no key, no workflow, one policy_rejected outcome.
+func TestCreateRunPolicyRefusesAboveTeamCap(t *testing.T) {
+	tests := []struct {
+		name   string
+		policy *factory.Policy
+		body   string
+		detail string
+		field  string
+	}{
+		{
+			name: "timeout",
+			policy: &factory.Policy{
+				Timeout: &factory.TimeoutPolicy{DefaultSeconds: ptr(300), MaxSeconds: ptr(3600)},
+			},
+			body:   withFields(`"timeout_seconds":7200`),
+			detail: `timeout_seconds 7200 exceeds workspace "ws-1" policy max_seconds 3600`,
+			field:  "timeout_seconds",
+		},
+		{
+			name:   "budget",
+			policy: &factory.Policy{BudgetUSD: &factory.BudgetPolicy{Default: ptr(0.5), Max: ptr(2.0)}},
+			body:   withFields(`"budget_usd":5`),
+			detail: `budget_usd 5 exceeds workspace "ws-1" policy max 2`,
+			field:  "budget_usd",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.factory.setPolicy(tt.policy)
+
+			rec := h.do(t, "POST", "/v1/runs", userToken, tt.body, "idem-"+tt.name)
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+			}
+			if got := decode(t, rec)["detail"]; got != tt.detail {
+				t.Fatalf("detail = %v, want %q", got, tt.detail)
+			}
+			if generated, _, _ := h.keys.stats(); generated != 0 {
+				t.Fatalf("keys minted = %d, want none", generated)
+			}
+			if starts := h.workflow.started(); len(starts) != 0 {
+				t.Fatalf("workflow starts = %d, want none", len(starts))
+			}
+
+			want := `
+# HELP agento_run_creates_total Run create attempts by outcome.
+# TYPE agento_run_creates_total counter
+agento_run_creates_total{outcome="policy_rejected"} 1
+`
+			if err := testutil.GatherAndCompare(h.metrics.Gatherer(), strings.NewReader(want),
+				"agento_run_creates_total"); err != nil {
+				t.Fatal(err)
+			}
+
+			// The refusal names the workspace, field, requested and allowed
+			// value in one log line, because there is no run id to look up.
+			logged := h.logs.String()
+			for _, want := range []string{
+				`"workspace_id":"ws-1"`,
+				`"field":"` + tt.field + `"`,
+				`"requested":`,
+				`"allowed":`,
+				"run create refused by workspace policy",
+			} {
+				if !strings.Contains(logged, want) {
+					t.Fatalf("log = %s, want %q", logged, want)
+				}
+			}
+		})
+	}
+}
+
+// The platform ceilings bind even when the workspace's own policy would allow
+// the value, and even when the value came from a default rather than the
+// request. A bad snapshot must not grant an unbounded run.
+func TestCreateRunPolicyEnforcesPlatformCeilings(t *testing.T) {
+	t.Run("a supplied timeout above the ceiling", func(t *testing.T) {
+		h := newHarness(t)
+		rec := h.do(t, "POST", "/v1/runs", userToken, withFields(`"timeout_seconds":100000`), "idem-ceiling")
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+		}
+		want := `timeout_seconds 100000 exceeds the platform ceiling 86400`
+		if got := decode(t, rec)["detail"]; got != want {
+			t.Fatalf("detail = %v, want %q", got, want)
+		}
+		if generated, _, _ := h.keys.stats(); generated != 0 {
+			t.Fatalf("keys minted = %d, want none", generated)
+		}
+	})
+
+	t.Run("a lower configured ceiling binds a team-allowed value", func(t *testing.T) {
+		h := newHarnessWithDeps(t, func(d *httpapi.Deps) {
+			d.PolicyMaxTimeoutSeconds = 600
+		})
+		h.factory.setPolicy(&factory.Policy{
+			Timeout: &factory.TimeoutPolicy{MaxSeconds: ptr(3600)},
+		})
+		rec := h.do(t, "POST", "/v1/runs", userToken, withFields(`"timeout_seconds":900`), "idem-ceiling-600")
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+		}
+		want := `timeout_seconds 900 exceeds the platform ceiling 600`
+		if got := decode(t, rec)["detail"]; got != want {
+			t.Fatalf("detail = %v, want %q", got, want)
+		}
+	})
+
+	t.Run("a default above the ceiling is refused too", func(t *testing.T) {
+		h := newHarness(t)
+		// Publish rejects this tree; an older snapshot must still not grant
+		// the value at create.
+		h.factory.setPolicy(&factory.Policy{
+			BudgetUSD: &factory.BudgetPolicy{Default: ptr(100.0), Max: ptr(100.0)},
+		})
+		rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-ceiling-default")
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+		}
+		want := `budget_usd 100 exceeds the platform ceiling 50`
+		if got := decode(t, rec)["detail"]; got != want {
+			t.Fatalf("detail = %v, want %q", got, want)
+		}
+	})
+}
+
+func TestCreateRunApprovalKeyLifetime(t *testing.T) {
+	h := newHarness(t)
+	h.factory.setPolicy(&factory.Policy{
+		Timeout:  &factory.TimeoutPolicy{DefaultSeconds: ptr(600), MaxSeconds: ptr(3600)},
+		Approval: &factory.ApprovalPolicy{Required: ptr(true), TimeoutSeconds: ptr(3600)},
+	})
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-approval")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+
+	starts := h.workflow.started()
+	if len(starts) != 1 {
+		t.Fatalf("workflow starts = %d, want 1", len(starts))
+	}
+	if starts[0].ApprovalTimeout != time.Hour {
+		t.Fatalf("approval timeout = %v, want 1h", starts[0].ApprovalTimeout)
+	}
+	if starts[0].Timeout != 10*time.Minute {
+		t.Fatalf("execution timeout = %v, want 10m", starts[0].Timeout)
+	}
+
+	requests := h.keys.generateRequests()
+	if len(requests) != 1 {
+		t.Fatalf("mint calls = %d, want 1", len(requests))
+	}
+	// approval (1h) + startup (15m) + execution (10m) + margin (3m) + revoke
+	// (1m): the key must outlive the wait, or the pod starts with a dead key.
+	want := time.Hour + testStartupTimeout + 10*time.Minute + 4*time.Minute
+	if requests[0].Duration != want {
+		t.Fatalf("key duration = %v, want %v", requests[0].Duration, want)
+	}
+}
+
+// A required gate with no window is a malformed snapshot. It must refuse, not
+// silently run unapproved.
+func TestCreateRunApprovalWithoutAWindowIsRefused(t *testing.T) {
+	h := newHarness(t)
+	h.factory.setPolicy(&factory.Policy{
+		Approval: &factory.ApprovalPolicy{Required: ptr(true)},
+	})
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-approval-no-window")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+	}
+	want := `workspace "ws-1" requires approval but defines no approval.timeout_seconds`
+	if got := decode(t, rec)["detail"]; got != want {
+		t.Fatalf("detail = %v, want %q", got, want)
+	}
+	if generated, _, _ := h.keys.stats(); generated != 0 {
+		t.Fatalf("keys minted = %d, want none", generated)
+	}
+	if starts := h.workflow.started(); len(starts) != 0 {
+		t.Fatalf("workflow starts = %d, want none", len(starts))
+	}
+}
+
+func TestApproveRunSignalsTheDecision(t *testing.T) {
+	tests := []struct {
+		name     string
+		decision string
+		reason   string
+	}{
+		{name: "approve", decision: "approve"},
+		{name: "reject", decision: "reject", reason: "budget too high"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.seed(t, testRunID, runs.StatusWaitingForApproval)
+
+			body := fmt.Sprintf(`{"decision":%q,"reason":%q}`, tt.decision, tt.reason)
+			rec := h.do(t, "POST", "/v1/runs/"+testRunID+"/approval", userToken, body, "")
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202; body %s", rec.Code, rec.Body.String())
+			}
+			if got := decode(t, rec)["status"]; got != "waiting_for_approval" {
+				t.Fatalf("status = %v, want the run's current state", got)
+			}
+
+			calls := h.workflow.approvalCalls()
+			if len(calls) != 1 {
+				t.Fatalf("approval signals = %d, want 1", len(calls))
+			}
+			if calls[0].RunID != testRunID ||
+				calls[0].Decision != runs.ApprovalDecision(tt.decision) ||
+				calls[0].Reason != tt.reason {
+				t.Fatalf("approval call = %+v, want %s/%s", calls[0], tt.decision, tt.reason)
+			}
+		})
+	}
+}
+
+func TestApproveRunValidation(t *testing.T) {
+	h := newHarness(t)
+	h.seed(t, testRunID, runs.StatusWaitingForApproval)
+
+	tests := []struct {
+		name string
+		path string
+		body string
+		want int
+	}{
+		{
+			name: "unknown run",
+			path: "/v1/runs/22222222-2222-4222-8222-222222222222/approval",
+			body: `{"decision":"approve"}`,
+			want: http.StatusNotFound,
+		},
+		{
+			name: "missing decision",
+			path: "/v1/runs/" + testRunID + "/approval",
+			body: `{"reason":"ok"}`,
+			want: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "unknown decision",
+			path: "/v1/runs/" + testRunID + "/approval",
+			body: `{"decision":"maybe"}`,
+			want: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "unknown field",
+			path: "/v1/runs/" + testRunID + "/approval",
+			body: `{"decision":"approve","approved_by":"me"}`,
+			want: http.StatusUnprocessableEntity,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := h.do(t, "POST", tt.path, userToken, tt.body, "")
+			if rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d; body %s", rec.Code, tt.want, rec.Body.String())
+			}
+		})
+	}
+	if calls := h.workflow.approvalCalls(); len(calls) != 0 {
+		t.Fatalf("approval signals = %d, want none for rejected requests", len(calls))
+	}
+}
+
+func TestApproveRunRequiresAWaitingRun(t *testing.T) {
+	t.Run("terminal run", func(t *testing.T) {
+		h := newHarness(t)
+		h.seed(t, testRunID, runs.StatusSucceeded)
+		rec := h.do(t, "POST", "/v1/runs/"+testRunID+"/approval", userToken, `{"decision":"approve"}`, "")
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409; body %s", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("running run", func(t *testing.T) {
+		h := newHarness(t)
+		h.seed(t, testRunID, runs.StatusRunning)
+		rec := h.do(t, "POST", "/v1/runs/"+testRunID+"/approval", userToken, `{"decision":"approve"}`, "")
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409; body %s", rec.Code, rec.Body.String())
+		}
+		if got := decode(t, rec)["detail"]; got != "run is not waiting for approval" {
+			t.Fatalf("detail = %v, want the gate named", got)
+		}
+	})
+}
+
+func TestRunConfigSourceIsPinnedAndEchoed(t *testing.T) {
+	const (
+		repository = "https://github.com/acme/agento-config.git"
+		commit     = "0123456789abcdef0123456789abcdef01234567"
+	)
+	h := newHarness(t)
+	h.factory.setProvenance(factory.Provenance{Repository: repository, Commit: commit})
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-source")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	created := decode(t, rec)
+	source, ok := created["config_source"].(map[string]any)
+	if !ok {
+		t.Fatalf("create config_source = %v, want an object", created["config_source"])
+	}
+	if source["repository"] != repository || source["commit"] != commit {
+		t.Fatalf("create config_source = %v, want %s@%s", source, repository, commit)
+	}
+
+	starts := h.workflow.started()
+	if len(starts) != 1 {
+		t.Fatalf("workflow starts = %d, want 1", len(starts))
+	}
+	pinned := starts[0].Run.ConfigSource
+	if pinned == nil || pinned.Repository != repository || pinned.Commit != commit {
+		t.Fatalf("workflow config source = %+v, want %s@%s", pinned, repository, commit)
+	}
+
+	read := h.do(t, "GET", "/v1/runs/"+created["id"].(string), userToken, "", "")
+	if read.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", read.Code)
+	}
+	echoed, ok := decode(t, read)["config_source"].(map[string]any)
+	if !ok || echoed["repository"] != repository || echoed["commit"] != commit {
+		t.Fatalf("GET config_source = %v, want it echoed", echoed)
+	}
+}
+
+// An older snapshot has no provenance annotations. The run omits the field
+// rather than inventing values, and the create body never accepts it.
+func TestRunConfigSourceOmittedWithoutProvenance(t *testing.T) {
+	h := newHarness(t)
+	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-no-source")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	created := decode(t, rec)
+	if _, ok := created["config_source"]; ok {
+		t.Fatalf("create config_source = %v, want it omitted", created["config_source"])
+	}
+
+	read := h.do(t, "GET", "/v1/runs/"+created["id"].(string), userToken, "", "")
+	if _, ok := decode(t, read)["config_source"]; ok {
+		t.Fatal("GET invented a config_source")
+	}
+}
+
+func TestCreateRunDoesNotAcceptReadOnlyAuditFields(t *testing.T) {
+	for _, field := range []string{"config_source", "approved_by"} {
+		t.Run(field, func(t *testing.T) {
+			h := newHarness(t)
+			body := withFields(fmt.Sprintf(`%q:{"repository":"x","commit":"y"}`, field))
+			if field == "approved_by" {
+				body = withFields(`"approved_by":"someone"`)
+			}
+			rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-readonly-"+field)
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+			}
+			if generated, _, _ := h.keys.stats(); generated != 0 {
+				t.Fatalf("keys minted = %d, want none", generated)
+			}
+			if starts := h.workflow.started(); len(starts) != 0 {
+				t.Fatalf("workflow starts = %d, want none", len(starts))
+			}
+		})
+	}
 }

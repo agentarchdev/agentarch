@@ -21,3 +21,15 @@ func SandboxLifetime(startup, execution time.Duration) time.Duration {
 func KeyLifetime(startup, execution time.Duration) time.Duration {
 	return SandboxLifetime(startup, execution) + time.Minute
 }
+
+// KeyLifetimeWithApproval extends KeyLifetime by the approval window. The key
+// is minted at create, before the run waits for an approval decision, so its
+// lifetime is approval.timeout_seconds + startup + timeout + 4m (the 3m
+// create-and-scheduling margin plus 1m for the revoke). Without the window a
+// long approval would expire the key before the pod ever runs.
+func KeyLifetimeWithApproval(startup, execution, approval time.Duration) time.Duration {
+	if approval < 0 {
+		approval = 0
+	}
+	return approval + KeyLifetime(startup, execution)
+}

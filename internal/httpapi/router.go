@@ -27,12 +27,19 @@ type Deps struct {
 	Projection runs.Projection
 	// Keys mints and deletes run-scoped virtual keys.
 	Keys litellm.Client
-	// KeyTTL is the virtual-key lifetime used when a run sets no timeout.
-	// Zero leaves the request without a duration.
+	// KeyTTL is the fallback execution window used when a run sets no timeout
+	// and the workspace policy declares no default. Zero makes create fall
+	// back to 24 hours.
 	KeyTTL time.Duration
 	// StartupTimeout is the platform's readiness budget. A run's key is
 	// minted before its pod exists, so its lifetime includes this budget.
 	StartupTimeout time.Duration
+	// PolicyMaxTimeoutSeconds is the platform ceiling on an effective run
+	// timeout. Zero uses factory.DefaultPolicyMaxTimeoutSeconds.
+	PolicyMaxTimeoutSeconds int
+	// PolicyMaxBudgetUSD is the platform ceiling on an effective run budget.
+	// Zero uses factory.DefaultPolicyMaxBudgetUSD.
+	PolicyMaxBudgetUSD float64
 	// Workflow starts and cancels the run workflow. The workflow owns run
 	// creation, every status transition, and revocation.
 	Workflow runs.Workflow
@@ -67,6 +74,9 @@ func New(d Deps) *http.ServeMux {
 	))
 	mux.Handle("POST /v1/runs/{run_id}/cancel", instrument(
 		d.Metrics, "cancelRun", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRun)),
+	))
+	mux.Handle("POST /v1/runs/{run_id}/approval", instrument(
+		d.Metrics, "approveRun", requireAuth(d.UserAuth, http.HandlerFunc(h.approveRun)),
 	))
 	mux.Handle("POST /v1/internal/runs/{run_id}/revoke", instrument(
 		d.Metrics, "revokeRun", requireAuth(d.InternalAuth, http.HandlerFunc(h.revokeRun)),
