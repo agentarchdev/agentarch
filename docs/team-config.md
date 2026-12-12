@@ -349,12 +349,17 @@ at publish.
 
 A company's configuration repository does not copy the loader: it calls
 `.github/workflows/factory-validate.yml` in the platform repository, which is
-a `workflow_call` workflow. The caller's tree is checked out, the validator is
-checked out at a ref the caller pins, and the same command runs.
+a `workflow_call` workflow. By default it checks out the caller's tree, pulls
+the published validator image, and runs the same `factoryctl validate` the
+platform runs. The caller needs no checkout of the platform, no Go toolchain,
+and no secret: this repository and its image are public. It needs a
+GitHub-hosted Ubuntu runner, and its own `GITHUB_TOKEN` checks out its tree; a
+reusable workflow cannot target a self-hosted runner.
 
-This repository is public, so a caller in another repository needs no secret:
-the validator checkout falls back to the caller's `GITHUB_TOKEN`, which can
-read a public repository.
+Pin the image by digest so review and publish use the same loader, and set the
+workflow's limit inputs when the deployment narrows a platform ceiling or
+allow-list. [Validator image](validator-image.md) covers the image, how to pin
+it, the flags behind those inputs, and the source fallback.
 
 ```yaml
 # .github/workflows/factory.yml in company-agentarch-config-repo
@@ -370,27 +375,13 @@ jobs:
     uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-repository: agentarchdev/agentarch
-      validator-ref: 0123456789abcdef0123456789abcdef01234567
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:<digest>
 ```
 
-Inputs:
-
-| Input | Default | Meaning |
-| --- | --- | --- |
-| `source-path` | `.` | The tree inside the caller repository. |
-| `validator-ref` | `main` | The validator commit or branch. Pin a commit so review and publish run the same loader. |
-| `validator-repository` | `agentarchdev/agentarch` | Defaults to this repository. A company copy passes its own platform repository. |
-| `go-version` | `1.27.x` | Toolchain for the validator module. |
-
-The workflow needs a GitHub-hosted Ubuntu runner, Go 1.27 through
-`actions/setup-go`, and network access to `github.com` and
-`proxy.golang.org` for the validator's module graph. Today the workflow checks
-out the validator source and runs `go run ./cmd/factoryctl`; it does not pull a
-published image.
-
-**A private copy of the platform repository** keeps the older two
-requirements:
+**A private platform repository** uses the workflow's source fallback
+(`validator-image: source`), which checks out `validator-repository` at
+`validator-ref` and needs Go and the module proxy. That fallback keeps the
+older two requirements:
 
 1. **The validator repository must allow the call.** Its Actions settings must
    configure *Access* for workflows outside the repository. When access is
@@ -415,6 +406,7 @@ jobs:
     uses: acme/private-agentarch/.github/workflows/factory-validate.yml@<commit>
     with:
       source-path: .
+      validator-image: source
       validator-repository: acme/private-agentarch
       validator-ref: <commit>
     secrets:
@@ -422,7 +414,7 @@ jobs:
 ```
 
 With access allowed and no token against a private validator, the job starts
-and the validator checkout fails (observed):
+and the fallback checkout fails (observed):
 
 ```text
 remote: Repository not found.
@@ -438,14 +430,14 @@ repositories:
 - **Different organizations.** A private validator cannot be shared with an
   unrelated organization: the access policy has no cross-organization setting,
   and organization secrets do not cross organizations either. Use a public
-  mirror or fork of the platform repository, vendor the validator, or copy the
-  four steps. A public mirror needs no `validator-token`.
+  mirror or fork of the platform repository, mirror the validator image, or
+  copy the workflow's steps. A public mirror needs no `validator-token`.
 
 `permissions: contents: read` is enough for the caller's tree and the run; the
 workflow accepts no other secrets. A caller in the validator repository itself
-may omit the secret, because the step falls back to the caller's `GITHUB_TOKEN`.
-A reusable workflow cannot target a self-hosted runner. A config repository
-with no egress to the Go proxy must vendor the module cache or copy the steps.
+may omit the secret, because the fallback step uses the caller's `GITHUB_TOKEN`.
+A caller that uses the source fallback with no egress to the Go proxy must
+vendor the module cache or copy the steps; the image path needs neither.
 
 A tree that would not load fails the pull request with the same file-and-field
 finding `make factory-validate` prints, so the bad definition never reaches the
