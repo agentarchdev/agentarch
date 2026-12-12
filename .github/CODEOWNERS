@@ -1,3 +1,7 @@
+# The owner handles below are examples: replace them with the platform team
+# and each workspace's real GitHub team before relying on this file. Until
+# then these rules enforce nothing.
+
 # Platform owns the catalogue and the mechanism that publishes it. A catalogue
 # change alters every workspace's allowed images and models, so it needs a
 # platform review.
@@ -5,6 +9,5 @@
 /internal/factory/       @platform-team
 /cmd/factoryctl/         @platform-team
 
-# A team owns its workspace folder. These are examples: replace the owner with
-# the workspace's GitHub team.
+# A team owns its workspace folder.
 /factory/ws-acceptance/  @acceptance-team

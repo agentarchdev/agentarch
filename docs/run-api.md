@@ -226,10 +226,14 @@ The adapter injects:
 | `AGENTO_CLAIMS_JWT` | `run-<id>` Secret, `secretKeyRef` | Short-lived claims token; not validated by the gateway in this slice. |
 | `OPENAI_BASE_URL` | adapter literal from `GATEWAY_URL` | agentgateway's OpenAI-compatible base. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | adapter literal from `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT` | Collector OTLP/HTTP base. |
-| `OTEL_RESOURCE_ATTRIBUTES` | adapter, URL-encoded | The four run identifiers plus the key alias, for any OTel-instrumented runner. |
+| `OTEL_RESOURCE_ATTRIBUTES` | adapter, URL-encoded | The four run identifiers, the key alias, and `agento.config.version`, for any OTel-instrumented runner. |
 | `AGENTO_OTEL_RESOURCE` | adapter, OTLP/JSON | Resource attributes as the `attributes` array the shell posts. |
 | `AGENTO_OTEL_SPAN_ATTRS` | adapter, OTLP/JSON | Span attributes (operation, model, run id) as array contents, so the shell appends only integer usage values. |
-| `AGENTO_MODEL` | adapter, from the run request | The model the pod asks the gateway for. |
+| `AGENTO_MODEL` | adapter, from the resolved agent or the request override | The model the pod asks the gateway for. |
+| `AGENTO_RUNTIME` | adapter, from the snapshot | The runtime bundle the agent resolved to. |
+| `AGENTO_CONFIG_VERSION` | adapter, from the run | The full digest of the workspace snapshot the create read. |
+| `AGENTO_INSTRUCTIONS` | adapter, from the snapshot | The agent's instructions; the SandboxTemplate prompt falls back to its stub text when empty. |
+| `AGENTO_SKILLS` | adapter, from the snapshot | Comma-separated skill names; the stub runner does not load them. |
 
 The two OTLP/JSON values are built by the adapter with `encoding/json`, so an
 identifier or model name cannot break or inject into the payload. The image is
@@ -294,7 +298,7 @@ Preflight:
   the script fails before starting the control plane if either object is
   missing.
 
-The seven checks, in order:
+The eleven checks, in order:
 
 | # | Result | What the script records |
 | --- | --- | --- |
@@ -305,6 +309,10 @@ The seven checks, in order:
 | 5 | The key is gone and a second revoke returns 204 | first and second revoke `204`; `/key/info` `status=deleted`; `/v1/models` `401` |
 | 6 | The run's own trace is sliceable by five dimensions; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, LiteLLM spans in the same trace, and the Langfuse v2 five-dimension match; then a synthetic fake-key span read back with `[REDACTED]` |
 | 7 | Eight handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no ConfigMap: error names `ConfigMap control-plane/agento-board-ws-unconfigured`; no Secret: error names `Secret control-plane/agento-board-ws-nosecret`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
+| 8 | A bad definition names its file and field; an unlisted folder stays unpublished; an undefined agent is rejected before a Sandbox | validator and sync exit 1 naming `unknown_field`; the pointer digest is unchanged; the unlisted workspace has no pointer; create returns `422` naming the agent, the snapshot, and its version, and the Sandbox count does not change |
+| 9 | A run without `model` uses the agent's default and records `model_source=agent` | `config_version` equals the pointer digest; the pod carries `AGENTO_MODEL=deepseek-chat`, `AGENTO_CONFIG_VERSION`, `AGENTO_INSTRUCTIONS`, and `AGENTO_SKILLS`; the read echoes `model_source=agent` |
+| 10 | An explicit model records `model_source=request` | create and read `model_source=request`; the pod's `AGENTO_MODEL` is the requested model |
+| 11 | A definition change versions the next run while the first run stays pinned | the pointer moves after the source edit; the second run's `config_version` and instructions are the new ones; the first run still reads its original version; the control plane was not restarted |
 
 Check 7 runs the handoff against `cmd/board-stub`, a host process built from
 this tree that answers the same GraphQL shapes the adapter sends to GitHub. It

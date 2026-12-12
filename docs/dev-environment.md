@@ -175,21 +175,24 @@ each workspace has a folder with `factory.yaml` and `agents/<agent>.yaml`.
 
 ```sh
 make factory-validate    # the loader CI and the platform run
-make factory-sync        # publish the tree to the cluster
+make factory-sync        # publish FACTORY_WORKSPACES (default ws-acceptance)
 kubectl -n control-plane get configmap -l agento/factory=pointer
 ```
 
 `make factory-sync` writes one immutable snapshot per workspace version plus a
-pointer. A run resolves its agent from the current pointer at create, records
-`config_version`, and keeps it for the run's lifetime.
+pointer for each workspace in `FACTORY_WORKSPACES` (default `ws-acceptance`);
+an empty list publishes nothing. A run resolves its agent from the current
+pointer at create, records `config_version`, and keeps it for the run's
+lifetime.
 
 The deployed control plane does the same on an interval: with
 `FACTORY_SOURCE_DIR` set, it re-reads that directory every
 `FACTORY_SYNC_INTERVAL` (default 30s) and moves the pointer when the tree
-validates. The chart's optional `control-plane.factory.gitSync` sidecar
-refreshes the directory from a Git remote, so a merged change reaches the next
-run without a deploy. `make acceptance` uses a host directory for the same
-code path.
+validates and the workspace is in `FACTORY_WORKSPACES`. The chart's optional
+`control-plane.factory.gitSync` sidecar refreshes the directory from a Git
+remote, so a merged change reaches the next run without a deploy.
+`make acceptance` uses a host directory and sets the list for the same code
+path.
 
 ## Optional compose LiteLLM
 

@@ -51,7 +51,9 @@ Rules the loader enforces:
 
 - the file and the field are named in every finding, and the loader returns
   every finding at once, so one pull request fixes all of them;
-- two agents with one name in a workspace fail, naming both files;
+- two agents with one name in a workspace fail, naming both files. The
+  duplicate is reported once both files decode strictly; a file that also has
+  an unknown key reports that decode error first;
 - a runtime bundle, model, or skill not in `catalog.yaml` is an error;
 - an agent's model must be in both the catalogue and the bundle's `models`
   list;
@@ -125,7 +127,7 @@ factory/ws-acceptance/agents/agent-acceptance.yaml: field "runtime": unknown run
 ## Publish and roll out
 
 `factoryctl sync` validates the tree, then writes one immutable ConfigMap per
-workspace version plus one pointer per workspace:
+workspace version plus one pointer per listed workspace:
 
 ```text
 agento-factory-<workspace>-<digest12>   immutable: version=<digest>, factory=<json>, agent.<name>=<json>
@@ -144,23 +146,27 @@ Two callers use the same code path:
   `FACTORY_SYNC_INTERVAL` (default 30s). A git-sync sidecar or a mounted volume
   refreshes that directory; the Go code never speaks Git.
 
-A workspace folder that is not in the `FACTORY_WORKSPACES` allow-list is
-skipped, not fatal, so a folder can land before the platform switches runs to
-it. An empty allow-list means every folder.
+The platform owns the publication list: `FACTORY_WORKSPACES`, set from the
+chart's `control-plane.factory.workspaces`. An empty list publishes nothing,
+and a folder the list does not name is skipped, not fatal. That is the approval
+step: a team's merged folder is present in Git but has no snapshot and cannot
+run until the platform adds it.
 
 Rollout is two steps, matching how the reference introduces a workspace:
 
 1. **Land the definition.** The team's pull request adds
-   `factory/<workspace>/`; the platform adds the workspace to the sync
-   allow-list and the chart values. After the merge, the snapshot exists but
-   no run uses it.
-2. **Switch runs.** Callers name the new agent in `POST /v1/runs` (or the agent
-   that already existed gains the new behavior). The next create after the
-   merge resolves the new version; nothing is restarted.
+   `factory/<workspace>/`. After it merges the folder is in Git, but the
+   platform's list does not name it, so nothing is published and no run uses
+   it.
+2. **Enable the workspace, then switch runs.** The platform adds the workspace
+   to `control-plane.factory.workspaces` (a values change); the watcher
+   publishes a snapshot on its next pass. Callers then name the new agent in
+   `POST /v1/runs` (or the agent that already existed gains the new behavior);
+   nothing is restarted.
 
-The `factory/v1` sync loop runs on an interval, so a merged change reaches the
-next run without a deploy. Triggering `factoryctl sync` by hand is only for the
-local loop or to shorten that interval.
+The sync loop runs on an interval, so a merged change reaches the next run
+without a deploy. Triggering `factoryctl sync` by hand is only for the local
+loop or to shorten that interval.
 
 ### What a run records
 
@@ -183,12 +189,12 @@ it started with.
 | --- | --- |
 | Invalid source tree | `factoryctl validate` and `sync` exit non-zero, naming every file and field. The sync writes nothing. |
 | Invalid tree reaches the watcher | It logs one line and leaves every pointer where it was. A bad merge never empties the factory. |
-| Workspace absent from the allow-list | Skipped. Its existing pointer, if any, is left alone. |
+| Workspace absent from the allow-list | Not published: no snapshot is created or moved, so a create there fails with the missing snapshot. A folder can land before the platform enables it. |
 | No snapshot for the workspace | `POST /v1/runs` returns 422 naming the missing ConfigMap and the workspace. No pod is created. |
 | Snapshot ConfigMap malformed or version mismatch | The create returns 422 with the parse error or the mismatched names, not a startup failure. |
 | Agent absent from the snapshot | The create returns 422 naming the agent, the snapshot, and its version. |
 | Definition changes while a run is in flight | The run keeps its recorded `config_version`; the next create uses the new one. |
-| More than five versions for one workspace | The sync keeps the five newest and never deletes the current pointer's target. |
+| More than five versions for one workspace | The sync retains five, ordered by creation time then object name, and never deletes the current pointer's target. |
 
 ## Ownership
 
@@ -199,7 +205,8 @@ it started with.
 | `deploy/` runtime images, model allowance, credentials | platform |
 | `internal/factory`, snapshot storage, run resolution | platform |
 
-`.github/CODEOWNERS` encodes the split:
+`.github/CODEOWNERS` encodes the split (the handles are examples to replace
+with the real teams):
 
 ```text
 # Platform owns the catalogue and the mechanism.
@@ -211,37 +218,53 @@ it started with.
 /factory/ws-acceptance/        @acceptance-team
 ```
 
-A team's change to `factory/<workspace>/` needs no platform file change. A
-change to `factory/catalog.yaml` does, because it alters every workspace's
-allowed images and models.
+A team's change to an already-enabled `factory/<workspace>/` needs no platform
+file change. Adding a new workspace does: its folder alone publishes nothing,
+so the platform adds it to `control-plane.factory.workspaces` (a values change)
+after the folder lands. A change to `factory/catalog.yaml` also needs platform
+review, because it alters every workspace's allowed images and models.
 
 ## Local loop
 
 ```sh
 make factory-validate           # the same loader CI runs
-make factory-sync               # publish the tree to the cluster
+make factory-sync               # publish FACTORY_WORKSPACES (default ws-acceptance)
 kubectl -n control-plane get configmap -l agento/factory=pointer
 ```
 
-To exercise the no-restart path, run the control plane with a source
-directory:
+`make factory-sync` publishes the workspaces in `FACTORY_WORKSPACES`, which
+defaults to `ws-acceptance`; an empty list publishes nothing.
+
+To exercise the no-restart path, a control plane reads a source directory:
 
 ```sh
-FACTORY_SOURCE_DIR=$PWD/factory FACTORY_SYNC_INTERVAL=2s make acceptance
+FACTORY_SOURCE_DIR=$PWD/factory \
+FACTORY_WORKSPACES=ws-acceptance \
+FACTORY_SYNC_INTERVAL=2s \
+go run ./cmd/control-plane
 ```
 
-or with the chart:
+`make acceptance` writes its own source tree into a temporary directory and
+sets `FACTORY_SOURCE_DIR` for the control plane it starts, so exporting these
+variables does not change what it reads. The hand-started process needs the
+rest of its environment set the way the acceptance builds it (credentials,
+Temporal, gateway, board).
+
+Or with the chart:
 
 ```yaml
 control-plane:
   factory:
     sourceDir: /factory/source
     syncInterval: 30s
-    workspaces: ws-acceptance,ws-teamconfig
+    workspaces:
+      - ws-acceptance
+      - ws-teamconfig
     gitSync:
       enabled: true
       repository: https://github.com/example/agento.git
-      revision: main
+      # A SHA pins the reviewed commit; a branch name tracks it.
+      revision: 0123456789abcdef0123456789abcdef01234567
       period: 30s
 ```
 
@@ -252,15 +275,25 @@ plane's watcher publishes it. `gitSync.image` defaults to
 ## Version and size limits
 
 - **Version.** The digest covers the resolved tree, including the platform
-  bundle's image and env. A catalogue change therefore versions every workspace
-  that uses the bundle, even when no team file changed. That is intentional:
-  the run's recorded version must reproduce the image and env it received.
+  bundle's image and env. A catalogue change that alters an agent's resolved
+  values versions the workspaces that use the bundle, even when no team file
+  changed; a change to an allowed model or skill no agent uses does not. The
+  digest pins a `secret_key_ref` name and key, not the Secret's contents, so
+  rotating a Secret changes the pod's credentials without changing
+  `config_version`.
+- **Digest trust.** The reader compares the pointer's version with the stored
+  object's version and does not recompute the content digest. It relies on
+  snapshots being immutable and on the ConfigMap RBAC boundary; a cluster
+  writer that can forge both objects is outside the threat model this slice
+  covers.
 - **Instructions.** 64 KiB per agent, carried as `AGENTO_INSTRUCTIONS`. The
   snapshot ConfigMap has a 1 MiB limit and shares it with the rest of the pod
   env; Kubernetes' own encoding adds overhead. A volume for larger instructions
   is deferred until an agent needs more than the cap.
-- **Skills.** A skill is a name in the bundle's `skills` list. The runner
-  resolves one level, from `AGENTO_SKILLS`, and does not follow skill
-  dependencies; a bundle that ships a skill is responsible for its own tools.
+- **Skills.** A skill is a name in the bundle's `skills` list. The shipped stub
+  runner does not read `AGENTO_SKILLS`; the acceptance proves the variable and
+  its value reach the pod. A real bundle's runner resolves one level from
+  `AGENTO_SKILLS` and does not follow skill dependencies; a bundle that ships a
+  skill is responsible for its own tools.
 - **ConfigMap keys.** Kubernetes ConfigMap keys cannot contain `/`, so one
   agent's data is stored under `agent.<name>` rather than `agents/<name>`.
