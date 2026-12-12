@@ -15,9 +15,10 @@
 #   7. the run's card moved to the success column with one comment naming the
 #      run and the budget; canceled and failed runs landed in the failure
 #      column; a move the board refused to confirm recorded
-#      board_move_unconfirmed: and left the card alone; and workspaces with no
-#      objects, a missing Secret, a missing key, or an undefined column failed
-#      by naming what was missing
+#      board_move_unconfirmed: and left the card alone; a workspace with no
+#      board mapping was refused at create; and a missing Secret, a missing
+#      key, or an undefined column failed the handoff by naming what was
+#      missing
 #   8. a bad definition is rejected by the shared validator with the file and
 #      field named, sync leaves no pointer behind, and a create naming an
 #      undefined agent is rejected before a Sandbox exists
@@ -297,8 +298,9 @@ temporal_path_ready() {
 # The control plane in this acceptance is a host process, so it cannot resolve
 # the cluster's *.svc names. The stub runs on the host for the same reason, and
 # it answers the same GraphQL shapes the adapter sends to GitHub, so the path
-# under test is the real one. The workspace Secret and ConfigMap the handoff
-# reads are the objects bootstrap-secrets.sh writes.
+# under test is the real one. The workspace Secret bootstrap-secrets.sh writes
+# is what a pinned handoff reads; the ConfigMap it also writes is kept as the
+# documented workspace shape but is no longer consulted at handoff.
 start_board_stub() {
   local name="agentarch-board-$WORKSPACE_ID" kind
   for kind in secret configmap; do
@@ -333,17 +335,48 @@ start_board_stub() {
 # reads. ws-acceptance mirrors the repository tree; the rest are test-only
 # workspaces for check 7's board failures and checks 9-11.
 prepare_factory_source() {
-  local root="$ACCEPT_TMP/factory" ws instructions
+  local root="$ACCEPT_TMP/factory" ws instructions success
   rm -rf "$root"
   mkdir -p "$root"
   cp -R "$ACCEPT_ROOT/factory/." "$root/"
+  # The repository's ws-acceptance fixture carries no board mapping: it is an
+  # example a team edits, and naming a project there would be a guess. The
+  # acceptance runs the board stub for project 7, so the generated source pins
+  # that mapping. Without it, create refuses the run that names a card, which
+  # is the behaviour check 7's no-board case asserts.
+  local acceptance_factory="$root/ws-acceptance/factory.yaml"
+  if ! grep -q '^board:' "$acceptance_factory"; then
+    cat >>"$acceptance_factory" <<EOF
+board:
+  provider: github
+  project_number: "$BOARD_PROJECT"
+  success_column: $BOARD_SUCCESS_COLUMN
+  failure_column: $BOARD_FAILURE_COLUMN
+EOF
+  fi
   for ws in ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn ws-unlisted; do
     instructions="Reply with exactly: agentarch-run-ok"
     if [ "$ws" = ws-teamconfig ]; then
       instructions="Reply with exactly: team-config-v1"
     fi
+    # ws-unconfigured deliberately has no board block: its check asserts the
+    # create refusal. ws-nosecret and ws-nokey need a mapping so the handoff
+    # gets far enough to read the Secret; ws-badcolumn needs one that names a
+    # column the stub does not define.
+    success="$BOARD_SUCCESS_COLUMN"
+    if [ "$ws" = ws-badcolumn ]; then
+      success="Deployed"
+    fi
     mkdir -p "$root/$ws/agents"
-    printf 'runtime: stub-shell\nmodel: deepseek-flash\n' >"$root/$ws/factory.yaml"
+    {
+      printf 'runtime: stub-shell\nmodel: deepseek-flash\n'
+      case "$ws" in
+        ws-nosecret | ws-nokey | ws-badcolumn)
+          printf 'board:\n  provider: github\n  project_number: "%s"\n  success_column: %s\n  failure_column: %s\n' \
+            "$BOARD_PROJECT" "$success" "$BOARD_FAILURE_COLUMN"
+          ;;
+      esac
+    } >"$root/$ws/factory.yaml"
     {
       printf 'agent: agent-acceptance\n'
       printf 'runtime: stub-shell\n'
@@ -1236,24 +1269,11 @@ board_fail_move() {
     -d '{"op":"move","code":504,"times":100}' >/dev/null
 }
 
-# ensure_board_configmap creates one workspace's ConfigMap and records its name
-# for cleanup. It is idempotent so a re-run after a failed cleanup still works.
-ensure_board_configmap() {
-  local name="$1" success="$2"
-  # Delete first so a previous run cannot leave a stale key behind. These are
-  # test-only objects; the acceptance workspace's own objects are not touched.
-  kubectl -n control-plane delete configmap "$name" --ignore-not-found >/dev/null 2>&1
-  kubectl -n control-plane create configmap "$name" \
-    --from-literal=project_number="$BOARD_PROJECT" \
-    --from-literal=success_column="$success" \
-    --from-literal=failure_column="$BOARD_FAILURE_COLUMN" \
-    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-  EXTRA_BOARD_NAMES="$EXTRA_BOARD_NAMES $name"
-}
-
 # ensure_board_secret creates one workspace's Secret from the extra
 # --from-literal arguments and records its name for cleanup. Callers pass the
 # key set the case needs: a static token, or App fields with one missing.
+# There is no matching ConfigMap helper: a pinned board mapping travels in the
+# run, so the handoff never reads the deprecated per-workspace ConfigMap.
 ensure_board_secret() {
   local name="$1"
   shift
@@ -1265,6 +1285,16 @@ ensure_board_secret() {
   EXTRA_BOARD_NAMES="$EXTRA_BOARD_NAMES $name"
 }
 
+# board_run_body is the create request every handoff case sends: one card in
+# the stub's project. The no-board case shares it, so the refusal it asserts is
+# produced by the same request that would otherwise reach the handoff.
+board_run_body() {
+  local workspace="$1" model="${2:-$MODEL}"
+  printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s,"external_ref":{"provider":"github","board":"%s","item":"%s"}}' \
+    "$workspace" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$model" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS" \
+    "$BOARD_PROJECT" "$BOARD_ITEM"
+}
+
 # create_board_run creates one run for workspace that names the acceptance card,
 # and prints its id. Each run here is a full run: the handoff only happens when
 # the workflow ends. Pass a model to override the run's model.
@@ -1273,9 +1303,7 @@ create_board_run() {
   local model="${2:-$MODEL}"
   local idem="acceptance-board-$ACCEPT_STAMP-$(openssl rand -hex 4)"
   local request code
-  request=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s,"external_ref":{"provider":"github","board":"%s","item":"%s"}}' \
-    "$workspace" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$model" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS" \
-    "$BOARD_PROJECT" "$BOARD_ITEM")
+  request=$(board_run_body "$workspace" "$model")
   code=$(curl -sS -o "$ACCEPT_TMP/board-create.json" -w '%{http_code}' \
     -X POST "$API/v1/runs" \
     -H "Authorization: Bearer $DEV_TOKEN" \
@@ -1422,6 +1450,7 @@ check_handoff() {
   local unconfirmed_id
   unconfirmed_id=$(create_board_run "$WORKSPACE_ID") || { fail "unconfirmed move: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $unconfirmed_id"
+  note "unconfirmed move run: $unconfirmed_id"
   await_run "$unconfirmed_id" || return 1
   assert_eq "$LAST_STATUS" succeeded "unconfirmed move: run status"
   await_handoff_error "$unconfirmed_id" "board_move_unconfirmed:" || fail "unconfirmed move: run error never appeared"
@@ -1431,29 +1460,38 @@ check_handoff() {
   assert_eq "$(board_field '.comments | length')" 0 "unconfirmed move: comment count"
   note "unconfirmed move: $(printf '%s' "$run_error" | cut -c1-240)"
 
-  # Result 5a. A workspace with no board objects. The handoff must name the
-  # object that is missing, and the card must not be touched.
+  # Result 5a. A workspace with no board block. Create refuses the run before
+  # it allocates an id or mints a key, so no handoff is attempted and the card
+  # is never touched. This replaces the old expectation that the handoff would
+  # name a missing ConfigMap: a run with an external reference can no longer
+  # exist without a pinned mapping.
   board_reset
-  local unconfigured_id
-  unconfigured_id=$(create_board_run "ws-unconfigured") || { fail "missing config: creating the run failed"; return 1; }
-  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $unconfigured_id"
-  await_run "$unconfigured_id" || return 1
-  await_handoff_error "$unconfigured_id" "board_move_unconfirmed:" || fail "missing config: run error never appeared"
-  run_error=$(jq -r '.error // empty' "$LAST_BODY")
-  assert_contains "$run_error" "board_move_unconfirmed:" "missing config: run error"
-  assert_contains "$run_error" "agentarch-board-ws-unconfigured" "missing config: object named"
-  assert_contains "$run_error" "ConfigMap" "missing config: object kind named"
-  assert_eq "$(board_field '.column')" Todo "missing config: card column"
-  assert_eq "$(board_field '.comments | length')" 0 "missing config: comment count"
-  note "missing config: $(printf '%s' "$run_error" | cut -c1-240)"
+  local unconfigured_code unconfigured_detail
+  unconfigured_code=$(curl -sS -o "$ACCEPT_TMP/no-board.json" -w '%{http_code}' \
+    -X POST "$API/v1/runs" \
+    -H "Authorization: Bearer $DEV_TOKEN" \
+    -H "Idempotency-Key: acceptance-board-$ACCEPT_STAMP-$(openssl rand -hex 4)" \
+    -H 'Content-Type: application/json' \
+    -d "$(board_run_body ws-unconfigured)" || true)
+  unconfigured_detail=$(jq -r '.detail // empty' "$ACCEPT_TMP/no-board.json" 2>/dev/null || true)
+  assert_eq "$unconfigured_code" 422 "no board: create HTTP"
+  assert_contains "$unconfigured_detail" 'workspace "ws-unconfigured" has no board configuration' "no board: refusal names the workspace"
+  assert_contains "$unconfigured_detail" "add board: to factory.yaml or omit external_ref" "no board: refusal says how to fix it"
+  assert_eq "$(jq -r 'has("id")' "$ACCEPT_TMP/no-board.json" 2>/dev/null)" false "no board: refusal has no run id"
+  assert_eq "$(board_field '.column')" Todo "no board: card column"
+  assert_eq "$(board_field '.comments | length')" 0 "no board: comment count"
+  note "no board: $(printf '%s' "$unconfigured_detail" | cut -c1-240)"
 
-  # Result 5b. A ConfigMap with no Secret. The handoff must name the Secret,
-  # and the card must not be touched.
+  # Result 5b. A pinned mapping with no Secret. The handoff reads only the
+  # Secret, so a missing one is named and the card is not touched. The
+  # ConfigMap-only setup this case used to write is retired: create always pins
+  # the mapping now, so the deprecated ConfigMap fallback is reachable only for
+  # runs started before pinning, which the API can no longer produce.
   board_reset
-  ensure_board_configmap "agentarch-board-ws-nosecret" "$BOARD_SUCCESS_COLUMN"
   local no_secret_id
   no_secret_id=$(create_board_run "ws-nosecret") || { fail "missing secret: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $no_secret_id"
+  note "missing secret run: $no_secret_id"
   await_run "$no_secret_id" || return 1
   await_handoff_error "$no_secret_id" "board_move_unconfirmed:" || fail "missing secret: run error never appeared"
   run_error=$(jq -r '.error // empty' "$LAST_BODY")
@@ -1465,15 +1503,15 @@ check_handoff() {
   note "missing secret: $(printf '%s' "$run_error" | cut -c1-240)"
 
   # Result 5c. A Secret that lacks a key the handoff needs. The App fields are
-  # partial, so Resolve stops at the first absent key and names it. The card
-  # must not be touched.
+  # partial, so the pinned handoff stops at the first absent key and names it.
+  # The card must not be touched.
   board_reset
-  ensure_board_configmap "agentarch-board-ws-nokey" "$BOARD_SUCCESS_COLUMN"
   ensure_board_secret "agentarch-board-ws-nokey" \
     --from-literal=app_id=1 --from-literal=installation_id=2
   local no_key_id
   no_key_id=$(create_board_run "ws-nokey") || { fail "missing key: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $no_key_id"
+  note "missing key run: $no_key_id"
   await_run "$no_key_id" || return 1
   await_handoff_error "$no_key_id" "board_move_unconfirmed:" || fail "missing key: run error never appeared"
   run_error=$(jq -r '.error // empty' "$LAST_BODY")
@@ -1484,15 +1522,16 @@ check_handoff() {
   assert_eq "$(board_field '.comments | length')" 0 "missing key: comment count"
   note "missing key: $(printf '%s' "$run_error" | cut -c1-240)"
 
-  # Result 5d. A column the stub's project does not define. The run succeeds,
-  # so its handoff targets success_column; the adapter refuses to guess which
+  # Result 5d. A column the stub's project does not define. The workspace pins
+  # success_column Deployed in the generated factory.yaml, so the run succeeds
+  # and its handoff targets that column; the adapter refuses to guess which
   # option was meant, and the card stays where it was.
   board_reset
-  ensure_board_configmap "agentarch-board-ws-badcolumn" "Deployed"
   ensure_board_secret "agentarch-board-ws-badcolumn" --from-literal=token=acceptance-board-token
   local bad_column_id
   bad_column_id=$(create_board_run "ws-badcolumn") || { fail "absent column: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $bad_column_id"
+  note "absent column run: $bad_column_id"
   await_run "$bad_column_id" || return 1
   await_handoff_error "$bad_column_id" "board_move_unconfirmed:" || fail "absent column: run error never appeared"
   run_error=$(jq -r '.error // empty' "$LAST_BODY")
@@ -1603,6 +1642,7 @@ check_model_override() {
   line=$(create_team_run "$ws" "$AGENT" deepseek-flash) || return 1
   read -r id version source <<<"$line"
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $id"
+  note "explicit-model run: $id"
   assert_eq "$source" request "create model_source"
   if [ -n "$version" ]; then
     pass "create recorded config version $version"
@@ -1633,6 +1673,7 @@ check_config_version_rollout() {
     fail "first run recorded no config_version"
     return 1
   fi
+  note "first run: $first_id at version $first_version"
   wait_sandbox "run-$first_id" 60 || fail "Sandbox for the first run never appeared"
   assert_eq "$(sandbox_env_value "run-$first_id" AGENTARCH_INSTRUCTIONS)" "Reply with exactly: team-config-v1" "first run instructions"
 
@@ -1660,6 +1701,7 @@ PY
   second=$(create_team_run "$ws" "$AGENT") || return 1
   read -r second_id second_version _ <<<"$second"
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $second_id"
+  note "second run: $second_id at version $second_version"
   assert_eq "$second_version" "$pointer" "second run uses the new version"
   if [ "$second_version" != "$first_version" ]; then
     pass "second run version differs from the first"
