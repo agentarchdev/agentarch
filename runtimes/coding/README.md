@@ -85,8 +85,10 @@ non-zero, and no pull request is opened.
 
 The image pins what the platform's CI pins: Go `1.27.5`, Helm `3.22.0`,
 Python 3.12 with PyYAML, `git`, `make`, `jq`, and `opencode` `v2.5.1`
-(linux-x64, verified against the release's `SHA256SUMS`). The base is
-`debian:bookworm-slim` by digest.
+(linux-x64 and linux-arm64, each verified against the release's `SHA256SUMS`).
+The base is `debian:bookworm-slim` by digest. The published index has both a
+`linux/amd64` and a `linux/arm64` manifest; the cluster that runs the harness
+may be either.
 
 **The chart dependencies are baked in.** `helm dependency build` runs at image
 build time and the resulting `deploy/charts/*.tgz` files live in
@@ -106,10 +108,12 @@ docker build -f runtimes/coding/Dockerfile -t coding-harness .
 ```
 
 Publishing is `.github/workflows/runtime-image.yml`, triggered by a
-`runtime-v*` tag (never a merge). It pushes
-`ghcr.io/agentarchdev/agentarch/coding-harness:<version>`, prints the digest,
-and signs it with cosign keyless when the workflow's OIDC identity can. The
-catalogues name the image by **digest**, never by tag.
+`runtime-v*` tag (never a merge). It pushes a `linux/amd64,linux/arm64` index
+to `ghcr.io/agentarchdev/agentarch/coding-harness:<version>`, asserts that both
+manifests are present, prints the digest, and signs it with cosign keyless when
+the workflow's OIDC identity can. A single-arch image is refused at publish
+time: it would only fail later, inside a run pod on the other architecture.
+The catalogues name the image by **digest**, never by tag.
 
 ## Limits
 
