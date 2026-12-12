@@ -239,3 +239,34 @@ func TestRunSyncNoticesAnAllowListedWorkspaceWithoutAFolder(t *testing.T) {
 		t.Fatalf("stdout = %q, want nothing for the missing workspace", stdout.String())
 	}
 }
+
+func TestRunSyncPrintsRepositoryAtCommit(t *testing.T) {
+	const commit = "1111111111111111111111111111111111111111"
+	root := writeTree(t, map[string]string{
+		".git/config":          "[remote \"origin\"]\n\turl = https://github.com/acme/config.git\n",
+		".git/HEAD":            "ref: refs/heads/main\n",
+		".git/refs/heads/main": commit + "\n",
+		"catalog.yaml":         testCatalog,
+		"ws/factory.yaml":      testSettings,
+		"ws/agents/coder.yaml": testAgent,
+	})
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sync", "--source", root, "--workspaces", "ws", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(sync --dry-run) = %d, want 0; stderr %s", code, stderr.String())
+	}
+	want := "source https://github.com/acme/config.git@" + commit
+	if !strings.Contains(stdout.String(), want) {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+	}
+}
+
+func TestRunSyncSaysWhenProvenanceIsUnknown(t *testing.T) {
+	root := validTree(t)
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sync", "--source", root, "--workspaces", "ws", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(sync --dry-run) = %d, want 0; stderr %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "source unknown@unknown (no git checkout at "+root+"; snapshots record no commit)") {
+		t.Fatalf("stdout = %q, want the unknown-provenance notice", stdout.String())
+	}
+}

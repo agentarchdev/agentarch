@@ -24,12 +24,16 @@ type SnapshotAgent struct {
 //
 // Version is the digest of the resolved tree, so two commits that differ only
 // in comments are one version. Name is the ConfigMap that holds it.
+//
+// Provenance is recorded as ConfigMap annotations and is deliberately not part
+// of the digest: the same content from another commit stays the same version.
 type Snapshot struct {
-	Workspace string
-	Name      string
-	Version   string
-	Settings  Settings
-	Agents    map[string]SnapshotAgent
+	Workspace  string
+	Name       string
+	Version    string
+	Settings   Settings
+	Agents     map[string]SnapshotAgent
+	Provenance Provenance
 }
 
 // Agent returns one resolved agent by name.

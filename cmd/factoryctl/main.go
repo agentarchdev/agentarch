@@ -124,6 +124,14 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	// The provenance printed is the one written to the snapshot and pointer:
+	// the checkout the tree was read from, never a hand-set value.
+	if result.Provenance.Known() {
+		fmt.Fprintf(stdout, "source %s\n", result.Provenance)
+	} else {
+		fmt.Fprintf(stdout, "source %s (no git checkout at %s; snapshots record no commit)\n",
+			result.Provenance, *source)
+	}
 	prefix := "wrote"
 	if *dryRun {
 		prefix = "would write"

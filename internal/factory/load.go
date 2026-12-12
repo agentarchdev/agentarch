@@ -92,7 +92,7 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 		return Tree{}, err
 	}
 	sort.Slice(workspaces, func(i, j int) bool { return workspaces[i].Name < workspaces[j].Name })
-	return Tree{Catalog: catalog, Workspaces: workspaces}, nil
+	return Tree{Catalog: catalog, Workspaces: workspaces, Provenance: readProvenance(source)}, nil
 }
 
 func loadWorkspace(dir, name string, catalog Catalog) (Workspace, []error) {

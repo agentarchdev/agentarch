@@ -1,0 +1,76 @@
+name: factory-validate
+
+# A reusable validator for a company configuration repository.
+#
+# The caller owns the tree; this workflow checks out that tree, then checks out
+# the platform's loader at a ref the caller can pin, and runs the same
+# `factoryctl validate` the platform runs at publish time. A tree that would
+# not load fails in review, naming the file and the field.
+#
+# Example caller (see docs/team-config.md):
+#
+#   jobs:
+#     factory:
+#       uses: bolacha/agento/.github/workflows/factory-validate.yml@<commit>
+#
+# The workflow needs a GitHub-hosted runner, Go 1.27, and network access to
+# github.com and proxy.golang.org: there is no published factoryctl image yet.
+on:
+  workflow_call:
+    inputs:
+      source-path:
+        description: Path to the configuration tree inside the caller repository.
+        required: false
+        type: string
+        default: .
+      validator-repository:
+        description: Repository holding factoryctl. Override only to use a mirror.
+        required: false
+        type: string
+        default: bolacha/agento
+      validator-ref:
+        description: Commit or branch of the validator to run. Pin a commit for reproducible review.
+        required: false
+        type: string
+        default: main
+      go-version:
+        description: Go toolchain for the validator module.
+        required: false
+        type: string
+        default: 1.27.x
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: factory tree
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the configuration repository
+        uses: actions/checkout@v4
+        with:
+          path: config
+          persist-credentials: false
+      - name: Check out the validator
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.validator-repository }}
+          ref: ${{ inputs.validator-ref }}
+          path: validator
+          persist-credentials: false
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache: true
+          cache-dependency-path: validator/go.sum
+      - name: Validate the tree
+        working-directory: validator
+        env:
+          FACTORY_SOURCE_PATH: ${{ inputs.source-path }}
+        run: |
+          set -euo pipefail
+          go run ./cmd/factoryctl validate \
+            --source "${GITHUB_WORKSPACE}/config/${FACTORY_SOURCE_PATH}"

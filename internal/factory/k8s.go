@@ -120,6 +120,10 @@ func (r Reader) Current(ctx context.Context, workspace string) (Snapshot, error)
 		Name:      current,
 		Version:   version,
 		Agents:    make(map[string]SnapshotAgent),
+		Provenance: Provenance{
+			Repository: object.Annotations[AnnotationRepository],
+			Commit:     object.Annotations[AnnotationCommit],
+		},
 	}
 	if raw, ok := object.Data[DataFactory]; ok && strings.TrimSpace(raw) != "" {
 		if err := json.Unmarshal([]byte(raw), &snapshot.Settings); err != nil {
@@ -172,6 +176,8 @@ type PlannedObject struct {
 type SyncResult struct {
 	Written   []PlannedObject
 	Unchanged []string
+	// Provenance is the checkout the published tree was read from.
+	Provenance Provenance
 }
 
 // Sync writes one snapshot per workspace when its digest changed and moves the
@@ -191,10 +197,11 @@ func (s Syncer) Sync(ctx context.Context, tree Tree, dryRun bool) (SyncResult, e
 		if err != nil {
 			return SyncResult{}, err
 		}
+		snapshot.Provenance = tree.Provenance
 		snapshots = append(snapshots, snapshot)
 	}
 
-	var result SyncResult
+	result := SyncResult{Provenance: tree.Provenance}
 	for _, snapshot := range snapshots {
 		if !dryRun {
 			unchanged, err := s.current(ctx, snapshot)
@@ -202,6 +209,13 @@ func (s Syncer) Sync(ctx context.Context, tree Tree, dryRun bool) (SyncResult, e
 				return result, err
 			}
 			if unchanged {
+				// The digest did not change, so the data stays immutable. The
+				// annotations can, so a snapshot published before provenance
+				// existed, or by an older commit with identical content, still
+				// learns where the version came from.
+				if err := s.annotate(ctx, snapshot); err != nil {
+					return result, err
+				}
 				result.Unchanged = append(result.Unchanged, snapshot.Name)
 				continue
 			}
@@ -276,6 +290,7 @@ func (s Syncer) writeSnapshot(ctx context.Context, snapshot Snapshot) error {
 				LabelKind:      KindSnapshot,
 				LabelWorkspace: snapshot.Workspace,
 			},
+			Annotations: snapshot.Provenance.annotations(),
 		},
 		Immutable: &immutable,
 		Data:      data,
@@ -297,6 +312,7 @@ func (s Syncer) movePointer(ctx context.Context, snapshot Snapshot) error {
 				LabelKind:      KindPointer,
 				LabelWorkspace: snapshot.Workspace,
 			},
+			Annotations: snapshot.Provenance.annotations(),
 		},
 		Data: map[string]string{
 			"current":   snapshot.Name,
@@ -311,10 +327,47 @@ func (s Syncer) movePointer(ctx context.Context, snapshot Snapshot) error {
 		}
 		existing.Data = object.Data
 		existing.Labels = object.Labels
+		existing.Annotations = object.Annotations
 		_, err = configMaps.Update(ctx, existing, metav1.UpdateOptions{})
 	}
 	if err != nil {
 		return fmt.Errorf("factory sync: write pointer %s/%s: %w", s.Namespace, name, err)
+	}
+	return nil
+}
+
+// annotate records provenance on the snapshot and the pointer without touching
+// the versioned data. An immutable ConfigMap may not change data, but its
+// metadata may, so a previously published version can gain provenance. An
+// empty provenance writes nothing: an untracked tree does not erase an older
+// commit it cannot verify.
+func (s Syncer) annotate(ctx context.Context, snapshot Snapshot) error {
+	annotations := snapshot.Provenance.annotations()
+	if len(annotations) == 0 {
+		return nil
+	}
+	configMaps := s.Client.CoreV1().ConfigMaps(s.Namespace)
+	for _, name := range []string{snapshot.Name, PointerName(snapshot.Workspace)} {
+		object, err := configMaps.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("factory sync: read %s/%s to record provenance: %w", s.Namespace, name, err)
+		}
+		if object.Annotations[AnnotationRepository] == annotations[AnnotationRepository] &&
+			object.Annotations[AnnotationCommit] == annotations[AnnotationCommit] {
+			continue
+		}
+		if object.Annotations == nil {
+			object.Annotations = map[string]string{}
+		}
+		for key, value := range annotations {
+			object.Annotations[key] = value
+		}
+		if _, err := configMaps.Update(ctx, object, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("factory sync: record provenance on %s/%s: %w", s.Namespace, name, err)
+		}
 	}
 	return nil
 }

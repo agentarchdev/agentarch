@@ -57,6 +57,12 @@ design documents at the root; it is not what `deploy/` installs.
 
 **Team-owned configuration**
 
+- A company installation keeps one configuration repository, for example
+  `company-agento-config-repo`. Teams onboard by pull request, CODEOWNERS per
+  folder makes each team the owner of its definitions, and the platform's
+  workspace allow-list is the publish switch. The platform keeps the catalogue,
+  credentials, and its own release. What the tree expresses today, and what is
+  specified but not shipped, is in [docs/team-config.md](docs/team-config.md).
 - Each workspace owns an agent folder under `factory/<workspace>/`: a
   `factory.yaml` with defaults and one file per agent. `factory/catalog.yaml`
   is platform-owned and lists the runtime bundles, models, and skills a team
@@ -68,7 +74,9 @@ design documents at the root; it is not what `deploy/` installs.
   allow-listed workspace as an immutable, digest-versioned ConfigMap plus a
   pointer. The platform owns that list; an empty list publishes nothing, so a
   team's merged folder is not live until the platform adds it. A merged change
-  reaches the next run with no restart.
+  reaches the next run with no restart. The snapshot and pointer record the
+  source repository and commit they came from, and `factoryctl sync` prints
+  `repository@commit`; the digest alone remains the version.
 - `factoryctl board-view` creates or updates a GitHub Projects v2 view from the
   flags you pass it, idempotent by view name. It writes only the view: columns
   are the project's existing `Status` options and are never created by the

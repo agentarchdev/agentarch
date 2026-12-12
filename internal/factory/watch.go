@@ -63,10 +63,19 @@ func (w Watcher) syncAndLog(ctx context.Context) {
 		return
 	}
 	if w.Logger != nil && (len(result.Written) > 0 || len(result.Unchanged) > 0) {
-		w.Logger.Info("factory synced",
+		attributes := []any{
 			"source", w.SourceDir,
 			"written", len(result.Written),
-			"unchanged", len(result.Unchanged))
+			"unchanged", len(result.Unchanged),
+		}
+		// The sync reports the checkout it read. A missing checkout leaves both
+		// fields empty and omits the attributes rather than logging "unknown".
+		if result.Provenance.Known() {
+			attributes = append(attributes,
+				"repository", result.Provenance.Repository,
+				"commit", result.Provenance.Commit)
+		}
+		w.Logger.Info("factory synced", attributes...)
 	}
 }
 

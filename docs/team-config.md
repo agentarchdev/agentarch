@@ -3,8 +3,63 @@
 A team owns the agents its workspace runs: their instructions, model choice,
 and skills. The platform owns the runtime images, the model catalogue, the
 credentials, and the store that versions a workspace's configuration. Teams
-write YAML in this repository; the platform publishes it as an immutable
-snapshot, and every run records which snapshot it used.
+write YAML in the company's configuration repository; the platform publishes
+it as an immutable snapshot, and every run records which snapshot it used.
+
+## One repository per company installation
+
+A company installation keeps exactly one configuration repository, for example
+`company-agento-config-repo`; the name is the company's choice. It holds every
+team's definitions, so there is one source, one revision, one allow-list, and
+one audit trail:
+
+- **Onboarding is a pull request.** A team adds `factory/<workspace>/` and
+  merges it. The merge puts the folder in Git; it does not publish anything
+  yet.
+- **CODEOWNERS per folder is ownership.** A team owns its workspace folder;
+  the platform owns the catalogue, the loader, the workflow file, and the
+  deployment. A change to an already-enabled workspace needs no platform file
+  change; a new workspace and a catalogue change do. The split is in
+  [Ownership](#ownership).
+- **The platform's allow-list is the publish switch.** The platform's
+  `control-plane.factory.workspaces` names the workspaces it publishes. A
+  merged folder the list does not name is skipped, not fatal, so a definition
+  waits for approval instead of going live. See
+  [Publish and roll out](#publish-and-roll-out).
+
+The platform keeps what a team must not control. The catalogue file,
+`factory/catalog.yaml`, is in the tree but platform-owned: a team file may only
+name what it declares, and the images and model allowance behind those names
+come from the platform release, not from the team's file. Credentials stay in
+Kubernetes Secrets and never enter the repository. The platform's own release
+is not a team artifact.
+
+### What the tree expresses today
+
+| Item | Today |
+| --- | --- |
+| Agent and instructions | Yes; `instructions` is required and capped at 64 KiB |
+| Runtime | A bundle name from `factory/catalog.yaml`; the image is the bundle's, not the team's |
+| Model | A name from the catalogue and the bundle's allowed list |
+| Skills | Names the bundle already ships; no skill content |
+| Workspace defaults | `runtime` and `model` for its agents |
+| Team | No entity; the workspace folder is the unit |
+| Project and board settings | No; project number, columns, and token live in the workspace's ConfigMap and Secret |
+| Per-team run policy | No |
+| A runtime image pinned by a team | No |
+| Skill content | No |
+| MCP servers | No field |
+| Workflows | No; the run workflow is platform code |
+
+These capabilities are **specified but not shipped** in this slice: project
+and board settings, per-team run policy (timeout, budget cap, approval gate),
+runtimes a team pins by digest, skill content, and MCP servers. The loader does
+not accept them: a file naming them fails validation with the file and field.
+They are specified separately, in the workstream's
+[company-config-repo.md](document://ledger/specs/company-config-repo.md)
+(`ledger/specs/company-config-repo.md`, kept outside this repository), and
+nothing there is approved or built. Until it is, they must not be treated as
+available from the tree, the CLI, or the chart.
 
 The source tree is:
 
@@ -124,6 +179,49 @@ typo fails with the file and the field:
 factory/ws-acceptance/agents/agent-acceptance.yaml: field "runtime": unknown runtime bundle "stub-shll": bundles are defined in catalog.yaml
 ```
 
+### In the configuration repository
+
+A company's configuration repository does not copy the loader: it calls
+`.github/workflows/factory-validate.yml` in this repository, which is a
+`workflow_call` workflow. The caller's tree is checked out, the validator is
+checked out at a ref the caller pins, and the same command runs.
+
+```yaml
+# .github/workflows/factory.yml in company-agento-config-repo
+name: factory
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  validate:
+    uses: bolacha/agento/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      source-path: .                         # the tree root in the caller
+      validator-ref: 0123456789abcdef0123456789abcdef01234567
+```
+
+Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `source-path` | `.` | The tree inside the caller repository. |
+| `validator-ref` | `main` | The validator commit or branch. Pin a commit so review and publish run the same loader. |
+| `validator-repository` | `bolacha/agento` | Override only to use a mirror or fork. |
+| `go-version` | `1.27.x` | Toolchain for the validator module. |
+
+The workflow needs a GitHub-hosted Ubuntu runner, Go 1.27 through
+`actions/setup-go`, and network access to `github.com` and
+`proxy.golang.org` for the validator's module graph. There is no published
+`factoryctl` image, so a config repository with no egress to the Go proxy must
+vendor the validator or copy the steps onto its own runner; the reusable
+workflow cannot target a self-hosted runner. `permissions: contents: read` is
+enough, and the workflow receives no secrets.
+
+A tree that would not load fails the pull request with the same file-and-field
+finding `make factory-validate` prints, so the bad definition never reaches the
+platform's allow-list.
+
 ## Publish and roll out
 
 `factoryctl sync` validates the tree, then writes one immutable ConfigMap per
@@ -133,6 +231,11 @@ workspace version plus one pointer per listed workspace:
 agento-factory-<workspace>-<digest12>   immutable: version=<digest>, factory=<workspace settings JSON>, agent.<name>=<json>
 agento-factory-<workspace>              pointer: current=<name>, version=<digest>
 ```
+
+When the tree came from a Git checkout, both objects also carry the source
+annotations `agento/factory.source.repository` and
+`agento/factory.source.commit`; see
+[Which commit produced a version](#which-commit-produced-a-version).
 
 `<digest>` is the SHA-256 of canonical JSON of the resolved workspace: agents
 sorted, defaults applied, platform bundle values included. Comments and file
@@ -144,13 +247,51 @@ Two callers use the same code path:
 - `make factory-sync` publishes the repository tree for the local profile;
 - the control plane's watcher re-reads `FACTORY_SOURCE_DIR` on
   `FACTORY_SYNC_INTERVAL` (default 30s). A git-sync sidecar or a mounted volume
-  refreshes that directory; the Go code never speaks Git.
+  refreshes that directory; the loader reads files, never the Git protocol.
 
 The platform owns the publication list: `FACTORY_WORKSPACES`, set from the
 chart's `control-plane.factory.workspaces`. An empty list publishes nothing,
 and a folder the list does not name is skipped, not fatal. That is the approval
 step: a team's merged folder is present in Git but has no snapshot and cannot
 run until the platform adds it.
+
+### Which commit produced a version
+
+The version stays the content digest. Provenance is recorded beside it and
+never inside it, so two commits that resolve to the same content are still one
+version; the object name, the data, and what a run records do not change.
+
+- The immutable snapshot and the pointer carry
+  `agento/factory.source.repository` and `agento/factory.source.commit`.
+- `factoryctl sync` prints `source <repository>@<commit>`, and the control
+  plane's watcher logs the same pair on each pass.
+- Annotations are metadata. A later sync whose content digest is unchanged can
+  refresh them on the existing immutable snapshot; the versioned data and the
+  object name stay fixed.
+
+```text
+source git@github.com:acme/company-agento-config-repo.git@0123456789abcdef0123456789abcdef01234567
+wrote configmap/agento-factory-ws-acceptance-0123456789ab (version 0123456789ab...)
+```
+
+The commit is read from the checkout, not from a hand-set value. The control
+plane image has no git binary, so the loader reads the files git leaves.
+Verified against `registry.k8s.io/git-sync/git-sync:v4.4.0` with the chart's
+arguments (`--root=/factory --dest=source`, which v4 maps to `--link=source`):
+the sidecar keeps `/factory/.git`,
+makes `/factory/source` a symlink to `.worktrees/<commit>`, and that worktree's
+`.git` file names a gitdir whose `HEAD` is the commit. The repository URL comes
+from the checkout's origin remote. An ordinary checkout is read the same way
+(`HEAD`, then the ref, loose or packed), so running the tool against a source
+subdirectory such as this repository's `factory/` also records its parent
+repository and commit.
+
+Limits: a mounted volume or copied tree with no `.git` has no checkout to read.
+The sync then prints `source unknown@unknown` and writes no provenance
+annotations rather than inventing a commit; the documentation does not claim
+one. If the checkout exists but the commit cannot be resolved, the repository
+is recorded and the commit is not: the sync prints `<repository>@unknown`.
+Credentials in an HTTP(S) remote are stripped before the URL is recorded.
 
 Rollout is two steps, matching how the reference introduces a workspace:
 
@@ -194,6 +335,7 @@ it started with.
 | Snapshot ConfigMap malformed or version mismatch | The create returns 422 with the parse error or the mismatched names, not a startup failure. |
 | Agent absent from the snapshot | The create returns 422 naming the agent, the snapshot, and its version. |
 | Definition changes while a run is in flight | The run keeps its recorded `config_version`; the next create uses the new one. |
+| Source is not a Git checkout | Published normally; no repository or commit is recorded, and the sync prints `source unknown@unknown`. |
 | More than five versions for one workspace | The sync retains five, ordered by creation time then object name, and never deletes the current pointer's target. |
 
 ## Ownership
@@ -202,6 +344,7 @@ it started with.
 | --- | --- |
 | `factory/<workspace>/**` | the workspace's team |
 | `factory/catalog.yaml` | platform |
+| `.github/workflows/factory-validate.yml` | platform |
 | `deploy/` runtime images, model allowance, credentials | platform |
 | `internal/factory`, snapshot storage, run resolution | platform |
 
@@ -210,13 +353,19 @@ with the real teams):
 
 ```text
 # Platform owns the catalogue and the mechanism.
-/factory/catalog.yaml          @platform-team
-/internal/factory/             @platform-team
-/cmd/factoryctl/               @platform-team
+/factory/catalog.yaml                  @platform-team
+/.github/workflows/factory-validate.yml @platform-team
+/internal/factory/                     @platform-team
+/cmd/factoryctl/                       @platform-team
 
 # A team owns its workspace folder.
-/factory/ws-acceptance/        @acceptance-team
+/factory/ws-acceptance/                @acceptance-team
 ```
+
+A company's configuration repository keeps the same shape: one folder per
+workspace, CODEOWNERS naming the owning team for each folder, and the platform
+as reviewer for the catalogue. Credentials are never in the tree: the board
+token and provider keys are Kubernetes Secrets.
 
 A team's change to an already-enabled `factory/<workspace>/` needs no platform
 file change. Adding a new workspace does: its folder alone publishes nothing,
@@ -280,7 +429,13 @@ control-plane:
 
 With `gitSync.enabled`, the sidecar writes `/factory/source`; the control
 plane's watcher publishes it. `gitSync.image` defaults to
-`registry.k8s.io/git-sync/git-sync:v4.4.0`.
+`registry.k8s.io/git-sync/git-sync:v4.4.0`. That version keeps the repository
+at `/factory/.git`, checks the ref out into `.worktrees/<commit>`, and makes
+`/factory/source` a symlink to it; the sync reads the commit from that
+checkout (see
+[Which commit produced a version](#which-commit-produced-a-version)). The
+image's `--dest` flag is deprecated in favour of `--link`, and the chart's
+`--dest=source` still sets the same path.
 
 ## Version and size limits
 

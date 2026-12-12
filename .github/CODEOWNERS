@@ -5,9 +5,10 @@
 # Platform owns the catalogue and the mechanism that publishes it. A catalogue
 # change alters every workspace's allowed images and models, so it needs a
 # platform review.
-/factory/catalog.yaml    @platform-team
-/internal/factory/       @platform-team
-/cmd/factoryctl/         @platform-team
+/factory/catalog.yaml                  @platform-team
+/.github/workflows/factory-validate.yml @platform-team
+/internal/factory/                     @platform-team
+/cmd/factoryctl/                       @platform-team
 
 # A team owns its workspace folder.
-/factory/ws-acceptance/  @acceptance-team
+/factory/ws-acceptance/                @acceptance-team

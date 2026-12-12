@@ -111,6 +111,10 @@ type Workspace struct {
 type Tree struct {
 	Catalog    Catalog
 	Workspaces []Workspace
+	// Provenance is the checkout the tree was loaded from, when the source is
+	// a git checkout. It is empty for a mounted or copied tree, which is
+	// valid configuration without history.
+	Provenance Provenance
 }
 
 // AgentCount returns the number of agents in the tree, for the CLI summary.
