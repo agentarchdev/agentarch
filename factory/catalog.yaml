@@ -18,10 +18,10 @@ bundles:
   coding:
     # The coding harness. Its image prints the result and pull-request markers
     # and runs its own gate; the pod carries the resource profile and the
-    # execution cap a checkout needs. Digest-pinned from the runtime-v0.1.0
+    # execution cap a checkout needs. Digest-pinned from the runtime-v0.1.1
     # publish; a tag would make the snapshot's digest lie about what runs.
     kind: coding
-    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:348ce2ad6354f25652c190c21394e4172951c4bdb7a5e6f4ae5f9288bed58fa3
+    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e992c642bf53dc6ccb16dd6eb583210beddab81177ac2c5c7896268f941c306b
     default_model: deepseek-flash
     models:
       - deepseek-flash
