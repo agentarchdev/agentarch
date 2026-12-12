@@ -809,3 +809,36 @@ func TestBodyNamesTheRunAndTheStatus(t *testing.T) {
 		}
 	}
 }
+
+// A draft issue has no issue to comment on, so the handoff refuses it before
+// the move and names the workaround. Failing at the comment would move the
+// card and then report an error that says nothing about the cause.
+func TestHandoffRefusesADraftIssueBeforeMovingTheCard(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Column: "Blocked", Draft: true}}
+	svc := &Service{
+		Secrets: &fakeCredentials{creds: boardconfig.Credentials{Token: "secret"}},
+		Tokens:  &fakeTokens{token: "tok"},
+		NewBoard: func(boardconfig.Workspace, string) board.Board {
+			return b
+		},
+	}
+
+	_, err := svc.Handoff(context.Background(), pinnedRequest())
+	if err == nil {
+		t.Fatal("handoff accepted a draft issue")
+	}
+	if !errors.Is(err, ErrPermanent) {
+		t.Fatalf("error = %v, want a permanent error", err)
+	}
+	for _, want := range []string{"project draft issue", "create the card as an issue"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want it to contain %q", err, want)
+		}
+	}
+	if len(b.moves) != 0 {
+		t.Fatalf("moves = %v, want the card left where the board has it", b.moves)
+	}
+	if len(b.comments) != 0 {
+		t.Fatalf("comments = %v, want no comment attempt", b.comments)
+	}
+}

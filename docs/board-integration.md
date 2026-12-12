@@ -377,19 +377,19 @@ The automated proof is check 7 of `scripts/acceptance/run-slice.sh`. It starts
 `cmd/board-stub`, a host process built from this tree that answers the same
 GraphQL shapes the adapter sends, and drives real runs through the host control
 plane, the real workflow, the real adapter, and the real Kubernetes reads. The
-check records eight handoff scenarios: a successful run whose card lands in
+check records seven handoff scenarios: a successful run whose card lands in
 `Review` with one comment naming the run, the status, and the budget; a canceled
 run in `Blocked` with its own comment; a failed run, made deterministic by a
 model the local proxy has no deployment for, in `Blocked` with its own comment
 and no `board_move_unconfirmed:`; an injected 504 on the move, which leaves
 `board_move_unconfirmed:` in the run's `error` and the card where it was; a
 workspace with no Secret, whose error names
-`Secret control-plane/agentarch-board-ws-nosecret`; a pre-pinning run whose
-ConfigMap fallback is absent, whose error names
-`ConfigMap control-plane/agentarch-board-ws-unconfigured`; and a workspace
-missing `private_key` or naming a success column the board does not define
-(`"Deployed"`), whose error names the key or the column. Each error scenario
-leaves the card where it was.
+`Secret control-plane/agentarch-board-ws-nosecret`; a workspace missing
+`private_key`, whose error names the key; and a workspace naming a success
+column the board does not define (`"Deployed"`), whose error names the column.
+Each error scenario leaves the card where it was. A workspace with no `board:`
+mapping is refused at create, with the 422 that names the missing block, in the
+same check; the handoff is never reached.
 
 Check 7 does not drive `budget_exhausted`. The workflow classifies only a
 failed pod as budget exhaustion, and the shell runner makes one model call;
@@ -415,6 +415,31 @@ column, so the schema, the field and option ids, and both read-backs are
 observed. The App installation path is still unobserved, and so are concurrent
 writers and rate limits. The live board-smoke record is kept outside this
 repository.
+
+### Draft issues cannot be commented on
+
+A GitHub Projects *draft issue* is a card that exists only on the project. It
+was typed into the project itself, so it has a title and a body but no issue in
+any repository. GitHub's `addComment` takes the id of an issue or a pull
+request, and a draft issue is neither, so the platform cannot post on it.
+
+A run whose `external_ref` names a draft issue is accepted at create and does
+its work, but it cannot land: the handoff has no comment to post. The handoff
+detects the card's type on the read it already makes and refuses before the
+move, so the card stays where the board has it. The run's `error` records
+`board_move_unconfirmed:` followed by the sentence that names the cause and the
+workaround. The prefix is the handoff's existing label for any handoff that did
+not complete; the sentence after it is the part that says what to fix.
+
+The workaround is a real issue. Create the issue in the repository, add it to
+the project, and name that item in `external_ref`; a real issue can be moved
+and commented on. The workspace's mapping, columns, and credential are
+unchanged.
+
+The refusal happens at handoff, not at create, so the run still spends its
+budget first. Refusing at create would need a board read and a credential on
+the create path, which the handler does not take today. That cost stays open
+until a create-time board check exists.
 
 ### Limits
 

@@ -30,6 +30,11 @@ type Item struct {
 	Ref        ItemRef
 	Column     string
 	HasComment bool
+	// Draft reports a project draft issue: a card with a title and a body that
+	// exists only on the project, with no issue or pull request behind it.
+	// A draft issue can be moved but never commented on, so a handoff refuses
+	// one before it mutates the board.
+	Draft bool
 }
 
 // Board is the narrow seam to one tracker. The run workflow is its only
