@@ -91,7 +91,7 @@ loader ignores. Every key below is required except `runtime`, `model`, and
 # factory/ws-acceptance/agents/agent-acceptance.yaml
 agent: agent-acceptance
 runtime: stub-shell              # bundle name from catalog.yaml
-model: deepseek-chat             # optional; see the model order below
+model: deepseek-flash            # optional; see the model order below
 skills:
   - go-testing                   # must appear in the bundle's skills list
 instructions: |
@@ -103,7 +103,7 @@ instructions: |
 ```yaml
 # factory/ws-acceptance/factory.yaml
 runtime: stub-shell
-model: deepseek-chat
+model: deepseek-flash
 ```
 
 A workspace default is a fallback, not a constraint. An agent may name any
@@ -135,8 +135,9 @@ bundles:
   stub-shell:
     # Digest-pinned: a tag would let the image move under a fixed version.
     image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
-    default_model: deepseek-chat
+    default_model: deepseek-flash
     models:
+      - deepseek-flash
       - deepseek-chat
     skills:
       - go-testing
@@ -144,9 +145,16 @@ bundles:
       - name: AGENTARCH_RUNNER
         value: stub-shell
 models:
+  deepseek-flash:
+    provider: deepseek
+  # The upstream still serves the legacy alias; keeping it costs nothing and
+  # lets a caller stay on it deliberately. New configurations default to flash.
   deepseek-chat:
     provider: deepseek
 ```
+
+The shipped example defaults to `deepseek-flash`. `deepseek-chat` stays in the
+catalogue as the legacy alias because the upstream still answers it.
 
 A bundle's `env` entries are injected into the agent container. They may use a
 literal `value` or a `secret_key_ref` naming a Secret the platform mounts; a

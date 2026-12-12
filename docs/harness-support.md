@@ -419,7 +419,7 @@ The status enum check does not change unless a harness introduces a new state.
 approval gate waits before `CreateRun`. A harness that waits for a person
 *inside the pod* is still a different gate and does not report this state.
 
-The key scoping change is visible to callers: today a key for `deepseek-chat`
+The key scoping change is visible to callers: today a key for `deepseek-flash`
 cannot call anything else, and after the change a group name would be accepted
 where a model id was accepted. That is a contract semantic change, even with the
 same field name, and it needs a note in the version bump.
