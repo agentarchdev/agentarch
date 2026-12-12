@@ -77,7 +77,7 @@ visibility, pull the pinned digest from a machine with no prior login to prove
 the run pod's path:
 
 ```sh
-docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e992c642bf53dc6ccb16dd6eb583210beddab81177ac2c5c7896268f941c306b
+docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:bcd95b8e2b9a59bfbec9dac23a344e5b27d57de86cf148b722319cc4d461ddfe
 ```
 
 If that answers `unauthorized`, the run pod cannot pull it either.
@@ -164,13 +164,40 @@ checkout goes to GitHub over 443. Enabling the policy is a prerequisite for a
 coding run, not a tuning step: without it a pod can reach anything the node
 can. `make egress-policy` renders the chart and checks the policy in CI.
 
-## What is not proven yet
+## What has been proven, and what remains
 
-- The first real run against a live App has not happened. The token minting,
-  the clone, the push, and the draft pull request are exercised against a fake
-  GitHub and a local bare repository in unit tests, not against GitHub itself.
-- `opencode`'s non-interactive permission behavior, model discovery with a
-  single-model key, and OTel export are unverified until that run.
+One live run has exercised the path end to end:
+
+| Fact | Value |
+| --- | --- |
+| Run | `edda35c3-4d5e-44ee-bf2e-5ef522d5d005`, `succeeded` |
+| Configuration | `agentarchdev/agentarch-config` at `35b999d`, snapshot `c6a08d76` |
+| Card | `agentarchdev/agentarch` issue #20, project 1, Status `Review` |
+| Pull request | #23, **draft**, one commit `415be035`, one file: `internal/httpapi/coding_test.go` (+58) |
+| Checks | `go`, `image`, `chart`, `guard`, `openapi` all green |
+| API | `GET /v1/runs/{id}` returned `succeeded` and the same `pull_request.url` |
+
+That run minted a live App installation token, cloned the repository, ran
+`opencode` non-interactively with `deepseek-flash` through the run's LiteLLM
+key, materialized the selected skill, passed `make verify` inside the pod,
+pushed `agentarch/run-edda35c3-…`, opened the draft pull request, moved the card
+to `Review`, and commented with `- Pull request: https://github.com/agentarchdev/agentarch/pull/23`.
+
+What that does **not** prove:
+
+- **One run, one small change.** This is a single card that added two test
+  assertions. It is not evidence of behavior on a large change, a slow
+  repository, a retry, or several concurrent workspaces.
+- **The caps have not been tested at their limits.** The run used the defaults
+  (1800 s, $5) and finished well inside them. The 2400 s maximum, the $20
+  budget maximum, and a run that actually hits either boundary are unexercised.
+- **`opencode`'s OTel export is unverified.** The harness ran and edited files
+  non-interactively, and model discovery with the single-model key worked, but
+  no run has been checked for exported traces or metrics.
+- **The draft-card refusal is tested, not run.** A GitHub Projects draft issue
+  cannot be commented on; the platform now refuses one at handoff with a clear
+  message. That guard and its tests landed after the live run, which used a real
+  issue, so no live run has exercised the refusal.
 - The run token has `contents: write`, so it can technically target `main`.
   The controls are the repository ruleset, the wrapper's
   `HEAD:refs/heads/agentarch/run-<id>` refspec, and the wrapper's pre-push
