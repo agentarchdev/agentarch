@@ -1,0 +1,21 @@
+{{- /*
+Grafana's dashboard sidecar loads every ConfigMap in the namespace that carries
+the grafana_dashboard label, so the provisioned dashboards ship as ConfigMaps
+built from deploy/observability/dashboards/*.json. Keeping the JSON as plain
+files means a reviewer can diff a query without reading Helm templates.
+*/ -}}
+{{- range $path, $_ := .Files.Glob "dashboards/*.json" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "agento-dashboard-%s" (base $path | trimSuffix ".json") }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agento-observability
+    app.kubernetes.io/part-of: agento-observability
+    grafana_dashboard: "1"
+data:
+  {{ base $path }}: |-
+{{ $.Files.Get $path | indent 4 }}
+{{- end }}

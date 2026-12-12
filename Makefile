@@ -140,7 +140,21 @@ observability-verify: observability-deps
 	helm lint deploy/observability
 	helm lint deploy/observability -f deploy/observability/values-local.yaml
 	helm template $(OBSERVABILITY_RELEASE) deploy/observability \
-		-f deploy/observability/values-local.yaml > /dev/null
+		-n $(OBSERVABILITY_NAMESPACE) \
+		-f deploy/observability/values-local.yaml > /tmp/agento-observability-rendered.yaml
+	@for f in deploy/observability/dashboards/*.json; do \
+		python3 -m json.tool "$$f" > /dev/null || exit 1; \
+	done
+	@rendered=/tmp/agento-observability-rendered.yaml; \
+		for f in deploy/observability/dashboards/*.json; do \
+			name=agento-dashboard-$$(basename "$$f" .json); \
+			grep -q "name: $$name$$" "$$rendered" || { echo "dashboard ConfigMap $$name is missing"; exit 1; }; \
+			uid=$$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["uid"])' "$$f"); \
+			grep -q "$$uid" "$$rendered" || { echo "dashboard $$uid is not rendered"; exit 1; }; \
+		done; \
+		count=$$(grep -c 'grafana_dashboard: "1"' "$$rendered"); \
+		files=$$(ls deploy/observability/dashboards/*.json | wc -l | tr -d ' '); \
+		test "$$count" -eq "$$files" || { echo "expected $$files labelled dashboard ConfigMaps, got $$count"; exit 1; }
 
 observability:
 	bash scripts/observability/bootstrap-grafana-secret.sh $(OBSERVABILITY_NAMESPACE)
