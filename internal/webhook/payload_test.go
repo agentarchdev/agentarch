@@ -1,11 +1,125 @@
 package webhook
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
 )
+
+// recordedDelivery is the redacted body of delivery 652fd584-f681-11f1-9320-
+// 1f9d5b1b83c6: a real GitHub `projects_v2_item` edited delivery, captured
+// against the isolated stack on 2026-12-12.
+const recordedDelivery = "testdata/projects_v2_item.edited.json"
+
+func readRecordedDelivery(t *testing.T) []byte {
+	t.Helper()
+	body, err := os.ReadFile(recordedDelivery)
+	if err != nil {
+		t.Fatalf("read recorded delivery: %v", err)
+	}
+	return body
+}
+
+func TestGitHubDecodeReadsARecordedDelivery(t *testing.T) {
+	body := readRecordedDelivery(t)
+	now := time.Date(2026, 12, 12, 23, 11, 44, 0, time.UTC)
+	result, err := GitHub{}.Decode("652fd584-f681-11f1-9320-1f9d5b1b83c6", body, now)
+	if err != nil {
+		t.Fatalf("Decode() unexpected error: %v", err)
+	}
+	// The project number is nested in the change and arrives as a JSON number.
+	if result.Provider != ProviderGitHub || result.Project != "1" {
+		t.Fatalf("result = %+v, want github project 1", result)
+	}
+	// The item, not the issue behind it. A later read or move addresses the
+	// item node, so the issue node must never stand in for it.
+	if result.Item != "PVTI_lADOFfO3v84BvnESzhQ6cL8" {
+		t.Fatalf("item = %q, want the project item PVTI_lADOFfO3v84BvnESzhQ6cL8", result.Item)
+	}
+	var shape struct {
+		ProjectsV2Item struct {
+			NodeID        string `json:"node_id"`
+			ContentNodeID string `json:"content_node_id"`
+		} `json:"projects_v2_item"`
+	}
+	if err := json.Unmarshal(body, &shape); err != nil {
+		t.Fatalf("unmarshal recorded delivery: %v", err)
+	}
+	if shape.ProjectsV2Item.ContentNodeID == "" ||
+		shape.ProjectsV2Item.ContentNodeID == shape.ProjectsV2Item.NodeID {
+		t.Fatalf("recorded delivery content_node_id = %q, node_id = %q: the fixture must keep them different",
+			shape.ProjectsV2Item.ContentNodeID, shape.ProjectsV2Item.NodeID)
+	}
+	// The field and the option ids are what a stage policy matches on.
+	var payload Payload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("unmarshal recorded delivery: %v", err)
+	}
+	change := payload.Changes.FieldValue
+	if change.FieldName != "Status" {
+		t.Fatalf("field = %q, want Status", change.FieldName)
+	}
+	if change.From.ID != "f75ad846" || change.From.Name != "Todo" {
+		t.Fatalf("from = %+v, want f75ad846 Todo", change.From)
+	}
+	if change.To.ID != "47fc9ee4" || change.To.Name != "In Progress" {
+		t.Fatalf("to = %+v, want 47fc9ee4 In Progress", change.To)
+	}
+	event := result.Event
+	if event.DeliveryID != "652fd584-f681-11f1-9320-1f9d5b1b83c6" || event.Kind != "column_changed" {
+		t.Fatalf("event = %+v, want a column change for the recorded delivery", event)
+	}
+	if event.From != "Todo" || event.To != "In Progress" {
+		t.Fatalf("columns = %q -> %q, want Todo -> In Progress", event.From, event.To)
+	}
+	if event.Actor != "octocat" {
+		t.Fatalf("actor = %q, want the redacted sender", event.Actor)
+	}
+	if !event.OccurredAt.Equal(now) {
+		t.Fatalf("occurred_at = %v, want %v", event.OccurredAt, now)
+	}
+}
+
+func TestGitHubDecodeKeepsTheItemWhenTheContentNodeDiffers(t *testing.T) {
+	// A payload that carries both nodes: the issue id must not win.
+	body := strings.Replace(string(readRecordedDelivery(t)),
+		`"content_type": "Issue",`,
+		`"content_type": "Issue", "content": {"node_id": "I_kwDOWQ8iTc8AAAABn3ZTvQ"},`, 1)
+	result, err := GitHub{}.Decode("d", []byte(body), time.Now())
+	if err != nil {
+		t.Fatalf("Decode() unexpected error: %v", err)
+	}
+	if result.Item != "PVTI_lADOFfO3v84BvnESzhQ6cL8" {
+		t.Fatalf("item = %q, want the project item, not the issue node", result.Item)
+	}
+}
+
+func TestGitHubDecodeAcceptsAStringProjectNumber(t *testing.T) {
+	body := strings.Replace(string(readRecordedDelivery(t)), `"project_number": 1,`, `"project_number": "1",`, 1)
+	result, err := GitHub{}.Decode("d", []byte(body), time.Now())
+	if err != nil {
+		t.Fatalf("Decode() unexpected error: %v", err)
+	}
+	if result.Project != "1" {
+		t.Fatalf("project = %q, want 1", result.Project)
+	}
+}
+
+func TestNumericStringRejectsANonNumber(t *testing.T) {
+	var number NumericString
+	if err := json.Unmarshal([]byte(`"1"`), &number); err != nil {
+		t.Fatalf("unmarshal a quoted number: %v", err)
+	}
+	if number != "1" {
+		t.Fatalf("number = %q, want 1", number)
+	}
+	if err := json.Unmarshal([]byte(`true`), &number); err == nil {
+		t.Fatal("unmarshal a boolean was accepted")
+	}
+}
 
 func TestVerifyAcceptsAValidSignature(t *testing.T) {
 	secret := []byte("s3cret")

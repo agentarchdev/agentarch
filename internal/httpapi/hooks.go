@@ -52,6 +52,15 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// GitHub sends a `ping` when the hook is created and may send other events
+	// if one is subscribed by mistake. A verified delivery the board cannot act
+	// on is accepted and ignored: answering an error would mark a healthy hook
+	// as failing in the repository's delivery log.
+	if event := strings.TrimSpace(r.Header.Get(webhook.EventHeader)); event != "" && event != webhook.EventProjectsV2Item {
+		writeAccepted(w)
+		return
+	}
+
 	deliveryID := strings.TrimSpace(r.Header.Get(webhook.DeliveryHeader))
 	if deliveryID == "" {
 		writeProblem(w, r, http.StatusBadRequest, "the delivery id header is required")
