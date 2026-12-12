@@ -12,11 +12,24 @@ name: factory-validate
 #   jobs:
 #     factory:
 #       uses: bolacha/agento/.github/workflows/factory-validate.yml@<commit>
+#       secrets:
+#         validator-token: ${{ secrets.VALIDATOR_TOKEN }}
 #
-# The workflow needs a GitHub-hosted runner, Go 1.27, and network access to
-# github.com and proxy.golang.org: there is no published factoryctl image yet.
+# The validator repository is private. actions/checkout runs with the caller's
+# GITHUB_TOKEN, which is scoped to the caller repository and cannot read this
+# one, so a caller in another repository must supply validator-token: a
+# fine-grained PAT with Contents: Read on this repository, or a GitHub App
+# installation token. A caller in this repository may omit it and the step
+# falls back to the caller's token.
+#
+# The workflow also needs a GitHub-hosted runner, Go 1.27, and network access
+# to github.com and proxy.golang.org: there is no published factoryctl image.
 on:
   workflow_call:
+    secrets:
+      validator-token:
+        description: Token with read access to the validator repository. Used only by the validator checkout.
+        required: false
     inputs:
       source-path:
         description: Path to the configuration tree inside the caller repository.
@@ -60,6 +73,9 @@ jobs:
           ref: ${{ inputs.validator-ref }}
           path: validator
           persist-credentials: false
+          # The caller's token cannot read this private repository. The
+          # supplied token is scoped to this one checkout; nothing else uses it.
+          token: ${{ secrets.validator-token || github.token }}
       - name: Install Go
         uses: actions/setup-go@v5
         with:
