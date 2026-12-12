@@ -26,6 +26,17 @@ jobs:
       # its pull request, before it can become a snapshot.
       - run: go run ./cmd/factoryctl validate --source factory
 
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The published validator is built from this Dockerfile. Build it on every
+      # change, then run it the way a configuration repository does: a broken
+      # image fails here, not on the next release tag.
+      - run: docker build --build-arg VERSION=ci -t factoryctl:ci .
+      - run: docker run --rm --network none -v "$PWD/factory:/config:ro" factoryctl:ci validate --source /config
+
   chart:
     name: chart
     runs-on: ubuntu-latest

@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down
+.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -43,6 +43,19 @@ FACTORY_NAMESPACE ?= control-plane
 FACTORY_WORKSPACES ?= ws-acceptance
 factory-sync:
 	go run ./cmd/factoryctl sync --source factory --namespace $(FACTORY_NAMESPACE) --workspaces $(FACTORY_WORKSPACES)
+
+# The validator as a container image. `factoryctl-image-check` is the same
+# smoke test the publish workflow runs: build, then validate this repository's
+# own tree with the image a configuration repository would pull. Both stages
+# are pinned; see docs/validator-image.md.
+FACTORYCTL_IMAGE ?= ghcr.io/agentarchdev/agentarch/factoryctl:dev
+factoryctl-image:
+	docker build --build-arg VERSION=dev -t $(FACTORYCTL_IMAGE) .
+
+factoryctl-image-check: factoryctl-image
+	docker run --rm --network none \
+		-v "$(CURDIR)/factory:/config:ro" \
+		$(FACTORYCTL_IMAGE) validate --source /config
 
 # Resolve the remote charts (agentgateway, litellm, temporal, langfuse, the
 # Collector) into deploy/charts/. Chart.lock pins them, so build is
