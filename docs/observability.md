@@ -1,0 +1,313 @@
+# Observability stack
+
+The platform ships an optional local observability stack: Prometheus,
+Grafana with provisioned dashboards, Loki for logs, and Grafana Alloy as the
+shipper. It lives in
+`deploy/observability/`, is installed as its own Helm release
+(`agento-observability` in namespace `observability`), and is not a dependency
+of `deploy/` or of `make verify`/`make acceptance`.
+
+The control plane exposes its own metrics; the stack only scrapes them. The
+metric families and their labels are in
+[Metrics](#metrics), and the targets are listed in
+[What is scraped](#what-is-scraped).
+
+## Install
+
+Prerequisites: the dev cluster from [dev-environment.md](dev-environment.md),
+`kubectl` pointed at it, Helm 3.22+, and Python 3 for the chart checks.
+
+```sh
+make observability
+```
+
+The target creates the Grafana admin Secret (only when it is missing), then runs
+`helm upgrade --install` with `deploy/observability/values-local.yaml`. That
+values file enables the host control-plane target; the base values leave it off.
+
+`make observability` resolves the chart dependencies itself. To do that step
+alone, or to validate without a cluster:
+
+```sh
+make observability-deps     # fetch the three charts into deploy/observability/charts
+make observability-verify   # lint, render, dashboard JSON, RBAC, redaction fixtures
+```
+
+`deploy/observability/charts/*.tgz` is git-ignored; `make observability-deps`
+only registers the Helm repositories when a chart is missing or has the wrong
+version.
+
+Remove the release with:
+
+```sh
+make observability-down
+```
+
+### Reach the UIs
+
+Grafana is the default entry point:
+
+```sh
+kubectl -n observability port-forward svc/agento-observability-grafana 13001:80
+# http://localhost:13001, user admin
+kubectl -n observability get secret agento-grafana-admin \
+  -o jsonpath='{.data.admin-password}' | base64 -d
+```
+
+Prometheus and Loki are reachable the same way:
+
+```sh
+kubectl -n observability port-forward svc/agento-observability-kube-prometheus 19090:9090
+kubectl -n observability port-forward svc/agento-observability-loki 13100:3100
+```
+
+The Grafana admin password is generated once by
+`scripts/observability/bootstrap-grafana-secret.sh` and never printed by the
+scripts. Delete the Secret before the next `make observability` to rotate it.
+
+### The control-plane target
+
+The control plane runs on the host during `make acceptance`, so the stack
+cannot use a normal pod selector. `values-local.yaml` enables
+`controlPlane.enabled: true` with the Colima host gateway address, and
+`templates/control-plane-target.yaml` renders a selectorless Service, an
+`Endpoints` object for that address, and a ServiceMonitor for it.
+
+The host control plane only publishes metrics when `METRICS_ADDR` is set:
+
+```sh
+METRICS_ADDR=:9090 make acceptance
+```
+
+Without it the `agento-control-plane` target is down and the run dashboards stay
+empty; the platform dashboard's `Targets down` panel shows it.
+
+`192.168.5.2` is the Colima host gateway. On a different cluster or VM provider
+it is the address pods use to reach the host; override it in
+`values-local.yaml` (`controlPlane.host`) or pass `--set
+controlPlane.host=<address>`. For an in-cluster control plane instead, set
+`controlPlane.enabled: false` and uncomment the ServiceMonitor for the
+`agento-control-plane` Service.
+
+The `Endpoints` object is deprecated in Kubernetes 1.33+; the chart still uses
+it because the ServiceMonitor needs an address to scrape and `EndpointSlice`
+support in the Prometheus operator is newer than the local cluster. Helm lint
+prints that deprecation warning on every run.
+
+## Components
+
+| Component | What runs | Notes |
+| --- | --- | --- |
+| kube-prometheus-stack 96.2.1 | Prometheus v3.17, kube-state-metrics, node-exporter | Alertmanager, the default rule groups, and the control-plane component scrapers (API server, controller manager, scheduler, etcd, proxy, CoreDNS) are off. Retention is `72h` with a `3GiB` size cap. |
+| Grafana 13.4 | one Grafana pod | Dashboards and the Loki datasource are provisioned from ConfigMaps; the admin password comes from the `agento-grafana-admin` Secret. |
+| Loki 7.7 | one single-binary Loki | Filesystem storage, `retention_period: 72h`, compactor enabled, caches and the canary off. |
+| Alloy 1.16 | one DaemonSet | Reads every pod's log files from the node's `/var/log/pods` and writes to Loki after redaction. |
+
+Every component has an explicit CPU and memory request and limit; see
+[Footprint](#footprint).
+
+## What is scraped
+
+| Target | Endpoint | What it carries |
+| --- | --- | --- |
+| Control plane | host `:9090` (`METRICS_ADDR`) | `agento_*` families below |
+| Collector | `agento-otel-collector` Service, port `metrics` | Prometheus exporter endpoint; it serves whatever OTLP metrics a pipeline sends, which today is nothing |
+| Temporal | headless Services, port `9090` | frontend, history, matching service and persistence metrics |
+| agentgateway | `agentgateway` Service, port `9092` | controller and xDS metrics |
+| Sandbox controller | `agent-sandbox-controller` Service, port `8080` | controller-runtime metrics |
+| kubelet | `/metrics` and `/metrics/cadvisor` | a keep-list only: `kubelet_volume_stats_{capacity,used,available}_bytes`, `kubelet_running_pods`, `kubelet_running_containers`, `container_memory_working_set_bytes`, `container_cpu_usage_seconds_total` |
+| kube-state-metrics | the operator's own Service | object state, including requests and limits for the capacity dashboard |
+
+The kubelet keep-list exists because k3s exposes the API server and etcd
+histograms on the same endpoint. Without it the first install ingested 110k
+series; with it the stack settles at about 33k active series.
+
+LiteLLM's metrics server is disabled in this profile, so no `litellm_*` series
+are scraped. LiteLLM's request and spend detail lives in Langfuse instead.
+
+## Metrics
+
+The control plane serves these on `METRICS_ADDR`; unset means no listener.
+Labels are bounded on purpose: a run id, key alias, workspace, project, spec,
+card id, or raw error text never appears as a label, so neither memory nor the
+Prometheus index grows with run history.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `agento_http_requests_total` | counter | `route`, `method`, `status` | API requests by fixed route name |
+| `agento_http_request_duration_seconds` | histogram | `route`, `method`, `status` | API latency |
+| `agento_run_creates_total` | counter | `outcome` | `created`, `replayed`, `conflict`, `invalid`, `start_failed`, `error` |
+| `agento_run_create_duration_seconds` | histogram | `outcome` | time to answer a create |
+| `agento_run_terminal_total` | counter | `status` | one per run that reached a terminal status |
+| `agento_run_duration_seconds` | histogram | `status` | create-to-terminal wall clock |
+| `agento_run_startup_total` | counter | `result` | `ready`, `startup_timeout`, `observe_failed`, `create_failed` |
+| `agento_run_spend_usd` | histogram | none | spend observed when a failed run's budget is classified |
+| `agento_budget_classification_total` | counter | `result` | `within_budget`, `exhausted`, `error` |
+| `agento_key_revoke_total` | counter | `result` | `revoked`, `missing_key`, `error` |
+| `agento_key_revoke_duration_seconds` | histogram | `result` | revoke latency |
+| `agento_board_handoff_total` | counter | `result` | `moved`, `unchanged`, `unconfirmed`, `not_configured`, `error` |
+| `agento_temporal_query_total` | counter | `result` | `ok`, `not_found`, `not_ready`, `error` |
+| `agento_sandbox_create_duration_seconds` | histogram | none | sandbox creation latency |
+| `agento_worker_up` | gauge | none | 1 while the workflow worker is registered |
+
+Workflow-level families (`agento_run_terminal_total`,
+`agento_run_duration_seconds`, `agento_run_startup_total`,
+`agento_budget_classification_total`) are emitted from workflow code through a
+`client.MetricsHandler` adapter, which the Temporal SDK wraps in its
+replay-aware handler. A replayed workflow execution does not double-count, and
+each terminal run is counted once even though the cleanup block runs on every
+terminal path. Activity-level families count attempts, because an attempt is
+what the activity cost.
+
+The terminal counter and duration cover every terminal path, including a
+canceled run and a run whose handoff could not be confirmed. A run that never
+becomes terminal (for example the control plane dies) is absent from both; the
+Temporal UI is the place to look for those.
+
+## Dashboards
+
+The five dashboards are plain JSON in `deploy/observability/dashboards/` and
+are rendered into labelled ConfigMaps by `templates/dashboards.yaml`. Grafana's
+dashboard sidecar loads them; there is nothing to import by hand.
+
+| UID | Title | Answers |
+| --- | --- | --- |
+| `agento-runs` | Runs and outcomes | create outcomes, terminal statuses, wall-clock duration, startup results |
+| `agento-platform` | Platform health | scrape health, API latency by route, Temporal service latencies, key revokes, Temporal query results, gateway reconciliations |
+| `agento-spend` | Model spend | spend per classified run, budget classification, and where the per-request detail lives |
+| `agento-handoff` | Board handoff | moved, unchanged, unconfirmed, and not-configured handoffs, plus the unconfirmed share |
+| `agento-capacity` | Pod resources and capacity | requests and limits against allocatable, working set by namespace, top pods, PVC usage |
+
+The capacity dashboard is the reason the stack exists for sizing: memory limits
+sit above allocatable on the local profile (about 130% measured), which is the
+overcommit the research measured rather than an empty panel.
+
+`make observability-verify` parses each dashboard and asserts that the rendered
+chart carries one labelled ConfigMap per file. After an install, the same
+checks can be repeated against Grafana itself; the datasource is
+`prometheus` (uid) and each panel query is a real PromQL expression over the
+scraped series.
+
+## Logs
+
+Alloy runs as a DaemonSet. It discovers every pod in every namespace, including
+the run sandboxes in `agent-sandbox-system`, maps each container to its log
+file under `/var/log/pods`, and reads the files from the node. Reading files
+rather than opening one kubelet log stream per container keeps the API server
+and the node's inotify budget free, which the platform's own port-forwards
+depend on.
+
+Loki streams carry `namespace`, `pod`, and `container`, plus the runtime's
+`stream` (stdout or stderr) and Alloy's `job`, `instance`, and `service_name`.
+The log file path is dropped because it changes on rotation.
+
+The chart assumes Docker's JSON framing, which is what Colima's k3s writes
+(`/var/lib/docker/containers`): `alloy.alloy.mounts.dockercontainers` mounts
+that path and `stage.docker` parses the lines. On a containerd or CRI-O cluster
+set `logs.format: cri` and drop the `dockercontainers` mount; `stage.cri`
+then parses the lines instead.
+
+Before the write, a `loki.process` stage rewrites virtual-key shaped strings:
+
+```alloy
+stage.replace {
+  expression = "(sk[-_][A-Za-z0-9_-]+)"
+  replace    = "[REDACTED]"
+}
+```
+
+The parentheses are load-bearing: Alloy replaces the expression's capture
+groups, not the whole match, so an uncaptured pattern is a silent no-op.
+`scripts/observability/check-redaction.sh` extracts the expression from the
+rendered chart, faults on a pattern without a spanning capture group, and
+applies it to fixtures that check both the redacted key and the untouched rest
+of the line.
+
+Query logs by pod or namespace in Grafana's Explore view, for example:
+
+```logql
+{namespace="control-plane", pod=~"run-.*"}
+```
+
+### RBAC
+
+Alloy's ClusterRole is allowed to get, list, and watch pods, namespaces,
+services, endpoints, endpointslices, ingresses, nodes, nodes/pods, and
+nodes/metrics. It cannot read Secrets or container logs through the API:
+`scripts/observability/check-rbac.sh` fails `make observability-verify` if
+either a `secrets` or a `pods/log` rule appears in the rendered chart. Alloy's
+Kubernetes discovery opens informers for services, endpoints, endpointslices,
+and ingresses as well as pods; without those permissions it discovers no pod at
+all and silently ships nothing.
+
+## Verify
+
+```sh
+make observability-verify   # no cluster: lint, render, dashboard JSON, RBAC, redaction fixtures
+make observability-log-check  # needs the release: writes a fixture key to a pod, reads Loki
+```
+
+`make observability-verify` runs `helm lint` with and without the local values,
+renders the chart, parses all five dashboards, asserts the rendered Alloy
+ClusterRole has neither a `secrets` nor a `pods/log` rule, and runs the
+redaction fixtures against the rendered expression.
+
+`make observability-log-check` creates a short-lived pod in `control-plane`,
+writes a fixture key and a normal line to its stdout, waits for Loki to store
+both, and asserts the key arrived as `[REDACTED]` with the rest of the line
+intact. It removes the pod afterwards. This is the end-to-end proof that the
+pipeline works; the fixture test alone cannot catch a broken discovery or push.
+
+`make verify` and `make acceptance` do not resolve, lint, or install this chart.
+`make acceptance` passes with the stack absent and with it installed.
+
+## Footprint
+
+Measured on the Colima k3s profile (6 CPU, 12 GiB) with the platform stack
+running and the observability release a minute old (Prometheus and Loki still
+ingesting, Alloy replaying log files):
+
+| Component | Memory (working set) | Limit |
+| --- | --- | --- |
+| Grafana | 462Mi, 617Mi pod total with both sidecars | 512Mi (Grafana container) |
+| Prometheus | 429Mi | 1Gi |
+| Loki | 269Mi, plus 70Mi for the rules sidecar | 512Mi |
+| Alloy | 191Mi while replaying logs, 102Mi steady | 192Mi |
+| kube-state-metrics | 18Mi | 256Mi |
+| Prometheus operator | 18Mi | 256Mi |
+| node-exporter | 10Mi | 128Mi |
+
+`make observability` returns in about 12s; with images already cached, all
+pods reach Ready about 55s from the start of the install. Node memory moves
+from 8,092Mi (67%) before the install to 8,831Mi (73%) after, roughly +740Mi.
+Seventeen targets are up and about 29k series are active; Prometheus's head
+holds more until compaction drops series that no longer exist.
+
+Two 4Gi volumes are bound while the release is installed: Prometheus and Loki.
+Both are `local-path` claims, so the data survives pod restarts but not
+`colima delete`. Prometheus's claim survives `make observability-down`; Loki's
+StatefulSet sets `persistentVolumeClaimRetentionPolicy: whenDeleted: Delete`,
+so removing the release drops the log history with it.
+
+## Limits
+
+- Single replica everywhere, no sharding, and no Alertmanager. The stack is for
+  looking at the local platform, not for paging anyone.
+- Prometheus keeps 72h or 3GiB, whichever comes first; Loki keeps 72h. Older
+  data is compacted away.
+- The API server, controller manager, scheduler, etcd, kube-proxy, and CoreDNS
+  scrapers are off to keep node memory and the series count down. Cluster
+  control-plane health comes from `up` and node-exporter only.
+- The collector's `:8889` endpoint is a Prometheus exporter for OTLP metrics.
+  No pipeline sends OTLP metrics today, so the endpoint only answers `up`; its
+  panel says so.
+- LiteLLM metrics are off; per-model and per-run spend live in Langfuse.
+- The control-plane target is the host gateway, so a run created on the host is
+  scraped at the ServiceMonitor interval (30s). A run shorter than one scrape
+  still appears in the counters, but a `rate()` panel needs a second sample.
+- The run dashboards show counts and durations, not run ids. Trace and log
+  lookup by run id goes through Langfuse and Loki.
+- Alloy keeps its read positions in the pod's `/tmp`, so a DaemonSet restart
+  re-reads the log files from the beginning. Expect duplicate entries for
+  lines written before the restart; Loki's 72h retention bounds how far back
+  that goes.

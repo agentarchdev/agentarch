@@ -122,6 +122,32 @@ helm template agento deploy -f deploy/values-local.yaml
 Do not install `deploy/` into a shared cluster: its local values create
 development-only Secrets by design.
 
+## Optional observability stack
+
+`make observability` installs a second release (`agento-observability` in
+namespace `observability`) with Prometheus, Grafana, Loki, and Alloy. It is
+optional: `make verify` and `make acceptance` never resolve or install it, and
+the platform stack runs the same with or without it.
+
+```sh
+make observability
+METRICS_ADDR=:9090 make acceptance
+kubectl -n observability port-forward svc/agento-observability-grafana 13001:80
+```
+
+The control plane only serves metrics when `METRICS_ADDR` is set; the
+observability chart's local values point Prometheus at the Colima host gateway
+`192.168.5.2:9090`, so the acceptance's host control plane is scraped without
+a pod. Five dashboards are provisioned automatically; the components, metrics,
+log pipeline, checks, and measured footprint are in
+[observability.md](observability.md).
+
+Alloy is a DaemonSet that reads the node's `/var/log/pods` files. Colima's k3s
+runs Docker, so those files are symlinks into `/var/lib/docker/containers` and
+the local values mount both paths; `logs.format: docker` makes Alloy parse the
+JSON framing. On a containerd cluster, set `logs.format: cri` and drop the
+`dockercontainers` mount.
+
 ## Acceptance and the host control plane
 
 ```sh

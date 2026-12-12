@@ -177,6 +177,35 @@ bash scripts/dev/key-lifecycle.sh
 make dev-litellm-down
 ```
 
+### Optional: observability stack
+
+`deploy/observability/` is a separate Helm release with Prometheus, Grafana,
+Loki, and Alloy. It scrapes the control plane's own metrics and every pod's
+logs, and it is not part of `deploy/`, `make verify`, or `make acceptance`.
+
+```sh
+make observability
+kubectl -n observability port-forward svc/agento-observability-grafana 13001:80
+kubectl -n observability get secret agento-grafana-admin \
+  -o jsonpath='{.data.admin-password}' | base64 -d
+```
+
+Grafana opens on <http://localhost:13001> with five dashboards: runs and
+outcomes, platform health, model spend, board handoff, and pod resources and
+capacity. The control plane publishes metrics only when `METRICS_ADDR` is set,
+so run the acceptance (or a manual process) with `METRICS_ADDR=:9090` to feed
+them:
+
+```sh
+METRICS_ADDR=:9090 make acceptance
+```
+
+`make observability-verify` checks the chart without a cluster;
+`make observability-log-check` proves the log pipeline redacts a fixture key
+end to end; `make observability-down` removes the release. The log shipper, its
+redaction rule, and the Docker-versus-CRI log format are covered in
+[docs/observability.md](docs/observability.md#logs).
+
 ## Test it
 
 ```sh
@@ -217,6 +246,8 @@ make lint           # gofmt check and go vet
 make openapi        # contract parse and invariants
 make helm-lint      # helm lint deploy
 make helm-template  # helm template agento deploy
+make observability-verify     # observability chart lint, render, dashboards, RBAC, redaction
+make observability-log-check  # needs the observability release: fixture key through Loki
 ```
 
 CI runs the Go build, vet, and tests, the chart lint and render, and the
@@ -229,6 +260,7 @@ OpenAPI parse and invariants. It does not run `make dev-up` or the acceptance.
 - [Secrets and environment variables](docs/secrets.md)
 - [Board integration scope and status](docs/board-integration.md)
 - [Live GitHub board smoke check](docs/board-smoke.md)
+- [Observability stack: metrics, dashboards, logs](docs/observability.md)
 - [Harness support and the current runner](docs/harness-support.md)
 
 ## Target design
