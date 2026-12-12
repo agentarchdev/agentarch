@@ -223,6 +223,7 @@ func TestInputPinsResolvedAgent(t *testing.T) {
 			ID: testRunID, WorkspaceID: "ws-1", ProjectID: "proj-1", SpecID: "spec-1",
 			Agent: "coder", Model: "deepseek-chat", ConfigVersion: "abc123",
 			ModelSource: "agent", Definition: definition,
+			Stage: "In Progress", Role: "writer", ClaimID: "claim-1", Parent: "run-parent",
 		},
 		Namespace: "control-plane",
 		Timeout:   time.Minute,
@@ -230,6 +231,10 @@ func TestInputPinsResolvedAgent(t *testing.T) {
 
 	if in.ConfigVersion != "abc123" || in.ModelSource != "agent" {
 		t.Fatalf("input version/source = %q/%q, want abc123/agent", in.ConfigVersion, in.ModelSource)
+	}
+	if in.Stage != "In Progress" || in.Role != "writer" || in.ClaimID != "claim-1" || in.Parent != "run-parent" {
+		t.Fatalf("input provenance = %q/%q/%q/%q, want the card's stage and claim",
+			in.Stage, in.Role, in.ClaimID, in.Parent)
 	}
 	if in.Definition.Name != definition.Name || in.Definition.Image != definition.Image ||
 		in.Definition.Instructions != definition.Instructions ||
