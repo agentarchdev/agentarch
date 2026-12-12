@@ -24,6 +24,10 @@ type Recorder interface {
 	// Record marks deliveryID as handled and reports whether this call was
 	// the first. A false result with a nil error is a duplicate.
 	Record(ctx context.Context, deliveryID string) (bool, error)
+	// Handled reports whether deliveryID was already recorded, without
+	// writing. The webhook handler reads it before waking a card that may
+	// have closed.
+	Handled(ctx context.Context, deliveryID string) (bool, error)
 }
 
 // Object naming. The name is derived from the delivery id, so a create is the
@@ -76,6 +80,26 @@ func (k K8s) Record(ctx context.Context, deliveryID string) (bool, error) {
 	if _, err := k.Client.CoreV1().ConfigMaps(k.Namespace).
 		Create(ctx, object, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// Handled reports whether the delivery's record exists. A missing record is
+// not an error: it means the delivery has not been handled yet.
+func (k K8s) Handled(ctx context.Context, deliveryID string) (bool, error) {
+	if k.Client == nil {
+		return false, errors.New("delivery: recorder has no Kubernetes client")
+	}
+	id := strings.TrimSpace(deliveryID)
+	if id == "" {
+		return false, errors.New("delivery: delivery id is required")
+	}
+	if _, err := k.Client.CoreV1().ConfigMaps(k.Namespace).
+		Get(ctx, Name(id), metav1.GetOptions{}); err != nil {
+		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
 		return false, err

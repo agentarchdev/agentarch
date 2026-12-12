@@ -12,11 +12,14 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/auth"
+	"github.com/agentarchdev/agentarch/internal/boardroute"
+	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/webhook"
 )
 
 // Deps are the handlers' collaborators. Every field except Logger is
@@ -64,25 +67,44 @@ type Deps struct {
 	// Metrics records request latency and create outcomes. A nil Metrics
 	// records nothing.
 	Metrics *metrics.Metrics
+	// Create is the run-creation service. Nil builds one from the fields
+	// above, which is what the tests do.
+	Create *runcreate.Service
+	// HookSecret is the platform-level webhook secret. Empty leaves the hook
+	// route answering 503 instead of accepting unsigned events.
+	HookSecret []byte
+	// BoardRoutes resolves a board to the workspace that owns it. Nil makes
+	// every delivery unroutable.
+	BoardRoutes *boardroute.Index
+	// CardStarter delivers an event to a card workflow.
+	CardStarter CardStarter
+	// Deliveries answers whether a delivery was already handled.
+	Deliveries delivery.Recorder
+	// HookDecoder turns a verified body into a typed event. Nil uses the
+	// GitHub projects_v2_item decoder.
+	HookDecoder webhook.Decoder
 }
 
 // New builds the run API router. Register /healthz and /version on the
 // returned mux; they are intentionally outside auth.
 func New(d Deps) *http.ServeMux {
-	h := &handlers{deps: d, create: runcreate.New(runcreate.Deps{
-		Store:                   d.Store,
-		Projection:              d.Projection,
-		Keys:                    d.Keys,
-		Workflow:                d.Workflow,
-		Factory:                 d.Factory,
-		Repositories:            d.Repositories,
-		SandboxNamespace:        d.SandboxNamespace,
-		KeyTTL:                  d.KeyTTL,
-		StartupTimeout:          d.StartupTimeout,
-		PolicyMaxTimeoutSeconds: d.PolicyMaxTimeoutSeconds,
-		PolicyMaxBudgetUSD:      d.PolicyMaxBudgetUSD,
-		Logger:                  d.Logger,
-	})}
+	h := &handlers{deps: d, create: d.Create}
+	if h.create == nil {
+		h.create = runcreate.New(runcreate.Deps{
+			Store:                   d.Store,
+			Projection:              d.Projection,
+			Keys:                    d.Keys,
+			Workflow:                d.Workflow,
+			Factory:                 d.Factory,
+			Repositories:            d.Repositories,
+			SandboxNamespace:        d.SandboxNamespace,
+			KeyTTL:                  d.KeyTTL,
+			StartupTimeout:          d.StartupTimeout,
+			PolicyMaxTimeoutSeconds: d.PolicyMaxTimeoutSeconds,
+			PolicyMaxBudgetUSD:      d.PolicyMaxBudgetUSD,
+			Logger:                  d.Logger,
+		})
+	}
 	mux := http.NewServeMux()
 	mux.Handle("POST /v1/runs", instrument(
 		d.Metrics, "createRun", requireAuth(d.UserAuth, http.HandlerFunc(h.createRun)),
@@ -98,6 +120,12 @@ func New(d Deps) *http.ServeMux {
 	))
 	mux.Handle("POST /v1/internal/runs/{run_id}/revoke", instrument(
 		d.Metrics, "revokeRun", requireAuth(d.InternalAuth, http.HandlerFunc(h.revokeRun)),
+	))
+	// The board's inbound surface. It is authenticated by the provider's HMAC
+	// over the raw body, not by the user bearer, so it is registered outside
+	// requireAuth.
+	mux.Handle("POST /v1/hooks/github", instrument(
+		d.Metrics, "githubHook", http.HandlerFunc(h.githubHook),
 	))
 	return mux
 }

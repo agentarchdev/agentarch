@@ -29,14 +29,18 @@ import (
 	boardgithub "github.com/agentarchdev/agentarch/internal/board/github"
 	"github.com/agentarchdev/agentarch/internal/board/githubapp"
 	"github.com/agentarchdev/agentarch/internal/boardconfig"
+	"github.com/agentarchdev/agentarch/internal/boardroute"
+	"github.com/agentarchdev/agentarch/internal/cardworkflow"
 	"github.com/agentarchdev/agentarch/internal/claims"
 	"github.com/agentarchdev/agentarch/internal/config"
+	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/gitcred"
 	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 	"github.com/agentarchdev/agentarch/internal/sandbox/k8s"
@@ -211,6 +215,58 @@ func buildHandoff(logger *slog.Logger, namespace string) (*handoff.Service, erro
 	}
 	logger.Info("board handoff enabled", "provider", provider, "api", apiURL, "namespace", namespace)
 	return runner, nil
+}
+
+// buildCardBoards returns the resolver a card activity uses to reach one
+// workspace's board, or nil when the deployment has no board. It mirrors
+// buildHandoff: the same App credentials, the same endpoint, one adapter per
+// call so a card's mirror never shares a token with another workspace's.
+func buildCardBoards(logger *slog.Logger, namespace string) (cardworkflow.BoardFor, error) {
+	provider, err := config.BoardProvider()
+	if err != nil {
+		return nil, err
+	}
+	if provider == "" {
+		return nil, nil
+	}
+	if provider != handoff.ProviderGitHub {
+		return nil, fmt.Errorf("BOARD_PROVIDER %q is not supported: want %q", provider, handoff.ProviderGitHub)
+	}
+	apiURL, err := config.BoardAPIURL()
+	if err != nil {
+		return nil, err
+	}
+	if apiURL == "" {
+		apiURL = "https://api.github.com"
+	}
+	restConfig, err := kubeConfig()
+	if err != nil {
+		return nil, err
+	}
+	typed, err := kubeclient.NewForConfig(restConfig)
+	if err != nil {
+		return nil, fmt.Errorf("build Kubernetes client for card boards: %w", err)
+	}
+
+	graphqlURL := apiURL + "/graphql"
+	secrets := boardconfig.K8s{Client: typed, Namespace: namespace}
+	tokens := githubapp.New(apiURL, nil)
+	return func(ctx context.Context, workspace string) (board.Board, error) {
+		credentials, err := secrets.Credentials(ctx, workspace)
+		if err != nil {
+			return nil, err
+		}
+		token, err := tokens.Token(ctx, githubapp.Credentials{
+			AppID:          credentials.AppID,
+			InstallationID: credentials.InstallationID,
+			PrivateKey:     credentials.PrivateKey,
+			Token:          credentials.Token,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("credential for workspace %q: %w", workspace, err)
+		}
+		return boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil), nil
+	}, nil
 }
 
 // cardRunner adapts the handoff service's card read to the workflow's
@@ -446,9 +502,45 @@ func run(logger *slog.Logger) error {
 	defer temporalClient.Close()
 
 	store := runs.NewMemoryStore()
+	// The store holds the record written at create. It answers a GET whose
+	// workflow query is not ready yet, so a read immediately after POST sees
+	// the pending run instead of a 500.
+	projection := runs.NewTemporalProjection(temporalClient)
+	projection.Fallback = store
+	projection.Metrics = metricSet
+
+	// One run-creation service serves both callers: the public POST /v1/runs
+	// handler and the card workflow's start-run activity. A card-started run
+	// therefore passes the same policy and idempotency rules as an API call.
+	creation := runcreate.New(runcreate.Deps{
+		Store:                   store,
+		Projection:              projection,
+		Keys:                    keys,
+		Workflow:                runworkflow.NewStarter(temporalClient, taskQueue, startupTimeout),
+		Factory:                 factoryReader,
+		Repositories:            repositories,
+		SandboxNamespace:        namespace,
+		KeyTTL:                  keyTTL,
+		StartupTimeout:          startupTimeout,
+		PolicyMaxTimeoutSeconds: factoryPolicyTimeout,
+		PolicyMaxBudgetUSD:      factoryPolicyBudget,
+		Logger:                  logger,
+	})
+
 	handoffRunner, err := buildHandoff(logger, namespace)
 	if err != nil {
 		return err
+	}
+	cardBoards, err := buildCardBoards(logger, namespace)
+	if err != nil {
+		return err
+	}
+	deliveries := delivery.K8s{Client: factoryClient, Namespace: namespace}
+	cardActivities := &cardworkflow.Activities{
+		Creator:    creation,
+		Boards:     cardBoards,
+		Deliveries: deliveries,
+		Logger:     logger,
 	}
 	gitTokens, err := buildGitTokens(logger, namespace, repositories)
 	if err != nil {
@@ -477,9 +569,10 @@ func run(logger *slog.Logger) error {
 
 	if runWorker {
 		worker, err := runworkflow.NewWorker(runworkflow.WorkerConfig{
-			Client:     temporalClient,
-			TaskQueue:  taskQueue,
-			Activities: activities,
+			Client:         temporalClient,
+			TaskQueue:      taskQueue,
+			Activities:     activities,
+			CardActivities: cardActivities,
 		})
 		if err != nil {
 			return err
@@ -496,12 +589,25 @@ func run(logger *slog.Logger) error {
 			"hostport", temporalHostPort, "namespace", temporalNamespace, "taskQueue", taskQueue)
 	}
 
-	// The store holds the record written at create. It answers a GET whose
-	// workflow query is not ready yet, so a read immediately after POST sees
-	// the pending run instead of a 500.
-	projection := runs.NewTemporalProjection(temporalClient)
-	projection.Fallback = store
-	projection.Metrics = metricSet
+	// The board route index is a read model over the same published snapshots
+	// the API serves. It resolves an inbound delivery's project to the
+	// workspace whose squad owns it. It is built once at start: a workspace
+	// republished after boot takes effect on the next restart.
+	factoryProvider, err := config.BoardProvider()
+	if err != nil {
+		return err
+	}
+	boardRoutes, err := boardroute.Load(context.Background(), factoryProvider, factoryWorkspaces, factoryReader)
+	if err != nil {
+		return fmt.Errorf("load board route index: %w", err)
+	}
+	hookSecret, err := config.GitHubWebhookSecret()
+	if err != nil {
+		return err
+	}
+	if hookSecret == "" {
+		logger.Info("github webhook disabled: GITHUB_WEBHOOK_SECRET is unset")
+	}
 
 	mux := httpapi.New(httpapi.Deps{
 		Store:                   store,
@@ -512,6 +618,7 @@ func run(logger *slog.Logger) error {
 		PolicyMaxTimeoutSeconds: factoryPolicyTimeout,
 		PolicyMaxBudgetUSD:      factoryPolicyBudget,
 		Workflow:                runworkflow.NewStarter(temporalClient, taskQueue, startupTimeout),
+		Create:                  creation,
 		SandboxNamespace:        namespace,
 		Factory:                 factoryReader,
 		Repositories:            repositories,
@@ -519,6 +626,10 @@ func run(logger *slog.Logger) error {
 		InternalAuth:            auth.NewInternal(internalToken),
 		Logger:                  logger,
 		Metrics:                 metricSet,
+		HookSecret:              []byte(hookSecret),
+		BoardRoutes:             boardRoutes,
+		CardStarter:             &cardworkflow.Starter{Client: temporalClient, TaskQueue: taskQueue},
+		Deliveries:              deliveries,
 	})
 
 	// The public half of the claims key, for any workload that verifies a

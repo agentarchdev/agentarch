@@ -8,6 +8,7 @@
 package cardworkflow
 
 import (
+	"sort"
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
@@ -87,6 +88,10 @@ type CardState struct {
 	// Runs maps a stage to the run it started, so a second event in one stage
 	// never starts a second run.
 	Runs map[string]string `json:"runs,omitempty"`
+	// Options maps a column name to the provider's option id, pinned from the
+	// board on the first event. It is filled once and never re-resolved, so a
+	// rename on the board cannot slide an already-planned card.
+	Options map[string]string `json:"options,omitempty"`
 	// Notebook is bounded room for the leader's notes. Slice 1 never writes
 	// to it; it exists so the shape does not change later.
 	Notebook []string `json:"notebook,omitempty"`
@@ -108,6 +113,37 @@ func newState(in Input) CardState {
 		PolicyVersion: in.PolicyVersion,
 		Generation:    in.Generation,
 		Runs:          make(map[string]string, len(in.Columns)),
+		Options:       make(map[string]string, len(in.Columns)),
+	}
+}
+
+// columns returns the sorted column names the squad configured.
+func columns(in Input) []string {
+	names := make([]string, 0, len(in.Columns))
+	for name := range in.Columns {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// pinned reports whether every configured column already has an option id.
+func pinned(state CardState, in Input) bool {
+	for name := range in.Columns {
+		if state.Options[name] == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// pin records the option ids resolved on the board.
+func pin(state *CardState, resolved map[string]string) {
+	if state.Options == nil {
+		state.Options = make(map[string]string, len(resolved))
+	}
+	for name, id := range resolved {
+		state.Options[name] = id
 	}
 }
 

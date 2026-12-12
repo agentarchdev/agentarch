@@ -91,6 +91,30 @@ func New(cfg Config, client doer) *Adapter {
 	return &Adapter{endpoint: endpoint, token: cfg.Token, client: client}
 }
 
+// ResolveColumns maps each policy column to its single-select option id. One
+// item read carries the project's options; a name the board does not define,
+// or one two options share, is ErrColumnAbsent rather than a guess.
+func (a *Adapter) ResolveColumns(ctx context.Context, ref board.ItemRef, names []string) (map[string]string, error) {
+	item, err := a.readProjectItem(ctx, ref, readRequest)
+	if err != nil {
+		return nil, err
+	}
+	field := item.Project.Field
+	if field == nil {
+		return nil, fmt.Errorf(
+			"%w: project %q has no single-select %q field", board.ErrColumnAbsent, ref.Board, columnField)
+	}
+	resolved := make(map[string]string, len(names))
+	for _, name := range names {
+		id, err := resolveOption(field.Options, name)
+		if err != nil {
+			return nil, err
+		}
+		resolved[name] = id
+	}
+	return resolved, nil
+}
+
 // Read returns the item's current column and whether it carries a comment.
 func (a *Adapter) Read(ctx context.Context, ref board.ItemRef) (board.Item, error) {
 	item, err := a.readProjectItem(ctx, ref, readRequest)

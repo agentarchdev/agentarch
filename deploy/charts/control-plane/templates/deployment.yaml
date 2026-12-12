@@ -85,6 +85,14 @@ spec:
                   name: {{ include "control-plane.secretName" . }}
                   key: internalToken
                   optional: true
+            # The board's webhook secret. Absent leaves POST /v1/hooks/github
+            # answering 503, so a stack without a webhook accepts none.
+            - name: GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "control-plane.secretName" . }}
+                  key: githubWebhookSecret
+                  optional: true
             # Dev-only bearer for the user-facing routes. Shared environments
             # replace the dev verifier and leave this key out of the Secret.
             - name: CONTROL_PLANE_DEV_AUTH_TOKEN

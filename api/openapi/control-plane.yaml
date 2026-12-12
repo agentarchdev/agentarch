@@ -20,6 +20,8 @@ tags:
     description: User-facing run lifecycle.
   - name: internal
     description: Service-to-service lifecycle calls.
+  - name: hooks
+    description: Inbound board deliveries, authenticated by provider signature.
 paths:
   /v1/runs:
     post:
@@ -202,6 +204,56 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+  /v1/hooks/github:
+    post:
+      operationId: githubHook
+      summary: Receive a board delivery
+      description: |
+        The board's inbound surface. GitHub signs the raw body with the
+        deployment's GITHUB_WEBHOOK_SECRET; the request carries no user or
+        service token, so the signature is the authentication. A delivery is
+        deduplicated by X-GitHub-Delivery, resolved from project to workspace
+        through the published snapshots, and signalled to the card workflow.
+        Anything the platform will not retry is acknowledged with 202,
+        including a delivery that names a board no workspace owns.
+      tags:
+        - hooks
+      security: []
+      parameters:
+        - name: X-Hub-Signature-256
+          in: header
+          required: true
+          description: HMAC-SHA256 over the raw request body.
+          schema:
+            type: string
+        - name: X-GitHub-Delivery
+          in: header
+          required: true
+          description: Delivery id, the dedupe key.
+          schema:
+            type: string
+        - name: X-GitHub-Event
+          in: header
+          required: false
+          description: Event name; projects_v2_item carries a card move.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '202':
+          description: Accepted, already handled, or not for this platform.
+        '400':
+          description: Missing delivery id or an unreadable payload.
+        '401':
+          description: Missing or invalid signature.
+        '503':
+          description: The deployment has no webhook secret configured.
 components:
   securitySchemes:
     bearerAuth:

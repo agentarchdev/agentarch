@@ -5,6 +5,8 @@ import (
 
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
+
+	"github.com/agentarchdev/agentarch/internal/cardworkflow"
 )
 
 // WorkerConfig describes the run worker.
@@ -12,6 +14,10 @@ type WorkerConfig struct {
 	Client     client.Client
 	TaskQueue  string
 	Activities *Activities
+	// CardActivities, when set, registers the board's card workflow and its
+	// activities on the same task queue. A deployment without a board leaves
+	// it nil and runs only the coding workflow.
+	CardActivities *cardworkflow.Activities
 }
 
 // NewWorker registers RunWorkflow and its activities on the task queue. The
@@ -30,5 +36,10 @@ func NewWorker(cfg WorkerConfig) (worker.Worker, error) {
 	w := worker.New(cfg.Client, cfg.TaskQueue, worker.Options{})
 	w.RegisterWorkflow(RunWorkflow)
 	w.RegisterActivity(cfg.Activities)
+
+	if card := cfg.CardActivities; card != nil {
+		w.RegisterWorkflow(cardworkflow.CardWorkflow)
+		w.RegisterActivity(card)
+	}
 	return w, nil
 }

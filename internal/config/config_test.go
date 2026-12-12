@@ -377,22 +377,30 @@ func TestServiceTokens(t *testing.T) {
 	t.Run("unset is empty", func(t *testing.T) {
 		t.Setenv("CONTROL_PLANE_DEV_AUTH_TOKEN", "")
 		t.Setenv("INTERNAL_SERVICE_TOKEN", "")
+		t.Setenv("GITHUB_WEBHOOK_SECRET", "")
 		if got, err := DevAuthToken(); err != nil || got != "" {
 			t.Fatalf("DevAuthToken() = %q, %v; want empty, nil", got, err)
 		}
 		if got, err := InternalServiceToken(); err != nil || got != "" {
 			t.Fatalf("InternalServiceToken() = %q, %v; want empty, nil", got, err)
 		}
+		if got, err := GitHubWebhookSecret(); err != nil || got != "" {
+			t.Fatalf("GitHubWebhookSecret() = %q, %v; want empty, nil", got, err)
+		}
 	})
 
 	t.Run("values are returned", func(t *testing.T) {
 		t.Setenv("CONTROL_PLANE_DEV_AUTH_TOKEN", "dev-secret")
 		t.Setenv("INTERNAL_SERVICE_TOKEN", "internal-secret")
+		t.Setenv("GITHUB_WEBHOOK_SECRET", "hook-secret")
 		if got, err := DevAuthToken(); err != nil || got != "dev-secret" {
 			t.Fatalf("DevAuthToken() = %q, %v; want dev-secret, nil", got, err)
 		}
 		if got, err := InternalServiceToken(); err != nil || got != "internal-secret" {
 			t.Fatalf("InternalServiceToken() = %q, %v; want internal-secret, nil", got, err)
+		}
+		if got, err := GitHubWebhookSecret(); err != nil || got != "hook-secret" {
+			t.Fatalf("GitHubWebhookSecret() = %q, %v; want hook-secret, nil", got, err)
 		}
 	})
 

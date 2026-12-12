@@ -21,11 +21,16 @@ type RunCreator interface {
 	Create(ctx context.Context, req runcreate.Request, idempotencyKey, requestHash string) (runcreate.Result, error)
 }
 
+// BoardFor resolves a workspace's board. The card workflow carries no
+// credential, so the mirror activity asks for the board the platform already
+// knows how to build.
+type BoardFor func(ctx context.Context, workspace string) (board.Board, error)
+
 // Activities are the card workflow's side effects: the delivery record, the
 // board mirror, and a run start. The workflow holds no credential itself.
 type Activities struct {
 	Creator    RunCreator
-	Board      board.Board
+	Boards     BoardFor
 	Deliveries delivery.Recorder
 	Logger     *slog.Logger
 }
@@ -50,6 +55,34 @@ type StartRunResult struct {
 type UnconfiguredStageRequest struct {
 	Card   CardRef
 	Column string
+}
+
+// PinColumnsRequest asks the board for the option id behind each of the
+// squad's columns.
+type PinColumnsRequest struct {
+	Card    CardRef
+	Columns []string
+}
+
+// PinColumns resolves the squad's column names to the board's option ids. The
+// result is pinned in the card's state on the first event, so a later rename
+// or reorder on the board cannot change what this card already planned.
+func (a *Activities) PinColumns(ctx context.Context, req PinColumnsRequest) (map[string]string, error) {
+	if a.Boards == nil {
+		return nil, errors.New("cardworkflow: no board resolver")
+	}
+	adapter, err := a.Boards(ctx, req.Card.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	if adapter == nil {
+		return nil, errors.New("cardworkflow: the workspace has no board")
+	}
+	reader, ok := adapter.(board.ColumnReader)
+	if !ok {
+		return nil, errors.New("cardworkflow: the board cannot resolve columns")
+	}
+	return reader.ResolveColumns(ctx, itemRef(req.Card), req.Columns)
 }
 
 // RecordDelivery marks a delivery handled and reports whether it was the
@@ -99,14 +132,21 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 // CommentNoStage posts one comment for an unconfigured column. The marker is
 // the column, so a retry or a repeat event does not post it twice.
 func (a *Activities) CommentNoStage(ctx context.Context, req UnconfiguredStageRequest) error {
-	if a.Board == nil {
+	if a.Boards == nil {
+		return nil
+	}
+	adapter, err := a.Boards(ctx, req.Card.Workspace)
+	if err != nil {
+		return err
+	}
+	if adapter == nil {
 		return nil
 	}
 	body := fmt.Sprintf(
 		"No stage is configured for column %q, so this move started nothing. A workspace configures stages in squad.yaml.",
 		req.Column,
 	)
-	return a.Board.Comment(ctx, itemRef(req.Card), body, "stage-unconfigured:"+req.Column)
+	return adapter.Comment(ctx, itemRef(req.Card), body, "stage-unconfigured:"+req.Column)
 }
 
 func itemRef(card CardRef) board.ItemRef {
