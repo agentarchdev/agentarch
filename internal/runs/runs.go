@@ -157,7 +157,15 @@ type Run struct {
 	PodName     string       `json:"pod_name,omitempty"`
 	BudgetUSD   float64      `json:"budget_usd,omitempty"`
 	ExternalRef *ExternalRef `json:"external_ref,omitempty"`
-	Error       *string      `json:"error,omitempty"`
+	// Parent, Stage, Role and ClaimID describe a run the card workflow
+	// started: the card that owns it, the stage it serves, the roster role
+	// that asked for it, and the claim that limits a card to one workflow.
+	// They stay empty on a public create, whose body does not carry them.
+	Parent  string  `json:"parent,omitempty"`
+	Stage   string  `json:"stage,omitempty"`
+	Role    string  `json:"role,omitempty"`
+	ClaimID string  `json:"claim_id,omitempty"`
+	Error   *string `json:"error,omitempty"`
 	// TimeoutSeconds is the execution window the run was created with, after
 	// the workspace policy's default applied. It is read-only and counts from
 	// the moment the Sandbox reports running.

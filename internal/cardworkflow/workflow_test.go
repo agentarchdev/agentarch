@@ -1,0 +1,286 @@
+package cardworkflow
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/testsuite"
+
+	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/runcreate"
+	"github.com/agentarchdev/agentarch/internal/runs"
+)
+
+type fakeRecorder struct {
+	mu    sync.Mutex
+	seen  map[string]bool
+	calls []string
+}
+
+func (f *fakeRecorder) Record(_ context.Context, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.seen == nil {
+		f.seen = map[string]bool{}
+	}
+	f.calls = append(f.calls, id)
+	if f.seen[id] {
+		return false, nil
+	}
+	f.seen[id] = true
+	return true, nil
+}
+
+func (f *fakeRecorder) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+// alreadyRecorded answers every delivery as a duplicate, which is what a
+// redelivery sees after the workflow closed and forgot the id.
+type alreadyRecorded struct{ calls int }
+
+func (f *alreadyRecorded) Record(context.Context, string) (bool, error) {
+	f.calls++
+	return false, nil
+}
+
+type fakeCreator struct {
+	mu       sync.Mutex
+	requests []runcreate.Request
+	keys     []string
+}
+
+func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempotencyKey, _ string) (runcreate.Result, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, req)
+	f.keys = append(f.keys, idempotencyKey)
+	return runcreate.Result{
+		Creation: runs.Creation{Run: runs.Run{ID: "run-" + idempotencyKey}},
+		Outcome:  "created",
+	}, nil
+}
+
+func (f *fakeCreator) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.requests)
+}
+
+type fakeBoard struct {
+	mu       sync.Mutex
+	comments []string
+}
+
+func (f *fakeBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
+	return board.Item{}, errors.New("fakeBoard: Read is not used")
+}
+
+func (f *fakeBoard) Move(context.Context, board.ItemRef, string) error {
+	return errors.New("fakeBoard: Move is not used")
+}
+
+func (f *fakeBoard) Comment(_ context.Context, _ board.ItemRef, _ string, marker string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.comments = append(f.comments, marker)
+	return nil
+}
+
+func (f *fakeBoard) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.comments)
+}
+
+func testInput() Input {
+	return Input{
+		Card:          CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"},
+		PolicyVersion: "v1",
+		Squad: factory.Squad{
+			Leader:  "lead",
+			Members: []factory.SquadMember{{Role: "writer", Agent: "coder"}},
+			Stages: []factory.SquadStage{
+				{Column: "development", Action: factory.SquadActionAgent, Role: "writer", Priority: 20},
+			},
+		},
+		Columns: map[string]Column{
+			"development": {
+				OptionID: "OPT_dev",
+				Stage:    factory.SquadStage{Column: "development", Action: factory.SquadActionAgent, Role: "writer"},
+			},
+			"done": {
+				OptionID: "OPT_done",
+				Stage:    factory.SquadStage{Column: "done", Action: factory.SquadActionNone},
+			},
+		},
+	}
+}
+
+// run feeds events to the workflow and stops it once they are delivered. The
+// workflow is long-lived by design, so a test cancels it instead of waiting
+// for a return.
+func run(t *testing.T, in Input, events []CardEvent, acts *Activities) error {
+	t.Helper()
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(CardWorkflow)
+	env.RegisterActivity(acts)
+	env.RegisterDelayedCallback(func() {
+		for _, event := range events {
+			env.SignalWorkflow(SignalCardEvent, event)
+		}
+	}, time.Second)
+	env.RegisterDelayedCallback(func() {
+		env.CancelWorkflow()
+	}, 2*time.Second)
+	env.ExecuteWorkflow(CardWorkflow, in)
+
+	err := env.GetWorkflowError()
+	var canceled *temporal.CanceledError
+	if err == nil || errors.As(err, &canceled) {
+		return nil
+	}
+	return err
+}
+
+func event(deliveryID, column string) CardEvent {
+	return CardEvent{
+		DeliveryID: deliveryID,
+		Kind:       EventColumnChanged,
+		From:       "intake",
+		To:         column,
+		Actor:      "alice",
+		OccurredAt: time.Now().UTC(),
+	}
+}
+
+func TestOneEventStartsOneRun(t *testing.T) {
+	creator := &fakeCreator{}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Board: &fakeBoard{}}
+	if err := run(t, testInput(), []CardEvent{event("d1", "development")}, acts); err != nil {
+		t.Fatalf("CardWorkflow() unexpected error: %v", err)
+	}
+	if creator.count() != 1 {
+		t.Fatalf("started %d runs, want one", creator.count())
+	}
+	req := creator.requests[0]
+	if req.WorkspaceID != "ws" || req.Agent != "coder" || req.Role != "writer" ||
+		req.Stage != "development" {
+		t.Fatalf("request = %+v, want the squad's writer role for development", req)
+	}
+	if req.ClaimID == "" || req.ClaimID != testInput().Card.Key() {
+		t.Fatalf("claim id = %q, want the card key", req.ClaimID)
+	}
+	if req.ExternalRef == nil || req.ExternalRef.Board != "7" || req.ExternalRef.Item != "PVTI_1" {
+		t.Fatalf("external ref = %+v, want the card", req.ExternalRef)
+	}
+	if key := creator.keys[0]; key != req.ClaimID+"/development" {
+		t.Fatalf("idempotency key = %q, want claim/stage", key)
+	}
+}
+
+// The same delivery twice is one event: the workflow answers the duplicate
+// from its own bounded list before the record is even asked.
+func TestDuplicateDeliveryIsOneRun(t *testing.T) {
+	creator := &fakeCreator{}
+	recorder := &fakeRecorder{}
+	acts := &Activities{Creator: creator, Deliveries: recorder, Board: &fakeBoard{}}
+	events := []CardEvent{event("d1", "development"), event("d1", "development")}
+	if err := run(t, testInput(), events, acts); err != nil {
+		t.Fatalf("CardWorkflow() unexpected error: %v", err)
+	}
+	if creator.count() != 1 {
+		t.Fatalf("started %d runs for one delivery, want one", creator.count())
+	}
+	if recorder.count() != 1 {
+		t.Fatalf("recorded %d deliveries, want one", recorder.count())
+	}
+}
+
+// A redelivery after the workflow closed is caught by the durable record, not
+// by the workflow's memory. This is the case the two guards fail on in
+// opposite directions.
+func TestRedeliveryAfterTheWorkflowForgotStartsNothing(t *testing.T) {
+	creator := &fakeCreator{}
+	recorder := &alreadyRecorded{}
+	acts := &Activities{Creator: creator, Deliveries: recorder, Board: &fakeBoard{}}
+	if err := run(t, testInput(), []CardEvent{event("d1", "development")}, acts); err != nil {
+		t.Fatalf("CardWorkflow() unexpected error: %v", err)
+	}
+	if creator.count() != 0 {
+		t.Fatalf("started %d runs for an already recorded delivery, want none", creator.count())
+	}
+	if recorder.calls != 1 {
+		t.Fatalf("recorded %d deliveries, want one", recorder.calls)
+	}
+}
+
+// One stage starts one run, however many moves arrive for it.
+func TestOneStageStartsOneRun(t *testing.T) {
+	creator := &fakeCreator{}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Board: &fakeBoard{}}
+	events := []CardEvent{event("d1", "development"), event("d2", "development")}
+	if err := run(t, testInput(), events, acts); err != nil {
+		t.Fatalf("CardWorkflow() unexpected error: %v", err)
+	}
+	if creator.count() != 1 {
+		t.Fatalf("started %d runs for one stage, want one", creator.count())
+	}
+}
+
+// An unconfigured column starts nothing and says so once.
+func TestUnconfiguredColumnCommentsOnce(t *testing.T) {
+	creator := &fakeCreator{}
+	mirror := &fakeBoard{}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Board: mirror}
+	events := []CardEvent{event("d1", "nowhere"), event("d2", "nowhere")}
+	if err := run(t, testInput(), events, acts); err != nil {
+		t.Fatalf("CardWorkflow() unexpected error: %v", err)
+	}
+	if creator.count() != 0 {
+		t.Fatalf("started %d runs for an unconfigured column, want none", creator.count())
+	}
+	// The marker makes the second comment a duplicate on the board itself.
+	if mirror.count() != 2 {
+		t.Fatalf("commented %d times, want one per move (the board dedupes the marker)", mirror.count())
+	}
+	if mirror.comments[0] != mirror.comments[1] {
+		t.Fatalf("markers = %v, want the same marker so the board dedupes", mirror.comments)
+	}
+}
+
+// A "none" column does nothing at all.
+func TestNoneStageDoesNothing(t *testing.T) {
+	creator := &fakeCreator{}
+	mirror := &fakeBoard{}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Board: mirror}
+	if err := run(t, testInput(), []CardEvent{event("d1", "done")}, acts); err != nil {
+		t.Fatalf("CardWorkflow() unexpected error: %v", err)
+	}
+	if creator.count() != 0 || mirror.count() != 0 {
+		t.Fatalf("runs=%d comments=%d, want no work for a none stage", creator.count(), mirror.count())
+	}
+}
+
+func TestClaimKeyIsDeterministic(t *testing.T) {
+	first := CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}
+	second := CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}
+	other := CardRef{Workspace: "ws", Project: "7", Item: "PVTI_2"}
+	if first.Key() != second.Key() {
+		t.Fatal("the same card produced two claim ids")
+	}
+	if first.Key() == other.Key() {
+		t.Fatal("two cards share a claim id")
+	}
+	if want := "card-ws-7-PVTI_1"; first.Key() != want {
+		t.Fatalf("key = %q, want %q", first.Key(), want)
+	}
+}
