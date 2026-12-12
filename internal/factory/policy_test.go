@@ -88,6 +88,7 @@ func TestLoadPolicyBounds(t *testing.T) {
 		{
 			name: "team timeout above the platform ceiling",
 			block: `  timeout:
+    default_seconds: 90000
     max_seconds: 90000
 `,
 			wantField: "policy.timeout.max_seconds",
@@ -96,10 +97,27 @@ func TestLoadPolicyBounds(t *testing.T) {
 		{
 			name: "team budget above the platform ceiling",
 			block: `  budget_usd:
+    default: 500
     max: 500
 `,
 			wantField: "policy.budget_usd.max",
 			wantText:  "500 exceeds the platform ceiling 50",
+		},
+		{
+			name: "timeout max without a default",
+			block: `  timeout:
+    max_seconds: 3600
+`,
+			wantField: "policy.timeout.default_seconds",
+			wantText:  "is required when max_seconds is set",
+		},
+		{
+			name: "budget max without a default",
+			block: `  budget_usd:
+    max: 2
+`,
+			wantField: "policy.budget_usd.default",
+			wantText:  "is required when max is set",
 		},
 		{
 			name: "default above max budget",
@@ -144,7 +162,8 @@ func TestLoadPolicyBounds(t *testing.T) {
 // The ceilings are loader options: an operator's lower ceiling is enforced.
 func TestLoadPolicyUsesConfiguredCeilings(t *testing.T) {
 	settings := "runtime: stub-shell\nmodel: deepseek-chat\npolicy:\n" +
-		"  timeout:\n    max_seconds: 3600\n  budget_usd:\n    max: 5\n"
+		"  timeout:\n    default_seconds: 3600\n    max_seconds: 3600\n" +
+		"  budget_usd:\n    default: 5\n    max: 5\n"
 	root := writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": settings}))
 	_, err := Load(root, LoadOptions{PolicyMaxTimeoutSeconds: 600, PolicyMaxBudgetUSD: 1})
 	if err == nil {
@@ -162,7 +181,7 @@ func TestLoadPolicyUsesConfiguredCeilings(t *testing.T) {
 
 func TestPolicyChangeMovesTheDigest(t *testing.T) {
 	digest := func(max string) string {
-		settings := "runtime: stub-shell\nmodel: deepseek-chat\npolicy:\n  timeout:\n    max_seconds: " + max + "\n"
+		settings := "runtime: stub-shell\nmodel: deepseek-chat\npolicy:\n  timeout:\n    default_seconds: " + max + "\n    max_seconds: " + max + "\n"
 		root := writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": settings}))
 		tree, err := Load(root, LoadOptions{})
 		if err != nil {

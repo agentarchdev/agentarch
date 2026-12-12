@@ -1598,6 +1598,72 @@ func TestCreateRunPolicyEnforcesPlatformCeilings(t *testing.T) {
 	})
 }
 
+// Publish now requires a default beside a max, but an older or hand-written
+// snapshot may lack one. The effective value is still bounded: a timeout that
+// would fall back to RUN_KEY_TTL over the max is refused, and a max budget
+// with no default cannot hand out an uncapped key.
+func TestCreateRunPolicyRefusesAnOldSnapshotOverMax(t *testing.T) {
+	t.Run("timeout falls back above the max", func(t *testing.T) {
+		h := newHarnessWithTTL(t, 90*time.Minute)
+		h.factory.setPolicy(&factory.Policy{
+			Timeout: &factory.TimeoutPolicy{MaxSeconds: ptr(3600)},
+		})
+
+		rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-old-timeout")
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+		}
+		want := `timeout_seconds 5400 exceeds workspace "ws-1" policy max_seconds 3600`
+		if got := decode(t, rec)["detail"]; got != want {
+			t.Fatalf("detail = %v, want %q", got, want)
+		}
+		if generated, _, _ := h.keys.stats(); generated != 0 {
+			t.Fatalf("keys minted = %d, want none", generated)
+		}
+		if starts := h.workflow.started(); len(starts) != 0 {
+			t.Fatalf("workflow starts = %d, want none", len(starts))
+		}
+	})
+
+	t.Run("timeout fallback within the max still runs", func(t *testing.T) {
+		h := newHarnessWithTTL(t, 30*time.Minute)
+		h.factory.setPolicy(&factory.Policy{
+			Timeout: &factory.TimeoutPolicy{MaxSeconds: ptr(3600)},
+		})
+
+		rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-old-timeout-ok")
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+		}
+		created := decode(t, rec)
+		if created["timeout_seconds"] != float64(1800) {
+			t.Fatalf("timeout_seconds = %v, want the 30m fallback", created["timeout_seconds"])
+		}
+	})
+
+	t.Run("budget max with no default cannot uncap the key", func(t *testing.T) {
+		h := newHarness(t)
+		h.factory.setPolicy(&factory.Policy{
+			BudgetUSD: &factory.BudgetPolicy{Max: ptr(2.0)},
+		})
+
+		rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-old-budget")
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+		}
+		want := `budget_usd is required by workspace "ws-1" policy max 2; set budget_usd or add budget_usd.default to factory.yaml`
+		if got := decode(t, rec)["detail"]; got != want {
+			t.Fatalf("detail = %v, want %q", got, want)
+		}
+		if generated, _, _ := h.keys.stats(); generated != 0 {
+			t.Fatalf("keys minted = %d, want none", generated)
+		}
+		if starts := h.workflow.started(); len(starts) != 0 {
+			t.Fatalf("workflow starts = %d, want none", len(starts))
+		}
+	})
+}
+
 func TestCreateRunApprovalKeyLifetime(t *testing.T) {
 	h := newHarness(t)
 	h.factory.setPolicy(&factory.Policy{

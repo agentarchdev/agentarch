@@ -44,10 +44,12 @@ func (r *policyRefusal) Error() string { return r.problem }
 // budget_usd takes budget.default; with neither declared, today's behaviour
 // applies (RUN_KEY_TTL for the timeout, no cap for the budget). A supplied
 // value above the workspace's max is refused, never clamped: a caller that
-// asked for two hours and silently got one has been lied to. The effective
-// value is also checked against the platform ceilings, including a value that
-// came from the platform's own default, so no snapshot can grant an unbounded
-// run.
+// asked for two hours and silently got one has been lied to. The max also
+// binds the effective value whatever produced it, so an older snapshot with a
+// max but no default cannot run over the team's ceiling (and a max without a
+// default budget cannot hand out an uncapped key). The effective value is
+// checked against the platform ceilings too, including a value that came from
+// the platform's own default, so no snapshot can grant an unbounded run.
 func computePolicy(
 	workspace string,
 	policy *factory.Policy,
@@ -93,23 +95,27 @@ func computePolicy(
 	switch {
 	case req.TimeoutSeconds != nil:
 		plan.TimeoutSeconds = *req.TimeoutSeconds
-		if teamMaxTimeout > 0 && plan.TimeoutSeconds > teamMaxTimeout {
-			return policyPlan{}, &policyRefusal{
-				field:     "timeout_seconds",
-				requested: strconv.Itoa(plan.TimeoutSeconds),
-				allowed:   strconv.Itoa(teamMaxTimeout),
-				problem: fmt.Sprintf(
-					"timeout_seconds %d exceeds workspace %q policy max_seconds %d",
-					plan.TimeoutSeconds, workspace, teamMaxTimeout,
-				),
-			}
-		}
 	case teamDefaultTimeout > 0:
 		plan.TimeoutSeconds = teamDefaultTimeout
 	case fallbackTimeout > 0:
 		plan.TimeoutSeconds = secondsCeil(fallbackTimeout)
 	default:
 		plan.TimeoutSeconds = secondsCeil(24 * time.Hour)
+	}
+	// The max binds the effective value whatever produced it. Publish now
+	// requires a default beside a max, but an older or hand-written snapshot
+	// may not have one, and the platform fallback can exceed the team's own
+	// ceiling.
+	if teamMaxTimeout > 0 && plan.TimeoutSeconds > teamMaxTimeout {
+		return policyPlan{}, &policyRefusal{
+			field:     "timeout_seconds",
+			requested: strconv.Itoa(plan.TimeoutSeconds),
+			allowed:   strconv.Itoa(teamMaxTimeout),
+			problem: fmt.Sprintf(
+				"timeout_seconds %d exceeds workspace %q policy max_seconds %d",
+				plan.TimeoutSeconds, workspace, teamMaxTimeout,
+			),
+		}
 	}
 	if plan.TimeoutSeconds > maxTimeout {
 		return policyPlan{}, &policyRefusal{
@@ -127,7 +133,26 @@ func computePolicy(
 	switch {
 	case req.BudgetUSD != nil:
 		plan.BudgetUSD = *req.BudgetUSD
-		if teamMaxBudget > 0 && plan.BudgetUSD > teamMaxBudget {
+	case teamDefaultBudget > 0:
+		plan.BudgetUSD = teamDefaultBudget
+	}
+	if teamMaxBudget > 0 {
+		switch {
+		case plan.BudgetUSD == 0:
+			// Zero means no cap. An older snapshot with a max but no
+			// default would otherwise hand the run an unbounded key, which
+			// is the opposite of the team's ceiling. Refuse rather than
+			// invent a cap or clamp one.
+			return policyPlan{}, &policyRefusal{
+				field:     "budget_usd",
+				requested: "unset",
+				allowed:   formatUSD(teamMaxBudget),
+				problem: fmt.Sprintf(
+					"budget_usd is required by workspace %q policy max %s; set budget_usd or add budget_usd.default to factory.yaml",
+					workspace, formatUSD(teamMaxBudget),
+				),
+			}
+		case plan.BudgetUSD > teamMaxBudget:
 			return policyPlan{}, &policyRefusal{
 				field:     "budget_usd",
 				requested: formatUSD(plan.BudgetUSD),
@@ -138,8 +163,6 @@ func computePolicy(
 				),
 			}
 		}
-	case teamDefaultBudget > 0:
-		plan.BudgetUSD = teamDefaultBudget
 	}
 	if plan.BudgetUSD > maxBudget {
 		return policyPlan{}, &policyRefusal{

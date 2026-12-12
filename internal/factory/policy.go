@@ -79,6 +79,14 @@ func validateTimeoutPolicy(file string, timeout *TimeoutPolicy, ceiling int) []e
 		errs = append(errs, fieldError(file, field+".default_seconds",
 			"must not exceed max_seconds %d", *timeout.MaxSeconds))
 	}
+	// A max with no default would leave a silent request to the platform's
+	// fallback, which may be above the team's own ceiling. Make the team state
+	// the value it wants when the request is silent.
+	if timeout.MaxSeconds != nil && timeout.DefaultSeconds == nil {
+		errs = append(errs, fieldError(file, field+".default_seconds",
+			"is required when max_seconds is set, so a request that omits timeout_seconds stays within %d",
+			*timeout.MaxSeconds))
+	}
 	switch {
 	case timeout.MaxSeconds != nil && *timeout.MaxSeconds > ceiling:
 		errs = append(errs, fieldError(file, field+".max_seconds",
@@ -104,6 +112,13 @@ func validateBudgetPolicy(file string, budget *BudgetPolicy, ceiling float64) []
 	if budget.Default != nil && budget.Max != nil && *budget.Default > *budget.Max {
 		errs = append(errs, fieldError(file, field+".default",
 			"must not exceed max %s", formatUSD(*budget.Max)))
+	}
+	// The same rule as timeout: a max without a default would give a silent
+	// request no cap at all, which is the opposite of what the max intends.
+	if budget.Max != nil && budget.Default == nil {
+		errs = append(errs, fieldError(file, field+".default",
+			"is required when max is set, so a request that omits budget_usd stays within %s",
+			formatUSD(*budget.Max)))
 	}
 	switch {
 	case budget.Max != nil && *budget.Max > ceiling:

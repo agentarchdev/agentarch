@@ -47,10 +47,21 @@ effective values once, before any key is minted:
   `policy.timeout.default_seconds`, and without one `RUN_KEY_TTL` applies.
 - `budget_usd` comes from the request; an omitted value takes
   `policy.budget_usd.default`, and without one the key has no cap.
+- A policy that sets `max_seconds` or `max` must also set its
+  `default_seconds` or `default`; publish rejects a max without its default and
+  names the missing field. A ceiling with no stated default would let a silent
+  request fall back to `RUN_KEY_TTL` (possibly above the team's max) or, for
+  budget, to an uncapped key. A team that sets a ceiling states the value it
+  wants when the request is silent.
 - A supplied value above the workspace's `max_seconds` / `max` is refused with
   `422`, never clamped: a caller that asked for two hours and silently got one
-  has been lied to. The message names the workspace and the cap, for example
+  has been lied to. The max binds the effective value whatever produced it, so
+  an older snapshot with a max and no default cannot run over the ceiling
+  either, and a max budget with no default cannot hand out an uncapped key.
+  The message names the workspace and the cap, for example
   `timeout_seconds 7200 exceeds workspace "ws-alpha" policy max_seconds 3600`.
+  A silent request with a max budget and no default is
+  `budget_usd is required by workspace "ws-alpha" policy max 2; set budget_usd or add budget_usd.default to factory.yaml`.
 - The effective values are also checked against the platform ceilings
   (`POLICY_MAX_TIMEOUT_SECONDS`, default `86400`, and `POLICY_MAX_BUDGET_USD`,
   default `50`). Publish rejects a tree whose cap exceeds them; create checks

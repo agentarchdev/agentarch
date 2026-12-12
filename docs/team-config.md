@@ -57,7 +57,11 @@ team pins by digest, skill content, and MCP servers. The loader, snapshot and
 publish layer accept all five; their control-plane and runtime behaviour lands
 in phases. Per-team policy is enforced: create computes the effective timeout
 and budget, refuses an over-cap request with `422`, and the workflow waits for
-an approval decision when the workspace requires one
+an approval decision when the workspace requires one. A `max_seconds` or `max`
+must be paired with its `default_seconds` or `default`: publish rejects a max
+without one, because a silent request would otherwise fall back to the
+platform's timeout or to an uncapped key instead of staying under the team's
+ceiling
 ([Run API › Policy and approval](run-api.md#policy-and-approval)). Do not treat
 a capability as available from the tree, CLI, or chart until its phase ships.
 
