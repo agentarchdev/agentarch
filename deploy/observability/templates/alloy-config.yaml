@@ -1,0 +1,59 @@
+# Every pod's logs, including the run sandboxes, tailed through the API
+# server. Redaction runs before the write, so a key never reaches Loki even
+# when the process that printed it did.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alloy-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/name: alloy
+data:
+  config.alloy: |
+    // role = "pod" discovers every pod in the cluster, in every namespace.
+    discovery.kubernetes "pods" {
+      role = "pod"
+    }
+
+    // The stream labels: what a reader filters by. The rest of the pod
+    // metadata stays out of Loki's index on purpose.
+    discovery.relabel "pods" {
+      targets = discovery.kubernetes.pods.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+    }
+
+    loki.source.kubernetes "pods" {
+      targets    = discovery.relabel.pods.output
+      forward_to = [loki.process.redact.receiver]
+    }
+
+    loki.process "redact" {
+      forward_to = [loki.write.default.receiver]
+
+      // LiteLLM virtual keys and Langfuse project keys both start with sk-,
+      // and the sk_ spelling appears in some SDKs. The pattern stops at the
+      // first character a key cannot contain.
+      stage.replace {
+        expression = "sk[-_][A-Za-z0-9_-]+"
+        replace    = "[REDACTED]"
+      }
+    }
+
+    loki.write "default" {
+      endpoint {
+        url = "http://agento-observability-loki.{{ .Release.Namespace }}.svc.cluster.local:3100/loki/api/v1/push"
+      }
+    }

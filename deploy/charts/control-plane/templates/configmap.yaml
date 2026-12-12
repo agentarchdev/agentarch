@@ -17,6 +17,9 @@ data:
   LITELLM_URL: {{ .Values.litellmURL | default "" | quote }}
   RUN_KEY_TTL: {{ .Values.runKeyTTL | default "24h" | quote }}
   RUN_STARTUP_TIMEOUT: {{ .Values.runStartupTimeout | default "15m" | quote }}
+  # A second listener without auth serves the Prometheus registry. Empty
+  # leaves it off. The observability stack's ServiceMonitor scrapes this port.
+  METRICS_ADDR: {{ .Values.metricsAddr | default "" | quote }}
   # The run adapter reads the SandboxTemplate and creates Sandboxes in the
   # platform namespace.
   SANDBOX_NAMESPACE: {{ $global.namespace | default .Release.Namespace | quote }}

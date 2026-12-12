@@ -1,0 +1,56 @@
+{{- if .Values.controlPlane.enabled }}
+# The control plane runs on the host in the local profile, so Prometheus
+# reaches it through a Service without a selector and an Endpoints object that
+# carries the host address. This is the standard way to scrape an external
+# process with the operator: the ServiceMonitor selects the Service, and the
+# Service has no pods for Kubernetes to filter.
+#
+# Endpoints is deprecated in Kubernetes 1.33+, but it is still served and it
+# is what the operator's external-target pattern uses; helm lint reports a
+# warning, not an error. Switching to EndpointSlice would be preferable if
+# the operator discovers endpoints from slices.
+apiVersion: v1
+kind: Service
+metadata:
+  name: agento-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/name: control-plane
+spec:
+  ports:
+    - name: metrics
+      port: {{ .Values.controlPlane.port }}
+      protocol: TCP
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: agento-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/name: control-plane
+subsets:
+  - addresses:
+      - ip: {{ .Values.controlPlane.host | quote }}
+    ports:
+      - name: metrics
+        port: {{ .Values.controlPlane.port }}
+        protocol: TCP
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento-observability
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: control-plane
+  endpoints:
+    - port: metrics
+      interval: 15s
+{{- end }}

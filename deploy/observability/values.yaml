@@ -1,0 +1,294 @@
+# ==============================================================================
+# Observability profile. Sized for the 12 GB, 6 CPU local cluster in
+# docs/dev-environment.md: requests total about 1.2 GiB, so the stack fits
+# beside the telemetry and run stack.
+#
+# Every component declares requests and limits on purpose. The node's pod
+# limits already equal allocatable memory, so an unbounded component would be
+# the one that starves a run pod.
+#
+# Installation: `make observability`, which adds values-local.yaml for the
+# Colima host address. See docs/observability.md.
+# ==============================================================================
+
+controlPlane:
+  # The control-plane ServiceMonitor needs a reachable endpoint. Set enabled
+  # with a host when the control plane runs outside the cluster; leave it off
+  # when the in-cluster subchart supplies its own Service.
+  enabled: false
+  host: ""
+  port: 9090
+
+# ServiceMonitors for the platform components that already expose metrics.
+# Each can be turned off when its component is not installed.
+collector:
+  enabled: true
+temporal:
+  enabled: true
+gateway:
+  enabled: true
+sandboxController:
+  enabled: true
+
+targets:
+  # Namespace holding the control plane, Temporal, the Collector, and the
+  # gateway controller.
+  platformNamespace: control-plane
+  sandboxNamespace: agent-sandbox-system
+  # The Helm release label the vendored charts stamp on their Services.
+  releaseLabel: agento
+
+kube-prometheus-stack:
+  # Alerts need a receiver; this profile records metrics and renders
+  # dashboards, it does not page anyone.
+  alertmanager:
+    enabled: false
+  defaultRules:
+    create: false
+  # k3s does not expose the control-plane component endpoints these
+  # ServiceMonitors assume, so leaving them on would show a page of
+  # permanently down targets that have nothing to scrape.
+  kubeApiServer:
+    enabled: false
+  # The kubelet carries cAdvisor's per-container CPU and memory, which the
+  # capacity dashboard needs. The chart scrapes it through the API server
+  # proxy; k3s does not expose the read-only port.
+  kubelet:
+    enabled: true
+    serviceMonitor:
+      # k3s runs the API server, etcd, and the scheduler in one process, so
+      # the kubelet's /metrics carries thousands of their histogram series
+      # (13k for apiserver_request_duration_seconds alone). The capacity
+      # dashboard needs the volume and pod counts, and node-exporter already
+      # covers the node, so everything else is dropped before ingestion.
+      metricRelabelings:
+        - sourceLabels: [__name__]
+          action: keep
+          regex: 'kubelet_(volume_stats_(capacity|used|available)_bytes|running_pods|running_containers)'
+      # cAdvisor exposes well over a hundred series per container; a full
+      # scrape reached 110k series on this one-node cluster. The capacity
+      # dashboard reads two of them, and node-exporter covers the node, so
+      # everything else is dropped before ingestion. That keeps 72 hours of
+      # samples inside the 4 GiB volume.
+      cAdvisorMetricRelabelings:
+        - sourceLabels: [__name__]
+          action: keep
+          regex: 'container_(memory_working_set_bytes|cpu_usage_seconds_total)'
+  kubeControllerManager:
+    enabled: false
+  kubeScheduler:
+    enabled: false
+  kubeEtcd:
+    enabled: false
+  kubeProxy:
+    enabled: false
+  coreDns:
+    enabled: false
+
+  prometheus:
+    prometheusSpec:
+      retention: 72h
+      # 72 hours is the goal; the size cap is the guard rail so a surge in
+      # series size cannot fill the volume and stop the scrape path.
+      retentionSize: 3GiB
+      resources:
+        requests:
+          cpu: 200m
+          memory: 512Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi
+      storageSpec:
+        volumeClaimTemplate:
+          spec:
+            accessModes:
+              - ReadWriteOnce
+            resources:
+              requests:
+                storage: 4Gi
+      # Select every ServiceMonitor and PodMonitor, including the ones this
+      # chart renders and the ones the vendored charts render for their own
+      # Services. The default selects only objects carrying this release's
+      # label.
+      serviceMonitorSelectorNilUsesHelmValues: false
+      podMonitorSelectorNilUsesHelmValues: false
+      serviceMonitorNamespaceSelector: {}
+      podMonitorNamespaceSelector: {}
+
+  prometheusOperator:
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+    prometheusConfigReloader:
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 64Mi
+    admissionWebhooks:
+      patch:
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 50m
+            memory: 32Mi
+
+  kube-state-metrics:
+    resources:
+      requests:
+        cpu: 20m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+
+  prometheus-node-exporter:
+    resources:
+      requests:
+        cpu: 20m
+        memory: 32Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+
+  grafana:
+    # The five dashboards in dashboards/ are the ones this profile ships.
+    defaultDashboardsEnabled: false
+    # The chart's helm-test pod has no place in a local stack.
+    testFramework:
+      enabled: false
+    admin:
+      # Created by scripts/observability/bootstrap-grafana-secret.sh; the
+      # password never appears in a values file.
+      existingSecret: agento-grafana-admin
+      userKey: admin-user
+      passwordKey: admin-password
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        cpu: 300m
+        memory: 512Mi
+    initChownData:
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 50m
+          memory: 32Mi
+    sidecar:
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 128Mi
+
+loki:
+  deploymentMode: SingleBinary
+  loki:
+    auth_enabled: false
+    commonConfig:
+      replication_factor: 1
+    storage:
+      type: filesystem
+    schemaConfig:
+      configs:
+        - from: "2024-04-01"
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index:
+            prefix: index_
+            period: 24h
+    limits_config:
+      retention_period: 72h
+    compactor:
+      retention_enabled: true
+      delete_request_store: filesystem
+  singleBinary:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    persistence:
+      enabled: true
+      size: 4Gi
+  # The scalable targets default to three replicas each; single binary mode
+  # must leave them at zero or the chart reports both modes configured.
+  write:
+    replicas: 0
+  read:
+    replicas: 0
+  backend:
+    replicas: 0
+  # The memcached tiers are sized for a production Loki; single binary mode
+  # does not need them and they would double the stack's memory.
+  chunksCache:
+    enabled: false
+  resultsCache:
+    enabled: false
+  # The canary is an integration test, not part of the local stack.
+  lokiCanary:
+    enabled: false
+  test:
+    enabled: false
+  gateway:
+    enabled: false
+  minio:
+    enabled: false
+
+alloy:
+  controller:
+    type: deployment
+    replicas: 1
+  # The config is templates/alloy-config.yaml so it is a readable file in the
+  # repo, not a block inside a values file.
+  configMap:
+    create: false
+    name: alloy-config
+    key: config.alloy
+  resources:
+    requests:
+      cpu: 30m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 192Mi
+  configReloader:
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        cpu: 50m
+        memory: 64Mi
+  # Discovery and log tailing read pods and their logs through the API. They
+  # never read Secrets, so the subchart's default rules (which include
+  # configmaps and secrets for remote.kubernetes.*) are replaced with the
+  # smallest set that does the job. A test asserts the rendered ClusterRole
+  # has no secrets rule.
+  rbac:
+    create: true
+    rules:
+      - apiGroups: [""]
+        resources: ["pods", "pods/log", "namespaces"]
+        verbs: ["get", "list", "watch"]
+  # loki.source.kubernetes is public preview in this Alloy release; the
+  # default stability level only enables generally available components.
+  stabilityLevel: public-preview

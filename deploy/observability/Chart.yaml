@@ -1,0 +1,19 @@
+apiVersion: v2
+name: observability
+description: Prometheus, Grafana, Loki and Alloy for the agento platform
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+
+# Pinned in Chart.lock. `make observability-deps` resolves them into
+# charts/*.tgz, which are gitignored.
+dependencies:
+  - name: kube-prometheus-stack
+    version: 96.2.1
+    repository: https://prometheus-community.github.io/helm-charts
+  - name: loki
+    version: 7.7.0
+    repository: https://grafana.github.io/helm-charts
+  - name: alloy
+    version: 1.16.1
+    repository: https://grafana.github.io/helm-charts

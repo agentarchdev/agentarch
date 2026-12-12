@@ -48,6 +48,11 @@ spec:
             - name: http
               containerPort: {{ .Values.containerPort }}
               protocol: TCP
+            {{- if .Values.metricsAddr }}
+            - name: metrics
+              containerPort: {{ .Values.metricsPort }}
+              protocol: TCP
+            {{- end }}
           env:
             - name: PORT
               value: {{ .Values.containerPort | quote }}

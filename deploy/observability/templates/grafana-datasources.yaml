@@ -1,0 +1,23 @@
+# Loki is the only datasource this chart adds: the Prometheus datasource is
+# provisioned by kube-prometheus-stack with uid "prometheus", which the
+# dashboards reference.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agento-grafana-datasources
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento-observability
+    grafana_datasource: "1"
+data:
+  loki.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Loki
+        uid: loki
+        type: loki
+        access: proxy
+        url: http://agento-observability-loki.{{ .Release.Namespace }}.svc.cluster.local:3100
+        jsonData:
+          maxLines: 1000
+        editable: false

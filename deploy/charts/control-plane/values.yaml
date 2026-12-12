@@ -20,6 +20,12 @@ service:
 
 containerPort: 8080
 
+# Prometheus endpoint, served on its own listener so scraping needs no bearer
+# token. The chart exposes it as a second container and Service port; the
+# observability stack's ServiceMonitor scrapes it. Empty turns it off.
+metricsAddr: ":9090"
+metricsPort: 9090
+
 # LiteLLM proxy base URL. Empty leaves the key client stubbed, which keeps
 # unit tests and a bare deployment hermetic.
 litellmURL: ""

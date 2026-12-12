@@ -15,6 +15,10 @@ __pycache__/
 # The vendored agent-sandbox chart is source, not a download, and stays committed.
 deploy/charts/*.tgz
 
+# The observability dependencies are resolved from
+# deploy/observability/Chart.lock by `make observability-deps`.
+deploy/observability/charts/*.tgz
+
 # Acceptance transcripts are generated into the repo by `make acceptance`.
 # The durable copy lives in the workstream's shared space.
 /ledger/

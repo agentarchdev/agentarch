@@ -1,0 +1,89 @@
+# ServiceMonitors for the platform components that already expose metrics.
+# They live here, not in the deploy chart, so installing the observability
+# stack is what adds Prometheus operator objects: a cluster without this
+# release needs no monitoring.coreos.com CRDs.
+{{- $targets := .Values.targets }}
+{{- if .Values.collector.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: otel-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento-observability
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ $targets.platformNamespace | quote }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: opentelemetry-collector
+      app.kubernetes.io/instance: {{ $targets.releaseLabel | quote }}
+  endpoints:
+    - port: metrics
+      interval: 30s
+{{- end }}
+{{- if .Values.temporal.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: temporal
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento-observability
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ $targets.platformNamespace | quote }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: temporal
+      app.kubernetes.io/instance: {{ $targets.releaseLabel | quote }}
+      app.kubernetes.io/headless: "true"
+  endpoints:
+    - port: metrics
+      interval: 30s
+{{- end }}
+{{- if .Values.gateway.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: agentgateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento-observability
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ $targets.platformNamespace | quote }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentgateway
+      app.kubernetes.io/instance: {{ $targets.releaseLabel | quote }}
+  endpoints:
+    - port: metrics
+      interval: 30s
+{{- end }}
+{{- if .Values.sandboxController.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: agent-sandbox-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agento-observability
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ $targets.sandboxNamespace | quote }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agent-sandbox
+      app.kubernetes.io/instance: {{ $targets.releaseLabel | quote }}
+  endpoints:
+    - port: metrics
+      interval: 30s
+{{- end }}

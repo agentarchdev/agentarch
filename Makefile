@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance
+.PHONY: build test vet lint openapi helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability observability-down
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -112,6 +112,44 @@ acceptance:
 	bash scripts/acceptance/run-slice.sh
 
 verify: lint test openapi helm-lint helm-template
+
+# ==============================================================================
+# Observability is optional and local. `make verify` never resolves or lints
+# this chart, so a checkout without its downloaded dependencies still passes.
+# ==============================================================================
+OBSERVABILITY_NAMESPACE ?= observability
+OBSERVABILITY_RELEASE ?= agento-observability
+
+# Resolve the observability dependencies from deploy/observability/Chart.lock.
+# Like helm-deps, this registers the HTTPS repositories only when a build is
+# actually needed, so an already-populated tree makes no network call.
+observability-deps:
+	@if [ ! -f deploy/observability/Chart.lock ]; then \
+		helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update >/dev/null; \
+		helm repo add grafana https://grafana.github.io/helm-charts --force-update >/dev/null; \
+		helm dependency update deploy/observability; \
+	elif helm dependency list deploy/observability | grep -qE 'missing|wrong version'; then \
+		helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update >/dev/null; \
+		helm repo add grafana https://grafana.github.io/helm-charts --force-update >/dev/null; \
+		helm dependency build deploy/observability; \
+	else \
+		:; \
+	fi
+
+observability-verify: observability-deps
+	helm lint deploy/observability
+	helm lint deploy/observability -f deploy/observability/values-local.yaml
+	helm template $(OBSERVABILITY_RELEASE) deploy/observability \
+		-f deploy/observability/values-local.yaml > /dev/null
+
+observability:
+	bash scripts/observability/bootstrap-grafana-secret.sh $(OBSERVABILITY_NAMESPACE)
+	helm upgrade --install $(OBSERVABILITY_RELEASE) deploy/observability \
+		-f deploy/observability/values-local.yaml \
+		-n $(OBSERVABILITY_NAMESPACE) --create-namespace --timeout 15m
+
+observability-down:
+	helm uninstall $(OBSERVABILITY_RELEASE) -n $(OBSERVABILITY_NAMESPACE)
 
 dev-up:
 	colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.34.3+k3s1 --kubernetes-disable=traefik

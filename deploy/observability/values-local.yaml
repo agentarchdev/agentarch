@@ -1,0 +1,12 @@
+# ==============================================================================
+# Colima overrides. Everything else is in values.yaml, which carries the
+# cluster profile; this file only adds what is specific to a control plane
+# running on the host beside the cluster.
+# ==============================================================================
+
+controlPlane:
+  enabled: true
+  # Colima's host gateway, as seen from a pod. `colima ssh -- ip route` prints
+  # it; override when the stack runs against another cluster.
+  host: 192.168.5.2
+  port: 9090
