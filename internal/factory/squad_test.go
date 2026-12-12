@@ -1,0 +1,334 @@
+package factory
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+const validSquad = `leader: coder
+members:
+  - role: writer
+    agent: coder
+stages:
+  - column: intake
+    action: leader
+    priority: 10
+  - column: development
+    action: agent
+    role: writer
+    priority: 20
+  - column: qa
+    action: agent
+    role: writer
+    priority: 20
+    on_failure: development
+  - column: review
+    action: human
+    approvers:
+      - alice
+    priority: 20
+  - column: done
+    action: none
+    priority: 30
+limits:
+  max_concurrency: 2
+  max_children: 4
+  max_depth: 1
+  budget_usd: 5
+  human_timeout_seconds: 3600
+`
+
+func squadFiles(squad string) map[string]string {
+	files := baseFiles()
+	files["ws/squad.yaml"] = squad
+	return files
+}
+
+func TestLoadSquadResolves(t *testing.T) {
+	root := writeTree(t, squadFiles(validSquad))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	squad := tree.Workspaces[0].Squad
+	if squad == nil {
+		t.Fatal("workspace has no squad")
+	}
+	if squad.Leader != "coder" {
+		t.Fatalf("leader = %q, want coder", squad.Leader)
+	}
+	if len(squad.Members) != 1 || squad.Members[0] != (SquadMember{Role: "writer", Agent: "coder"}) {
+		t.Fatalf("members = %+v, want writer -> coder", squad.Members)
+	}
+	if len(squad.Stages) != 5 {
+		t.Fatalf("stages = %+v, want five", squad.Stages)
+	}
+	// Stages sort by column then priority, so two loaders of the same file
+	// produce one digest regardless of the order a person wrote.
+	columns := make([]string, 0, len(squad.Stages))
+	for _, stage := range squad.Stages {
+		columns = append(columns, stage.Column)
+	}
+	want := []string{"development", "done", "intake", "qa", "review"}
+	if strings.Join(columns, ",") != strings.Join(want, ",") {
+		t.Fatalf("stage order = %v, want %v", columns, want)
+	}
+	qa := squad.Stages[3]
+	if qa.OnFailure != "development" {
+		t.Fatalf("qa.on_failure = %q, want development", qa.OnFailure)
+	}
+	review := squad.Stages[4]
+	if review.Action != SquadActionHuman || len(review.Approvers) != 1 || review.Approvers[0] != "alice" {
+		t.Fatalf("review stage = %+v, want a human stage for alice", review)
+	}
+	if squad.Limits.MaxDepth != 1 || squad.Limits.BudgetUSD != 5 {
+		t.Fatalf("limits = %+v, want the file's values", squad.Limits)
+	}
+}
+
+func TestLoadSquadRejections(t *testing.T) {
+	replace := func(old, new string) string {
+		return strings.Replace(validSquad, old, new, 1)
+	}
+	tests := []struct {
+		name      string
+		squad     string
+		wantField string
+		wantText  []string
+	}{
+		{
+			name:      "missing leader",
+			squad:     replace("leader: coder\n", ""),
+			wantField: "leader",
+			wantText:  []string{"is required"},
+		},
+		{
+			name:      "leader is not an agent",
+			squad:     replace("leader: coder", "leader: ghost"),
+			wantField: "leader",
+			wantText:  []string{"ghost", "not defined"},
+		},
+		{
+			name:      "member names an unknown agent",
+			squad:     replace("agent: coder", "agent: ghost"),
+			wantField: "members[0].agent",
+			wantText:  []string{"ghost"},
+		},
+		{
+			name: "member role declared twice",
+			squad: replace(`  - role: writer
+    agent: coder`, `  - role: writer
+    agent: coder
+  - role: writer
+    agent: coder`),
+			wantField: "members[1].role",
+			wantText:  []string{"twice"},
+		},
+		{
+			name: "agent stage without a role",
+			squad: replace(`  - column: development
+    action: agent
+    role: writer`, `  - column: development
+    action: agent`),
+			wantField: "stages[1].role",
+			wantText:  []string{"required"},
+		},
+		{
+			name: "agent stage with an undeclared role",
+			squad: replace(`  - column: development
+    action: agent
+    role: writer`, `  - column: development
+    action: agent
+    role: ghost`),
+			wantField: "stages[1].role",
+			wantText:  []string{"ghost"},
+		},
+		{
+			name:      "unknown action",
+			squad:     replace("action: leader", "action: deploy"),
+			wantField: "stages[0].action",
+			wantText:  []string{"deploy"},
+		},
+		{
+			name: "same column at the same priority",
+			squad: replace(`  - column: done`, `  - column: development
+    action: none
+    priority: 20
+  - column: done`),
+			wantField: "stages[4].priority",
+			wantText:  []string{"already has a stage"},
+		},
+		{
+			name:      "on_failure names no configured column",
+			squad:     replace("on_failure: development", "on_failure: staging"),
+			wantField: "stages[2].on_failure",
+			wantText:  []string{"staging"},
+		},
+		{
+			name: "on_failure cycle",
+			squad: replace(`  - column: development
+    action: agent
+    role: writer
+    priority: 20`, `  - column: development
+    action: agent
+    role: writer
+    priority: 20
+    on_failure: qa`),
+			wantField: "stages.on_failure",
+			wantText:  []string{"cycle"},
+		},
+		{
+			name:      "negative limit",
+			squad:     replace("max_depth: 1", "max_depth: -1"),
+			wantField: "limits.max_depth",
+			wantText:  []string{"positive"},
+		},
+		{
+			name:      "unknown key",
+			squad:     validSquad + "squad: true\n",
+			wantField: "squad",
+			wantText:  []string{"not found"},
+		},
+		{
+			name:      "no stages",
+			squad:     "leader: coder\n",
+			wantField: "stages",
+			wantText:  []string{"no stages"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := writeTree(t, squadFiles(tt.squad))
+			_, err := Load(root, LoadOptions{})
+			if err == nil {
+				t.Fatal("Load() succeeded, want an error")
+			}
+			var matched *FieldError
+			for _, finding := range flattenErrors(t, err) {
+				var fieldErr *FieldError
+				if errors.As(finding, &fieldErr) &&
+					strings.HasSuffix(fieldErr.File, "ws/squad.yaml") &&
+					fieldErr.Field == tt.wantField {
+					matched = fieldErr
+					break
+				}
+			}
+			if matched == nil {
+				t.Fatalf("no finding for field %q in:\n%v", tt.wantField, err)
+			}
+			for _, want := range tt.wantText {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error does not mention %q:\n%v", want, err)
+				}
+			}
+		})
+	}
+}
+
+// A squad is part of the configuration version: adding one, or editing one,
+// must reach the next card. Two workspaces with byte-identical squad content
+// still version separately, because the digest covers the workspace name.
+func TestSquadSeparatesVersions(t *testing.T) {
+	without, err := BuildSnapshot(Workspace{Name: "ws", Settings: Settings{Runtime: "stub-shell", Model: "deepseek-chat"}})
+	if err != nil {
+		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
+	}
+	squad := &Squad{
+		Leader:  "coder",
+		Members: []SquadMember{{Role: "writer", Agent: "coder"}},
+		Stages:  []SquadStage{{Column: "intake", Action: SquadActionLeader, Priority: 10}},
+	}
+	with, err := BuildSnapshot(Workspace{
+		Name:     "ws",
+		Settings: Settings{Runtime: "stub-shell", Model: "deepseek-chat"},
+		Squad:    squad,
+	})
+	if err != nil {
+		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
+	}
+	if without.Version == with.Version {
+		t.Fatal("a workspace with a squad has the same version as one without it")
+	}
+
+	// Same content, different workspace name: still two versions, so two
+	// workspaces with identical squads cannot be confused for one another.
+	other, err := BuildSnapshot(Workspace{
+		Name:     "ws-other",
+		Settings: Settings{Runtime: "stub-shell", Model: "deepseek-chat"},
+		Squad:    squad,
+	})
+	if err != nil {
+		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
+	}
+	if other.Version == with.Version {
+		t.Fatal("two workspaces with identical squad content share a version")
+	}
+
+	// Editing the squad alone is a new version.
+	edited := *squad
+	edited.Stages = []SquadStage{{Column: "intake", Action: SquadActionNone, Priority: 10}}
+	changed, err := BuildSnapshot(Workspace{
+		Name:     "ws",
+		Settings: Settings{Runtime: "stub-shell", Model: "deepseek-chat"},
+		Squad:    &edited,
+	})
+	if err != nil {
+		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
+	}
+	if changed.Version == with.Version {
+		t.Fatal("editing the squad left the version unchanged")
+	}
+}
+
+// The squad travels in the snapshot ConfigMap, so a reader can act on the
+// version a card pinned without a second lookup.
+func TestReaderCurrentReadsSquad(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	tree, err := Load(writeTree(t, squadFiles(validSquad)), LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	syncer := Syncer{Client: client, Namespace: testNamespace}
+	if _, err := syncer.Sync(context.Background(), tree, false); err != nil {
+		t.Fatalf("Sync() unexpected error: %v", err)
+	}
+
+	reader := Reader{Client: client, Namespace: testNamespace}
+	snapshot, err := reader.Current(context.Background(), "ws")
+	if err != nil {
+		t.Fatalf("Current() unexpected error: %v", err)
+	}
+	if snapshot.Squad == nil {
+		t.Fatal("snapshot has no squad")
+	}
+	if snapshot.Squad.Leader != "coder" || len(snapshot.Squad.Stages) != 5 {
+		t.Fatalf("squad = %+v, want the published policy", snapshot.Squad)
+	}
+	if snapshot.Squad.Stages[3].OnFailure != "development" {
+		t.Fatalf("qa.on_failure = %q, want development", snapshot.Squad.Stages[3].OnFailure)
+	}
+}
+
+// A snapshot written before squads existed carries no squad key. It must read
+// back as a workspace with no column action instead of failing every create.
+func TestReaderCurrentWithoutSquad(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	tree := loadedTree(t)
+	syncer := Syncer{Client: client, Namespace: testNamespace}
+	if _, err := syncer.Sync(context.Background(), tree, false); err != nil {
+		t.Fatalf("Sync() unexpected error: %v", err)
+	}
+	reader := Reader{Client: client, Namespace: testNamespace}
+	snapshot, err := reader.Current(context.Background(), "ws")
+	if err != nil {
+		t.Fatalf("Current() unexpected error: %v", err)
+	}
+	if snapshot.Squad != nil {
+		t.Fatalf("squad = %+v, want nil", snapshot.Squad)
+	}
+}

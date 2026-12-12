@@ -43,10 +43,13 @@ type SnapshotAgent struct {
 // SkillFiles is the content to publish; it is deliberately not part of the
 // snapshot ConfigMap, so a reader cannot confuse the metadata with the files.
 type Snapshot struct {
-	Workspace  string
-	Name       string
-	Version    string
-	Settings   Settings
+	Workspace string
+	Name      string
+	Version   string
+	Settings  Settings
+	// Squad is the workspace's stage and roster policy. Nil keeps today's
+	// behavior: no column starts work.
+	Squad      *Squad
 	Agents     map[string]SnapshotAgent
 	Provenance Provenance
 	// MCPServers are the workspace's declared MCP endpoints, as mcp.yaml
@@ -76,9 +79,12 @@ func (a SnapshotAgent) Coding() bool { return a.Kind == KindCoding }
 // payload is the canonical form the digest covers. Agents are sorted, so file
 // order and map iteration cannot change a version.
 type snapshotPayload struct {
-	Workspace string          `json:"workspace"`
-	Settings  Settings        `json:"settings"`
-	Agents    []SnapshotAgent `json:"agents"`
+	Workspace string   `json:"workspace"`
+	Settings  Settings `json:"settings"`
+	// Squad is nil when the workspace declares none, so an untouched tree
+	// keeps the digest it had before squads existed.
+	Squad  *Squad          `json:"squad,omitempty"`
+	Agents []SnapshotAgent `json:"agents"`
 	// Skills is nil when a workspace has no skill content, so an untouched
 	// tree keeps the digest it had before skill content existed.
 	Skills map[string]string `json:"skills,omitempty"`
@@ -111,6 +117,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 	encoded, err := json.Marshal(snapshotPayload{
 		Workspace:  workspace.Name,
 		Settings:   workspace.Settings,
+		Squad:      workspace.Squad,
 		Agents:     agents,
 		Skills:     skillDigests,
 		MCPServers: workspace.MCPServers,
@@ -126,6 +133,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Name:       PointerName(workspace.Name) + "-" + version[:12],
 		Version:    version,
 		Settings:   workspace.Settings,
+		Squad:      workspace.Squad,
 		Agents:     make(map[string]SnapshotAgent, len(agents)),
 		MCPServers: workspace.MCPServers,
 	}
@@ -169,6 +177,13 @@ func (s Snapshot) data() (map[string]string, error) {
 			return nil, fmt.Errorf("encode agent %q in workspace %q: %w", name, s.Workspace, err)
 		}
 		data[AgentKeyPrefix+name] = string(encoded)
+	}
+	if s.Squad != nil {
+		squad, err := json.Marshal(s.Squad)
+		if err != nil {
+			return nil, fmt.Errorf("encode workspace %q squad: %w", s.Workspace, err)
+		}
+		data[DataSquad] = string(squad)
 	}
 	if len(s.SkillDigests) > 0 || s.SkillsConfigMap != "" {
 		skills, err := json.Marshal(skillData{

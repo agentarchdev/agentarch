@@ -215,6 +215,25 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 	sort.Slice(workspace.Agents, func(i, j int) bool {
 		return workspace.Agents[i].Name < workspace.Agents[j].Name
 	})
+
+	// The squad references agents, so it resolves after them. A workspace
+	// without squad.yaml keeps today's behavior: no column starts work.
+	agentNames := make(map[string]bool, len(workspace.Agents))
+	for _, agent := range workspace.Agents {
+		agentNames[agent.Name] = true
+	}
+	loadOptionalFile(filepath.Join(dir, "squad.yaml"), &errs, func(path string) []error {
+		var raw squadFile
+		if err := decodeYAML(path, &raw); err != nil {
+			return []error{err}
+		}
+		squad, squadErrs := validateSquad(path, raw, agentNames)
+		if len(squadErrs) > 0 {
+			return squadErrs
+		}
+		workspace.Squad = squad
+		return nil
+	})
 	return workspace, errs
 }
 
@@ -231,7 +250,7 @@ func checkWorkspaceEntries(dir string) []error {
 	for _, entry := range entries {
 		allowed := false
 		switch entry.Name() {
-		case "factory.yaml", "runtime.yaml", "mcp.yaml":
+		case "factory.yaml", "runtime.yaml", "mcp.yaml", "squad.yaml":
 			allowed = !entry.IsDir()
 		case "agents", "skills":
 			allowed = entry.IsDir()
@@ -240,7 +259,7 @@ func checkWorkspaceEntries(dir string) []error {
 			continue
 		}
 		errs = append(errs, fieldError(filepath.Join(dir, entry.Name()), "",
-			"is not a workspace file; a workspace holds factory.yaml, runtime.yaml, mcp.yaml, agents/ and skills/"))
+			"is not a workspace file; a workspace holds factory.yaml, runtime.yaml, mcp.yaml, squad.yaml, agents/ and skills/"))
 	}
 	return errs
 }

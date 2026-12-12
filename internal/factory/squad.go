@@ -1,0 +1,370 @@
+package factory
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Stage actions. A column names exactly one actor.
+const (
+	// SquadActionLeader hands the stage to a leader turn.
+	SquadActionLeader = "leader"
+	// SquadActionAgent starts one run for the stage's role.
+	SquadActionAgent = "agent"
+	// SquadActionHuman parks the card until a person moves it.
+	SquadActionHuman = "human"
+	// SquadActionNone does nothing with the column.
+	SquadActionNone = "none"
+)
+
+// squadFile is the strict on-disk shape of squad.yaml. It is unexported so a
+// caller cannot construct one that skipped validation.
+//
+// A squad references agent definitions; it does not add a role to one. The
+// same agent may hold a different role in another squad, because the binding
+// belongs here.
+type squadFile struct {
+	Leader  string       `yaml:"leader"`
+	Members []memberFile `yaml:"members"`
+	Stages  []stageFile  `yaml:"stages"`
+	Limits  limitsFile   `yaml:"limits"`
+}
+
+type memberFile struct {
+	Role  string `yaml:"role"`
+	Agent string `yaml:"agent"`
+}
+
+type stageFile struct {
+	Column    string   `yaml:"column"`
+	Action    string   `yaml:"action"`
+	Role      string   `yaml:"role"`
+	Approvers []string `yaml:"approvers"`
+	Priority  int      `yaml:"priority"`
+	OnFailure string   `yaml:"on_failure"`
+}
+
+type limitsFile struct {
+	MaxConcurrency      int     `yaml:"max_concurrency"`
+	MaxChildren         int     `yaml:"max_children"`
+	MaxDepth            int     `yaml:"max_depth"`
+	BudgetUSD           float64 `yaml:"budget_usd"`
+	HumanTimeoutSeconds int     `yaml:"human_timeout_seconds"`
+}
+
+// Squad is one workspace's validated roster, stages and limits. It travels in
+// the snapshot, so a card workflow pins the version it started with.
+type Squad struct {
+	// Leader is the agent a leader stage calls.
+	Leader string `json:"leader"`
+	// Members binds a role name to an agent definition.
+	Members []SquadMember `json:"members,omitempty"`
+	// Stages are sorted by column and priority, so the JSON form is
+	// deterministic and two loaders produce one digest.
+	Stages []SquadStage `json:"stages"`
+	Limits SquadLimits  `json:"limits,omitempty"`
+}
+
+// SquadMember binds one role to one agent.
+type SquadMember struct {
+	Role  string `json:"role"`
+	Agent string `json:"agent"`
+}
+
+// SquadStage is one column's actor policy. Column is the board's display name;
+// the card workflow resolves it to the provider's option id on the first event
+// and pins that id, so a rename that keeps the option id stays safe.
+type SquadStage struct {
+	Column    string   `json:"column"`
+	Action    string   `json:"action"`
+	Role      string   `json:"role,omitempty"`
+	Approvers []string `json:"approvers,omitempty"`
+	Priority  int      `json:"priority,omitempty"`
+	// OnFailure names the column a failed stage sends the card back to. Every
+	// edge must point at a configured column, and the edges must not cycle.
+	OnFailure string `json:"on_failure,omitempty"`
+}
+
+// SquadLimits bound one card. A zero limit means the workspace declares no
+// bound for it; a negative one is a configuration error.
+type SquadLimits struct {
+	MaxConcurrency      int     `json:"max_concurrency,omitempty"`
+	MaxChildren         int     `json:"max_children,omitempty"`
+	MaxDepth            int     `json:"max_depth,omitempty"`
+	BudgetUSD           float64 `json:"budget_usd,omitempty"`
+	HumanTimeoutSeconds int     `json:"human_timeout_seconds,omitempty"`
+}
+
+// validateSquad resolves one squad.yaml against the workspace's agents. It
+// returns every finding it can, naming the file and the field.
+func validateSquad(file string, raw squadFile, agents map[string]bool) (*Squad, []error) {
+	var errs []error
+
+	leader := strings.TrimSpace(raw.Leader)
+	switch {
+	case leader == "":
+		errs = append(errs, fieldError(file, "leader", "is required: name the agent a leader stage calls"))
+	case !agents[leader]:
+		errs = append(errs, fieldError(file, "leader",
+			"agent %q is not defined in this workspace's agents/", leader))
+	}
+
+	members, memberErrs := validateSquadMembers(file, raw.Members, agents)
+	errs = append(errs, memberErrs...)
+
+	stages, stageErrs := validateSquadStages(file, raw.Stages, members)
+	errs = append(errs, stageErrs...)
+
+	limits, limitErrs := validateSquadLimits(file, raw.Limits)
+	errs = append(errs, limitErrs...)
+
+	if len(errs) > 0 {
+		return nil, errs
+	}
+	return &Squad{Leader: leader, Members: members, Stages: stages, Limits: limits}, nil
+}
+
+func validateSquadMembers(file string, raw []memberFile, agents map[string]bool) ([]SquadMember, []error) {
+	var errs []error
+	byRole := make(map[string]bool, len(raw))
+	members := make([]SquadMember, 0, len(raw))
+	for index, member := range raw {
+		field := fmt.Sprintf("members[%d]", index)
+		role := strings.TrimSpace(member.Role)
+		agent := strings.TrimSpace(member.Agent)
+		valid := true
+		if role == "" {
+			errs = append(errs, fieldError(file, field+".role", "is required"))
+			valid = false
+		} else if byRole[role] {
+			errs = append(errs, fieldError(file, field+".role", "role %q is declared twice", role))
+			valid = false
+		} else {
+			byRole[role] = true
+		}
+		switch {
+		case agent == "":
+			errs = append(errs, fieldError(file, field+".agent", "is required"))
+			valid = false
+		case !agents[agent]:
+			errs = append(errs, fieldError(file, field+".agent",
+				"agent %q is not defined in this workspace's agents/", agent))
+			valid = false
+		}
+		if valid {
+			members = append(members, SquadMember{Role: role, Agent: agent})
+		}
+	}
+	sort.Slice(members, func(i, j int) bool { return members[i].Role < members[j].Role })
+	return members, errs
+}
+
+func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([]SquadStage, []error) {
+	var errs []error
+	roles := make(map[string]bool, len(members))
+	for _, member := range members {
+		roles[member.Role] = true
+	}
+
+	if len(raw) == 0 {
+		errs = append(errs, fieldError(file, "stages",
+			"is required: a squad with no stages does nothing with a card"))
+		return nil, errs
+	}
+
+	columns := make(map[string]bool, len(raw))
+	for _, stage := range raw {
+		if column := strings.TrimSpace(stage.Column); column != "" {
+			columns[column] = true
+		}
+	}
+
+	seen := make(map[string]bool, len(raw))
+	stages := make([]SquadStage, 0, len(raw))
+	for index, stage := range raw {
+		field := fmt.Sprintf("stages[%d]", index)
+		column := strings.TrimSpace(stage.Column)
+		action := strings.TrimSpace(stage.Action)
+		valid := true
+
+		switch {
+		case column == "":
+			errs = append(errs, fieldError(file, field+".column", "is required"))
+			valid = false
+		case stage.Priority < 0:
+			errs = append(errs, fieldError(file, field+".priority",
+				"must be zero or positive, got %d", stage.Priority))
+			valid = false
+		}
+
+		switch action {
+		case SquadActionLeader, SquadActionNone:
+			if stage.Role != "" {
+				errs = append(errs, fieldError(file, field+".role",
+					"is only for an agent stage; action %q takes no role", action))
+				valid = false
+			}
+		case SquadActionAgent:
+			switch {
+			case stage.Role == "":
+				errs = append(errs, fieldError(file, field+".role",
+					"is required for an agent stage"))
+				valid = false
+			case !roles[stage.Role]:
+				errs = append(errs, fieldError(file, field+".role",
+					"role %q is not declared in members", stage.Role))
+				valid = false
+			}
+		case SquadActionHuman:
+			for approverIndex, approver := range stage.Approvers {
+				if strings.TrimSpace(approver) == "" {
+					errs = append(errs, fieldError(file,
+						fmt.Sprintf("%s.approvers[%d]", field, approverIndex), "must not be empty"))
+					valid = false
+				}
+			}
+		case "":
+			errs = append(errs, fieldError(file, field+".action",
+				"is required: one of %s, %s, %s or %s",
+				SquadActionLeader, SquadActionAgent, SquadActionHuman, SquadActionNone))
+			valid = false
+		default:
+			errs = append(errs, fieldError(file, field+".action",
+				"unknown action %q: one of %s, %s, %s or %s",
+				action, SquadActionLeader, SquadActionAgent, SquadActionHuman, SquadActionNone))
+			valid = false
+		}
+
+		if stage.OnFailure != "" {
+			if !columns[stage.OnFailure] {
+				errs = append(errs, fieldError(file, field+".on_failure",
+					"column %q is not a configured stage", stage.OnFailure))
+				valid = false
+			}
+		}
+
+		// One column may hold several stages only when their priority orders
+		// them; two at the same priority cannot be chosen between.
+		key := fmt.Sprintf("%s/%d", column, stage.Priority)
+		if column != "" && seen[key] {
+			errs = append(errs, fieldError(file, field+".priority",
+				"column %q already has a stage at priority %d", column, stage.Priority))
+			valid = false
+		}
+		seen[key] = true
+
+		if valid {
+			stages = append(stages, SquadStage{
+				Column:    column,
+				Action:    action,
+				Role:      strings.TrimSpace(stage.Role),
+				Approvers: trimAll(stage.Approvers),
+				Priority:  stage.Priority,
+				OnFailure: strings.TrimSpace(stage.OnFailure),
+			})
+		}
+	}
+
+	if len(errs) == 0 {
+		errs = append(errs, squadCycleError(file, stages)...)
+	}
+	sort.Slice(stages, func(i, j int) bool {
+		if stages[i].Column != stages[j].Column {
+			return stages[i].Column < stages[j].Column
+		}
+		return stages[i].Priority < stages[j].Priority
+	})
+	return stages, errs
+}
+
+// squadCycleError refuses on_failure edges that form a cycle. Two stages that
+// point at each other would bounce a card until the budget or the human
+// timeout stopped it.
+func squadCycleError(file string, stages []SquadStage) []error {
+	edges := make(map[string]string, len(stages))
+	for _, stage := range stages {
+		if stage.OnFailure != "" {
+			edges[stage.Column] = stage.OnFailure
+		}
+	}
+	const (
+		unvisited = 0
+		active    = 1
+		done      = 2
+	)
+	state := make(map[string]int, len(edges))
+	var path []string
+	var walk func(string) bool
+	walk = func(column string) bool {
+		switch state[column] {
+		case done:
+			return false
+		case active:
+			path = append(path, column)
+			return true
+		}
+		state[column] = active
+		next, ok := edges[column]
+		if ok {
+			path = append(path, column)
+			if walk(next) {
+				return true
+			}
+		}
+		state[column] = done
+		return false
+	}
+	columns := make([]string, 0, len(edges))
+	for column := range edges {
+		columns = append(columns, column)
+	}
+	sort.Strings(columns)
+	for _, column := range columns {
+		path = path[:0]
+		if walk(column) {
+			return []error{fieldError(file, "stages.on_failure",
+				"on_failure edges form a cycle: %s", strings.Join(path, " -> "))}
+		}
+	}
+	return nil
+}
+
+func validateSquadLimits(file string, raw limitsFile) (SquadLimits, []error) {
+	var errs []error
+	if raw.MaxConcurrency < 0 {
+		errs = append(errs, fieldError(file, "limits.max_concurrency", "must be zero or positive"))
+	}
+	if raw.MaxChildren < 0 {
+		errs = append(errs, fieldError(file, "limits.max_children", "must be zero or positive"))
+	}
+	if raw.MaxDepth < 0 {
+		errs = append(errs, fieldError(file, "limits.max_depth", "must be zero or positive"))
+	}
+	if raw.BudgetUSD < 0 {
+		errs = append(errs, fieldError(file, "limits.budget_usd", "must be zero or positive"))
+	}
+	if raw.HumanTimeoutSeconds < 0 {
+		errs = append(errs, fieldError(file, "limits.human_timeout_seconds", "must be zero or positive"))
+	}
+	return SquadLimits{
+		MaxConcurrency:      raw.MaxConcurrency,
+		MaxChildren:         raw.MaxChildren,
+		MaxDepth:            raw.MaxDepth,
+		BudgetUSD:           raw.BudgetUSD,
+		HumanTimeoutSeconds: raw.HumanTimeoutSeconds,
+	}, errs
+}
+
+// trimAll returns a copy with surrounding space removed, so two files that
+// differ only in spacing produce one digest.
+func trimAll(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	trimmed := make([]string, 0, len(values))
+	for _, value := range values {
+		trimmed = append(trimmed, strings.TrimSpace(value))
+	}
+	return trimmed
+}
