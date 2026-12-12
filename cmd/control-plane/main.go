@@ -667,6 +667,32 @@ func run(logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// The board route index follows the published snapshots. The read at start
+	// may find nothing, because the sync loop publishes after boot, so the
+	// index is rebuilt on the same cadence. A failed refresh keeps the routes
+	// that already worked.
+	if factoryProvider != "" {
+		refresh := factorySyncInterval
+		if refresh < time.Second {
+			refresh = time.Second
+		}
+		go func() {
+			ticker := time.NewTicker(refresh)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := boardRoutes.Reload(ctx, factoryProvider, factoryWorkspaces, factoryReader); err != nil {
+						logger.Error("board route refresh failed", "error", err)
+						continue
+					}
+				}
+			}
+		}()
+	}
+
 	// A directory refreshed by a git-sync sidecar or a mounted volume feeds the
 	// same loader and writer factoryctl uses. The loop is optional: an
 	// installation that publishes snapshots with factoryctl leaves it off. A

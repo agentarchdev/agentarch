@@ -10,6 +10,7 @@ package boardroute
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -41,7 +42,8 @@ type Index struct {
 
 // Load reads each workspace's current snapshot and builds the index. A
 // workspace with no board, or with no squad, contributes no route: nothing
-// could be triggered for it.
+// could be triggered for it. A workspace that has not been published yet is
+// the same: the platform is waiting for its first sync, which is not an error.
 func Load(ctx context.Context, provider string, workspaces []string, snapshots factory.Provider) (*Index, error) {
 	if snapshots == nil {
 		return nil, fmt.Errorf("boardroute: no snapshot provider")
@@ -54,6 +56,9 @@ func Load(ctx context.Context, provider string, workspaces []string, snapshots f
 			continue
 		}
 		snapshot, err := snapshots.Current(ctx, workspace)
+		if errors.Is(err, factory.ErrNotConfigured) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("boardroute: read workspace %q: %w", workspace, err)
 		}
@@ -92,6 +97,24 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 		}
 	}
 	return index, nil
+}
+
+// Reload rebuilds the index from the published snapshots and replaces the
+// entries in one step. A failed read leaves the previous routes in place, so a
+// transient API error does not silently stop routing every delivery. It
+// reports the error for the caller to log.
+func (i *Index) Reload(ctx context.Context, provider string, workspaces []string, snapshots factory.Provider) error {
+	next, err := Load(ctx, provider, workspaces, snapshots)
+	if err != nil {
+		return err
+	}
+	if i == nil {
+		return nil
+	}
+	i.mu.Lock()
+	i.entries = next.entries
+	i.mu.Unlock()
+	return nil
 }
 
 // Lookup returns the workspace that owns the board.
