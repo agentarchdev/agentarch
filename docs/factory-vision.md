@@ -672,11 +672,11 @@ exist: it already holds the contract to eight invariant groups
 (`scripts/check_openapi.py:273-358`, `:379`), and the routes a skill would name
 are the three user-facing ones (`api/openapi/control-plane.yaml:24`, `:74`,
 `:95`) with the internal revoke route beside them (`:123`). Operator skills — write an
-agent definition, read a failed run, choose a column policy — live in the
-repository like the prebuilt skills here
-(`.factory/skills/rpi/SKILL.md`, `.factory/skills/visual-pr/SKILL.md`), which
-are skills for a coding agent in this repository rather than documentation for
-agento's API, so the pattern is the precedent and the content is new.
+agent definition, read a failed run, choose a column policy — are the kind of
+artifact a coding agent loads from its own environment rather than from this
+repository: the project skills used while building this slice are installed
+locally and are not shipped here, so the pattern is the precedent and the
+content is new.
 
 The failure mode being designed out is drift. A skill that quotes an endpoint or
 a payload by hand is wrong the day the contract changes, and an agent reading it
