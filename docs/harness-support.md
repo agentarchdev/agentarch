@@ -41,7 +41,7 @@ That is a runtime seam, not a harness seam. `runtime.mode = sandbox` or
 the pod. A kagent adapter would still need to decide which harness image and
 command to run. The harness is currently a property of the `SandboxTemplate`
 blueprint, and the adapter copies that blueprint into every `Sandbox`
-(`internal/sandbox/k8s/template.go:21-45`). One template means one harness for
+(`internal/sandbox/k8s/template.go:24`). One template means one harness for
 every run.
 
 ```text
@@ -58,8 +58,8 @@ are the reasons a second harness is a contract and packaging problem, not a
 rewrite of the run lifecycle.
 
 **One pod per run.** `Adapter.Create` names the `Sandbox` and its pod
-`run-<id>` (`internal/sandbox/k8s/adapter.go:127-227`, name at
-`internal/sandbox/k8s/adapter.go:147`). The template sets
+`run-<id>` (`Adapter.Create`, `internal/sandbox/k8s/adapter.go:152-252`; name
+assigned at `:172`). The template sets
 `restartPolicy: Never` (`deploy/templates/sandboxtemplate.yaml:33`), so a
 crashing harness is observed as a terminal run rather than restarted forever.
 The workflow watches the `Sandbox`, not a process inside it
@@ -67,23 +67,23 @@ The workflow watches the `Sandbox`, not a process inside it
 
 **The per-run Secret.** The adapter writes the virtual key and claims JWT into
 a Secret before the pod exists, then attaches the Secret to the `Sandbox` with
-an owner reference (`internal/sandbox/k8s/adapter.go:165-178`,
-`internal/sandbox/k8s/adapter.go:207-224`). The pod reads both through
-`secretKeyRef` (`internal/sandbox/k8s/adapter.go:315-325`). The harness never
+an owner reference (`internal/sandbox/k8s/adapter.go:190-205`,
+`internal/sandbox/k8s/adapter.go:232-249`). The pod reads both through
+`secretKeyRef` (`internal/sandbox/k8s/adapter.go:341-352`). The harness never
 receives a provider key.
 
 **The four attribution dimensions as resource attributes.** The adapter emits
 `org.workspace_id`, `app.project_id`, `app.spec_id`, and `gen_ai.agent.name`,
 plus `user_api_key_alias`, as `OTEL_RESOURCE_ATTRIBUTES`
-(`internal/sandbox/k8s/adapter.go:352-361`) and as the OTLP/JSON resource
-(`internal/sandbox/k8s/adapter.go:381-391`). A harness that reads
+(`internal/sandbox/k8s/adapter.go:353-373`) and as the OTLP/JSON resource
+(`internal/sandbox/k8s/adapter.go:447-461`). A harness that reads
 `OTEL_RESOURCE_ATTRIBUTES` inherits the same dimensions; whether a given harness
 does so is part of the matrix below. The adapter also puts them on pod labels
-(`internal/sandbox/k8s/adapter.go:414-421`).
+(`internal/sandbox/k8s/adapter.go:481-499`).
 
 **The gateway endpoint.** The adapter injects the gateway base as
 `OPENAI_BASE_URL` (`internal/sandbox/k8s/adapter.go:34-35`,
-`internal/sandbox/k8s/adapter.go:311-313`). The HTTPRoute matches the `/v1`
+`internal/sandbox/k8s/adapter.go:337-340`). The HTTPRoute matches the `/v1`
 prefix and sends it to LiteLLM (`deploy/templates/gateway.yaml:40-60`, prefix at
 `deploy/templates/gateway.yaml:54-55`). A prefix match carries every `/v1/...`
 path, so the gateway does not itself choose a harness API shape.
@@ -97,13 +97,13 @@ protocol to finish.
 
 **The image override is set by the factory, not by the request.** `RunRequest.Image`
 overrides the template's agent container image
-(`internal/sandbox/agentrun.go:45`, `internal/sandbox/k8s/template.go:76-80`,
-`internal/sandbox/k8s/adapter.go:158`). The workflow fills it from the resolved
+(`internal/sandbox/agentrun.go:53-54`, `internal/sandbox/k8s/template.go:76-80`,
+`internal/sandbox/k8s/adapter.go:183`). The workflow fills it from the resolved
 agent's catalogue bundle (`internal/workflow/activities.go:104`), so a team
 changes the image through `factory/catalog.yaml`; the shipped `stub-shell`
 bundle pins `busybox:1.36`. A per-request `RunCreate.image` is still not
 accepted; the chart's values choose the template image used when a definition
-carries none (`deploy/values.yaml:95-99`).
+carries none (`deploy/values.yaml:115-122`).
 
 ## What is fixed today
 
@@ -111,14 +111,14 @@ carries none (`deploy/values.yaml:95-99`).
 `spec_id`, `agent`, `model`, `budget_usd`, and `timeout_seconds`, and sets
 `additionalProperties: false` (`api/openapi/control-plane.yaml:273-315`). The
 handler mirrors that struct and rejects unknown fields
-(`internal/httpapi/runs.go:33-41`, `internal/httpapi/runs.go:87-93`). Sending a
+(`internal/httpapi/runs.go:36-45`, `internal/httpapi/runs.go:174-180`). Sending a
 `harness` field today is a `422`, before any runtime choice is made. `agent`
 selects the workspace's definition and `spec_id` is an attribution identifier
-(`internal/httpapi/runs.go:30-125`).
+(`resolveAgent`, `internal/httpapi/runs.go:89-127`).
 
 **The hardcoded `busybox` command.** The template's agent container is
 `busybox:1.36` by default (`deploy/templates/sandboxtemplate.yaml:43`,
-`deploy/values.yaml:95-99`), and its command is an inline shell script that
+`deploy/values.yaml:115-122`), and its command is an inline shell script that
 performs one chat completion and posts one OTLP span
 (`deploy/templates/sandboxtemplate.yaml:58-99`). There is no harness binary in
 the image and no entrypoint hook that could start one. Replacing the harness
@@ -129,13 +129,13 @@ today means editing this template, which changes every run.
 `OTEL_RESOURCE_ATTRIBUTES`, `AGENTO_OTEL_RESOURCE`, `AGENTO_OTEL_SPAN_ATTRS`,
 `AGENTO_MODEL`, and `OTEL_EXPORTER_OTLP_ENDPOINT`
 (`internal/sandbox/k8s/adapter.go:34-48`,
-`internal/sandbox/k8s/adapter.go:308-347`). The names `OPENAI_*` are literal,
+`internal/sandbox/k8s/adapter.go:334-387`). The names `OPENAI_*` are literal,
 not a generic gateway contract. A harness that reads `ANTHROPIC_*`,
 `CODEX_HOME`, or a config file gets none of what it expects, even though the
 underlying gateway and key would work.
 
 **`RunCreate.model` is a bare string that scopes the key.** The handler mints a
-key with `Models: []string{run.Model}` (`internal/httpapi/runs.go:150-155`;
+key with `Models: []string{run.Model}` (`internal/httpapi/runs.go:298-303`;
 the request type is at `internal/litellm/litellm.go:28-42`). One run gets one
 model. A harness that makes auxiliary model calls, such as a small model for
 titles or background work, is rejected by the key unless that model is the same
@@ -143,13 +143,13 @@ string.
 
 **The documented limits still apply.** Two limits in
 `docs/run-api.md` constrain any harness design. The run's own span records no
-prompt or completion bodies (`docs/run-api.md:201-203`), so a harness that emits
+prompt or completion bodies (`docs/run-api.md:360-362`), so a harness that emits
 prompt-level spans either has them redacted by the Collector or changes the
 documented telemetry boundary. The run store is in memory and
-`control-plane.replicaCount` is 1 (`docs/run-api.md:209-216`), so a harness
+`control-plane.replicaCount` is 1 (`docs/run-api.md:381-384`), so a harness
 selector must travel on the run record and in the workflow input; it cannot
 assume a durable store. A control-plane restart before `CreateRun` still loses
-the key record (`docs/run-api.md:216-225`), and the selector does not change
+the key record (`docs/run-api.md:385-391`), and the selector does not change
 that.
 
 ## Per-harness matrix
@@ -161,10 +161,10 @@ needs more than environment variables to point at the gateway.
 
 | | Claude Code | Codex CLI | opencode | Custom OpenAI-compatible |
 | --- | --- | --- | --- | --- |
-| Auth env | `ANTHROPIC_BASE_URL`, and either `ANTHROPIC_AUTH_TOKEN` (`Authorization: Bearer`) or `ANTHROPIC_API_KEY` (`x-api-key`) `[V1]` `[V2]` | `env_key` names an environment variable for the credential `[V5]` `[V6]`; the variable itself is chosen by the operator, so `OPENAI_API_KEY` is usable but not a fixed contract | Provider `env` lists the credential variables `[V7]`; LiteLLM mode also reads `LITELLM_API_KEY` or `LITELLM_PROXY_API_KEY` `[V7]` | Whatever the image reads; today `OPENAI_API_KEY` (`internal/sandbox/k8s/adapter.go:315-318`) |
+| Auth env | `ANTHROPIC_BASE_URL`, and either `ANTHROPIC_AUTH_TOKEN` (`Authorization: Bearer`) or `ANTHROPIC_API_KEY` (`x-api-key`) `[V1]` `[V2]` | `env_key` names an environment variable for the credential `[V5]` `[V6]`; the variable itself is chosen by the operator, so `OPENAI_API_KEY` is usable but not a fixed contract | Provider `env` lists the credential variables `[V7]`; LiteLLM mode also reads `LITELLM_API_KEY` or `LITELLM_PROXY_API_KEY` `[V7]` | Whatever the image reads; today `OPENAI_API_KEY` (`internal/sandbox/k8s/adapter.go:342-346`) |
 | API shape | Anthropic Messages, `POST {base}/v1/messages` `[V1]` `[V2]` | OpenAI Responses; `wire_api = "responses"` is the only supported value `[V4]` | Selectable by provider package, including `@opencode/ai/providers/openai-compatible` and `@opencode/ai/providers/anthropic-compatible` `[V7]` | Project's choice; the current shell uses `POST {OPENAI_BASE_URL}/chat/completions` (`deploy/templates/sandboxtemplate.yaml:69-79`) |
 | Config file needed | No; environment variables alone configure the gateway `[V1]` `[V2]` | Yes; `~/.codex/config.toml` with `[model_providers.<id>]` `[V4]` `[V5]` `[V6]` | Yes; `opencode.json(c)` with a `providers` entry `[V7]` `[V8]` | No, unless the wrapper wants one |
-| Model naming | `ANTHROPIC_MODEL`, plus default/opus/sonnet/haiku aliases; a background haiku-class model still runs when a main model is pinned `[V1]` | `model` plus `model_provider`; a custom alias may need model-catalog metadata `[V5]` `[V6]` | `provider/model`; `models.<id>.modelID` is the id sent upstream `[V7]` | Reads `AGENTO_MODEL` today (`internal/sandbox/k8s/adapter.go:338-341`) |
+| Model naming | `ANTHROPIC_MODEL`, plus default/opus/sonnet/haiku aliases; a background haiku-class model still runs when a main model is pinned `[V1]` | `model` plus `model_provider`; a custom alias may need model-catalog metadata `[V5]` `[V6]` | `provider/model`; `models.<id>.modelID` is the id sent upstream `[V7]` | Reads `AGENTO_MODEL` today (`internal/sandbox/k8s/adapter.go:365-368`) |
 | Telemetry | OTel metrics, log events, and beta spans; `claude_code.interaction` and `claude_code.llm_request` spans are prompt-level; prompt text is redacted unless gated `[V3]` | OTel log events and metrics through `[otel]`; prompt content is redacted unless `otel.log_user_prompt` `[V5]`; span export is unverified `[U3]` | Native OTel is unverified `[U2]`; community plugins exist `[U2]` | The current shell emits one synthetic span with the four dimensions (`deploy/templates/sandboxtemplate.yaml:88-98`) |
 | Isolation conflicts | Writes user state; by default sends nonessential traffic outside the gateway unless disabled `[V1]` `[V2]`; needs a writable home `[U4]` | Writes `~/.codex` and SQLite state; sends analytics to OpenAI unless disabled `[V5]`; needs a writable home `[U4]` | Starts a shared background server by default; `--standalone` avoids it `[V9]`; default permission is `ask` when no rule matches `[V10]` | None beyond the current shell |
 
@@ -279,8 +279,8 @@ required field would be a major change and would break every existing caller
 and generated client.
 
 The handler change must land with the schema. `createRequest` gains the field
-and validation (`internal/httpapi/runs.go:33-41`), and the request hash still
-covers the body (`internal/httpapi/runs.go:143`), so a replay with a different
+and validation (`internal/httpapi/runs.go:36-45`, `internal/httpapi/runs.go:47-85`), and the request hash still
+covers the body (`internal/httpapi/runs.go:190`), so a replay with a different
 harness is a conflict, which is correct.
 
 Expose the selected harness on `Run` as a read-only field so a caller can tell
@@ -290,8 +290,8 @@ what ran. It is not part of the key information and does not change the
 ### 2. One `SandboxTemplate` per harness
 
 The adapter currently holds one template name in `Config.TemplateName`
-(`internal/sandbox/k8s/adapter.go:66-80`) and reads it in `podTemplate`
-(`internal/sandbox/k8s/template.go:21-45`). Change the lookup to take a
+(`internal/sandbox/k8s/adapter.go:97-98`) and reads it in `podTemplate`
+(`internal/sandbox/k8s/template.go:24`). Change the lookup to take a
 template name per request:
 
 - `RunRequest` gains `TemplateName` (or `Harness`).
@@ -301,7 +301,7 @@ template name per request:
   `agent-run-codex`, and `agent-run-opencode`, each with its own image, command,
   and writable volume mounts.
 - `SANDBOX_TEMPLATE` stays as the default template
-  (`internal/config/config.go:150-161`), so a control plane without the new
+  (`internal/config/config.go:223-226`), so a control plane without the new
   field behaves exactly as it does now.
 
 The image stays server-side. `RunRequest.Image` should be set from the selected
@@ -311,7 +311,7 @@ template's allowlist, not from `RunCreate`. See
 ### 3. An environment mapping per harness
 
 `runEnv` becomes a per-harness function
-(`internal/sandbox/k8s/adapter.go:308-347`). The common values stay: the key,
+(`internal/sandbox/k8s/adapter.go:334-387`). The common values stay: the key,
 the claims, the OTLP endpoint, and the four attribution attributes. The harness
 specific part is small but decisive:
 
@@ -373,16 +373,16 @@ key that can reach the auxiliary model too. Two options:
 ### 6. Acceptance checks that would have to grow
 
 `make acceptance` is written around the shell runner. The create request body
-carries the four required fields plus an explicit `model`
-(`scripts/acceptance/run-slice.sh:247-248`); each check then asserts the shell's
-specifics:
+carries the four required fields and an optional `model`, which check 9 leaves
+out; the helper is `create_team_run` (`scripts/acceptance/run-slice.sh:409-418`).
+Each check then asserts the shell's specifics:
 
 | Check | Current assumption | What a harness matrix needs |
 | --- | --- | --- |
-| 2, pod env | Required presence of `OPENAI_API_KEY`, `AGENTO_CLAIMS_JWT`, `OPENAI_BASE_URL`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTO_OTEL_*`, `AGENTO_MODEL`, `AGENTO_RUNTIME`, `AGENTO_CONFIG_VERSION`, `AGENTO_INSTRUCTIONS`, `AGENTO_SKILLS`, and `OTEL_EXPORTER_OTLP_ENDPOINT` names, and Secret keys exactly `AGENTO_CLAIMS_JWT,OPENAI_API_KEY` (`scripts/acceptance/run-slice.sh:366-380`) | A per-harness expected env map and config-file assertion, plus the common Secret keys. |
-| 3, model call | Log markers `agento-run: calling .../chat/completions` and `agento-run-completion: ok`, then `.choices[0].message.content` and `.model` (`scripts/acceptance/run-slice.sh:383-415`) | A per-harness success signal, the expected request path (`/v1/chat/completions`, `/v1/messages`, or `/v1/responses`), and a provider-neutral way to read the response. |
-| 4, status | Final status `succeeded` (`scripts/acceptance/run-slice.sh:443-462`) | Unchanged, provided the harness exits cleanly. |
-| 6, telemetry | One `agento.run` span with the trace id the pod logged, plus LiteLLM spans in the same trace (`scripts/acceptance/run-slice.sh:530-613`) | A per-harness span expectation: native spans where documented, the synthetic span otherwise, and the `traceparent` flag for Claude Code. |
+| 2, pod env | Required presence of `OPENAI_API_KEY`, `AGENTO_CLAIMS_JWT`, `OPENAI_BASE_URL`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTO_OTEL_*`, `AGENTO_MODEL`, `AGENTO_RUNTIME`, `AGENTO_CONFIG_VERSION`, `AGENTO_INSTRUCTIONS`, `AGENTO_SKILLS`, and `OTEL_EXPORTER_OTLP_ENDPOINT` names, and Secret keys exactly `AGENTO_CLAIMS_JWT,OPENAI_API_KEY` (`scripts/acceptance/run-slice.sh:793-806`) | A per-harness expected env map and config-file assertion, plus the common Secret keys. |
+| 3, model call | Log markers `agento-run: calling .../chat/completions` and `agento-run-completion: ok`, then `.choices[0].message.content` and `.model` (`scripts/acceptance/run-slice.sh:850-908`) | A per-harness success signal, the expected request path (`/v1/chat/completions`, `/v1/messages`, or `/v1/responses`), and a provider-neutral way to read the response. |
+| 4, status | Final status `succeeded` (`scripts/acceptance/run-slice.sh:910-949`) | Unchanged, provided the harness exits cleanly. |
+| 6, telemetry | One `agento.run` span with the trace id the pod logged, plus LiteLLM spans in the same trace (`scripts/acceptance/run-slice.sh:987-1214`) | A per-harness span expectation: native spans where documented, the synthetic span otherwise, and the `traceparent` flag for Claude Code. |
 
 Add a check that the run's key cannot call a model outside the selected group.
 That is the acceptance proof for the key-scoping change, and it is cheaper than
@@ -391,14 +391,14 @@ inspecting the key object.
 ### What breaks
 
 The OpenAPI checker does not currently inspect `RunCreate`'s fields. It prints
-eight invariant groups: the create response, the absence of a key on read (and
-no response-only fields), the exact seven-state status enum, the required
-`Idempotency-Key`, the revoke semantics, the closed required `ExternalRef`, and
-`external_ref`'s `$ref` in both `RunCreate` and `Run`
+eight invariant groups: the create response, the absence of a key on read, no
+request-only field in a response, the exact seven-state status enum, the
+required `Idempotency-Key`, the revoke semantics, the closed required
+`ExternalRef`, and `external_ref`'s `$ref` in both `RunCreate` and `Run`
 (`scripts/check_openapi.py:273-358`). An additive optional field passes it
 unchanged. What rejects the field today is the schema's
 `additionalProperties: false` (`api/openapi/control-plane.yaml:275`) and the
-handler's `DisallowUnknownFields` (`internal/httpapi/runs.go:89`). Both must
+handler's `DisallowUnknownFields` (`internal/httpapi/runs.go:176`). Both must
 change in the same release.
 
 If `harness` becomes required rather than optional, the checker still passes,
@@ -406,7 +406,7 @@ but generated clients, the acceptance body, and every external caller break.
 The status enum check (`scripts/check_openapi.py:303-306`) does not change
 unless a harness introduces a new state. `waiting_for_approval` is already in
 the enum (`api/openapi/control-plane.yaml:188`) and in the run model
-(`internal/runs/runs.go:30`), but no workflow path sets it, so a harness that
+(`internal/runs/runs.go:29`), but no workflow path sets it, so a harness that
 waits for approval would block rather than report that state.
 
 The key scoping change is visible to callers: today a key for `deepseek-chat`
@@ -483,7 +483,7 @@ one.
 
 Today the image comes from the resolved agent's catalogue bundle in
 `factory/catalog.yaml`, or from the chart value when a bundle carries none
-(`deploy/values.yaml:95-99`), so it is server-side. `RunRequest.Image` is set
+(`deploy/values.yaml:115-122`), so it is server-side. `RunRequest.Image` is set
 from that definition (`internal/workflow/activities.go:104`); only a
 caller-supplied `RunCreate.image` is unbuilt. Such an image would run with the
 run's virtual key and claims JWT mounted.
@@ -551,8 +551,8 @@ With no change to the contract or control-plane code, you can run any harness
 whose entrypoint is wrapped to read the injected environment:
 
 - `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `AGENTO_MODEL` are present in the
-  pod (`internal/sandbox/k8s/adapter.go:308-347`).
-- The key is scoped to the run's one model (`internal/httpapi/runs.go:150-155`).
+  pod (`internal/sandbox/k8s/adapter.go:334-387`).
+- The key is scoped to the run's one model (`internal/httpapi/runs.go:298-303`).
 - The gateway `/v1` route reaches LiteLLM
   (`deploy/templates/gateway.yaml:54-55`). The current acceptance proves
   `/v1/chat/completions` through the same route; LiteLLM 1.110.4 also serves

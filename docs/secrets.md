@@ -96,7 +96,6 @@ run starts.
 | `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
-
 | `AGENTO_CLAIMS_PRIVATE_KEY` | Secret key `claimsPrivateKey`, optional | PEM-encoded P-256 signing key. Absent, the binary generates an ephemeral key, or refuses to start when `AGENTO_ENV=production`. `AGENTO_CLAIMS_PRIVATE_KEY_FILE` takes a path instead, for a mounted volume. |
 
 The chart does not set `AGENTO_ENV`, `AGENTO_CLAIMS_ISSUER`, or

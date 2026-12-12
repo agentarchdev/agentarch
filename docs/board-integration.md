@@ -35,7 +35,7 @@ external board (`product_requirements_document_prd.md:4`, `:47`,
 | --- | --- | --- |
 | A board as the work queue | FR-4 names "task boards" and "persistent ticket threads" once, with no model | `product_requirements_document_prd.md:21` |
 | An external board the team already uses | No mention of any tracker; Paperclip and Multica are platform-owned | `product_requirements_document_prd.md:4`, `:47`, `infrastructure_helm_kubernetes_specification.md:19` |
-| Agents that move cards | A terminal run moves its card to a column and comments; nothing reads a card | `internal/workflow/workflow.go:221-244`, `internal/handoff/handoff.go:79-157` |
+| Agents that move cards | A terminal run moves its card to a column and comments; nothing reads a card | `internal/workflow/workflow.go:235-249`, `internal/handoff/handoff.go:79-157` |
 | A handoff that lands on a column | Move and comment, each read back; a refused read-back records `board_move_unconfirmed:` | `internal/handoff/handoff.go:79-157` |
 | A per-team runtime | Isolation is designed: namespace, queue, and database per team | `product_requirements_document_prd.md:41`, `infrastructure_helm_kubernetes_specification.md:30-31`, `architecture_decision_records_adrs.md:6` |
 | Per-team agents, skills, and MCP servers as one unit | Skills are `SKILL.md` diffs the Meta-Agent proposes; MCP is gateway filtering keyed on JWT claims | `product_requirements_document_prd.md:37`, `architecture_decision_records_adrs.md:30`, `infrastructure_helm_kubernetes_specification.md:38-46` |
@@ -186,7 +186,7 @@ Each external claim carries a marker into [Verification status](#verification-st
 4. **How are per-team credentials held?** FR-10 forbids secrets in agent pods,
    and the control plane already reads its own credentials from a Kubernetes
    Secret (`product_requirements_document_prd.md:29`,
-   `architecture_decision_records_adrs.md:12`, `docs/secrets.md:56-66`). A board
+   `architecture_decision_records_adrs.md:12`, `docs/secrets.md:40-46`). A board
    adapter needs a per-workspace Secret or an external secret store, never a
    value injected into a run pod. Which tracker supports credentials scoped to
    one team, and what is the rotation path? [U8]

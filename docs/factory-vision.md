@@ -21,15 +21,15 @@ runs.
 
 | Capability the vision names | What exists | Citation |
 | --- | --- | --- |
-| A run the platform owns end to end | Seven statuses, a Temporal workflow, one pod per run, a revoked key at the end | `internal/runs/runs.go:27-33`, `internal/workflow/workflow.go:123-345` |
-| A contract for starting and watching a run | Four routes: create, read, cancel, internal revoke | `internal/httpapi/router.go:53-59` |
+| A run the platform owns end to end | Seven statuses, a Temporal workflow, one pod per run, a revoked key at the end | `internal/runs/runs.go:27-33`, `RunWorkflow`, `internal/workflow/workflow.go:138-371` |
+| A contract for starting and watching a run | Four routes: create, read, cancel, internal revoke | `internal/httpapi/router.go:62-73` |
 | A card a run belongs to | `ExternalRef {provider, board, item}`, accepted only at create; a replay with a different reference is a 409 | `internal/runs/runs.go:51-55`, `api/openapi/control-plane.yaml:237-259`, `docs/run-api.md`, Board handoff |
-| An outcome landed on the board | Move to a column, then a comment, each read back; after key revoke; failure becomes `board_move_unconfirmed:` in `error` | `internal/workflow/workflow.go:221-244`, `internal/handoff/handoff.go:79-157` |
+| An outcome landed on the board | Move to a column, then a comment, each read back; after key revoke; failure becomes `board_move_unconfirmed:` in `error` | `internal/workflow/workflow.go:235-249`, `internal/handoff/handoff.go:79-157` |
 | A board connection per workspace | Secret `agento-board-<workspace_id>` (App identity or static token) and a ConfigMap (project, success and failure columns) | `internal/boardconfig/config.go:27-98`, `internal/boardconfig/k8s.go:29-102` |
 | A decision about a column | One rule, in Go: `succeeded` lands in the success column, every other terminal status in the failure column | `internal/boardconfig/config.go:59-64` |
 | A principal that acts | One static dev bearer token, constant-time compared; it refuses to start in production; no user, no roles | `internal/auth/auth.go:45-76` |
-| Attribution on a run | Claims carry run, workspace, project, spec, and agent; five telemetry attributes name the same fields plus the key alias | `internal/claims/jwt.go:42-46`, `internal/sandbox/k8s/adapter.go:352-388` |
-| A key that belongs to someone | One key per run, alias `run-<id>`; `GenerateRequest.UserID` exists and the caller leaves it empty | `internal/httpapi/runs.go:126-132`, `internal/httpapi/runs.go:172-177`, `internal/litellm/litellm.go:32-33` |
+| Attribution on a run | Claims carry run, workspace, project, spec, and agent; five telemetry attributes name the same fields plus the key alias | `internal/claims/jwt.go:42-46`, `internal/sandbox/k8s/adapter.go:353-373` |
+| A key that belongs to someone | One key per run, alias `run-<id>`; `GenerateRequest.UserID` exists and the caller leaves it empty | `internal/httpapi/runs.go:255`, `internal/httpapi/runs.go:298-303`, `internal/litellm/litellm.go:32-33` |
 | A state for "someone must answer" | `waiting_for_approval` is in the contract and no workflow path writes it | `internal/runs/runs.go:29`, `api/openapi/control-plane.yaml:188`, `docs/harness-support.md:407-410` |
 | Proof the handoff works | Eleven acceptance checks; the seventh runs the handoff against `cmd/board-stub` | `scripts/acceptance/run-slice.sh`, `docs/run-api.md`, End-to-end acceptance |
 
@@ -74,7 +74,7 @@ do not exist.
 
 **A run attributed to a person.** A key is generated for the person who moved
 the card, so spend and audit name a human rather than a workspace. Today the
-run's key belongs to no one (`internal/httpapi/runs.go:172-177`), and the claims
+run's key belongs to no one (`internal/httpapi/runs.go:298-303`), and the claims
 cannot carry an identity (`internal/claims/jwt.go:42-46`).
 
 **Questions and approvals in Slack.** A direct message when one person's input
@@ -108,8 +108,8 @@ own bot. Today there is no principal at all — one static bearer authenticates
 every caller (`internal/auth/auth.go:45-76`) — and the run's claims carry no
 user (`internal/claims/jwt.go:42-46`), while the key type has a `UserID` field
 that is never set (`internal/litellm/litellm.go:32-33`,
-`internal/httpapi/runs.go:172-177`). A key is minted per run and revoked when
-the run ends (`internal/workflow/workflow.go:199-213`), which means there is no
+`internal/httpapi/runs.go:298-303`). A key is minted per run and revoked when
+the run ends (`internal/workflow/workflow.go:214-228`), which means there is no
 object that outlives a run and could belong to a person, and nothing in the
 platform creates, lists, or revokes such an object. The board makes this
 worse: when the platform moves a card, GitHub records the edit as no audit
@@ -371,7 +371,7 @@ image, extra tools, secret references, and default model together, with a run
 naming the agent and never the image (D7) — plus the orchestrators and MCP
 servers a definition references; a loader (D4 decides Git, CRD, or ConfigMap);
 validation that rejects unknown fields, in the codebase's existing habit
-(`internal/httpapi/runs.go:97`); a resolved snapshot recorded on the run so the
+(`internal/httpapi/runs.go:47-85`); a resolved snapshot recorded on the run so the
 run can be explained later; a base image that supplies the pod contract, with
 agent layers adding tools on top; and runtime skills shipped inside that image,
 versioned with the API and backed by a CLI (D8), so loading a definition can
@@ -406,7 +406,7 @@ so a run finishes under the configuration it started with; the action set on the
 board, which today is read, move, and comment only
 (`internal/board/board.go:39-45`); and a wait state for "a person must answer".
 `waiting_for_approval` exists in the contract and is never written
-(`internal/runs/runs.go:29`, `docs/harness-support.md:403-406`), so this is the
+(`internal/runs/runs.go:29`, `docs/harness-support.md:407-410`), so this is the
 phase that gives it a writer and a resume path.
 
 **Acceptance.** Two policies matching one column resolve by the documented rule,
@@ -436,11 +436,11 @@ produces a run attributed to the workspace, and the record says why.
 **Needs.** The identity model from H1; a principal object with a lifecycle
 (create on first sight, revoke on removal); a key per person per workspace with
 a short TTL, minted where `GenerateRequest.UserID` is now empty
-(`internal/httpapi/runs.go:172-177`); an immutable actor recorded on the run
+(`internal/httpapi/runs.go:298-303`); an immutable actor recorded on the run
 independently of the key, so attribution survives a key bug; and a decision on
 what an unknown board account means. The claims will need a field they do not
 have (`internal/claims/jwt.go:42-46`), and telemetry a name it does not carry
-(`internal/sandbox/k8s/adapter.go:352-388`).
+(`internal/sandbox/k8s/adapter.go:353-373`).
 
 **Acceptance.** A card moved by a known person produces a run whose key and
 telemetry name that person. A card moved by an unknown account produces a run
@@ -561,14 +561,14 @@ teaching a team `kubectl`; the commit becomes the version the run records, which
 is the cheapest versioning story that satisfies H3. A CRD later if teams want
 `kubectl apply` semantics, without moving the source of truth.
 
-**Decided 2026-12-12T13:11Z: (a), as an in-repo source directory.** Teams own
-`factory/<workspace>/`: the workspace settings plus one folder per agent, so
-review and blame happen in the repository that already holds the code. The
-control plane publishes the folder as digest-versioned snapshot ConfigMaps and
-pins the version the run records; a mounted source directory or the git-sync
-sidecar supplies it in-cluster. The catalogue of runtimes, images, and skills at
-`factory/catalog.yaml` stays platform-owned, so a team selects a bundle rather
-than defining one.
+**Decided 2026-12-12T13:24Z: (a), as an in-repo source directory.** Teams own
+`factory/<workspace>/`: a `factory.yaml` for the workspace settings plus one
+YAML file per agent under `agents/`, so review and blame happen in the
+repository that already holds the code. The control plane publishes the folder
+as digest-versioned snapshot ConfigMaps and pins the version the run records; a
+mounted source directory or the git-sync sidecar supplies it in-cluster. The
+catalogue of runtimes, images, and skills at `factory/catalog.yaml` stays
+platform-owned, so a team selects a bundle rather than defining one.
 
 **Unblocks.** Phase 2, and the version pin Phase 3 needs.
 
@@ -610,14 +610,14 @@ tools, secret references, and default model — and a run names only the agent.
 (c) One platform-wide image, chosen at install time.
 
 **Recommendation.** (a). The tempting shortcut is still visible: the sandbox
-request carries an `Image` override (`internal/sandbox/agentrun.go:44-45`) and
-the adapter applies it to the pod template (`internal/sandbox/k8s/adapter.go:158`).
+request carries an `Image` override (`internal/sandbox/agentrun.go:53-54`) and
+the adapter applies it to the pod template (`internal/sandbox/k8s/adapter.go:183`).
 The workflow now fills it from the resolved agent's catalogue bundle
 (`internal/workflow/activities.go:104`), so a team chooses an image only through
 the platform-owned `factory/catalog.yaml`. Wiring the override to `RunCreate`
 remains unbuilt and would be wrong. The pod receives the run's virtual key
-(`internal/sandbox/k8s/adapter.go:165-177`) and the signed claims token
-(`internal/sandbox/agentrun.go:50-51`), so a request-level image is an "execute
+and the signed claims token through `secretKeyRef`
+(`internal/sandbox/k8s/adapter.go:341-351`), so a request-level image is an "execute
 arbitrary code with my credentials" parameter: a caller who can name an image can
 run anything that reads the key and acts on the card.
 
@@ -633,7 +633,7 @@ authenticates with the key the adapter mounted (`:72`); the claims token is
 signed per run with an expiry
 (`internal/workflow/activities.go:69-80`, `internal/claims/jwt.go:37-46`); and
 the workflow revokes the key at the terminal state
-(`internal/workflow/workflow.go:199-213`). Artifact submission is the half that
+(`internal/workflow/workflow.go:214-228`). Artifact submission is the half that
 does not exist yet (H4), so the contract names it before the base image can
 implement it.
 
