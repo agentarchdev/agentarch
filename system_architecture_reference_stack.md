@@ -80,6 +80,8 @@ Each row carries one status:
 
 ## 3. Core Data Flows
 
+Target flow. What ships today is control plane → agentgateway/LiteLLM → agent-sandbox → OpenTelemetry Collector → Langfuse, plus the GitHub Projects handoff. Keycloak, Paperclip, kagent, Willow, the meta-loop, DSPy, Promptfoo, and ArgoCD are not built.
+
 ### 3.1 User-Scoped `sk_...` Execution Flow
 1. User authenticates via **Keycloak** (Google/corporate SSO) and creates a spec in **Paperclip**.
 2. Control plane calls **LiteLLM Proxy** to mint/fetch a scoped virtual key (`sk_run_...`) tagged with `user_id`, `workspace_id`, `project_id`, `agent_id`, and `spec_id`.

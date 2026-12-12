@@ -405,7 +405,7 @@ If `harness` becomes required rather than optional, the checker still passes,
 but generated clients, the acceptance body, and every external caller break.
 The status enum check (`scripts/check_openapi.py:303-306`) does not change
 unless a harness introduces a new state. `waiting_for_approval` is already in
-the enum (`api/openapi/control-plane.yaml:188`) and in the run model
+the enum (`api/openapi/control-plane.yaml:193`) and in the run model
 (`internal/runs/runs.go:29`), but no workflow path sets it, so a harness that
 waits for approval would block rather than report that state.
 
@@ -428,7 +428,7 @@ has a non-interactive mode (`-p`) `[V1]`; Codex has `approval_policy = "never"`
 for non-interactive runs `[V4]`; opencode has ordered `allow`/`deny`/`ask`
 permission rules and defaults to `ask` when none match `[V10]`. The platform's
 approval gate is out of scope: the contract carries `waiting_for_approval`
-(`api/openapi/control-plane.yaml:188`), but the workflow never writes it and the
+(`api/openapi/control-plane.yaml:193`), but the workflow never writes it and the
 runtime state is narrower than the public status
 (`internal/sandbox/agentrun.go:70-80`).
 

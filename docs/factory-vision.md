@@ -30,7 +30,7 @@ runs.
 | A principal that acts | One static dev bearer token, constant-time compared; it refuses to start in production; no user, no roles | `internal/auth/auth.go:45-76` |
 | Attribution on a run | Claims carry run, workspace, project, spec, and agent; five telemetry attributes name the same fields plus the key alias | `internal/claims/jwt.go:42-46`, `internal/sandbox/k8s/adapter.go:353-373` |
 | A key that belongs to someone | One key per run, alias `run-<id>`; `GenerateRequest.UserID` exists and the caller leaves it empty | `internal/httpapi/runs.go:255`, `internal/httpapi/runs.go:298-303`, `internal/litellm/litellm.go:32-33` |
-| A state for "someone must answer" | `waiting_for_approval` is in the contract and no workflow path writes it | `internal/runs/runs.go:29`, `api/openapi/control-plane.yaml:188`, `docs/harness-support.md:407-410` |
+| A state for "someone must answer" | `waiting_for_approval` is in the contract and no workflow path writes it | `internal/runs/runs.go:29`, `api/openapi/control-plane.yaml:193`, `docs/harness-support.md:407-410` |
 | Proof the handoff works | Eleven acceptance checks; the seventh runs the handoff against `cmd/board-stub` | `scripts/acceptance/run-slice.sh`, `docs/run-api.md`, End-to-end acceptance |
 
 The shape of the gap is narrow and specific. Everything the slice does is
