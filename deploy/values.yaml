@@ -90,6 +90,8 @@ control-plane:
   board:
     provider: ""
     apiURL: https://api.github.com
+  # Langfuse web UI base for the trace link in a card comment. Empty omits it.
+  langfuseURL: ""
 
 # Vendored upstream chart (deploy/charts/agent-sandbox). The run adapter reads
 # the SandboxTemplate CRD in Phase 4, so the extensions controller must be on;

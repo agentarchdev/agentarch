@@ -42,8 +42,11 @@ design documents at the root; it is not what `deploy/` installs.
 
 - The outbound half is implemented for GitHub Projects v2. The run's workflow
   moves the card to the workspace's success or failure column, posts one
-  comment, and reads each mutation back. A refused read-back records
-  `board_move_unconfirmed:` and leaves the card where it is.
+  comment carrying the run facts and the run's final answer in a collapsed
+  block, and reads each mutation back. A refused read-back records
+  `board_move_unconfirmed:` and leaves the card where it is. The answer comes
+  from the run pod's log, capped at 4,000 characters; a Langfuse trace link is
+  added when `LANGFUSE_URL` is set.
 - `cmd/board-stub` is an in-memory GitHub Projects endpoint used by the
   acceptance. It drives the real adapter and workflow but not GitHub.
 - `cmd/board-smoke` performs the same handoff once against a live project.

@@ -341,9 +341,18 @@ status, the workspace, and the budget, and reads each mutation back. The
 handoff runs after the run key is revoked, so a stalled board cannot keep a
 credential alive.
 
+The comment also carries the run's own output, so a reader sees what the agent
+produced without opening the platform: a collapsed `<details>` block with the
+final answer from the run pod's log, capped at 4,000 characters, plus a Langfuse
+trace link when `LANGFUSE_URL` is set. The log read is bounded to the last 16
+KiB. A missing, empty, or unreadable log still posts the existing comment facts
+and records why the output is absent; the handoff never fails because of the
+artifact.
+
 | Half | State |
 | --- | --- |
 | Outbound move and comment | Implemented on GitHub Projects v2; exercised against a stub |
+| Run output on the card | Implemented from the pod log, unit-tested; the live demo posts it to a real card |
 | Live GitHub semantics | Proven with a static token on 2026-12-11; the App installation path is unverified |
 | Claim or lease on a card | Not built |
 | Webhook ingress and card-initiated runs | Not built; next phase |

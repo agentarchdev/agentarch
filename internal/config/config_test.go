@@ -261,6 +261,38 @@ func TestLiteLLMMasterKey(t *testing.T) {
 	})
 }
 
+func TestLangfuseURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    string
+		wantErr bool
+	}{
+		{name: "unset is empty", env: "", want: ""},
+		{name: "http URL", env: "http://localhost:3000", want: "http://localhost:3000"},
+		{name: "trailing slash removed", env: "https://langfuse.example/", want: "https://langfuse.example"},
+		{name: "not a URL", env: "langfuse.example", wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("LANGFUSE_URL", test.env)
+			got, err := LangfuseURL()
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("LangfuseURL() = %q, want an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LangfuseURL() unexpected error: %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("LangfuseURL() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func TestRuntimeSettings(t *testing.T) {
 	t.Run("namespace defaults", func(t *testing.T) {
 		t.Setenv("SANDBOX_NAMESPACE", "")

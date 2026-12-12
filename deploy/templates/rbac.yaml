@@ -5,7 +5,8 @@ The adapter reads SandboxTemplate/agent-run, creates one Sandbox and one
 Secret per run, reads Sandbox conditions, suspends on cancel, and deletes both
 objects. It also reads a run's workspace board credentials: the Secret and
 ConfigMap named agento-board-<workspace_id>. The controller
-(agent-sandbox-system) owns pod creation, so this Role grants no pod access.
+(agent-sandbox-system) owns pod creation; the only pod access here is read-only
+pod-log access for the card's run-output block.
 
 The service account belongs to the control-plane subchart, which is disabled
 in the local profile where the binary runs on the host with a kubeconfig. The
@@ -82,6 +83,14 @@ rules:
       - update
       - patch
       - delete
+  # The board handoff reads the run pod's tail for the card's collapsed
+  # run-output block. Read-only and scoped to this namespace.
+  - apiGroups:
+      - ""
+    resources:
+      - pods/log
+    verbs:
+      - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

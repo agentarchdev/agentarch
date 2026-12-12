@@ -171,6 +171,10 @@ func buildHandoff(logger *slog.Logger, namespace string) (runworkflow.HandoffRun
 	if apiURL == "" {
 		apiURL = "https://api.github.com"
 	}
+	langfuseURL, err := config.LangfuseURL()
+	if err != nil {
+		return nil, err
+	}
 	restConfig, err := kubeConfig()
 	if err != nil {
 		return nil, err
@@ -182,8 +186,10 @@ func buildHandoff(logger *slog.Logger, namespace string) (runworkflow.HandoffRun
 
 	graphqlURL := apiURL + "/graphql"
 	runner := &handoff.Service{
-		Configs: boardconfig.K8s{Client: typed, Namespace: namespace},
-		Tokens:  githubapp.New(apiURL, nil),
+		Configs:     boardconfig.K8s{Client: typed, Namespace: namespace},
+		Tokens:      githubapp.New(apiURL, nil),
+		Logs:        handoff.PodLogs{Client: typed, Namespace: namespace},
+		LangfuseURL: langfuseURL,
 		NewBoard: func(_ boardconfig.Workspace, token string) board.Board {
 			return boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil)
 		},

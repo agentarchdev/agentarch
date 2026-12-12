@@ -64,6 +64,11 @@ board:
   provider: ""
   apiURL: "https://api.github.com"
 
+# Langfuse web UI base, used only to link a run's trace from its card comment.
+# Empty omits the link. This is the UI address, not the Collector's OTLP
+# endpoint.
+langfuseURL: ""
+
 # Team-owned factory definitions. The control plane re-reads sourceDir on
 # syncInterval and publishes immutable, digest-versioned snapshots plus one
 # pointer per workspace; runs read the pointer at create. Empty sourceDir

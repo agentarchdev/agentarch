@@ -181,6 +181,33 @@ A deployment with `BOARD_PROVIDER` empty has no handoff runner. A run that then
 carries an external reference records
 `board_move_unconfirmed: board handoff is not configured` and does not retry.
 
+### Run output on the card
+
+The handoff comment keeps its facts (run id, workspace, budget) and adds a
+collapsed `<details>` block with the run's final answer. The answer comes from
+the run pod's log, read through the Kubernetes API from `run-<id>` in
+`SANDBOX_NAMESPACE`: the last 200 lines, of which at most the last 16 KiB are
+kept. The read is capped at five seconds so a slow log API cannot consume the
+handoff's activity budget. The parser takes the content of the last parseable
+`agento-run: completion` line, which the stub runner prints after the model
+response. The answer is trimmed and capped at 4,000 characters; a longer answer
+ends with `[output truncated at 4,000 characters]` inside the same fenced
+block.
+
+When `LANGFUSE_URL` is set, the comment also links the run's trace. The same
+log carries `agento-run: trace <trace_id> span <span_id>`, so the link is
+`<LANGFUSE_URL>/trace/<trace_id>`. With the variable unset the comment omits the
+link rather than guessing an address; it also omits the link when the log has
+no trace line.
+
+The artifact is best effort and never fails the handoff. If the log cannot be
+read, is empty, or carries no parseable completion, the comment still posts its
+move and facts and adds `- Output: not attached (<reason>)`. The run's status
+and error are unchanged, and the missing output is not retried. Reading the log
+needs only `get` on `pods/log` in the control-plane namespace; the chart's
+`agento-run-runtime` Role grants exactly that, in addition to the objects the
+run adapter already reads.
+
 To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
 `docs/board-smoke.md` is the runbook.
 
@@ -419,6 +446,7 @@ The control plane reads:
 | `RUNTIME_MODE` | `sandbox` | Runtime adapter. `kagent` is accepted by parsing but not implemented. |
 | `BOARD_PROVIDER` | empty | Board handoff provider. Empty lands no cards. `github` is the only accepted value; any other value fails startup. |
 | `BOARD_API_URL` | `https://api.github.com` | Board API base. The adapter appends `/graphql`, and the App token source appends its installation token path. A stub endpoint works the same way. |
+| `LANGFUSE_URL` | empty | Langfuse web UI base for the card comment's trace link. Empty omits the link. Chart key `control-plane.langfuseURL` (subchart `langfuseURL`). |
 | `SANDBOX_NAMESPACE` | `control-plane` | Namespace for the run Sandbox and its Secret. |
 | `SANDBOX_TEMPLATE` | `agent-run` | SandboxTemplate blueprint for a run. |
 | `GATEWAY_URL` | `http://agentgateway.agentgateway-system.svc/v1` | Injected into the pod as `OPENAI_BASE_URL`. |

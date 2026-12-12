@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/bolacha/agento/internal/board"
 	"github.com/bolacha/agento/internal/board/githubapp"
@@ -43,6 +44,9 @@ type Request struct {
 	RunID string
 	// BudgetUSD is what the run was allowed to spend.
 	BudgetUSD float64
+	// Artifact is the run's own output for the comment. Handoff fills it from
+	// the pod log; a zero value records that no output was attached.
+	Artifact Artifact
 }
 
 // Outcome records what the handoff did, for the workflow log and for tests.
@@ -66,6 +70,12 @@ type Service struct {
 	Configs  boardconfig.Provider
 	Tokens   Tokens
 	NewBoard func(ws boardconfig.Workspace, token string) board.Board
+	// Logs reads the run pod's log for the card artifact. Nil, an empty log,
+	// or a read failure records the absence and still posts the comment.
+	Logs Logs
+	// LangfuseURL is the web base for a run's trace link. Empty omits the
+	// link rather than guessing an address.
+	LangfuseURL string
 }
 
 // Handoff resolves the workspace, moves the card, and comments on it.
@@ -106,6 +116,11 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	if strings.TrimSpace(column) == "" {
 		return Outcome{}, permanentf("workspace %q has no column for status %q", req.WorkspaceID, req.Status)
 	}
+
+	// The artifact is best effort: a missing pod log must not cost the card
+	// its move or its existing comment facts. Reading it here, before any
+	// board mutation, keeps the move-then-comment order unchanged.
+	req.Artifact = s.readArtifact(ctx, req.RunID)
 
 	// Credential minting stays retryable: GitHub answers 5xx for a busy
 	// installation as readily as it rejects a key, and the bound on attempts
@@ -178,9 +193,33 @@ func (e permanentError) Unwrap() error { return e.err }
 // reason, and its own sentinel, intact.
 func (permanentError) Is(target error) bool { return target == ErrPermanent }
 
+// artifactTimeout bounds the pod-log read so a slow API server cannot consume
+// the handoff's one-minute activity budget. A timeout is just another reason
+// the output is absent; the card still gets its comment.
+const artifactTimeout = 5 * time.Second
+
+// readArtifact reads the run pod's tail and extracts what the card can show.
+// Every failure becomes a reason in the comment, never a handoff error.
+func (s *Service) readArtifact(ctx context.Context, runID string) Artifact {
+	if strings.TrimSpace(runID) == "" {
+		return Artifact{Absent: "the run has no id, so no pod log could be found"}
+	}
+	if s.Logs == nil {
+		return Artifact{Absent: "the run pod's log reader is not configured"}
+	}
+	readCtx, cancel := context.WithTimeout(ctx, artifactTimeout)
+	defer cancel()
+	log, err := s.Logs.Tail(readCtx, "run-"+runID, MaxArtifactLogBytes)
+	if err != nil {
+		return Artifact{Absent: "the run pod's log could not be read"}
+	}
+	return BuildArtifact(log, s.LangfuseURL)
+}
+
 // Body is the comment text. It names the run id because that id is also the
 // dedupe marker, and it names the cost because a person watching a board cares
-// what the work spent.
+// what the work spent. The run's answer follows in a collapsed block; when it
+// is missing, the comment says why instead of leaving the reader to guess.
 func Body(req Request) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Agent run `%s` finished **%s**.\n\n", req.RunID, req.Status)
@@ -188,6 +227,19 @@ func Body(req Request) string {
 	fmt.Fprintf(&b, "- Workspace: `%s`\n", req.WorkspaceID)
 	if req.BudgetUSD > 0 {
 		fmt.Fprintf(&b, "- Budget: $%.4f\n", req.BudgetUSD)
+	}
+	if req.Artifact.Answer != "" {
+		b.WriteString("\n")
+		b.WriteString(artifactBlock(req.Artifact))
+		return b.String()
+	}
+	reason := req.Artifact.Absent
+	if reason == "" {
+		reason = "the run's output was not captured"
+	}
+	fmt.Fprintf(&b, "- Output: not attached (%s)\n", reason)
+	if req.Artifact.TraceURL != "" {
+		fmt.Fprintf(&b, "- Trace: <%s>\n", req.Artifact.TraceURL)
 	}
 	return b.String()
 }

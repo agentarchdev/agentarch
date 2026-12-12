@@ -41,6 +41,9 @@ data:
   # base; the adapter appends /graphql, so a stub answers the same shape.
   BOARD_PROVIDER: {{ dig "provider" "" $board | quote }}
   BOARD_API_URL: {{ dig "apiURL" "https://api.github.com" $board | quote }}
+  # Web UI base for a run's trace link in the card comment. Empty omits the
+  # link; the handoff never guesses an address.
+  LANGFUSE_URL: {{ .Values.langfuseURL | default "" | quote }}
   # Team-owned definitions. Empty FACTORY_SOURCE_DIR disables the in-process
   # sync; factoryctl is then the writer. The allow-list is comma-separated and
   # empty publishes nothing (deny by default); a nil list is the loader's

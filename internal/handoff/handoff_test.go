@@ -336,6 +336,156 @@ func TestPermanentMessageIsTheReasonAlone(t *testing.T) {
 	}
 }
 
+type fakeLogs struct {
+	log   string
+	err   error
+	pods  []string
+	limit []int64
+}
+
+func (f *fakeLogs) Tail(_ context.Context, pod string, limit int64) (string, error) {
+	f.pods = append(f.pods, pod)
+	f.limit = append(f.limit, limit)
+	return f.log, f.err
+}
+
+func TestHandoffPostsTheRunOutput(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Column: "Review"}}
+	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+	logs := &fakeLogs{log: stubLog}
+	svc.Logs = logs
+	svc.LangfuseURL = "http://localhost:3000"
+
+	if _, err := svc.Handoff(context.Background(), request()); err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	if len(b.comments) != 1 {
+		t.Fatalf("comments = %d, want 1", len(b.comments))
+	}
+	body := b.comments[0]
+	for _, want := range []string{
+		"<details>",
+		"<summary>Run output</summary>",
+		"```text",
+		"agento is running locally",
+		"http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1",
+		"- Run: `run-1`",
+		"- Workspace: `ws-1`",
+		"- Budget: $1.5000",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("comment = %q, want %q", body, want)
+		}
+	}
+	if len(logs.pods) != 1 || logs.pods[0] != "run-run-1" {
+		t.Fatalf("log pods = %v, want run-run-1", logs.pods)
+	}
+	if logs.limit[0] != MaxArtifactLogBytes {
+		t.Fatalf("log limit = %d, want %d", logs.limit[0], MaxArtifactLogBytes)
+	}
+}
+
+func TestHandoffOmitsTheTraceLinkWithoutLangfuse(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Column: "Review"}}
+	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+	svc.Logs = &fakeLogs{log: stubLog}
+
+	if _, err := svc.Handoff(context.Background(), request()); err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	body := b.comments[0]
+	if !strings.Contains(body, "agento is running locally") {
+		t.Fatalf("comment = %q, want the answer", body)
+	}
+	if strings.Contains(body, "Trace: <") || strings.Contains(body, "/trace/") {
+		t.Fatalf("comment = %q, want no trace link without LANGFUSE_URL", body)
+	}
+}
+
+func TestHandoffStillCommentsWhenTheLogCannotBeRead(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Column: "Review"}}
+	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+	svc.Logs = &fakeLogs{err: errors.New("pods/log is forbidden")}
+
+	outcome, err := svc.Handoff(context.Background(), request())
+	if err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	if !outcome.Commented {
+		t.Fatal("Commented = false, want the existing comment posted")
+	}
+	body := b.comments[0]
+	for _, want := range []string{
+		"- Run: `run-1`",
+		"- Budget: $1.5000",
+		"- Output: not attached",
+		"log could not be read",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("comment = %q, want %q", body, want)
+		}
+	}
+}
+
+func TestHandoffStillCommentsWhenTheLogIsEmpty(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Column: "Review"}}
+	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+	svc.Logs = &fakeLogs{log: " \n\t\n"}
+
+	if _, err := svc.Handoff(context.Background(), request()); err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	if body := b.comments[0]; !strings.Contains(body, "log is empty") {
+		t.Fatalf("comment = %q, want the empty log named", body)
+	}
+}
+
+func TestHandoffStillCommentsWithoutALogReader(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Column: "Review"}}
+
+	if _, err := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b).
+		Handoff(context.Background(), request()); err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	if body := b.comments[0]; !strings.Contains(body, "log reader is not configured") {
+		t.Fatalf("comment = %q, want the missing reader named", body)
+	}
+}
+
+func TestBodyFencesAndTruncatesALongAnswer(t *testing.T) {
+	long := strings.Repeat("x", MaxArtifactAnswerRunes+100)
+	req := request()
+	req.Artifact = BuildArtifact(`agento-run: completion {"choices":[{"message":{"content":"`+long+`"}}]}`, "")
+
+	body := Body(req)
+	for _, want := range []string{"<details>", "```text", truncationNote, "</details>"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body = %q, want %q", body, want)
+		}
+	}
+}
+
+func TestBodyRecordsTheAbsenceAndTheTraceLink(t *testing.T) {
+	req := request()
+	req.Artifact = Artifact{
+		Absent:   "the run pod's log could not be read",
+		TraceURL: "http://localhost:3000/trace/abc",
+	}
+
+	body := Body(req)
+	for _, want := range []string{
+		"- Output: not attached (the run pod's log could not be read)",
+		"- Trace: <http://localhost:3000/trace/abc>",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body = %q, want %q", body, want)
+		}
+	}
+	if strings.Contains(body, "<details>") {
+		t.Fatalf("body = %q, want no empty output block", body)
+	}
+}
+
 func TestBodyNamesTheRunAndTheStatus(t *testing.T) {
 	req := request()
 	req.Status = "failed"
