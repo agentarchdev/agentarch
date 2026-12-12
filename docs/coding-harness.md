@@ -57,6 +57,24 @@ One coding run per workspace is allowed at a time. A second create is refused
 with `429 Too Many Requests` and the active run id; there is no queue. Finish
 or cancel the active run first.
 
+## Image access
+
+The run pod pulls `ghcr.io/agentarchdev/agentarch/coding-harness` by digest with
+no credential of its own. The package must be public, or the cluster must give
+the run pod a pull secret; otherwise the pod fails with
+`run pod cannot pull image ghcr.io/agentarchdev/agentarch/coding-harness@sha256:…: ErrImagePull`.
+The repository is public, so public package visibility is the intended setting.
+
+A new GHCR package starts private. After changing the image or a package's
+visibility, pull the pinned digest from a machine with no prior login to prove
+the run pod's path:
+
+```sh
+docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e992c642bf53dc6ccb16dd6eb583210beddab81177ac2c5c7896268f941c306b
+```
+
+If that answers `unauthorized`, the run pod cannot pull it either.
+
 ## The GitHub App
 
 The run credential is a GitHub App installation token. Creating the App is the
