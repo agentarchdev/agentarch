@@ -29,10 +29,12 @@ if len(alloy) != 1:
 role = alloy[0]
 if "secrets" in role:
     sys.exit(f"ClusterRole {name_of(role)} grants secrets access")
+if "pods/log" in role:
+    sys.exit(f"ClusterRole {name_of(role)} grants pods/log access")
 
-for resource in ("pods", "pods/log", "namespaces"):
+for resource in ("pods", "namespaces"):
     if not re.search(rf"^\s+- {re.escape(resource)}$", role, re.M):
         sys.exit(f"ClusterRole {name_of(role)} lost its {resource} rule")
 
-print(f"PASS {name_of(role)} has no secrets rule")
+print(f"PASS {name_of(role)} has no secrets or pods/log rule")
 PY

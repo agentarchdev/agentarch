@@ -1,6 +1,9 @@
-# Every pod's logs, including the run sandboxes, tailed through the API
-# server. Redaction runs before the write, so a key never reaches Loki even
-# when the process that printed it did.
+# Every pod's logs, including the run sandboxes, read from the node's
+# /var/log/pods. A DaemonSet reads the files directly instead of opening one
+# kubelet log stream per container: that many streams exhaust the node's
+# inotify instances and compete with the API server the acceptance uses.
+# Redaction runs before the write, so a key never reaches Loki even when the
+# process that printed it did.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,11 +19,20 @@ data:
       role = "pod"
     }
 
-    // The stream labels: what a reader filters by. The rest of the pod
-    // metadata stays out of Loki's index on purpose.
+    // __path__ points at this pod's CRI log files on the node, and the stream
+    // labels are what a reader filters by. The rest of the pod metadata stays
+    // out of Loki's index on purpose.
     discovery.relabel "pods" {
       targets = discovery.kubernetes.pods.targets
 
+      // /var/log/pods/<namespace>_<pod>_<uid>/<container>/*.log, matched by
+      // glob so the namespace and pod name do not have to be repeated here.
+      rule {
+        source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+        separator     = "/"
+        replacement   = "/var/log/pods/*$1/*.log"
+        target_label  = "__path__"
+      }
       rule {
         source_labels = ["__meta_kubernetes_namespace"]
         target_label  = "namespace"
@@ -35,13 +47,40 @@ data:
       }
     }
 
-    loki.source.kubernetes "pods" {
-      targets    = discovery.relabel.pods.output
+    // local.file_match expands the glob in __path__ and re-checks it, so a
+    // pod that starts after Alloy does is picked up. loki.source.file on its
+    // own treats the path literally.
+    local.file_match "pods" {
+      path_targets = discovery.relabel.pods.output
+    }
+
+    loki.source.file "pods" {
+      targets    = local.file_match.pods.targets
       forward_to = [loki.process.redact.receiver]
     }
 
     loki.process "redact" {
       forward_to = [loki.write.default.receiver]
+
+      // local.file_match carries the log file path; it changes on rotation, so
+      // it stays out of the index. The stream label from the runtime framing
+      // is kept: it is a single value per line, not per file.
+      stage.label_drop {
+        values = ["filename"]
+      }
+
+      // The node writes each line in the runtime's framing. This stage strips
+      // it and takes the timestamp from it. logs.format picks the framing:
+      // Docker JSON on Colima's k3s, CRI on containerd and CRI-O.
+      {{- $format := .Values.logs.format | default "docker" }}
+      {{- if not (has $format (list "docker" "cri")) }}
+      {{- fail (printf "logs.format must be docker or cri, got %q" $format) }}
+      {{- end }}
+      {{- if eq $format "docker" }}
+      stage.docker {}
+      {{- else }}
+      stage.cri {}
+      {{- end }}
 
       // LiteLLM virtual keys and Langfuse project keys both start with sk-,
       // and the sk_ spelling appears in some SDKs. The pattern stops at the

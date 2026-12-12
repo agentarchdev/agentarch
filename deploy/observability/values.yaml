@@ -38,6 +38,13 @@ targets:
   # The Helm release label the vendored charts stamp on their Services.
   releaseLabel: agento
 
+logs:
+  # Framing of the node's pod log files: "docker" for the JSON format
+  # (/var/lib/docker/containers), "cri" for containerd and CRI-O. Colima's k3s
+  # runs Docker; a cluster on containerd sets "cri" and drops
+  # alloy.alloy.mounts.dockercontainers.
+  format: docker
+
 kube-prometheus-stack:
   # Alerts need a receiver; this profile records metrics and renders
   # dashboards, it does not page anyone.
@@ -254,9 +261,12 @@ loki:
     enabled: false
 
 alloy:
+  # A DaemonSet reads each node's own pod log files. Tailing through the
+  # kubelet API instead opens one log stream per container, which starves the
+  # local node's inotify instances and competes with the port-forwards the
+  # acceptance depends on.
   controller:
-    type: deployment
-    replicas: 1
+    type: daemonset
   # The chart keeps its own settings under a second `alloy` key: the outer one
   # is Helm's subchart values, the inner one is Alloy's configuration. Config
   # path, stability level and resources only take effect when nested there;
@@ -269,6 +279,13 @@ alloy:
       create: false
       name: alloy-config
       key: config.alloy
+    mounts:
+      # /var/log/pods holds one symlink per container; the symlink target is
+      # the runtime's log file. Colima's k3s runs Docker, so the target lives
+      # under /var/lib/docker/containers and that path has to be mounted too
+      # or every stat on a log file fails.
+      varlog: true
+      dockercontainers: true
     resources:
       requests:
         cpu: 30m
@@ -287,11 +304,11 @@ alloy:
       limits:
         cpu: 50m
         memory: 64Mi
-  # Discovery and log tailing read pods and their logs through the API. They
-  # never read Secrets, so the subchart's default rules (which include
+  # Alloy reads log files from the node, so it needs no pods/log access. It
+  # never reads Secrets, so the subchart's default rules (which include
   # configmaps and secrets for remote.kubernetes.*) are replaced with the
   # smallest set that does the job. A test asserts the rendered ClusterRole
-  # has no secrets rule.
+  # has neither a secrets nor a pods/log rule.
   #
   # Alloy's Kubernetes discovery opens informers for the other pod-adjacent
   # kinds as well, and fails the whole discovery without them: the services,
@@ -301,7 +318,7 @@ alloy:
     create: true
     rules:
       - apiGroups: [""]
-        resources: ["pods", "pods/log", "namespaces"]
+        resources: ["pods", "namespaces"]
         verbs: ["get", "list", "watch"]
       - apiGroups: [""]
         resources: ["services", "endpoints"]
