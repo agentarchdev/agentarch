@@ -1,0 +1,158 @@
+package runcreate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/runs"
+)
+
+// resolvedAgent is what a create pinned: the agent definition, the model the
+// run will ask for, the workspace policy, the board mapping, the provenance,
+// and the version that produced it.
+type resolvedAgent struct {
+	definition  runs.AgentConfig
+	model       string
+	modelSource string
+	version     string
+	board       *factory.BoardSettings
+	policy      *factory.Policy
+	provenance  factory.Provenance
+	// skillsConfigMap is the immutable ConfigMap this run mounts. A later
+	// publish writes a different name, so the run keeps what it started with.
+	skillsConfigMap string
+	// mcpServers are the workspace's declared endpoints. Only the slot names
+	// travel; the adapter resolves them to Secrets and renders mcp.json.
+	mcpServers map[string]mcpconfig.Server
+	// kind, maxExecutionSeconds and resources are the resolved bundle's
+	// platform-owned run shape.
+	kind                string
+	maxExecutionSeconds int
+	resources           *runs.Resources
+	// repository is the platform-owned clone target for a coding run.
+	repository string
+}
+
+// boardConfig copies the workspace's board mapping into the run's start
+// request. Nil when the workspace declares no board.
+func (r resolvedAgent) boardConfig() *runs.BoardConfig {
+	if r.board == nil {
+		return nil
+	}
+	return &runs.BoardConfig{
+		Provider:      r.board.Provider,
+		ProjectNumber: r.board.ProjectNumber,
+		SuccessColumn: r.board.SuccessColumn,
+		FailureColumn: r.board.FailureColumn,
+	}
+}
+
+// rejection marks a create the platform refuses before any work, with a
+// message that names what is wrong.
+type rejection struct{ problem string }
+
+func (r *rejection) Error() string { return r.problem }
+
+// resolveAgent reads the workspace's current snapshot and copies one agent out
+// of it. The read happens once, here: the workflow never consults the snapshot,
+// so a later change cannot alter an in-flight run.
+func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent, error) {
+	if s.deps.Factory == nil {
+		return resolvedAgent{}, errors.New("agent definitions are not configured")
+	}
+	snapshot, err := s.deps.Factory.Current(ctx, req.WorkspaceID)
+	if err != nil {
+		return resolvedAgent{}, err
+	}
+	agent, ok := snapshot.Agent(req.Agent)
+	if !ok {
+		return resolvedAgent{}, &rejection{problem: fmt.Sprintf(
+			"agent %q is not defined in factory snapshot %s (version %s)",
+			req.Agent, snapshot.Name, snapshot.Version,
+		)}
+	}
+
+	resolved := resolvedAgent{
+		definition: runs.AgentConfig{
+			Name:                agent.Name,
+			Runtime:             agent.Runtime,
+			Image:               agent.Image,
+			Model:               agent.Model,
+			Skills:              agent.Skills,
+			Instructions:        agent.Instructions,
+			TeamImage:           agent.TeamImage,
+			Env:                 envFromFactory(agent.Env),
+			Kind:                agent.Kind,
+			MaxExecutionSeconds: agent.MaxExecutionSeconds,
+			Resources:           resourcesFromFactory(agent.Resources),
+		},
+		model:               agent.Model,
+		modelSource:         "agent",
+		version:             snapshot.Version,
+		board:               snapshot.Settings.Board,
+		policy:              snapshot.Settings.Policy,
+		provenance:          snapshot.Provenance,
+		skillsConfigMap:     snapshot.SkillsConfigMap,
+		mcpServers:          snapshot.MCPServers,
+		kind:                agent.Kind,
+		maxExecutionSeconds: agent.MaxExecutionSeconds,
+		resources:           resourcesFromFactory(agent.Resources),
+	}
+	if agent.Coding() {
+		// The repository is platform configuration. A coding workspace with
+		// no entry is refused before a key is minted: a run that cannot
+		// clone has nothing to do.
+		repository := strings.TrimSpace(s.deps.Repositories[req.WorkspaceID])
+		if repository == "" {
+			return resolvedAgent{}, &rejection{problem: fmt.Sprintf(
+				"workspace %q runs a coding bundle but has no repository configured; add it to the control plane's repository map",
+				req.WorkspaceID,
+			)}
+		}
+		resolved.repository = repository
+	}
+	if req.Model != nil {
+		resolved.model = *req.Model
+		resolved.modelSource = "request"
+	}
+	return resolved, nil
+}
+
+// resourcesFromFactory copies a bundle's resource profile into the run's
+// shape. Nil stays nil so the template's profile applies.
+func resourcesFromFactory(resources *factory.Resources) *runs.Resources {
+	if resources == nil {
+		return nil
+	}
+	return &runs.Resources{
+		Requests: runs.ResourceList{
+			CPU:              resources.Requests.CPU,
+			Memory:           resources.Requests.Memory,
+			EphemeralStorage: resources.Requests.EphemeralStorage,
+		},
+		Limits: runs.ResourceList{
+			CPU:              resources.Limits.CPU,
+			Memory:           resources.Limits.Memory,
+			EphemeralStorage: resources.Limits.EphemeralStorage,
+		},
+	}
+}
+
+func envFromFactory(entries []factory.EnvVar) []runs.EnvVar {
+	if len(entries) == 0 {
+		return nil
+	}
+	converted := make([]runs.EnvVar, 0, len(entries))
+	for _, entry := range entries {
+		converted = append(converted, runs.EnvVar{Name: entry.Name, Value: entry.Value})
+		if entry.SecretKeyRef != nil {
+			converted[len(converted)-1].SecretName = entry.SecretKeyRef.Name
+			converted[len(converted)-1].SecretKey = entry.SecretKeyRef.Key
+		}
+	}
+	return converted
+}
