@@ -164,7 +164,55 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 			},
 		})
 	}
-	return ensureVolumes(podTemplate, volumes)
+	if err := ensureVolumes(podTemplate, volumes); err != nil {
+		return err
+	}
+	return ensureEgressSettleInit(podTemplate)
+}
+
+// ensureEgressSettleInit adds a short init container that keeps the agent from
+// racing the CNI. kube-router installs a new pod's egress rules a second or so
+// after the pod starts; until then a connection the policy admits is refused.
+// The harness's first action is a git clone, so without the gate the run fails
+// before it can reach the proxy. The container is idempotent and does not
+// replace one a template already declares.
+func ensureEgressSettleInit(podTemplate map[string]any) error {
+	existing, found, err := unstructured.NestedSlice(podTemplate, "spec", "initContainers")
+	if err != nil {
+		return fmt.Errorf("decode podTemplate initContainers: %w", err)
+	}
+	if !found {
+		existing = nil
+	}
+	for _, raw := range existing {
+		container, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _, _ := unstructured.NestedString(container, "name"); name == egressSettleInitName {
+			return nil
+		}
+	}
+	settle := map[string]any{
+		"name":            egressSettleInitName,
+		"image":           egressSettleImage,
+		"imagePullPolicy": "IfNotPresent",
+		"command":         []any{"sleep", egressSettleSeconds},
+		"securityContext": map[string]any{
+			"allowPrivilegeEscalation": false,
+			"readOnlyRootFilesystem":   true,
+			"capabilities":             map[string]any{"drop": []any{"ALL"}},
+		},
+		"resources": map[string]any{
+			"requests": map[string]any{"cpu": "10m", "memory": "8Mi"},
+			"limits":   map[string]any{"cpu": "100m", "memory": "32Mi"},
+		},
+	}
+	existing = append(existing, settle)
+	if err := unstructured.SetNestedSlice(podTemplate, existing, "spec", "initContainers"); err != nil {
+		return fmt.Errorf("write podTemplate initContainers: %w", err)
+	}
+	return nil
 }
 
 type volumeMount struct {

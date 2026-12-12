@@ -182,6 +182,12 @@ The adapter injects `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` into every run
 pod. `NO_PROXY` keeps the gateway, the Collector and every `.svc` name on the
 direct path, so model and telemetry traffic never goes through the proxy.
 
+The CNI installs a new pod's egress rules a moment after the pod starts. In
+that window a connection the policy admits can still be refused, and the
+harness's first action is a clone. Each run therefore starts with a 3-second
+`agentarch-egress-settle` init container, which only waits for the rules to be
+in place.
+
 The SandboxTemplate is `networkPolicyManagement: Unmanaged`. The controller's
 `Managed` mode would create `agent-run-network-policy`, which admits every
 public address on every port; NetworkPolicy is additive, so that object would
