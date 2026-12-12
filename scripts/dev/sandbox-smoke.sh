@@ -34,7 +34,7 @@ command -v kubectl >/dev/null 2>&1 || fail "kubectl is not on PATH"
 # A missing CRD is an install problem, not a runtime problem: say which.
 if ! kubectl get crd sandboxes.agents.x-k8s.io >/dev/null 2>&1; then
   fail "CRD sandboxes.agents.x-k8s.io is absent; install the chart first:
-  helm install agento deploy -f deploy/values-local.yaml \\
+  helm install agentarch deploy -f deploy/values-local.yaml \\
     --namespace ${NAMESPACE} --create-namespace"
 fi
 
@@ -68,7 +68,7 @@ kind: Sandbox
 metadata:
   name: ${SANDBOX_NAME}
   labels:
-    agento.dev/smoke-test: "phase1"
+    agentarch.dev/smoke-test: "phase1"
 spec:
   operatingMode: Running
   podTemplate:

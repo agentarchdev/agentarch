@@ -5,7 +5,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/bolacha/agento/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
 
 // Condition is the subset of a Kubernetes condition the adapter reads.

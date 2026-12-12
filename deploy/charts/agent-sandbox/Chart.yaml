@@ -18,6 +18,6 @@ maintainers:
   - name: Kubernetes SIGs
     url: https://github.com/kubernetes-sigs
 annotations:
-  agento.dev/upstream-repository: https://github.com/kubernetes-sigs/agent-sandbox
-  agento.dev/upstream-tag: v1.0.14
-  agento.dev/upstream-path: helm/
+  agentarch.dev/upstream-repository: https://github.com/kubernetes-sigs/agent-sandbox
+  agentarch.dev/upstream-tag: v1.0.14
+  agentarch.dev/upstream-path: helm/

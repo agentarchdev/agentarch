@@ -23,7 +23,7 @@ const (
 	MaxArtifactAnswerRunes = 4000
 	// completionPrefix is the line the runner writes before the raw model
 	// response. Keeping the marker lets the parser ignore ordinary log lines.
-	completionPrefix = "agento-run: completion "
+	completionPrefix = "agentarch-run: completion "
 	// artifactReadBound names the tail bound in the comment, so a reader
 	// knows the output exists but was too far back to read.
 	artifactReadBound = "1 MiB"
@@ -31,7 +31,7 @@ const (
 
 const truncationNote = "[output truncated at 4,000 characters]"
 
-var traceLine = regexp.MustCompile(`(?m)^agento-run: trace ([0-9a-fA-F]{32}) span [0-9a-fA-F]{16}\s*$`)
+var traceLine = regexp.MustCompile(`(?m)^agentarch-run: trace ([0-9a-fA-F]{32}) span [0-9a-fA-F]{16}\s*$`)
 
 // Artifact is the run's own output for its card. Answer is empty when the log
 // could not supply one; Absent then says why, in words a card reader can act

@@ -12,7 +12,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/converter"
 
-	"github.com/bolacha/agento/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/metrics"
 )
 
 // jsonValue is a converter.EncodedValue backed by JSON, which is what the
@@ -76,12 +76,12 @@ func TestTemporalProjectionRecordsQueryOutcomes(t *testing.T) {
 	}
 
 	want := `
-# HELP agento_temporal_query_total Temporal run query attempts by result.
-# TYPE agento_temporal_query_total counter
-agento_temporal_query_total{result="not_ready"} 1
+# HELP agentarch_temporal_query_total Temporal run query attempts by result.
+# TYPE agentarch_temporal_query_total counter
+agentarch_temporal_query_total{result="not_ready"} 1
 `
 	if err := testutil.GatherAndCompare(metricSet.Gatherer(), strings.NewReader(want),
-		"agento_temporal_query_total"); err != nil {
+		"agentarch_temporal_query_total"); err != nil {
 		t.Fatal(err)
 	}
 }

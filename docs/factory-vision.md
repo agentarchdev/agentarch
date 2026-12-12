@@ -25,7 +25,7 @@ runs.
 | A contract for starting and watching a run | Five routes: create, read, cancel, approval, internal revoke | `internal/httpapi/router.go` |
 | A card a run belongs to | `ExternalRef {provider, board, item}`, accepted only at create; a replay with a different reference is a 409 | `internal/runs/runs.go:51-55`, `api/openapi/control-plane.yaml:237-259`, `docs/run-api.md`, Board handoff |
 | An outcome landed on the board | Move to a column, then a comment, each read back; after key revoke; failure becomes `board_move_unconfirmed:` in `error` | `internal/workflow/workflow.go:235-249`, `internal/handoff/handoff.go:79-157` |
-| A board connection per workspace | Secret `agento-board-<workspace_id>` (App identity or static token) and a ConfigMap (project, success and failure columns) | `internal/boardconfig/config.go:27-98`, `internal/boardconfig/k8s.go:29-102` |
+| A board connection per workspace | Secret `agentarch-board-<workspace_id>` (App identity or static token) and a ConfigMap (project, success and failure columns) | `internal/boardconfig/config.go:27-98`, `internal/boardconfig/k8s.go:29-102` |
 | A decision about a column | One rule, in Go: `succeeded` lands in the success column, every other terminal status in the failure column | `internal/boardconfig/config.go:59-64` |
 | A principal that acts | One static dev bearer token, constant-time compared; it refuses to start in production; no user, no roles | `internal/auth/auth.go:45-76` |
 | Attribution on a run | Claims carry run, workspace, project, spec, and agent; five telemetry attributes name the same fields plus the key alias | `internal/claims/jwt.go:42-46`, `internal/sandbox/k8s/adapter.go:353-373` |
@@ -654,8 +654,8 @@ each image rediscovers the entrypoint, the span, and key handling on its own.
 ### D8. Who owns a skill: the runtime or the operator?
 
 **Options.** (a) Two kinds with two owners: runtime skills ship in the base image
-and teach an agent to use agento; operator skills live in the repository and
-teach a person to use agento. (b) One kind of skill, written by whoever needs it
+and teach an agent to use AgentArch; operator skills live in the repository and
+teach a person to use AgentArch. (b) One kind of skill, written by whoever needs it
 and shipped with either. (c) All skills in the repository, so they version with
 the factory definition.
 

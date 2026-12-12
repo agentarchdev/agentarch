@@ -17,12 +17,12 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/bolacha/agento/internal/auth"
-	"github.com/bolacha/agento/internal/factory"
-	"github.com/bolacha/agento/internal/httpapi"
-	"github.com/bolacha/agento/internal/litellm"
-	"github.com/bolacha/agento/internal/metrics"
-	"github.com/bolacha/agento/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/auth"
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/httpapi"
+	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 const (
@@ -199,7 +199,7 @@ type fakeFactory struct {
 func newFakeFactory() *fakeFactory {
 	return &fakeFactory{snapshot: factory.Snapshot{
 		Workspace: "ws-1",
-		Name:      "agento-factory-ws-1-abc123",
+		Name:      "agentarch-factory-ws-1-abc123",
 		Version:   "abc123",
 		Settings: factory.Settings{
 			Runtime: "stub-shell",
@@ -217,9 +217,9 @@ func newFakeFactory() *fakeFactory {
 				Runtime:      "stub-shell",
 				Model:        "deepseek-chat",
 				Skills:       []string{"go-testing"},
-				Instructions: "Reply with exactly: agento-run-ok",
+				Instructions: "Reply with exactly: agentarch-run-ok",
 				Image:        "busybox:1.36",
-				Env:          []factory.EnvVar{{Name: "AGENTO_RUNNER", Value: "stub-shell"}},
+				Env:          []factory.EnvVar{{Name: "AGENTARCH_RUNNER", Value: "stub-shell"}},
 			},
 			// Used by the idempotency-conflict test: a different agent name
 			// with the same body shape must pass resolution and then conflict
@@ -228,7 +228,7 @@ func newFakeFactory() *fakeFactory {
 				Name:         "other",
 				Runtime:      "stub-shell",
 				Model:        "deepseek-chat",
-				Instructions: "Reply with exactly: agento-run-ok",
+				Instructions: "Reply with exactly: agentarch-run-ok",
 				Image:        "busybox:1.36",
 			},
 		},
@@ -655,7 +655,7 @@ func TestCreateRunModelDefaultsToAgent(t *testing.T) {
 		t.Fatalf("workflow model = %q, want the agent default", run.Model)
 	}
 	if run.Definition.Name != "coder" || run.Definition.Image != "busybox:1.36" ||
-		run.Definition.Instructions != "Reply with exactly: agento-run-ok" ||
+		run.Definition.Instructions != "Reply with exactly: agentarch-run-ok" ||
 		len(run.Definition.Skills) != 1 || run.Definition.Skills[0] != "go-testing" ||
 		len(run.Definition.Env) != 1 {
 		t.Fatalf("workflow definition = %+v, want the resolved agent", run.Definition)
@@ -709,7 +709,7 @@ func TestCreateRunUnknownAgentNamesIt(t *testing.T) {
 		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
 	}
 	detail, _ := decode(t, rec)["detail"].(string)
-	for _, want := range []string{`agent "missing"`, "agento-factory-ws-1-abc123"} {
+	for _, want := range []string{`agent "missing"`, "agentarch-factory-ws-1-abc123"} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("detail = %q, want %q", detail, want)
 		}
@@ -724,14 +724,14 @@ func TestCreateRunUnknownAgentNamesIt(t *testing.T) {
 
 func TestCreateRunMissingSnapshotIsRejected(t *testing.T) {
 	h := newHarness(t)
-	h.factory.setError(fmt.Errorf("%w: ConfigMap control-plane/agento-factory-ws-1 is missing",
+	h.factory.setError(fmt.Errorf("%w: ConfigMap control-plane/agentarch-factory-ws-1 is missing",
 		factory.ErrNotConfigured))
 	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-no-snapshot")
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
 	}
 	detail, _ := decode(t, rec)["detail"].(string)
-	if !strings.Contains(detail, "agento-factory-ws-1") {
+	if !strings.Contains(detail, "agentarch-factory-ws-1") {
 		t.Fatalf("detail = %q, want the missing object named", detail)
 	}
 	if generated, _, _ := h.keys.stats(); generated != 0 {
@@ -744,14 +744,14 @@ func TestCreateRunMissingSnapshotIsRejected(t *testing.T) {
 func TestCreateRunMissingPrerequisiteIsRejected(t *testing.T) {
 	h := newHarness(t)
 	h.factory.setError(&factory.PreflightError{
-		Problem: `mcp server "github" needs Secret control-plane/agento-mcp-ws-1-github, which is missing`,
+		Problem: `mcp server "github" needs Secret control-plane/agentarch-mcp-ws-1-github, which is missing`,
 	})
 	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-missing-prereq")
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
 	}
 	detail, _ := decode(t, rec)["detail"].(string)
-	if !strings.Contains(detail, "agento-mcp-ws-1-github") {
+	if !strings.Contains(detail, "agentarch-mcp-ws-1-github") {
 		t.Fatalf("detail = %q, want the missing Secret named", detail)
 	}
 	if generated, _, _ := h.keys.stats(); generated != 0 {
@@ -766,7 +766,7 @@ func TestCreateRunMissingPrerequisiteIsRejected(t *testing.T) {
 // start request; a later publish cannot change what the run mounts.
 func TestCreateRunPinsSkillsAndMCPServers(t *testing.T) {
 	h := newHarness(t)
-	h.factory.setRunInputs("agento-factory-skills-ws-1-abc123", map[string]factory.MCPServer{
+	h.factory.setRunInputs("agentarch-factory-skills-ws-1-abc123", map[string]factory.MCPServer{
 		"github": {
 			Endpoint:   "https://mcp.acme.internal/github",
 			Transport:  "http",
@@ -781,7 +781,7 @@ func TestCreateRunPinsSkillsAndMCPServers(t *testing.T) {
 	if len(starts) != 1 {
 		t.Fatalf("workflow starts = %d, want 1", len(starts))
 	}
-	if starts[0].SkillsConfigMap != "agento-factory-skills-ws-1-abc123" {
+	if starts[0].SkillsConfigMap != "agentarch-factory-skills-ws-1-abc123" {
 		t.Fatalf("start skills ConfigMap = %q, want the pinned name", starts[0].SkillsConfigMap)
 	}
 	if starts[0].MCPServers["github"].Credential != "github" {
@@ -1063,7 +1063,7 @@ func TestCreateRunNewRequestAfterAgentRemovedNamesIt(t *testing.T) {
 		t.Fatalf("new create status = %d, want 422; body %s", rec.Code, rec.Body.String())
 	}
 	detail, _ := decode(t, rec)["detail"].(string)
-	for _, want := range []string{`agent "coder"`, "agento-factory-ws-1-abc123"} {
+	for _, want := range []string{`agent "coder"`, "agentarch-factory-ws-1-abc123"} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("detail = %q, want %q", detail, want)
 		}
@@ -1384,15 +1384,15 @@ func TestCreateRunRecordsOneCreateOutcome(t *testing.T) {
 	}
 
 	want := `
-# HELP agento_run_creates_total Run create attempts by outcome.
-# TYPE agento_run_creates_total counter
-agento_run_creates_total{outcome="created"} 1
+# HELP agentarch_run_creates_total Run create attempts by outcome.
+# TYPE agentarch_run_creates_total counter
+agentarch_run_creates_total{outcome="created"} 1
 `
 	if err := testutil.GatherAndCompare(h.metrics.Gatherer(), strings.NewReader(want),
-		"agento_run_creates_total"); err != nil {
+		"agentarch_run_creates_total"); err != nil {
 		t.Fatal(err)
 	}
-	if got := histogramSamples(t, h.metrics, "agento_run_create_duration_seconds"); got != 1 {
+	if got := histogramSamples(t, h.metrics, "agentarch_run_create_duration_seconds"); got != 1 {
 		t.Fatalf("create duration observations = %d, want 1", got)
 	}
 }
@@ -1408,12 +1408,12 @@ func TestCreateRunRejectsAreCountedWithoutRecordingTheAttempt(t *testing.T) {
 	}
 
 	want := `
-# HELP agento_run_creates_total Run create attempts by outcome.
-# TYPE agento_run_creates_total counter
-agento_run_creates_total{outcome="invalid"} 1
+# HELP agentarch_run_creates_total Run create attempts by outcome.
+# TYPE agentarch_run_creates_total counter
+agentarch_run_creates_total{outcome="invalid"} 1
 `
 	if err := testutil.GatherAndCompare(h.metrics.Gatherer(), strings.NewReader(want),
-		"agento_run_creates_total"); err != nil {
+		"agentarch_run_creates_total"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1434,13 +1434,13 @@ func TestRoutesRecordStatusWithFixedRouteNames(t *testing.T) {
 	}
 
 	want := `
-# HELP agento_http_requests_total HTTP requests by route, method, and status.
-# TYPE agento_http_requests_total counter
-agento_http_requests_total{method="GET",route="getRun",status="Not Found"} 1
-agento_http_requests_total{method="GET",route="getRun",status="Unauthorized"} 1
+# HELP agentarch_http_requests_total HTTP requests by route, method, and status.
+# TYPE agentarch_http_requests_total counter
+agentarch_http_requests_total{method="GET",route="getRun",status="Not Found"} 1
+agentarch_http_requests_total{method="GET",route="getRun",status="Unauthorized"} 1
 `
 	if err := testutil.GatherAndCompare(h.metrics.Gatherer(), strings.NewReader(want),
-		"agento_http_requests_total"); err != nil {
+		"agentarch_http_requests_total"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1576,12 +1576,12 @@ func TestCreateRunPolicyRefusesAboveTeamCap(t *testing.T) {
 			}
 
 			want := `
-# HELP agento_run_creates_total Run create attempts by outcome.
-# TYPE agento_run_creates_total counter
-agento_run_creates_total{outcome="policy_rejected"} 1
+# HELP agentarch_run_creates_total Run create attempts by outcome.
+# TYPE agentarch_run_creates_total counter
+agentarch_run_creates_total{outcome="policy_rejected"} 1
 `
 			if err := testutil.GatherAndCompare(h.metrics.Gatherer(), strings.NewReader(want),
-				"agento_run_creates_total"); err != nil {
+				"agentarch_run_creates_total"); err != nil {
 				t.Fatal(err)
 			}
 
@@ -1892,7 +1892,7 @@ func TestApproveRunRequiresAWaitingRun(t *testing.T) {
 
 func TestRunConfigSourceIsPinnedAndEchoed(t *testing.T) {
 	const (
-		repository = "https://github.com/acme/agento-config.git"
+		repository = "https://github.com/acme/agentarch-config.git"
 		commit     = "0123456789abcdef0123456789abcdef01234567"
 	)
 	h := newHarness(t)

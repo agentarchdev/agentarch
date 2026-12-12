@@ -13,7 +13,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/bolacha/agento/internal/config"
+	"github.com/agentarchdev/agentarch/internal/config"
 )
 
 // ErrUnauthorized is returned when a request carries no usable bearer token.
@@ -44,7 +44,7 @@ var _ Verifier = (*DevVerifier)(nil)
 // there.
 func NewDev(token, environment string) (*DevVerifier, error) {
 	if token != "" && strings.EqualFold(strings.TrimSpace(environment), config.EnvProduction) {
-		return nil, errors.New("CONTROL_PLANE_DEV_AUTH_TOKEN must not be set when AGENTO_ENV=production")
+		return nil, errors.New("CONTROL_PLANE_DEV_AUTH_TOKEN must not be set when AGENTARCH_ENV=production")
 	}
 	return NewInternal(token), nil
 }

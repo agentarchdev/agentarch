@@ -1,7 +1,7 @@
 // Package boardconfig resolves a workspace's board connection from the cluster.
 //
 // A workspace's non-secret mapping lives in a ConfigMap named
-// agento-board-<workspace_id> next to the platform, and its credentials live in
+// agentarch-board-<workspace_id> next to the platform, and its credentials live in
 // a Secret of the same name. The handoff reads both at handoff time, so a
 // workspace provisioned after startup works without a restart, and a missing
 // object fails the handoff with the object's name instead of a guess.
@@ -13,7 +13,7 @@ import (
 )
 
 // Prefix is the shared name prefix of the per-workspace Secret and ConfigMap.
-const Prefix = "agento-board-"
+const Prefix = "agentarch-board-"
 
 // ErrNotConfigured marks a workspace whose objects or keys are missing. Only
 // the workspace's owner can create them, so a retry cannot help. A read that

@@ -4,16 +4,16 @@
 # depend on. `make telemetry-install` calls this, so a fresh checkout plus the
 # documented install is enough to reproduce `make acceptance`.
 #
-#   agento-control-plane     dev bearer tokens and the LiteLLM master key
-#   agento-litellm-upstream  upstream DeepSeek key/base and the LiteLLM salt
+#   agentarch-control-plane     dev bearer tokens and the LiteLLM master key
+#   agentarch-litellm-upstream  upstream DeepSeek key/base and the LiteLLM salt
 #   langfuse-init            headless Langfuse org, project, API keys, user
 #   langfuse-otel-auth       base64(public:secret) for the Collector exporter
-#   agento-board-<workspace> the local workspace's board Secret and ConfigMap
+#   agentarch-board-<workspace> the local workspace's board Secret and ConfigMap
 #
 # This script writes to the cluster: it creates the namespace when missing and
 # the Secrets above in it. Re-running is safe for a running deployment because
-# the writes differ per Secret: agento-control-plane is re-applied from the
-# fixed dev literals every run, agento-litellm-upstream and langfuse-init are
+# the writes differ per Secret: agentarch-control-plane is re-applied from the
+# fixed dev literals every run, agentarch-litellm-upstream and langfuse-init are
 # created only when missing (rotating the Langfuse keys under a running
 # deployment would cut the Collector off), and langfuse-otel-auth is always
 # derived from langfuse-init. The first run needs DEEPSEEK_API_KEY (and
@@ -21,7 +21,7 @@
 #
 # Usage:
 #   bash scripts/dev/bootstrap-secrets.sh
-#   NAMESPACE=agento-probe bash scripts/dev/bootstrap-secrets.sh
+#   NAMESPACE=agentarch-probe bash scripts/dev/bootstrap-secrets.sh
 #
 # NAMESPACE selects where the objects go. Whatever the script creates there is
 # real: delete a probe namespace when you are done with it.
@@ -94,26 +94,26 @@ if [ "$langfuse_pvc" = 1 ] && ! secret_exists langfuse-init; then
   echo "WARNING: langfuse-init recreated over an existing Langfuse database (ALLOW_LANGFUSE_REINIT=1)" >&2
 fi
 
-# --- agento-control-plane -----------------------------------------------------
+# --- agentarch-control-plane -----------------------------------------------------
 # The control-plane subchart owns this Secret when it is enabled, but the local
 # install disables the subchart and LiteLLM still mounts the master key from
 # it. The literals match deploy/values-local.yaml's control-plane.devSecrets.
-kubectl -n "$NAMESPACE" create secret generic agento-control-plane \
+kubectl -n "$NAMESPACE" create secret generic agentarch-control-plane \
   --from-literal=litellmMasterKey=local-dev-litellm-master-key \
   --from-literal=internalToken=local-dev-internal-token \
   --from-literal=devAuthToken=local-dev-control-plane-token \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 # Helm adoption labels: a later install that enables the subchart would
 # otherwise fail with "exists and cannot be imported".
-kubectl -n "$NAMESPACE" label secret agento-control-plane \
+kubectl -n "$NAMESPACE" label secret agentarch-control-plane \
   app.kubernetes.io/managed-by=Helm --overwrite >/dev/null
-kubectl -n "$NAMESPACE" annotate secret agento-control-plane \
-  meta.helm.sh/release-name=agento "meta.helm.sh/release-namespace=$NAMESPACE" --overwrite >/dev/null
-echo "secret agento-control-plane ready"
+kubectl -n "$NAMESPACE" annotate secret agentarch-control-plane \
+  meta.helm.sh/release-name=agentarch "meta.helm.sh/release-namespace=$NAMESPACE" --overwrite >/dev/null
+echo "secret agentarch-control-plane ready"
 
-# --- agento-litellm-upstream --------------------------------------------------
-if secret_exists agento-litellm-upstream; then
-  echo "secret agento-litellm-upstream exists; keeping it"
+# --- agentarch-litellm-upstream --------------------------------------------------
+if secret_exists agentarch-litellm-upstream; then
+  echo "secret agentarch-litellm-upstream exists; keeping it"
 else
   if [ -f "$ROOT/dev/.env.local" ]; then
     set -a
@@ -122,16 +122,16 @@ else
     set +a
   fi
   if [ -z "${DEEPSEEK_API_KEY:-}" ]; then
-    echo "FAIL: agento-litellm-upstream does not exist and DEEPSEEK_API_KEY is empty." >&2
+    echo "FAIL: agentarch-litellm-upstream does not exist and DEEPSEEK_API_KEY is empty." >&2
     echo "      Copy dev/.env.example to dev/.env.local and fill in DEEPSEEK_API_KEY" >&2
     echo "      (and DEEPSEEK_API_BASE), then rerun." >&2
     exit 1
   fi
-  kubectl -n "$NAMESPACE" create secret generic agento-litellm-upstream \
+  kubectl -n "$NAMESPACE" create secret generic agentarch-litellm-upstream \
     --from-literal=DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY" \
     --from-literal=DEEPSEEK_API_BASE="${DEEPSEEK_API_BASE:-https://api.deepseek.com/v1}" \
     --from-literal=LITELLM_SALT_KEY="${LITELLM_SALT_KEY:-$(random_hex 32)}" >/dev/null
-  echo "secret agento-litellm-upstream created (provider key from .env.local or the environment)"
+  echo "secret agentarch-litellm-upstream created (provider key from .env.local or the environment)"
 fi
 
 # --- langfuse-init ------------------------------------------------------------
@@ -144,13 +144,13 @@ if secret_exists langfuse-init; then
   echo "secret langfuse-init exists; keeping it"
 else
   kubectl -n "$NAMESPACE" create secret generic langfuse-init \
-    --from-literal=LANGFUSE_INIT_ORG_ID=agento-local \
-    --from-literal=LANGFUSE_INIT_ORG_NAME=agento-local \
-    --from-literal=LANGFUSE_INIT_PROJECT_ID=agento-local \
-    --from-literal=LANGFUSE_INIT_PROJECT_NAME=agento-local \
+    --from-literal=LANGFUSE_INIT_ORG_ID=agentarch-local \
+    --from-literal=LANGFUSE_INIT_ORG_NAME=agentarch-local \
+    --from-literal=LANGFUSE_INIT_PROJECT_ID=agentarch-local \
+    --from-literal=LANGFUSE_INIT_PROJECT_NAME=agentarch-local \
     --from-literal=LANGFUSE_INIT_PROJECT_PUBLIC_KEY="pk-lf-$(random_hex 16)" \
     --from-literal=LANGFUSE_INIT_PROJECT_SECRET_KEY="sk-lf-$(random_hex 16)" \
-    --from-literal=LANGFUSE_INIT_USER_EMAIL=dev@agento.local \
+    --from-literal=LANGFUSE_INIT_USER_EMAIL=dev@agentarch.local \
     --from-literal=LANGFUSE_INIT_USER_NAME=dev \
     --from-literal=LANGFUSE_INIT_USER_PASSWORD="$(random_hex 16)" >/dev/null
   echo "secret langfuse-init created"
@@ -176,7 +176,7 @@ else
   echo "secret langfuse-otel-auth written from langfuse-init"
 fi
 
-# --- agento-board-<workspace> -------------------------------------------------
+# --- agentarch-board-<workspace> -------------------------------------------------
 # The local workspace the acceptance creates runs for. Two objects with the
 # same name: the Secret holds the credential, the ConfigMap the mapping the
 # handoff needs. The Secret carries a static token because the local board stub
@@ -185,7 +185,7 @@ fi
 # mints from. Nothing here is a real credential.
 BOARD_WORKSPACE_ID="${BOARD_WORKSPACE_ID:-ws-acceptance}"
 BOARD_PROJECT_NUMBER="${BOARD_PROJECT_NUMBER:-7}"
-board_name="agento-board-$BOARD_WORKSPACE_ID"
+board_name="agentarch-board-$BOARD_WORKSPACE_ID"
 # DEV ONLY
 kubectl -n "$NAMESPACE" create secret generic "$board_name" \
   --from-literal=token=local-dev-board-token \

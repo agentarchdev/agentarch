@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/bolacha/agento/internal/factory"
-	"github.com/bolacha/agento/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // policyCeilings are the platform's absolute limits on an effective run

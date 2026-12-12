@@ -1,9 +1,9 @@
 {
-  "uid": "agento-runs",
-  "title": "Agento / Runs and outcomes",
-  "description": "Create outcomes, terminal statuses, wall-clock duration, and startup results, all from the control plane's own metrics.",
+  "uid": "agentarch-spend",
+  "title": "AgentArch / Model spend",
+  "description": "Spend observed at terminal classification, budget classifications, and where the per-run detail lives.",
   "tags": [
-    "agento"
+    "agentarch"
   ],
   "timezone": "browser",
   "schemaVersion": 39,
@@ -19,7 +19,7 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Runs created (range)",
+      "title": "Observed spend (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -33,7 +33,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(agento_run_creates_total{outcome=\"created\"}[$__range])) or vector(0)",
+          "expr": "sum(increase(agentarch_run_spend_usd_sum[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -44,7 +44,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "currencyUSD",
           "color": {
             "mode": "thresholds"
           },
@@ -76,7 +76,7 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Runs terminal (range)",
+      "title": "Classified runs (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -90,7 +90,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(agento_run_terminal_total[$__range])) or vector(0)",
+          "expr": "sum(increase(agentarch_run_spend_usd_count[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -133,7 +133,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Replays served (range)",
+      "title": "Exhausted (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -147,7 +147,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(agento_run_creates_total{outcome=\"replayed\"}[$__range])) or vector(0)",
+          "expr": "sum(increase(agentarch_budget_classification_total{result=\"exhausted\"}[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -190,7 +190,7 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Workflow worker",
+      "title": "Within budget (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -204,7 +204,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max(agento_worker_up)",
+          "expr": "sum(increase(agentarch_budget_classification_total{result=\"within_budget\"}[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -247,7 +247,7 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Create outcomes",
+      "title": "Spend per classified run",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -261,17 +261,26 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (outcome) (rate(agento_run_creates_total[$__rate_interval]))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(agentarch_run_spend_usd_bucket[$__rate_interval])))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{outcome}}"
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(agentarch_run_spend_usd_bucket[$__rate_interval])))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "legendFormat": "p95"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "currencyUSD",
           "custom": {
             "drawStyle": "line",
             "lineWidth": 1,
@@ -300,7 +309,7 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Terminal runs by status",
+      "title": "Spend sample distribution",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -314,12 +323,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (status) (rate(agento_run_terminal_total[$__rate_interval]))",
+          "expr": "sum by (le) (rate(agentarch_run_spend_usd_bucket[$__rate_interval]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{status}}"
+          "legendFormat": "{{le}}"
         }
       ],
       "fieldConfig": {
@@ -353,7 +362,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Run duration by status",
+      "title": "Budget classification results",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -367,180 +376,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum by (le, status) (rate(agento_run_duration_seconds_bucket[$__rate_interval])))",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "p50 {{status}}"
-        },
-        {
-          "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le, status) (rate(agento_run_duration_seconds_bucket[$__rate_interval])))",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "p95 {{status}}"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 8,
-      "type": "bargauge",
-      "title": "Startup outcomes (range)",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "gridPos": {
-        "h": 7,
-        "w": 12,
-        "x": 12,
-        "y": 12
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (result) (increase(agento_run_startup_total[$__range]))",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "{{result}}",
-          "instant": true,
-          "range": false
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "blue",
-                "value": null
-              }
-            ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "orientation": "horizontal",
-        "displayMode": "gradient",
-        "showUnfilled": true,
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        }
-      }
-    },
-    {
-      "id": 9,
-      "type": "timeseries",
-      "title": "Create handling p95",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "gridPos": {
-        "h": 7,
-        "w": 12,
-        "x": 0,
-        "y": 20
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(agento_run_create_duration_seconds_bucket[$__rate_interval])))",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "p95"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s",
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 10,
-      "type": "timeseries",
-      "title": "Budget classifications",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "gridPos": {
-        "h": 7,
-        "w": 12,
-        "x": 12,
-        "y": 20
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (result) (rate(agento_budget_classification_total[$__rate_interval]))",
+          "expr": "sum by (result) (rate(agentarch_budget_classification_total[$__rate_interval]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -575,12 +411,59 @@
           "sort": "desc"
         }
       }
+    },
+    {
+      "id": 8,
+      "type": "text",
+      "title": "Where the per-model and per-run detail is",
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 12,
+        "y": 12
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Each agent request's model, tokens, and cost live in Langfuse, linked from the run's trace. This dashboard reads `agentarch_run_spend_usd`, recorded once when the control plane classifies a failed run's budget; a run that succeeds never reaches classification, so its spend appears in Langfuse only. LiteLLM's own metrics server is off in this profile, so no `litellm_*` series are available.\n\n- [Open Langfuse](${langfuse_url}) (the `Langfuse URL` variable at the top; the acceptance port-forwards Langfuse on a free port, so paste that port)\n- Per-run spend: the `spend` field on the run's virtual key (`/key/info`)\n- Trace lookup: the run's `trace_id`, shown in the run response\n\nThe **Langfuse traces** link in the dashboard header opens the same address."
+      }
     }
   ],
   "templating": {
-    "list": []
+    "list": [
+      {
+        "name": "langfuse_url",
+        "label": "Langfuse URL",
+        "type": "textbox",
+        "description": "Langfuse web UI address; the acceptance port-forwards it on a free port, so set it to that port to follow a run's trace.",
+        "query": "http://localhost:3000",
+        "current": {
+          "selected": false,
+          "text": "http://localhost:3000",
+          "value": "http://localhost:3000"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "http://localhost:3000",
+            "value": "http://localhost:3000"
+          }
+        ],
+        "hide": 0
+      }
+    ]
   },
   "annotations": {
     "list": []
-  }
+  },
+  "links": [
+    {
+      "title": "Langfuse traces",
+      "type": "link",
+      "url": "${langfuse_url}",
+      "targetBlank": true,
+      "icon": "external link",
+      "keepTime": true,
+      "asDropdown": false
+    }
+  ]
 }

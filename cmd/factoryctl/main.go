@@ -17,9 +17,9 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
-	boardgithub "github.com/bolacha/agento/internal/board/github"
-	"github.com/bolacha/agento/internal/config"
-	"github.com/bolacha/agento/internal/factory"
+	boardgithub "github.com/agentarchdev/agentarch/internal/board/github"
+	"github.com/agentarchdev/agentarch/internal/config"
+	"github.com/agentarchdev/agentarch/internal/factory"
 )
 
 func main() {

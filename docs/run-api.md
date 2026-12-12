@@ -245,7 +245,7 @@ start-to-close timeout and at most 20 attempts.
 The handoff resolves the workspace at handoff time, so a workspace provisioned
 after the control plane starts works without a restart. It reads two objects in
 the platform namespace (`SANDBOX_NAMESPACE`), both named
-`agento-board-<workspace_id>`:
+`agentarch-board-<workspace_id>`:
 
 - The Secret carries either an App identity (`app_id`, `installation_id`,
   `private_key`, `webhook_secret`) or a static `token`. When `token` is set,
@@ -277,7 +277,7 @@ larger than the 4,000-character answer cap on purpose: a long single-line
 completion still has its marker in the tail, so it is parsed and cut rather
 than dropped. Both reads share a five-second cap so a slow log API cannot
 consume the handoff's activity budget. The parser takes the content of the
-last parseable `agento-run: completion` line, which the stub runner prints
+last parseable `agentarch-run: completion` line, which the stub runner prints
 after the model response. The answer is trimmed and capped at 4,000
 characters; a longer answer ends with `[output truncated at 4,000 characters]`
 inside the same fenced block. If the retained tail dropped older bytes and no
@@ -285,7 +285,7 @@ completion is in it, the comment says the log is larger than the 1 MiB read
 bound instead of claiming the completion is absent.
 
 When `LANGFUSE_URL` is set, the comment also links the run's trace. The same
-log carries `agento-run: trace <trace_id> span <span_id>`, so the link is
+log carries `agentarch-run: trace <trace_id> span <span_id>`, so the link is
 `<LANGFUSE_URL>/trace/<trace_id>`. The link comes from the head read, so a long
 log cannot push the trace line out of the tail. With the variable unset the
 comment omits the link rather than guessing an address; it also omits the link
@@ -296,7 +296,7 @@ read, is empty, or carries no parseable completion, the comment still posts its
 move and facts and adds `- Output: not attached (<reason>)`. The run's status
 and error are unchanged, and the missing output is not retried. Reading the log
 needs only `get` on `pods/log` in the control-plane namespace; the chart's
-`agento-run-runtime` Role grants exactly that, in addition to the objects the
+`agentarch-run-runtime` Role grants exactly that, in addition to the objects the
 run adapter already reads.
 
 To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
@@ -344,17 +344,17 @@ The adapter injects:
 | Env | Source | Use |
 | --- | --- | --- |
 | `OPENAI_API_KEY` | `run-<id>` Secret, `secretKeyRef` | The run's virtual key. |
-| `AGENTO_CLAIMS_JWT` | `run-<id>` Secret, `secretKeyRef` | Short-lived claims token; not validated by the gateway in this slice. |
+| `AGENTARCH_CLAIMS_JWT` | `run-<id>` Secret, `secretKeyRef` | Short-lived claims token; not validated by the gateway in this slice. |
 | `OPENAI_BASE_URL` | adapter literal from `GATEWAY_URL` | agentgateway's OpenAI-compatible base. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | adapter literal from `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT` | Collector OTLP/HTTP base. |
-| `OTEL_RESOURCE_ATTRIBUTES` | adapter, URL-encoded | The four run identifiers, the key alias, and `agento.config.version`, for any OTel-instrumented runner. |
-| `AGENTO_OTEL_RESOURCE` | adapter, OTLP/JSON | Resource attributes as the `attributes` array the shell posts. |
-| `AGENTO_OTEL_SPAN_ATTRS` | adapter, OTLP/JSON | Span attributes (operation, model, run id) as array contents, so the shell appends only integer usage values. |
-| `AGENTO_MODEL` | adapter, from the resolved agent or the request override | The model the pod asks the gateway for. |
-| `AGENTO_RUNTIME` | adapter, from the snapshot | The runtime bundle the agent resolved to. |
-| `AGENTO_CONFIG_VERSION` | adapter, from the run | The full digest of the workspace snapshot the create read. |
-| `AGENTO_INSTRUCTIONS` | adapter, from the snapshot | The agent's instructions; the SandboxTemplate prompt falls back to its stub text when empty. |
-| `AGENTO_SKILLS` | adapter, from the snapshot | Comma-separated skill names; the stub runner does not load them. |
+| `OTEL_RESOURCE_ATTRIBUTES` | adapter, URL-encoded | The four run identifiers, the key alias, and `agentarch.config.version`, for any OTel-instrumented runner. |
+| `AGENTARCH_OTEL_RESOURCE` | adapter, OTLP/JSON | Resource attributes as the `attributes` array the shell posts. |
+| `AGENTARCH_OTEL_SPAN_ATTRS` | adapter, OTLP/JSON | Span attributes (operation, model, run id) as array contents, so the shell appends only integer usage values. |
+| `AGENTARCH_MODEL` | adapter, from the resolved agent or the request override | The model the pod asks the gateway for. |
+| `AGENTARCH_RUNTIME` | adapter, from the snapshot | The runtime bundle the agent resolved to. |
+| `AGENTARCH_CONFIG_VERSION` | adapter, from the run | The full digest of the workspace snapshot the create read. |
+| `AGENTARCH_INSTRUCTIONS` | adapter, from the snapshot | The agent's instructions; the SandboxTemplate prompt falls back to its stub text when empty. |
+| `AGENTARCH_SKILLS` | adapter, from the snapshot | Comma-separated skill names; the stub runner does not load them. |
 
 The two OTLP/JSON values are built by the adapter with `encoding/json`, so an
 identifier or model name cannot break or inject into the payload. The image is
@@ -370,15 +370,15 @@ response="$(wget -q -O - \
   --header="traceparent: 00-${trace_id}-${span_id}-01" \
   --post-data="${payload}" \
   "${OPENAI_BASE_URL}/chat/completions")"
-# then: one span named agento.run, kind CLIENT, with the model, the run id,
+# then: one span named agentarch.run, kind CLIENT, with the model, the run id,
 # and the usage the completion reported, posted to ${OTEL_EXPORTER_OTLP_ENDPOINT}/v1/traces
 ```
 
 The span is the trace root. Its `traceparent` travels to agentgateway and on to
 LiteLLM, whose FastAPI instrumentation continues the same trace, so the run's
-trace holds both the pod's `agento.run` span and LiteLLM's `chat`/`route`/
+trace holds both the pod's `agentarch.run` span and LiteLLM's `chat`/`route`/
 `POST /v1/chat/completions` spans carrying the key alias. Export is best
-effort: a Collector outage logs `agento-run-span: failed` and does not fail the
+effort: a Collector outage logs `agentarch-run-span: failed` and does not fail the
 run, and the acceptance fails if the span never arrives. The pod never receives
 an upstream provider key, the response line is printed, the key is not, and the
 shell does not use `set -x`.
@@ -414,7 +414,7 @@ Preflight:
 - Port-forward LiteLLM, Temporal, and Langfuse on free local ports. The
   in-cluster LiteLLM is the one agentgateway uses; the optional compose proxy
   on port 4000 is not involved.
-- Read the `agento-board-<workspace_id>` Secret and ConfigMap that
+- Read the `agentarch-board-<workspace_id>` Secret and ConfigMap that
   `scripts/dev/bootstrap-secrets.sh` writes. The local stub accepts any token;
   the script fails before starting the control plane if either object is
   missing.
@@ -424,15 +424,15 @@ The eleven checks, in order:
 | # | Result | What the script records |
 | --- | --- | --- |
 | 1 | Create returns a key, a replay is stable, reads hide it | `201` with `sk-` key; replay `201` with the same `id`; `GET` has no `key` field; `Location` |
-| 2 | One Ready Sandbox, env from the run Secret, no provider key | `Ready=True`; `OPENAI_API_KEY`/`AGENTO_CLAIMS_JWT` refs; adapter-injected telemetry env; pod spec search for provider key names |
-| 3 | The pod log shows a completion through the gateway | `agento-run: calling http://agentgateway...`; completion content, model, token usage; the trace and span ids the pod announced; `agento-run-span:` |
+| 2 | One Ready Sandbox, env from the run Secret, no provider key | `Ready=True`; `OPENAI_API_KEY`/`AGENTARCH_CLAIMS_JWT` refs; adapter-injected telemetry env; pod spec search for provider key names |
+| 3 | The pod log shows a completion through the gateway | `agentarch-run: calling http://agentgateway...`; completion content, model, token usage; the trace and span ids the pod announced; `agentarch-run-span:` |
 | 4 | `GET` walked `pending → running → succeeded` | status timeline, `pod_name`, null `error` |
 | 5 | The key is gone and a second revoke returns 204 | first and second revoke `204`; `/key/info` `status=deleted`; `/v1/models` `401` |
 | 6 | The run's own trace is sliceable by five dimensions; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, LiteLLM spans in the same trace, and the Langfuse v2 five-dimension match; then a synthetic fake-key span read back with `[REDACTED]` |
-| 7 | Eight handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no ConfigMap: error names `ConfigMap control-plane/agento-board-ws-unconfigured`; no Secret: error names `Secret control-plane/agento-board-ws-nosecret`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
+| 7 | Eight handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no ConfigMap: error names `ConfigMap control-plane/agentarch-board-ws-unconfigured`; no Secret: error names `Secret control-plane/agentarch-board-ws-nosecret`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
 | 8 | A bad definition names its file and field; an undefined agent is rejected before a Sandbox | validator and sync exit 1 naming `unknown_field`; the pointer digest is unchanged; create returns `422` naming the agent, the snapshot, and its version, and the Sandbox count does not change |
-| 9 | A run without `model` uses the agent's default and records `model_source=agent` | `config_version` equals the pointer digest; the pod carries `AGENTO_MODEL=deepseek-chat`, `AGENTO_CONFIG_VERSION`, `AGENTO_INSTRUCTIONS`, and `AGENTO_SKILLS`; the read echoes `model_source=agent` |
-| 10 | An explicit model records `model_source=request` | create and read `model_source=request`; the pod's `AGENTO_MODEL` is the requested model |
+| 9 | A run without `model` uses the agent's default and records `model_source=agent` | `config_version` equals the pointer digest; the pod carries `AGENTARCH_MODEL=deepseek-chat`, `AGENTARCH_CONFIG_VERSION`, `AGENTARCH_INSTRUCTIONS`, and `AGENTARCH_SKILLS`; the read echoes `model_source=agent` |
+| 10 | An explicit model records `model_source=request` | create and read `model_source=request`; the pod's `AGENTARCH_MODEL` is the requested model |
 | 11 | A definition change versions the next run while the first run stays pinned | the pointer moves after the source edit; the second run's `config_version` and instructions are the new ones; the first run still reads its original version; the control plane was not restarted |
 
 The preflight, before the numbered checks, also waits for the six listed
@@ -459,7 +459,7 @@ the run key to the evidence: the evidence records the alias and a key shape
 
 Check 6 has two parts, and they use two different traces on purpose:
 
-- **The run's own trace.** The run pod emits an `agento.run` span with the four
+- **The run's own trace.** The run pod emits an `agentarch.run` span with the four
   run identifiers, the key alias, the model, the run id, and the usage it read
   from the completion. The check queries ClickHouse for that span by the key
   alias, asserts the trace id equals the one the pod logged, and asserts every
@@ -530,7 +530,7 @@ The control plane reads:
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP listen port. Acceptance starts its own process on `:18080`. |
 | `METRICS_ADDR` | empty | Second listener for the Prometheus registry, for example `:9090`. Empty turns it off. The chart key is `control-plane.metricsAddr`; the observability stack's ServiceMonitor scrapes it. |
-| `AGENTO_ENV` | `development` | One of `development`, `staging`, `production`, case-insensitive. `production` turns on the guards: it refuses to start without a claims signing key or with a dev auth token set. |
+| `AGENTARCH_ENV` | `development` | One of `development`, `staging`, `production`, case-insensitive. `production` turns on the guards: it refuses to start without a claims signing key or with a dev auth token set. |
 | `LITELLM_URL` | empty | LiteLLM base URL. Empty keeps the key client stubbed. The chart leaves it empty; an in-cluster operator sets `http://litellm:4000`, the Service the chart's LiteLLM subchart renders. |
 | `LITELLM_MASTER_KEY` | empty | Admin credential for `/key/*`, read from Secret key `litellmMasterKey`. Empty leaves the key client stubbed. |
 | `RUN_KEY_TTL` | `24h` | Default execution window when a run sets no `timeout_seconds` and the workspace policy declares no default; the window starts at `running`. The key is minted at create, before the pod exists, so its lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m`: a 3m create-and-scheduling margin plus 1m so the revoke still authenticates. An approval gate adds its window (`internal/runs/lifetime.go`). |
@@ -542,18 +542,18 @@ The control plane reads:
 | `SANDBOX_NAMESPACE` | `control-plane` | Namespace for the run Sandbox and its Secret. |
 | `SANDBOX_TEMPLATE` | `agent-run` | SandboxTemplate blueprint for a run. |
 | `GATEWAY_URL` | `http://agentgateway.agentgateway-system.svc/v1` | Injected into the pod as `OPENAI_BASE_URL`. |
-| `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT` | `http://agento-otel-collector.control-plane.svc:4318` | Injected into the pod as `OTEL_EXPORTER_OTLP_ENDPOINT`. |
+| `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT` | `http://agentarch-otel-collector.control-plane.svc:4318` | Injected into the pod as `OTEL_EXPORTER_OTLP_ENDPOINT`. |
 | `TEMPORAL_HOSTPORT` | `localhost:7233` | Temporal frontend. In-cluster: `temporal-frontend:7233`. |
 | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace. |
-| `TEMPORAL_TASK_QUEUE` | `agento-runs` | Queue shared by the starter and worker. |
+| `TEMPORAL_TASK_QUEUE` | `agentarch-runs` | Queue shared by the starter and worker. |
 | `WORKFLOW_WORKER` | `false` | Start the worker in this process. The chart sets it to `true`. |
 | `FACTORY_SOURCE_DIR` | empty | Directory of team-owned definitions to publish. Empty disables the in-process sync, and `factoryctl sync` is the writer. |
 | `FACTORY_SYNC_INTERVAL` | `30s` | How often the in-process sync republishes. A failed sync leaves the previous pointer in place. |
 | `FACTORY_WORKSPACES` | empty | Comma-separated publication allow-list. Empty publishes nothing: a folder a team merged cannot run until the platform names it here. A non-empty list publishes exactly those folders and skips the rest. |
-| `AGENTO_CLAIMS_PRIVATE_KEY` | empty | PEM-encoded P-256 claims signing key, inline. Set at most one of this and `_FILE`. Empty generates an ephemeral key in development and is a startup error when `AGENTO_ENV=production`. |
-| `AGENTO_CLAIMS_PRIVATE_KEY_FILE` | empty | Path to the same PEM key, for a mounted Secret volume. |
-| `AGENTO_CLAIMS_ISSUER` | `agento-control-plane` | `iss` claim on every run token. |
-| `AGENTO_CLAIMS_AUDIENCE` | `agento-agent` | `aud` claim on every run token. |
+| `AGENTARCH_CLAIMS_PRIVATE_KEY` | empty | PEM-encoded P-256 claims signing key, inline. Set at most one of this and `_FILE`. Empty generates an ephemeral key in development and is a startup error when `AGENTARCH_ENV=production`. |
+| `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` | empty | Path to the same PEM key, for a mounted Secret volume. |
+| `AGENTARCH_CLAIMS_ISSUER` | `agentarch-control-plane` | `iss` claim on every run token. |
+| `AGENTARCH_CLAIMS_AUDIENCE` | `agentarch-agent` | `aud` claim on every run token. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | empty | Dev-only bearer for user-facing routes, read from Secret key `devAuthToken`. Empty rejects every user-facing request. |
 | `INTERNAL_SERVICE_TOKEN` | empty | Bearer for the internal revoke route, read from Secret key `internalToken`. |
 
@@ -575,5 +575,5 @@ consumes with `envFrom`. The board handoff is
 `control-plane.board.provider` and `control-plane.board.apiURL`; the
 per-workspace Secret and ConfigMap are not chart objects, because a team
 provisions them. `docs/secrets.md` lists the credential keys; the
-`agento-control-plane` Secret supplies the master key, the internal token, and
+`agentarch-control-plane` Secret supplies the master key, the internal token, and
 the dev bearer token.

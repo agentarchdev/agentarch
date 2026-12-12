@@ -1,9 +1,9 @@
 {
-  "uid": "agento-capacity",
-  "title": "Agento / Pod resources and capacity",
-  "description": "Requests, limits, and usage against the node's allocatable capacity. Limits are the overcommit signal: the research measured them at 100% of allocatable.",
+  "uid": "agentarch-platform",
+  "title": "AgentArch / Platform health",
+  "description": "Scrape health, control-plane request latency by route, Temporal service latencies, key revocation, and the board-relevant dependencies.",
   "tags": [
-    "agento"
+    "agentarch"
   ],
   "timezone": "browser",
   "schemaVersion": 39,
@@ -19,21 +19,21 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Memory limits / allocatable",
+      "title": "Targets up",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 4,
-        "w": 8,
+        "w": 6,
         "x": 0,
         "y": 0
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(kube_pod_container_resource_limits{resource=\"memory\"}) / sum(kube_node_status_allocatable{resource=\"memory\"})",
+          "expr": "sum(up)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -44,7 +44,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "short",
           "color": {
             "mode": "thresholds"
           },
@@ -76,21 +76,21 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Memory requests / allocatable",
+      "title": "Targets down",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 4,
-        "w": 8,
-        "x": 8,
+        "w": 6,
+        "x": 6,
         "y": 0
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(kube_pod_container_resource_requests{resource=\"memory\"}) / sum(kube_node_status_allocatable{resource=\"memory\"})",
+          "expr": "count(up == 0) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -101,7 +101,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "short",
           "color": {
             "mode": "thresholds"
           },
@@ -133,21 +133,21 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "CPU limits / allocatable",
+      "title": "Collector target",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
         "h": 4,
-        "w": 8,
-        "x": 16,
+        "w": 6,
+        "x": 12,
         "y": 0
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(kube_pod_container_resource_limits{resource=\"cpu\"}) / sum(kube_node_status_allocatable{resource=\"cpu\"})",
+          "expr": "up{job=\"agentarch-otel-collector\"}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -158,7 +158,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "short",
           "color": {
             "mode": "thresholds"
           },
@@ -189,8 +189,65 @@
     },
     {
       "id": 4,
+      "type": "stat",
+      "title": "Temporal frontend up",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"temporal-frontend-headless\"}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto"
+      }
+    },
+    {
+      "id": 5,
       "type": "timeseries",
-      "title": "Node memory: requests, limits, working set",
+      "title": "Scrape health by job",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -204,35 +261,17 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(kube_pod_container_resource_requests{resource=\"memory\"})",
+          "expr": "min by (job) (up)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "requests"
-        },
-        {
-          "refId": "B",
-          "expr": "sum(kube_pod_container_resource_limits{resource=\"memory\"})",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "limits"
-        },
-        {
-          "refId": "C",
-          "expr": "sum(container_memory_working_set_bytes)",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "working set"
+          "legendFormat": "{{job}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "bytes",
+          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "lineWidth": 1,
@@ -259,9 +298,9 @@
       }
     },
     {
-      "id": 5,
+      "id": 6,
       "type": "timeseries",
-      "title": "Memory working set by namespace",
+      "title": "HTTP requests by route",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -275,24 +314,24 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (namespace) (container_memory_working_set_bytes)",
+          "expr": "sum by (route, status) (rate(agentarch_http_requests_total[$__rate_interval]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{namespace}}"
+          "legendFormat": "{{route}} {{status}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "bytes",
+          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "never",
             "stacking": {
-              "mode": "normal",
+              "mode": "none",
               "group": "A"
             }
           }
@@ -312,9 +351,9 @@
       }
     },
     {
-      "id": 6,
-      "type": "table",
-      "title": "Top pods by memory",
+      "id": 7,
+      "type": "timeseries",
+      "title": "HTTP request p95 by route",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -328,36 +367,46 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(10, sum by (namespace, pod) (container_memory_working_set_bytes))",
+          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(agentarch_http_request_duration_seconds_bucket[$__rate_interval])))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{namespace}}/{{pod}}",
-          "instant": true,
-          "range": false
+          "legendFormat": "{{route}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
         },
         "overrides": []
       },
       "options": {
-        "showHeader": true,
-        "sortBy": [
-          {
-            "displayName": "Value",
-            "desc": true
-          }
-        ]
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
       }
     },
     {
-      "id": 7,
-      "type": "table",
-      "title": "Persistent volume usage",
+      "id": 8,
+      "type": "timeseries",
+      "title": "Temporal requests by service",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -371,47 +420,46 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "kubelet_volume_stats_used_bytes",
+          "expr": "sum by (service_name) (rate(service_latency_count[$__rate_interval]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{namespace}}/{{persistentvolumeclaim}} used",
-          "instant": true,
-          "range": false
-        },
-        {
-          "refId": "B",
-          "expr": "kubelet_volume_stats_capacity_bytes",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "{{namespace}}/{{persistentvolumeclaim}} capacity",
-          "instant": true,
-          "range": false
+          "legendFormat": "{{service_name}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "bytes"
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
         },
         "overrides": []
       },
       "options": {
-        "showHeader": true,
-        "sortBy": [
-          {
-            "displayName": "Value",
-            "desc": true
-          }
-        ]
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
       }
     },
     {
-      "id": 8,
+      "id": 9,
       "type": "timeseries",
-      "title": "CPU usage by namespace",
+      "title": "Temporal request p95 by service",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -425,12 +473,65 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (namespace) (rate(container_cpu_usage_seconds_total[$__rate_interval]))",
+          "expr": "histogram_quantile(0.95, sum by (le, service_name) (rate(service_latency_bucket[$__rate_interval])))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{namespace}}"
+          "legendFormat": "{{service_name}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Run key revokes",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 20
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (rate(agentarch_key_revoke_total[$__rate_interval]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "legendFormat": "{{result}}"
         }
       ],
       "fieldConfig": {
@@ -442,7 +543,113 @@
             "fillOpacity": 10,
             "showPoints": "never",
             "stacking": {
-              "mode": "normal",
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Temporal run queries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 28
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (rate(agentarch_temporal_query_total[$__rate_interval]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "legendFormat": "{{result}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Gateway reconciliations",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(agentgateway_controller_reconciliations_total[$__rate_interval])",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "legendFormat": "reconciliations"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
               "group": "A"
             }
           }

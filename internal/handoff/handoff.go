@@ -18,9 +18,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bolacha/agento/internal/board"
-	"github.com/bolacha/agento/internal/board/githubapp"
-	"github.com/bolacha/agento/internal/boardconfig"
+	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/board/githubapp"
+	"github.com/agentarchdev/agentarch/internal/boardconfig"
 )
 
 // ProviderGitHub is the only provider this slice supports.

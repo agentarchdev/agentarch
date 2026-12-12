@@ -10,7 +10,7 @@ metadata:
   name: otel-collector
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/part-of: agentarch-observability
 spec:
   namespaceSelector:
     matchNames:
@@ -31,7 +31,7 @@ metadata:
   name: temporal
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/part-of: agentarch-observability
 spec:
   namespaceSelector:
     matchNames:
@@ -53,7 +53,7 @@ metadata:
   name: agentgateway
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/part-of: agentarch-observability
 spec:
   namespaceSelector:
     matchNames:
@@ -74,7 +74,7 @@ metadata:
   name: agent-sandbox-controller
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/part-of: agentarch-observability
 spec:
   namespaceSelector:
     matchNames:

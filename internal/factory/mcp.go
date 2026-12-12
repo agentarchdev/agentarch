@@ -5,13 +5,13 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bolacha/agento/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 )
 
 // MCPServer is one workspace MCP endpoint from mcp.yaml.
 //
 // Credential is a slot name, never a Secret name: the platform resolves it to
-// agento-mcp-<workspace>-<slot>, so a configuration pull request cannot point
+// agentarch-mcp-<workspace>-<slot>, so a configuration pull request cannot point
 // a run at another workspace's Secret.
 type MCPServer = mcpconfig.Server
 

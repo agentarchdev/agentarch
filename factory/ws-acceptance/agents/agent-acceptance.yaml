@@ -4,4 +4,4 @@ model: deepseek-chat
 skills:
   - go-testing
 instructions: |
-  Reply with exactly: agento-run-ok
+  Reply with exactly: agentarch-run-ok

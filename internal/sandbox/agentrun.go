@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bolacha/agento/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 )
 
 // ErrNotImplemented is returned by Stub. It is never wrapped, so callers can

@@ -14,7 +14,7 @@ func agentWithSkills(skills ...string) string {
 		block.WriteString("  - " + skill + "\n")
 	}
 	return "agent: coder\nruntime: stub-shell\nskills:\n" + block.String() +
-		"instructions: |\n  Reply with exactly: agento-run-ok\n"
+		"instructions: |\n  Reply with exactly: agentarch-run-ok\n"
 }
 
 func fieldFinding(t *testing.T, err error, field string) *FieldError {

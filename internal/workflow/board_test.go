@@ -12,10 +12,10 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
-	"github.com/bolacha/agento/internal/board"
-	"github.com/bolacha/agento/internal/handoff"
-	"github.com/bolacha/agento/internal/runs"
-	"github.com/bolacha/agento/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/handoff"
+	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
 
 // executeWith runs the workflow with a specific input. execute in

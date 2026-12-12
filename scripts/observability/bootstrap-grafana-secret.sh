@@ -4,7 +4,7 @@
 # password is generated here and never printed or committed, so the chart can
 # name a Secret without any literal credential passing through a values file.
 #
-#   agento-grafana-admin  admin-user and admin-password for the Grafana login
+#   agentarch-grafana-admin  admin-user and admin-password for the Grafana login
 #
 # Re-running keeps an existing Secret, so rotating the password is a delete
 # followed by this script. `make observability` calls it before the Helm
@@ -30,14 +30,14 @@ if ! kubectl get namespace "$NAMESPACE" >/dev/null 2>&1; then
   echo "namespace $NAMESPACE created"
 fi
 
-if kubectl -n "$NAMESPACE" get secret agento-grafana-admin >/dev/null 2>&1; then
-  echo "secret agento-grafana-admin exists; keeping it"
+if kubectl -n "$NAMESPACE" get secret agentarch-grafana-admin >/dev/null 2>&1; then
+  echo "secret agentarch-grafana-admin exists; keeping it"
 else
-  kubectl -n "$NAMESPACE" create secret generic agento-grafana-admin \
+  kubectl -n "$NAMESPACE" create secret generic agentarch-grafana-admin \
     --from-literal=admin-user=admin \
     --from-literal=admin-password="$(openssl rand -hex 24)" >/dev/null
-  echo "secret agento-grafana-admin created"
+  echo "secret agentarch-grafana-admin created"
 fi
 
 echo "read the password with:"
-echo "  kubectl -n $NAMESPACE get secret agento-grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d"
+echo "  kubectl -n $NAMESPACE get secret agentarch-grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d"

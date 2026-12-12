@@ -7,7 +7,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/bolacha/agento/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/metrics"
 )
 
 func TestMetricsHandlerPublishesPlatformNames(t *testing.T) {
@@ -22,19 +22,19 @@ func TestMetricsHandlerPublishesPlatformNames(t *testing.T) {
 	handler.Timer(metrics.RunDurationName).Record(90 * time.Second)
 
 	want := `
-# HELP agento_run_terminal_total Runs that reached a terminal status.
-# TYPE agento_run_terminal_total counter
-agento_run_terminal_total{status="succeeded"} 1
-# HELP agento_run_startup_total Run startup outcomes.
-# TYPE agento_run_startup_total counter
-agento_run_startup_total{result="ready"} 1
-# HELP agento_budget_classification_total Budget classifications by result.
-# TYPE agento_budget_classification_total counter
-agento_budget_classification_total{result="ready"} 1
+# HELP agentarch_run_terminal_total Runs that reached a terminal status.
+# TYPE agentarch_run_terminal_total counter
+agentarch_run_terminal_total{status="succeeded"} 1
+# HELP agentarch_run_startup_total Run startup outcomes.
+# TYPE agentarch_run_startup_total counter
+agentarch_run_startup_total{result="ready"} 1
+# HELP agentarch_budget_classification_total Budget classifications by result.
+# TYPE agentarch_budget_classification_total counter
+agentarch_budget_classification_total{result="ready"} 1
 `
 	if err := testutil.GatherAndCompare(m.Gatherer(), strings.NewReader(want),
-		"agento_run_terminal_total", "agento_run_startup_total",
-		"agento_budget_classification_total"); err != nil {
+		"agentarch_run_terminal_total", "agentarch_run_startup_total",
+		"agentarch_budget_classification_total"); err != nil {
 		t.Fatal(err)
 	}
 	if got := histogramSamples(t, m, metrics.RunDurationName); got != 1 {

@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bolacha/agento/internal/runs"
-	"github.com/bolacha/agento/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/sandbox"
 	"go.temporal.io/sdk/testsuite"
 
 	"go.temporal.io/sdk/temporal"
@@ -21,7 +21,7 @@ func signalApproval(env *testsuite.TestWorkflowEnvironment, signal ApprovalSigna
 
 func TestInputPinsTimeoutAndConfigSource(t *testing.T) {
 	source := &runs.ConfigSource{
-		Repository: "https://github.com/acme/agento-config.git",
+		Repository: "https://github.com/acme/agentarch-config.git",
 		Commit:     "0123456789abcdef0123456789abcdef01234567",
 	}
 	in := InputFromRequest(runs.StartRequest{

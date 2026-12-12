@@ -26,8 +26,8 @@ import (
 
 // Defaults for the token's identifying fields.
 const (
-	DefaultIssuer   = "agento-control-plane"
-	DefaultAudience = "agento-agent"
+	DefaultIssuer   = "agentarch-control-plane"
+	DefaultAudience = "agentarch-agent"
 	algorithm       = "ES256"
 )
 

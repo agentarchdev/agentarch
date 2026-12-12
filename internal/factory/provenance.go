@@ -25,8 +25,8 @@ type Provenance struct {
 // mutable even on an immutable ConfigMap, so a re-sync can refresh them
 // without rewriting the versioned data.
 const (
-	AnnotationRepository = "agento/factory.source.repository"
-	AnnotationCommit     = "agento/factory.source.commit"
+	AnnotationRepository = "agentarch/factory.source.repository"
+	AnnotationCommit     = "agentarch/factory.source.commit"
 )
 
 // commitPattern matches a SHA-1 or SHA-256 object id. git-sync and git only

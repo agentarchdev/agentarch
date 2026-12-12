@@ -43,8 +43,8 @@ func TestResolveWithStaticToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	if ws.Name != "agento-board-ws-1" {
-		t.Fatalf("name = %q, want agento-board-ws-1", ws.Name)
+	if ws.Name != "agentarch-board-ws-1" {
+		t.Fatalf("name = %q, want agentarch-board-ws-1", ws.Name)
 	}
 	if ws.ProjectNumber != "7" || ws.SuccessColumn != "Review" || ws.FailureColumn != "Blocked" {
 		t.Fatalf("workspace = %+v, want the configured mapping", ws)
@@ -80,7 +80,7 @@ func TestResolveMissingConfigMapNamesTheObject(t *testing.T) {
 	if err == nil {
 		t.Fatal("resolve succeeded, want an error")
 	}
-	if !strings.Contains(err.Error(), "ConfigMap") || !strings.Contains(err.Error(), "agento-board-ws-3") {
+	if !strings.Contains(err.Error(), "ConfigMap") || !strings.Contains(err.Error(), "agentarch-board-ws-3") {
 		t.Fatalf("error = %q, want the object named", err)
 	}
 	if !errors.Is(err, ErrNotConfigured) {
@@ -161,7 +161,7 @@ func TestCredentialsMissingSecretIsNotConfigured(t *testing.T) {
 	if !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("error = %v, want ErrNotConfigured", err)
 	}
-	if !strings.Contains(err.Error(), "Secret control-plane/agento-board-ws-1") {
+	if !strings.Contains(err.Error(), "Secret control-plane/agentarch-board-ws-1") {
 		t.Fatalf("error = %v, want the Secret named", err)
 	}
 }

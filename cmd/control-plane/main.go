@@ -1,4 +1,4 @@
-// Command control-plane serves the agento run API.
+// Command control-plane serves the AgentArch run API.
 //
 // The run routes in api/openapi/control-plane.yaml are registered here. Phase
 // 2 wires them over the litellm and sandbox stubs; later phases replace each
@@ -24,22 +24,22 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
-	"github.com/bolacha/agento/internal/auth"
-	"github.com/bolacha/agento/internal/board"
-	boardgithub "github.com/bolacha/agento/internal/board/github"
-	"github.com/bolacha/agento/internal/board/githubapp"
-	"github.com/bolacha/agento/internal/boardconfig"
-	"github.com/bolacha/agento/internal/claims"
-	"github.com/bolacha/agento/internal/config"
-	"github.com/bolacha/agento/internal/factory"
-	"github.com/bolacha/agento/internal/handoff"
-	"github.com/bolacha/agento/internal/httpapi"
-	"github.com/bolacha/agento/internal/litellm"
-	"github.com/bolacha/agento/internal/metrics"
-	"github.com/bolacha/agento/internal/runs"
-	"github.com/bolacha/agento/internal/sandbox"
-	"github.com/bolacha/agento/internal/sandbox/k8s"
-	runworkflow "github.com/bolacha/agento/internal/workflow"
+	"github.com/agentarchdev/agentarch/internal/auth"
+	"github.com/agentarchdev/agentarch/internal/board"
+	boardgithub "github.com/agentarchdev/agentarch/internal/board/github"
+	"github.com/agentarchdev/agentarch/internal/board/githubapp"
+	"github.com/agentarchdev/agentarch/internal/boardconfig"
+	"github.com/agentarchdev/agentarch/internal/claims"
+	"github.com/agentarchdev/agentarch/internal/config"
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/handoff"
+	"github.com/agentarchdev/agentarch/internal/httpapi"
+	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/sandbox/k8s"
+	runworkflow "github.com/agentarchdev/agentarch/internal/workflow"
 )
 
 const version = "0.1.0"
@@ -202,7 +202,7 @@ func buildHandoff(logger *slog.Logger, namespace string) (runworkflow.HandoffRun
 	return runner, nil
 }
 
-// buildClaimsSigner loads the ES256 key from AGENTO_CLAIMS_PRIVATE_KEY or its
+// buildClaimsSigner loads the ES256 key from AGENTARCH_CLAIMS_PRIVATE_KEY or its
 // file, and generates an ephemeral key in development when neither is set.
 func buildClaimsSigner(logger *slog.Logger, environment string) (*claims.ES256, error) {
 	rawKey, err := config.ClaimsPrivateKey()
@@ -214,7 +214,7 @@ func buildClaimsSigner(logger *slog.Logger, environment string) (*claims.ES256, 
 		return nil, err
 	}
 	if rawKey != "" && keyFile != "" {
-		return nil, errors.New("set only one of AGENTO_CLAIMS_PRIVATE_KEY and AGENTO_CLAIMS_PRIVATE_KEY_FILE")
+		return nil, errors.New("set only one of AGENTARCH_CLAIMS_PRIVATE_KEY and AGENTARCH_CLAIMS_PRIVATE_KEY_FILE")
 	}
 
 	var pemBytes []byte
@@ -225,21 +225,21 @@ func buildClaimsSigner(logger *slog.Logger, environment string) (*claims.ES256, 
 		pemBytes, err = os.ReadFile(keyFile)
 		if err != nil {
 			// The path is configuration, not the credential itself.
-			return nil, fmt.Errorf("read AGENTO_CLAIMS_PRIVATE_KEY_FILE %q: %w", keyFile, err)
+			return nil, fmt.Errorf("read AGENTARCH_CLAIMS_PRIVATE_KEY_FILE %q: %w", keyFile, err)
 		}
 	}
 
 	var key *ecdsa.PrivateKey
 	if len(pemBytes) == 0 {
 		if environment == config.EnvProduction {
-			return nil, errors.New("AGENTO_CLAIMS_PRIVATE_KEY is required when AGENTO_ENV=production")
+			return nil, errors.New("AGENTARCH_CLAIMS_PRIVATE_KEY is required when AGENTARCH_ENV=production")
 		}
 		generated, err := claims.GenerateKey()
 		if err != nil {
 			return nil, err
 		}
 		key = generated
-		logger.Warn("AGENTO_CLAIMS_PRIVATE_KEY is unset: using an ephemeral signing key")
+		logger.Warn("AGENTARCH_CLAIMS_PRIVATE_KEY is unset: using an ephemeral signing key")
 	} else {
 		parsed, err := claims.ParsePEM(pemBytes)
 		if err != nil {

@@ -20,12 +20,12 @@ records that boundary.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: agento-otel-collector
+  name: agentarch-otel-collector
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: agento-otel-collector
-    app.kubernetes.io/part-of: agento
-    agento.dev/component: telemetry
+    app.kubernetes.io/name: agentarch-otel-collector
+    app.kubernetes.io/part-of: agentarch
+    agentarch.dev/component: telemetry
 data:
   relay: |
     receivers:

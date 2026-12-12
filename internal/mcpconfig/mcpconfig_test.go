@@ -7,7 +7,7 @@ import (
 )
 
 func TestSecretNameIsDerivedFromWorkspaceAndSlot(t *testing.T) {
-	if got := SecretName("ws-alpha", "github"); got != "agento-mcp-ws-alpha-github" {
+	if got := SecretName("ws-alpha", "github"); got != "agentarch-mcp-ws-alpha-github" {
 		t.Fatalf("SecretName() = %q, want the platform-owned name", got)
 	}
 }

@@ -9,7 +9,7 @@ it as an immutable snapshot, and every run records which snapshot it used.
 ## One repository per company installation
 
 A company installation keeps exactly one configuration repository, for example
-`company-agento-config-repo`; the name is the company's choice. It holds every
+`company-agentarch-config-repo`; the name is the company's choice. It holds every
 team's definitions, so there is one source, one revision, one allow-list, and
 one audit trail:
 
@@ -95,7 +95,7 @@ model: deepseek-chat             # optional; see the model order below
 skills:
   - go-testing                   # must appear in the bundle's skills list
 instructions: |
-  Reply with exactly: agento-run-ok
+  Reply with exactly: agentarch-run-ok
 ```
 
 `factory.yaml` sets the defaults an agent inherits when it names nothing:
@@ -141,7 +141,7 @@ bundles:
     skills:
       - go-testing
     env:
-      - name: AGENTO_RUNNER
+      - name: AGENTARCH_RUNNER
         value: stub-shell
 models:
   deepseek-chat:
@@ -197,7 +197,7 @@ a `workflow_call` workflow. The caller's tree is checked out, the validator is
 checked out at a ref the caller pins, and the same command runs.
 
 ```yaml
-# .github/workflows/factory.yml in company-agento-config-repo
+# .github/workflows/factory.yml in company-agentarch-config-repo
 name: factory
 on:
   pull_request:
@@ -205,16 +205,16 @@ on:
     branches: [main]
 jobs:
   validate:
-    uses: acme/agento/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
+    uses: acme/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-repository: acme/agento      # the platform repository
+      validator-repository: acme/agentarch      # the platform repository
       validator-ref: 0123456789abcdef0123456789abcdef01234567
     secrets:
-      validator-token: ${{ secrets.VALIDATOR_TOKEN }}   # Contents: Read on acme/agento
+      validator-token: ${{ secrets.VALIDATOR_TOKEN }}   # Contents: Read on acme/agentarch
 ```
 
-`acme/agento` stands for the platform repository: the company's copy of this
+`acme/agentarch` stands for the platform repository: the company's copy of this
 repository, in the same organization as the config repository.
 
 Inputs:
@@ -223,7 +223,7 @@ Inputs:
 | --- | --- | --- |
 | `source-path` | `.` | The tree inside the caller repository. |
 | `validator-ref` | `main` | The validator commit or branch. Pin a commit so review and publish run the same loader. |
-| `validator-repository` | `bolacha/agento` | Defaults to this repository. A company copy passes its own platform repository. |
+| `validator-repository` | `agentarchdev/agentarch` | Defaults to this repository. A company copy passes its own platform repository. |
 | `go-version` | `1.27.x` | Toolchain for the validator module. |
 
 The workflow needs a GitHub-hosted Ubuntu runner, Go 1.27 through
@@ -255,7 +255,7 @@ fails (observed):
 
 ```text
 remote: Repository not found.
-##[error]fatal: repository 'https://github.com/bolacha/agento/' not found
+##[error]fatal: repository 'https://github.com/agentarchdev/agentarch/' not found
 The process '/usr/bin/git' failed with exit code 128
 ```
 
@@ -286,13 +286,13 @@ platform's allow-list.
 workspace version plus one pointer per listed workspace:
 
 ```text
-agento-factory-<workspace>-<digest12>   immutable: version=<digest>, factory=<workspace settings JSON>, agent.<name>=<json>
-agento-factory-<workspace>              pointer: current=<name>, version=<digest>
+agentarch-factory-<workspace>-<digest12>   immutable: version=<digest>, factory=<workspace settings JSON>, agent.<name>=<json>
+agentarch-factory-<workspace>              pointer: current=<name>, version=<digest>
 ```
 
 When the tree came from a Git checkout, both objects also carry the source
-annotations `agento/factory.source.repository` and
-`agento/factory.source.commit`; see
+annotations `agentarch/factory.source.repository` and
+`agentarch/factory.source.commit`; see
 [Which commit produced a version](#which-commit-produced-a-version).
 
 `<digest>` is the SHA-256 of canonical JSON of the resolved workspace: agents
@@ -320,7 +320,7 @@ never inside it, so two commits that resolve to the same content are still one
 version; the object name, the data, and what a run records do not change.
 
 - The immutable snapshot and the pointer carry
-  `agento/factory.source.repository` and `agento/factory.source.commit`.
+  `agentarch/factory.source.repository` and `agentarch/factory.source.commit`.
 - `factoryctl sync` prints `source <repository>@<commit>`, and the control
   plane's watcher logs the same pair on each pass.
 - Annotations are metadata. A later sync whose content digest is unchanged can
@@ -328,8 +328,8 @@ version; the object name, the data, and what a run records do not change.
   object name stay fixed.
 
 ```text
-source git@github.com:acme/company-agento-config-repo.git@0123456789abcdef0123456789abcdef01234567
-wrote configmap/agento-factory-ws-acceptance-0123456789ab (version 0123456789ab...)
+source git@github.com:acme/company-agentarch-config-repo.git@0123456789abcdef0123456789abcdef01234567
+wrote configmap/agentarch-factory-ws-acceptance-0123456789ab (version 0123456789ab...)
 ```
 
 The commit is read from the checkout, not from a hand-set value. The control
@@ -377,8 +377,8 @@ Each run returns and stores:
   supplied one.
 
 The workflow copies the resolved agent into its own state at start
-(`AGENTO_RUNTIME`, `AGENTO_MODEL`, `AGENTO_CONFIG_VERSION`,
-`AGENTO_INSTRUCTIONS`, `AGENTO_SKILLS`, plus the bundle's env). A definition
+(`AGENTARCH_RUNTIME`, `AGENTARCH_MODEL`, `AGENTARCH_CONFIG_VERSION`,
+`AGENTARCH_INSTRUCTIONS`, `AGENTARCH_SKILLS`, plus the bundle's env). A definition
 change after the create cannot alter an in-flight run; a run keeps the version
 it started with.
 
@@ -438,7 +438,7 @@ because a snapshot's name embeds the digest the sync just computed, so it
 cannot be listed in `resourceNames` before it exists. This is accepted for the
 single sync service account. The residual is that least privilege is not
 enforced per object name: `update`, `patch`, and `delete` are allowed on every
-ConfigMap in the namespace, not only `agento-factory-*`, and the sync's own
+ConfigMap in the namespace, not only `agentarch-factory-*`, and the sync's own
 code is the boundary that limits which objects it writes.
 
 ## Local loop
@@ -446,7 +446,7 @@ code is the boundary that limits which objects it writes.
 ```sh
 make factory-validate           # the same loader CI runs
 make factory-sync               # publish FACTORY_WORKSPACES (default ws-acceptance)
-kubectl -n control-plane get configmap -l agento/factory=pointer
+kubectl -n control-plane get configmap -l agentarch/factory=pointer
 ```
 
 `make factory-sync` publishes the workspaces in `FACTORY_WORKSPACES`, which
@@ -479,7 +479,7 @@ control-plane:
       - ws-teamconfig
     gitSync:
       enabled: true
-      repository: https://github.com/example/agento.git
+      repository: https://github.com/example/agentarch.git
       # A SHA pins the reviewed commit; a branch name tracks it.
       revision: 0123456789abcdef0123456789abcdef01234567
       period: 30s
@@ -509,14 +509,14 @@ image's `--dest` flag is deprecated in favour of `--link`, and the chart's
   snapshots being immutable and on the ConfigMap RBAC boundary; a cluster
   writer that can forge both objects is outside the threat model this slice
   covers.
-- **Instructions.** 64 KiB per agent, carried as `AGENTO_INSTRUCTIONS`. The
+- **Instructions.** 64 KiB per agent, carried as `AGENTARCH_INSTRUCTIONS`. The
   snapshot ConfigMap has a 1 MiB limit and shares it with the rest of the pod
   env; Kubernetes' own encoding adds overhead. A volume for larger instructions
   is deferred until an agent needs more than the cap.
 - **Skills.** A skill is a name in the bundle's `skills` list. The shipped stub
-  runner does not read `AGENTO_SKILLS`; the acceptance proves the variable and
+  runner does not read `AGENTARCH_SKILLS`; the acceptance proves the variable and
   its value reach the pod. A real bundle's runner resolves one level from
-  `AGENTO_SKILLS` and does not follow skill dependencies; a bundle that ships a
+  `AGENTARCH_SKILLS` and does not follow skill dependencies; a bundle that ships a
   skill is responsible for its own tools.
 - **ConfigMap keys.** Kubernetes ConfigMap keys cannot contain `/`, so one
   agent's data is stored under `agent.<name>` rather than `agents/<name>`.

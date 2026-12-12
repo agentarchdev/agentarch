@@ -14,17 +14,17 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/bolacha/agento/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 )
 
 // Object naming and labels. One snapshot per digest and one pointer per
 // workspace make the version explicit in the object name, so a run's recorded
 // version can be traced back without a second index.
 const (
-	ObjectPrefix   = "agento-factory-"
-	LabelKind      = "agento/factory"
-	LabelWorkspace = "agento/factory.workspace"
-	LabelVersion   = "agento/factory.version"
+	ObjectPrefix   = "agentarch-factory-"
+	LabelKind      = "agentarch/factory"
+	LabelWorkspace = "agentarch/factory.workspace"
+	LabelVersion   = "agentarch/factory.version"
 
 	KindPointer  = "pointer"
 	KindSnapshot = "snapshot"

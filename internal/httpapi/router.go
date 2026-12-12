@@ -11,11 +11,11 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/bolacha/agento/internal/auth"
-	"github.com/bolacha/agento/internal/factory"
-	"github.com/bolacha/agento/internal/litellm"
-	"github.com/bolacha/agento/internal/metrics"
-	"github.com/bolacha/agento/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/auth"
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // Deps are the handlers' collaborators. Every field except Logger is

@@ -7,7 +7,7 @@ import (
 
 	sdkworkflow "go.temporal.io/sdk/workflow"
 
-	"github.com/bolacha/agento/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // ApprovalSignal is the payload the approval endpoint sends. Workflow history

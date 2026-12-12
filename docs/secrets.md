@@ -13,7 +13,7 @@
 
 The local profile disables the control-plane subchart, so
 `scripts/dev/bootstrap-secrets.sh` (called by `make telemetry-install`) writes
-the same literals into the `agento-control-plane` Secret by hand. Enabling the
+the same literals into the `agentarch-control-plane` Secret by hand. Enabling the
 subchart renders them from `control-plane.devSecrets` instead.
 
 CI enforces the convention: the `guard` job fails if the `local-dev` marker
@@ -39,11 +39,11 @@ would.
 
 | Secret | Keys | Source |
 | --- | --- | --- |
-| `agento-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true` (`deploy/charts/control-plane/templates/deployment.yaml:96-103`). |
-| `agento-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
+| `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true` (`deploy/charts/control-plane/templates/deployment.yaml:96-103`). |
+| `agentarch-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `langfuse-init` | `LANGFUSE_INIT_ORG_*`, `LANGFUSE_INIT_PROJECT_*`, `LANGFUSE_INIT_USER_*` | Generated once (`pk-lf-`/`sk-lf-` keys). Langfuse's headless init consumes it through `langfuse.additionalEnvFrom`. |
 | `langfuse-otel-auth` | `LANGFUSE_OTLP_AUTH` | Always derived from `langfuse-init` as `base64(public:secret)`, so deleting this Secret repairs the exporter instead of leaving a stale pair. |
-| `agento-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
+| `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
 
 The provider and Langfuse Secrets are created only when missing, so re-running
 the install keeps the running deployment's credentials stable. The first run
@@ -53,12 +53,12 @@ it in. No script prints a secret value.
 The optional `claimsPrivateKey` is the exception to "generated once": when it
 is absent the binary generates an ephemeral P-256 key at startup, which is what
 local development uses, so every restart invalidates tokens signed by the
-previous one. With `AGENTO_ENV=production` an absent key is a startup error
+previous one. With `AGENTARCH_ENV=production` an absent key is a startup error
 instead (`cmd/control-plane/main.go:195-238`).
 
-The board pair is re-applied on every run, like `agento-control-plane`: the
+The board pair is re-applied on every run, like `agentarch-control-plane`: the
 stub accepts any token, so there is nothing to preserve. A workspace's objects
-are named `agento-board-<workspace_id>` in the platform namespace, and the
+are named `agentarch-board-<workspace_id>` in the platform namespace, and the
 handoff reads both at handoff time. The Secret carries either an App identity
 (`app_id`, `installation_id`, `private_key`, `webhook_secret`) or a static
 `token`, which wins when set. The ConfigMap of the same name carries
@@ -71,7 +71,7 @@ mapping and the factory sync writes one immutable snapshot per version plus a
 pointer per workspace. That ConfigMap grant is namespace-wide rather than
 per-name because a snapshot's name embeds a content digest the sync computes;
 `resourceNames` cannot scope an object that does not exist yet. The sync's code,
-not RBAC, bounds creation to `agento-factory-*` objects.
+not RBAC, bounds creation to `agentarch-factory-*` objects.
 
 If `langfuse-init` is missing while the Langfuse Postgres volume still exists,
 the bootstrap script stops instead of generating new keys: that database keeps
@@ -96,11 +96,11 @@ run starts.
 | `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
-| `AGENTO_CLAIMS_PRIVATE_KEY` | Secret key `claimsPrivateKey`, optional | PEM-encoded P-256 signing key. Absent, the binary generates an ephemeral key, or refuses to start when `AGENTO_ENV=production`. `AGENTO_CLAIMS_PRIVATE_KEY_FILE` takes a path instead, for a mounted volume. |
+| `AGENTARCH_CLAIMS_PRIVATE_KEY` | Secret key `claimsPrivateKey`, optional | PEM-encoded P-256 signing key. Absent, the binary generates an ephemeral key, or refuses to start when `AGENTARCH_ENV=production`. `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` takes a path instead, for a mounted volume. |
 
-The chart does not set `AGENTO_ENV`, `AGENTO_CLAIMS_ISSUER`, or
-`AGENTO_CLAIMS_AUDIENCE`: the defaults are `development`,
-`agento-control-plane`, and `agento-agent` (`internal/config/config.go:73-105,285-356`).
+The chart does not set `AGENTARCH_ENV`, `AGENTARCH_CLAIMS_ISSUER`, or
+`AGENTARCH_CLAIMS_AUDIENCE`: the defaults are `development`,
+`agentarch-control-plane`, and `agentarch-agent` (`internal/config/config.go:73-105,285-356`).
 Secret keys are referenced with `optional: true`, so a deployment without them
 starts and answers 401 instead of crash-looping. The chart never inlines these
 values as `env` literals.
@@ -113,10 +113,10 @@ with an ownerReference. It has exactly two keys:
 | Key | Use |
 | --- | --- |
 | `OPENAI_API_KEY` | The run-scoped LiteLLM virtual key. The pod reads it with `secretKeyRef`. |
-| `AGENTO_CLAIMS_JWT` | The short-lived claims token the gateway would validate when the policy lands. |
+| `AGENTARCH_CLAIMS_JWT` | The short-lived claims token the gateway would validate when the policy lands. |
 
 The pod template never contains the key value. `OPENAI_API_KEY` and
-`AGENTO_CLAIMS_JWT` are `secretKeyRef`s; there is no provider key
+`AGENTARCH_CLAIMS_JWT` are `secretKeyRef`s; there is no provider key
 (`DEEPSEEK_API_KEY`, `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`,
 `LANGFUSE_SECRET_KEY`) in the pod spec. Provider credentials are mounted only
 by LiteLLM in the control-plane namespace, not by the run pod.
@@ -142,7 +142,7 @@ response must be 204.
 ## Acceptance and dev tokens
 
 `make acceptance` reads `devAuthToken`, `internalToken`, and
-`litellmMasterKey` from the `agento-control-plane` Secret. It starts a host
+`litellmMasterKey` from the `agentarch-control-plane` Secret. It starts a host
 control plane with `CONTROL_PLANE_DEV_AUTH_TOKEN` and
 `INTERNAL_SERVICE_TOKEN` in its environment, and calls the user routes with the
 dev bearer. It reads the run key only from the create response, keeps it in a

@@ -54,7 +54,7 @@ BUDGET_USD="${BUDGET_USD:-0.10}"
 # A model absent from dev/litellm-config.yaml's model_list. LiteLLM rejects the
 # request before calling an upstream, so the runner exits 1 deterministically
 # instead of timing out. Check 7 uses it to drive a real failed run.
-UNKNOWN_MODEL="${UNKNOWN_MODEL:-agento-acceptance-unknown-model}"
+UNKNOWN_MODEL="${UNKNOWN_MODEL:-agentarch-acceptance-unknown-model}"
 WORKSPACE_ID="ws-acceptance"
 PROJECT_ID="proj-acceptance"
 SPEC_ID="spec-acceptance"
@@ -134,7 +134,7 @@ cleanup() {
   stop_pid "$CP_PID"
   if [ "${KEEP_RESOURCES:-0}" != "1" ]; then
     for extra in ${EXTRA_FACTORY_WORKSPACES:-}; do
-      kubectl -n control-plane delete configmap -l "agento/factory.workspace=$extra" --ignore-not-found >/dev/null 2>&1
+      kubectl -n control-plane delete configmap -l "agentarch/factory.workspace=$extra" --ignore-not-found >/dev/null 2>&1
     done
   fi
   stop_pid "$BOARD_STUB_PID"
@@ -300,7 +300,7 @@ temporal_path_ready() {
 # under test is the real one. The workspace Secret and ConfigMap the handoff
 # reads are the objects bootstrap-secrets.sh writes.
 start_board_stub() {
-  local name="agento-board-$WORKSPACE_ID" kind
+  local name="agentarch-board-$WORKSPACE_ID" kind
   for kind in secret configmap; do
     if ! kubectl -n control-plane get "$kind" "$name" >/dev/null 2>&1; then
       fail "$kind/$name is missing; make telemetry-install runs bootstrap-secrets.sh, which creates it"
@@ -338,7 +338,7 @@ prepare_factory_source() {
   mkdir -p "$root"
   cp -R "$ACCEPT_ROOT/factory/." "$root/"
   for ws in ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn ws-unlisted; do
-    instructions="Reply with exactly: agento-run-ok"
+    instructions="Reply with exactly: agentarch-run-ok"
     if [ "$ws" = ws-teamconfig ]; then
       instructions="Reply with exactly: team-config-v1"
     fi
@@ -359,7 +359,7 @@ wait_factory_pointer() {
   local ws="$1" timeout="${2:-60}"
   local deadline=$(( $(date +%s) + timeout ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if [ -n "$(kubectl -n control-plane get configmap "agento-factory-$ws" \
+    if [ -n "$(kubectl -n control-plane get configmap "agentarch-factory-$ws" \
       -o jsonpath='{.data.version}' 2>/dev/null || true)" ]; then
       return 0
     fi
@@ -374,7 +374,7 @@ wait_factory_version() {
   local ws="$1" old="$2" timeout="${3:-60}" deadline current
   deadline=$(( $(date +%s) + timeout ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    current=$(kubectl -n control-plane get configmap "agento-factory-$ws" \
+    current=$(kubectl -n control-plane get configmap "agentarch-factory-$ws" \
       -o jsonpath='{.data.version}' 2>/dev/null || true)
     if [ -n "$current" ] && [ "$current" != "$old" ]; then
       return 0
@@ -459,8 +459,8 @@ preflight() {
   kube_version=$(kubectl get --raw /version 2>/dev/null | jq -r '.gitVersion // "unknown"' 2>/dev/null || true)
   note "Kubernetes ${kube_version:-unknown}"
   local release_rev
-  release_rev=$(helm -n control-plane list -o json 2>/dev/null | jq -r '.[] | select(.name=="agento") | .revision' 2>/dev/null || true)
-  note "release agento revision: ${release_rev:-unknown}"
+  release_rev=$(helm -n control-plane list -o json 2>/dev/null | jq -r '.[] | select(.name=="agentarch") | .revision' 2>/dev/null || true)
+  note "release agentarch revision: ${release_rev:-unknown}"
   if port_open "$CP_PORT"; then
     fail "port $CP_PORT is already in use; stop the process on it and rerun"
     return 1
@@ -471,7 +471,7 @@ preflight() {
   wait_workload deployment litellm 240
   wait_workload deployment langfuse-web 300
   wait_workload deployment langfuse-worker 300
-  wait_workload deployment agento-otel-collector 180
+  wait_workload deployment agentarch-otel-collector 180
   wait_workload deployment temporal-frontend 240
   # Starting a workflow needs the history and matching services, not just the
   # frontend. The install restarts the Temporal pods, and a frontend that is
@@ -499,14 +499,14 @@ preflight() {
   start_forward control-plane temporal-frontend "$TEMPORAL_PORT:7233" temporal || return 1
   start_forward control-plane langfuse-web "$LANGFUSE_PORT:3000" langfuse || return 1
   temporal_path_ready 60 || return 1
-  DEV_TOKEN=$(kget_secret control-plane agento-control-plane devAuthToken || true)
-  INTERNAL_TOKEN=$(kget_secret control-plane agento-control-plane internalToken || true)
-  LITELLM_MASTER_KEY=$(kget_secret control-plane agento-control-plane litellmMasterKey || true)
+  DEV_TOKEN=$(kget_secret control-plane agentarch-control-plane devAuthToken || true)
+  INTERNAL_TOKEN=$(kget_secret control-plane agentarch-control-plane internalToken || true)
+  LITELLM_MASTER_KEY=$(kget_secret control-plane agentarch-control-plane litellmMasterKey || true)
   if [ -z "$DEV_TOKEN" ] || [ -z "$INTERNAL_TOKEN" ] || [ -z "$LITELLM_MASTER_KEY" ]; then
     fail "control-plane Secret is missing devAuthToken, internalToken, or litellmMasterKey"
     return 1
   fi
-  pass "control-plane credentials read from the agento-control-plane Secret"
+  pass "control-plane credentials read from the agentarch-control-plane Secret"
   # Install-time assertion for the Langfuse exporter: the Collector uses the
   # langfuse-init key pair as its Basic auth. If Postgres persisted old keys
   # while langfuse-init was recreated, every pod stays healthy and only trace
@@ -571,15 +571,15 @@ preflight() {
     printf 'LITELLM_URL=%s\n' "$LITELLM_URL"
     printf 'TEMPORAL_HOSTPORT=%s\n' "$TEMPORAL_HOSTPORT"
     printf 'TEMPORAL_NAMESPACE=%s\n' default
-    printf 'TEMPORAL_TASK_QUEUE=%s\n' agento-runs
+    printf 'TEMPORAL_TASK_QUEUE=%s\n' agentarch-runs
     printf 'WORKFLOW_WORKER=%s\n' true
     printf 'RUN_KEY_TTL=%s\n' 24h
     printf 'RUN_STARTUP_TIMEOUT=%ss\n' "$STARTUP_TIMEOUT_SECONDS"
     printf 'SANDBOX_NAMESPACE=%s\n' control-plane
     printf 'SANDBOX_TEMPLATE=%s\n' agent-run
     printf 'GATEWAY_URL=%s\n' 'http://agentgateway.agentgateway-system.svc/v1'
-    printf 'AGENT_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agento-otel-collector.control-plane.svc:4318'
-    printf 'OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agento-otel-collector.control-plane.svc:4317'
+    printf 'AGENT_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agentarch-otel-collector.control-plane.svc:4318'
+    printf 'OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agentarch-otel-collector.control-plane.svc:4317'
     # The control plane's own sync loop reads this directory. The sidecar is
     # replaced by a host directory for the acceptance, but the code path is the
     # same one a deployed git-sync sidecar feeds.
@@ -618,7 +618,7 @@ preflight() {
   # never becomes live: a team's merged folder needs the platform's values
   # change.
   sleep 3
-  if kubectl -n control-plane get configmap "agento-factory-ws-unlisted" >/dev/null 2>&1; then
+  if kubectl -n control-plane get configmap "agentarch-factory-ws-unlisted" >/dev/null 2>&1; then
     fail "the unlisted workspace ws-unlisted was published"
   else
     pass "unlisted workspace ws-unlisted stayed unpublished"
@@ -779,7 +779,7 @@ def ref(name):
 
 print("image=%s" % container.get("image", ""))
 print("openai_ref=%s" % ref("OPENAI_API_KEY"))
-print("claims_ref=%s" % ref("AGENTO_CLAIMS_JWT"))
+print("claims_ref=%s" % ref("AGENTARCH_CLAIMS_JWT"))
 print("env_names=%s" % ",".join(sorted(env)))
 print("provider_names=%s" % ",".join(sorted(
     name for name in env
@@ -787,22 +787,22 @@ print("provider_names=%s" % ",".join(sorted(
 )))
 print("literal_sk=%s" % ("yes" if any("sk-" in (item.get("value") or "") for item in env.values()) else "no"))
 spec = json.dumps(pod)
-provider_markers = ("DEEPSEEK_API_KEY", "LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "LANGFUSE_SECRET_KEY", "agento-litellm-upstream")
+provider_markers = ("DEEPSEEK_API_KEY", "LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "LANGFUSE_SECRET_KEY", "agentarch-litellm-upstream")
 print("spec_has_provider=%s" % ("yes" if any(marker in spec for marker in provider_markers) else "no"))
 PY
   # shellcheck disable=SC1090
   . "$report"
   assert_eq "$openai_ref" "$sandbox/OPENAI_API_KEY" "open pod env ref"
-  assert_eq "$claims_ref" "$sandbox/AGENTO_CLAIMS_JWT" "claims pod env ref"
+  assert_eq "$claims_ref" "$sandbox/AGENTARCH_CLAIMS_JWT" "claims pod env ref"
   assert_contains "$env_names" "OPENAI_BASE_URL" "pod env"
   assert_contains "$env_names" "OTEL_RESOURCE_ATTRIBUTES" "pod env"
-  assert_contains "$env_names" "AGENTO_OTEL_RESOURCE" "pod env"
-  assert_contains "$env_names" "AGENTO_OTEL_SPAN_ATTRS" "pod env"
-  assert_contains "$env_names" "AGENTO_MODEL" "pod env"
-  assert_contains "$env_names" "AGENTO_RUNTIME" "pod env"
-  assert_contains "$env_names" "AGENTO_CONFIG_VERSION" "pod env"
-  assert_contains "$env_names" "AGENTO_INSTRUCTIONS" "pod env"
-  assert_contains "$env_names" "AGENTO_SKILLS" "pod env"
+  assert_contains "$env_names" "AGENTARCH_OTEL_RESOURCE" "pod env"
+  assert_contains "$env_names" "AGENTARCH_OTEL_SPAN_ATTRS" "pod env"
+  assert_contains "$env_names" "AGENTARCH_MODEL" "pod env"
+  assert_contains "$env_names" "AGENTARCH_RUNTIME" "pod env"
+  assert_contains "$env_names" "AGENTARCH_CONFIG_VERSION" "pod env"
+  assert_contains "$env_names" "AGENTARCH_INSTRUCTIONS" "pod env"
+  assert_contains "$env_names" "AGENTARCH_SKILLS" "pod env"
   assert_contains "$env_names" "OTEL_EXPORTER_OTLP_ENDPOINT" "pod env"
   assert_eq "$provider_names" "" "provider-key env names"
   assert_eq "$literal_sk" no "literal sk- values in the pod spec"
@@ -844,7 +844,7 @@ PY
   fi
   local secret_keys
   secret_keys=$(kubectl -n control-plane get secret "$sandbox" -o json 2>/dev/null | jq -r '.data | keys | sort | join(",")' 2>/dev/null || true)
-  assert_eq "$secret_keys" "AGENTO_CLAIMS_JWT,OPENAI_API_KEY" "run Secret keys"
+  assert_eq "$secret_keys" "AGENTARCH_CLAIMS_JWT,OPENAI_API_KEY" "run Secret keys"
 }
 
 check_model_call() {
@@ -854,7 +854,7 @@ check_model_call() {
   while [ "$(date +%s)" -lt "$deadline" ]; do
     log=$(kubectl -n control-plane logs "$RUN_POD" -c agent 2>/dev/null || true)
     case "$log" in
-      *"agento-run-completion: ok"*) break ;;
+      *"agentarch-run-completion: ok"*) break ;;
     esac
     sleep 1
   done
@@ -862,10 +862,10 @@ check_model_call() {
     fail "no log from pod $RUN_POD"
     return 1
   fi
-  assert_contains "$log" "agento-run: calling http://agentgateway.agentgateway-system.svc/v1/chat/completions" "pod log gateway call"
-  assert_contains "$log" "agento-run-completion: ok" "pod log completion marker"
+  assert_contains "$log" "agentarch-run: calling http://agentgateway.agentgateway-system.svc/v1/chat/completions" "pod log gateway call"
+  assert_contains "$log" "agentarch-run-completion: ok" "pod log completion marker"
   local completion
-  completion=$(printf '%s\n' "$log" | sed -n 's/^agento-run: completion //p' | tail -1)
+  completion=$(printf '%s\n' "$log" | sed -n 's/^agentarch-run: completion //p' | tail -1)
   if [ -z "$completion" ]; then
     fail "pod log has no completion JSON"
   else
@@ -887,19 +887,19 @@ check_model_call() {
   while [ "$(date +%s)" -lt "$deadline" ]; do
     log=$(kubectl -n control-plane logs "$RUN_POD" -c agent 2>/dev/null || true)
     case "$log" in
-      *"agento-run-span: "*) break ;;
+      *"agentarch-run-span: "*) break ;;
     esac
     sleep 1
   done
   local trace_line
-  trace_line=$(printf '%s\n' "$log" | sed -n 's/^agento-run: trace \([0-9a-f]\{32\}\) span \([0-9a-f]\{16\}\)$/\1 \2/p' | tail -1)
+  trace_line=$(printf '%s\n' "$log" | sed -n 's/^agentarch-run: trace \([0-9a-f]\{32\}\) span \([0-9a-f]\{16\}\)$/\1 \2/p' | tail -1)
   if [ -n "$trace_line" ]; then
     RUN_TRACE_ID="${trace_line%% *}"
     pass "runner announced trace ${RUN_TRACE_ID} span ${trace_line##* }"
   else
     fail "pod log has no OTLP trace id"
   fi
-  assert_contains "$log" "agento-run-span: " "pod log OTLP export"
+  assert_contains "$log" "agentarch-run-span: " "pod log OTLP export"
   if [ -n "$RUN_KEY" ]; then
     assert_not_contains "$log" "$RUN_KEY" "pod log vs the run key"
   else
@@ -1003,12 +1003,12 @@ check_telemetry() {
   note "part 1: the run pod's own span"
   local row="" deadline=$(( $(date +%s) + 90 ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    row=$(ch "SELECT trace_id, name, metadata_names, metadata_values FROM events_full WHERE name='agento.run' AND indexOf(metadata_names, 'resourceAttributes.user_api_key_alias') > 0 AND metadata_values[indexOf(metadata_names, 'resourceAttributes.user_api_key_alias')] = '$RUN_ALIAS' ORDER BY event_ts DESC LIMIT 1 FORMAT JSONEachRow" || true)
+    row=$(ch "SELECT trace_id, name, metadata_names, metadata_values FROM events_full WHERE name='agentarch.run' AND indexOf(metadata_names, 'resourceAttributes.user_api_key_alias') > 0 AND metadata_values[indexOf(metadata_names, 'resourceAttributes.user_api_key_alias')] = '$RUN_ALIAS' ORDER BY event_ts DESC LIMIT 1 FORMAT JSONEachRow" || true)
     [ -n "$row" ] && break
     sleep 2
   done
   if [ -z "$row" ]; then
-    fail "ClickHouse has no agento.run span for key alias $RUN_ALIAS; the pod did not export, or the Collector dropped it"
+    fail "ClickHouse has no agentarch.run span for key alias $RUN_ALIAS; the pod did not export, or the Collector dropped it"
     return 1
   fi
   local summary
@@ -1026,7 +1026,7 @@ print(json.dumps({
     "spec": pairs.get("resourceAttributes.app.spec_id", ""),
     "agent": pairs.get("resourceAttributes.gen_ai.agent.name", ""),
     "alias": pairs.get("resourceAttributes.user_api_key_alias", ""),
-    "run_id": pairs.get("resourceAttributes.agento.run.id", ""),
+    "run_id": pairs.get("resourceAttributes.agentarch.run.id", ""),
     "model": pairs.get("attributes.gen_ai.request.model", ""),
     "operation": pairs.get("attributes.gen_ai.operation.name", ""),
     "input_tokens": pairs.get("attributes.gen_ai.usage.input_tokens", ""),
@@ -1046,7 +1046,7 @@ print(json.dumps({
   operation=$(printf '%s' "$summary" | jq -r '.operation')
   input_tokens=$(printf '%s' "$summary" | jq -r '.input_tokens')
   output_tokens=$(printf '%s' "$summary" | jq -r '.output_tokens')
-  assert_eq "$name" "agento.run" "run span name"
+  assert_eq "$name" "agentarch.run" "run span name"
   if [ -n "$RUN_TRACE_ID" ]; then
     assert_eq "$trace" "$RUN_TRACE_ID" "run span trace id vs the id the pod announced"
   else
@@ -1148,7 +1148,7 @@ print(json.dumps([
 import sys, urllib.request
 data = sys.stdin.buffer.read()
 request = urllib.request.Request(
-    "http://agento-otel-collector.control-plane.svc:4318/v1/traces",
+    "http://agentarch-otel-collector.control-plane.svc:4318/v1/traces",
     data=data,
     headers={"Content-Type": "application/json"},
     method="POST",
@@ -1196,7 +1196,7 @@ print(json.dumps({
   synth_workspace=$(printf '%s' "$synth_summary" | jq -r '.workspace')
   synth_project=$(printf '%s' "$synth_summary" | jq -r '.project')
   synth_agent=$(printf '%s' "$synth_summary" | jq -r '.agent')
-  assert_eq "$synth_name" "agento.synthetic.run" "synthetic span name"
+  assert_eq "$synth_name" "agentarch.synthetic.run" "synthetic span name"
   assert_contains "$synth_input" "[REDACTED]" "synthetic input"
   assert_contains "$synth_output" "[REDACTED]" "synthetic output"
   assert_eq "$(printf '%s' "$synth_summary" | jq -r '.fake_in_input')" false "fake key absent from synthetic input"
@@ -1441,7 +1441,7 @@ check_handoff() {
   await_handoff_error "$unconfigured_id" "board_move_unconfirmed:" || fail "missing config: run error never appeared"
   run_error=$(jq -r '.error // empty' "$LAST_BODY")
   assert_contains "$run_error" "board_move_unconfirmed:" "missing config: run error"
-  assert_contains "$run_error" "agento-board-ws-unconfigured" "missing config: object named"
+  assert_contains "$run_error" "agentarch-board-ws-unconfigured" "missing config: object named"
   assert_contains "$run_error" "ConfigMap" "missing config: object kind named"
   assert_eq "$(board_field '.column')" Todo "missing config: card column"
   assert_eq "$(board_field '.comments | length')" 0 "missing config: comment count"
@@ -1450,7 +1450,7 @@ check_handoff() {
   # Result 5b. A ConfigMap with no Secret. The handoff must name the Secret,
   # and the card must not be touched.
   board_reset
-  ensure_board_configmap "agento-board-ws-nosecret" "$BOARD_SUCCESS_COLUMN"
+  ensure_board_configmap "agentarch-board-ws-nosecret" "$BOARD_SUCCESS_COLUMN"
   local no_secret_id
   no_secret_id=$(create_board_run "ws-nosecret") || { fail "missing secret: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $no_secret_id"
@@ -1458,7 +1458,7 @@ check_handoff() {
   await_handoff_error "$no_secret_id" "board_move_unconfirmed:" || fail "missing secret: run error never appeared"
   run_error=$(jq -r '.error // empty' "$LAST_BODY")
   assert_contains "$run_error" "board_move_unconfirmed:" "missing secret: run error"
-  assert_contains "$run_error" "agento-board-ws-nosecret" "missing secret: object named"
+  assert_contains "$run_error" "agentarch-board-ws-nosecret" "missing secret: object named"
   assert_contains "$run_error" "Secret" "missing secret: object kind named"
   assert_eq "$(board_field '.column')" Todo "missing secret: card column"
   assert_eq "$(board_field '.comments | length')" 0 "missing secret: comment count"
@@ -1468,8 +1468,8 @@ check_handoff() {
   # partial, so Resolve stops at the first absent key and names it. The card
   # must not be touched.
   board_reset
-  ensure_board_configmap "agento-board-ws-nokey" "$BOARD_SUCCESS_COLUMN"
-  ensure_board_secret "agento-board-ws-nokey" \
+  ensure_board_configmap "agentarch-board-ws-nokey" "$BOARD_SUCCESS_COLUMN"
+  ensure_board_secret "agentarch-board-ws-nokey" \
     --from-literal=app_id=1 --from-literal=installation_id=2
   local no_key_id
   no_key_id=$(create_board_run "ws-nokey") || { fail "missing key: creating the run failed"; return 1; }
@@ -1478,7 +1478,7 @@ check_handoff() {
   await_handoff_error "$no_key_id" "board_move_unconfirmed:" || fail "missing key: run error never appeared"
   run_error=$(jq -r '.error // empty' "$LAST_BODY")
   assert_contains "$run_error" "board_move_unconfirmed:" "missing key: run error"
-  assert_contains "$run_error" "agento-board-ws-nokey" "missing key: object named"
+  assert_contains "$run_error" "agentarch-board-ws-nokey" "missing key: object named"
   assert_contains "$run_error" "private_key" "missing key: key named"
   assert_eq "$(board_field '.column')" Todo "missing key: card column"
   assert_eq "$(board_field '.comments | length')" 0 "missing key: comment count"
@@ -1488,8 +1488,8 @@ check_handoff() {
   # so its handoff targets success_column; the adapter refuses to guess which
   # option was meant, and the card stays where it was.
   board_reset
-  ensure_board_configmap "agento-board-ws-badcolumn" "Deployed"
-  ensure_board_secret "agento-board-ws-badcolumn" --from-literal=token=acceptance-board-token
+  ensure_board_configmap "agentarch-board-ws-badcolumn" "Deployed"
+  ensure_board_secret "agentarch-board-ws-badcolumn" --from-literal=token=acceptance-board-token
   local bad_column_id
   bad_column_id=$(create_board_run "ws-badcolumn") || { fail "absent column: creating the run failed"; return 1; }
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $bad_column_id"
@@ -1506,7 +1506,7 @@ check_handoff() {
 check_factory_validation() {
   section "Check 8 — a bad definition names its file and field, sync leaves the pointer, and an undefined agent is rejected before a Sandbox"
   local ws="ws-teamconfig" bad="$ACCEPT_TMP/bad-factory" code out before after
-  local pointer="agento-factory-$ws"
+  local pointer="agentarch-factory-$ws"
   rm -rf "$bad"
   cp -R "$ACCEPT_TMP/factory" "$bad"
   # An unknown key at the top level of one agent file. The loader is strict, so
@@ -1573,7 +1573,7 @@ check_default_model() {
   read -r id version source <<<"$line"
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $id"
   assert_eq "$source" agent "create model_source"
-  pointer=$(kubectl -n control-plane get configmap "agento-factory-$ws" -o jsonpath='{.data.version}' 2>/dev/null || true)
+  pointer=$(kubectl -n control-plane get configmap "agentarch-factory-$ws" -o jsonpath='{.data.version}' 2>/dev/null || true)
   assert_eq "$version" "$pointer" "create config_version is the workspace's current digest"
   if [ -z "$version" ]; then
     fail "create recorded no config_version"
@@ -1581,10 +1581,10 @@ check_default_model() {
   fi
 
   wait_sandbox "run-$id" 60 || fail "Sandbox for run $id never appeared"
-  assert_eq "$(sandbox_env_value "run-$id" AGENTO_MODEL)" "deepseek-chat" "pod AGENTO_MODEL from the agent default"
-  assert_eq "$(sandbox_env_value "run-$id" AGENTO_CONFIG_VERSION)" "$version" "pod AGENTO_CONFIG_VERSION"
-  assert_eq "$(sandbox_env_value "run-$id" AGENTO_INSTRUCTIONS)" "Reply with exactly: team-config-v1" "pod AGENTO_INSTRUCTIONS"
-  assert_contains "$(sandbox_env_value "run-$id" AGENTO_SKILLS)" "go-testing" "pod AGENTO_SKILLS"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_MODEL)" "deepseek-chat" "pod AGENTARCH_MODEL from the agent default"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_CONFIG_VERSION)" "$version" "pod AGENTARCH_CONFIG_VERSION"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_INSTRUCTIONS)" "Reply with exactly: team-config-v1" "pod AGENTARCH_INSTRUCTIONS"
+  assert_contains "$(sandbox_env_value "run-$id" AGENTARCH_SKILLS)" "go-testing" "pod AGENTARCH_SKILLS"
   note "run $id: model deepseek-chat from the agent, version $version"
 
   code=$(curl -sS -o "$ACCEPT_TMP/default-model.json" -w '%{http_code}' \
@@ -1610,7 +1610,7 @@ check_model_override() {
     fail "create recorded no config_version"
   fi
   wait_sandbox "run-$id" 60 || fail "Sandbox for run $id never appeared"
-  assert_eq "$(sandbox_env_value "run-$id" AGENTO_MODEL)" "deepseek-chat" "pod AGENTO_MODEL from the request"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_MODEL)" "deepseek-chat" "pod AGENTARCH_MODEL from the request"
   code=$(curl -sS -o "$ACCEPT_TMP/override.json" -w '%{http_code}' \
     "$API/v1/runs/$id" -H "Authorization: Bearer $DEV_TOKEN" || true)
   assert_eq "$code" 200 "GET overridden-model run HTTP"
@@ -1634,7 +1634,7 @@ check_config_version_rollout() {
     return 1
   fi
   wait_sandbox "run-$first_id" 60 || fail "Sandbox for the first run never appeared"
-  assert_eq "$(sandbox_env_value "run-$first_id" AGENTO_INSTRUCTIONS)" "Reply with exactly: team-config-v1" "first run instructions"
+  assert_eq "$(sandbox_env_value "run-$first_id" AGENTARCH_INSTRUCTIONS)" "Reply with exactly: team-config-v1" "first run instructions"
 
   # The change a merged pull request makes to the workspace tree. The control
   # plane's sync loop notices it on its own; nothing is restarted or applied.
@@ -1653,7 +1653,7 @@ PY
     fail "sync did not publish a new version for $ws"
     return 1
   fi
-  pointer=$(kubectl -n control-plane get configmap "agento-factory-$ws" -o jsonpath='{.data.version}' 2>/dev/null || true)
+  pointer=$(kubectl -n control-plane get configmap "agentarch-factory-$ws" -o jsonpath='{.data.version}' 2>/dev/null || true)
   note "version moved $first_version -> $pointer"
   assert_eq "$(kill -0 "$CP_PID" 2>/dev/null && echo alive)" alive "control plane stayed up"
 
@@ -1667,7 +1667,7 @@ PY
     fail "second run reused the first run's version"
   fi
   wait_sandbox "run-$second_id" 60 || fail "Sandbox for the second run never appeared"
-  assert_eq "$(sandbox_env_value "run-$second_id" AGENTO_INSTRUCTIONS)" "Reply with exactly: team-config-v2" "second run instructions"
+  assert_eq "$(sandbox_env_value "run-$second_id" AGENTARCH_INSTRUCTIONS)" "Reply with exactly: team-config-v2" "second run instructions"
 
   # The first run's record is the version it started with, not the workspace's
   # current one. That is what makes an in-flight run reproducible.
@@ -1690,7 +1690,7 @@ PY
   printf -- '- Run: workspace `%s`, project `%s`, spec `%s`, agent `%s`, model `%s`, budget `%s`, timeout `%ss`\n' \
     "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS"
   printf -- '- Control plane: host process on `:%s`; LiteLLM/Temporal/Langfuse through port-forwards.\n' "$CP_PORT"
-  printf -- '- Board: host stub for project `%s`, card `%s`; workspace objects `agento-board-%s`.\n' \
+  printf -- '- Board: host stub for project `%s`, card `%s`; workspace objects `agentarch-board-%s`.\n' \
     "$BOARD_PROJECT" "$BOARD_ITEM" "$WORKSPACE_ID"
   printf '\n'
 } | tee -a "$ACCEPT_TRANSCRIPT"

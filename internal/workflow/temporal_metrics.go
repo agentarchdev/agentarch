@@ -5,7 +5,7 @@ import (
 
 	"go.temporal.io/sdk/client"
 
-	"github.com/bolacha/agento/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/metrics"
 )
 
 // NewMetricsHandler adapts the SDK's metrics interface to the platform's

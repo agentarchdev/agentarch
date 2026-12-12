@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bolacha/agento/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 )
 
 // QueryName is the workflow query that returns a View. The workflow handler

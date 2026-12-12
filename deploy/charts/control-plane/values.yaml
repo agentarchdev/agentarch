@@ -1,7 +1,7 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/bolacha/agento/control-plane
+  repository: ghcr.io/agentarchdev/agentarch/control-plane
   tag: "0.1.0"
   pullPolicy: IfNotPresent
 
@@ -42,7 +42,7 @@ runStartupTimeout: 15m
 temporal:
   hostPort: temporal-frontend:7233
   namespace: default
-  taskQueue: agento-runs
+  taskQueue: agentarch-runs
   worker: true
 
 # SandboxTemplate the run adapter copies into each Sandbox.
@@ -51,14 +51,14 @@ sandboxTemplate: agent-run
 gatewayURL: http://agentgateway.agentgateway-system.svc/v1
 # OTLP/HTTP endpoint injected into the agent pod as
 # OTEL_EXPORTER_OTLP_ENDPOINT. The Collector's Service name is
-# agento-otel-collector (its chart fullnameOverride).
-agentOtelEndpoint: http://agento-otel-collector.control-plane.svc:4318
+# agentarch-otel-collector (its chart fullnameOverride).
+agentOtelEndpoint: http://agentarch-otel-collector.control-plane.svc:4318
 
 # Board handoff. An empty provider disables it: a run with an external
 # reference then ends without a card, which is what a deployment with no
 # tracker runs. apiURL is the GitHub REST base; the adapter appends /graphql,
 # so a stub endpoint works the same way. The per-workspace Secret and
-# ConfigMap (agento-board-<workspace_id>) are not chart objects: they are
+# ConfigMap (agentarch-board-<workspace_id>) are not chart objects: they are
 # provisioned per team, and the control plane reads them at handoff time.
 board:
   provider: ""

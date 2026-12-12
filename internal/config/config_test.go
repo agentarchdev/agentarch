@@ -97,11 +97,11 @@ func TestEnvironment(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("AGENTO_ENV", tt.env)
+			t.Setenv("AGENTARCH_ENV", tt.env)
 			got, err := Environment(tt.def)
 			if tt.wantErr {
 				if err == nil {
-					t.Fatalf("Environment() with AGENTO_ENV=%q: want error, got %q", tt.env, got)
+					t.Fatalf("Environment() with AGENTARCH_ENV=%q: want error, got %q", tt.env, got)
 				}
 				return
 			}
@@ -346,8 +346,8 @@ func TestRuntimeSettings(t *testing.T) {
 
 func TestClaimsSettings(t *testing.T) {
 	t.Run("issuer and audience default", func(t *testing.T) {
-		t.Setenv("AGENTO_CLAIMS_ISSUER", "")
-		t.Setenv("AGENTO_CLAIMS_AUDIENCE", "")
+		t.Setenv("AGENTARCH_CLAIMS_ISSUER", "")
+		t.Setenv("AGENTARCH_CLAIMS_AUDIENCE", "")
 		issuer, err := ClaimsIssuer()
 		if err != nil || issuer != DefaultClaimsIssuer {
 			t.Fatalf("ClaimsIssuer() = %q, %v; want %q", issuer, err, DefaultClaimsIssuer)
@@ -359,13 +359,13 @@ func TestClaimsSettings(t *testing.T) {
 	})
 	t.Run("private key is accepted verbatim", func(t *testing.T) {
 		const pemKey = "-----BEGIN EC PRIVATE KEY-----\nabc\n-----END EC PRIVATE KEY-----"
-		t.Setenv("AGENTO_CLAIMS_PRIVATE_KEY", pemKey)
+		t.Setenv("AGENTARCH_CLAIMS_PRIVATE_KEY", pemKey)
 		if got, err := ClaimsPrivateKey(); err != nil || got != pemKey {
 			t.Fatalf("ClaimsPrivateKey() = %q, %v; want the PEM value", got, err)
 		}
 	})
 	t.Run("private key file is optional", func(t *testing.T) {
-		t.Setenv("AGENTO_CLAIMS_PRIVATE_KEY_FILE", "")
+		t.Setenv("AGENTARCH_CLAIMS_PRIVATE_KEY_FILE", "")
 		if got, err := ClaimsPrivateKeyFile(); err != nil || got != "" {
 			t.Fatalf("ClaimsPrivateKeyFile() = %q, %v; want empty, nil", got, err)
 		}

@@ -13,7 +13,7 @@ import (
 const (
 	testCommitA = "1111111111111111111111111111111111111111"
 	testCommitB = "2222222222222222222222222222222222222222"
-	testRemote  = "https://github.com/acme/company-agento-config-repo.git"
+	testRemote  = "https://github.com/acme/company-agentarch-config-repo.git"
 )
 
 // writeFiles writes a file map under root, creating parents. It is the

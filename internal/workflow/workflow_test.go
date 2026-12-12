@@ -14,11 +14,11 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/bolacha/agento/internal/claims"
-	"github.com/bolacha/agento/internal/litellm"
-	"github.com/bolacha/agento/internal/metrics"
-	"github.com/bolacha/agento/internal/runs"
-	"github.com/bolacha/agento/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/claims"
+	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
 
 const testRunID = "11111111-1111-4111-8111-111111111111"
@@ -215,8 +215,8 @@ func TestInputPinsResolvedAgent(t *testing.T) {
 		Image:        "busybox:1.36",
 		Model:        "deepseek-chat",
 		Skills:       []string{"go-testing"},
-		Instructions: "Reply with exactly: agento-run-ok",
-		Env:          []runs.EnvVar{{Name: "AGENTO_RUNNER", Value: "stub-shell"}},
+		Instructions: "Reply with exactly: agentarch-run-ok",
+		Env:          []runs.EnvVar{{Name: "AGENTARCH_RUNNER", Value: "stub-shell"}},
 	}
 	in := InputFromRequest(runs.StartRequest{
 		Run: runs.Run{
@@ -250,9 +250,9 @@ func TestCreateRunCarriesResolvedDefinition(t *testing.T) {
 	in.Definition = runs.AgentConfig{
 		Name: "coder", Runtime: "stub-shell", Image: "ghcr.io/example/runner:1",
 		Model: "deepseek-chat", Skills: []string{"go-testing"},
-		Instructions: "Reply with exactly: agento-run-ok",
+		Instructions: "Reply with exactly: agentarch-run-ok",
 		Env: []runs.EnvVar{
-			{Name: "AGENTO_RUNNER", Value: "stub-shell"},
+			{Name: "AGENTARCH_RUNNER", Value: "stub-shell"},
 			{Name: "BUNDLE_SECRET", SecretName: "bundle-secret", SecretKey: "token"},
 		},
 	}
@@ -272,7 +272,7 @@ func TestCreateRunCarriesResolvedDefinition(t *testing.T) {
 	if len(req.Skills) != 1 || req.Skills[0] != "go-testing" {
 		t.Fatalf("RunRequest.Skills = %v, want the agent's selection", req.Skills)
 	}
-	if len(req.Env) != 2 || req.Env[0].Name != "AGENTO_RUNNER" ||
+	if len(req.Env) != 2 || req.Env[0].Name != "AGENTARCH_RUNNER" ||
 		req.Env[1].SecretName != "bundle-secret" || req.Env[1].SecretKey != "token" {
 		t.Fatalf("RunRequest.Env = %+v, want the bundle environment converted", req.Env)
 	}
@@ -413,15 +413,15 @@ func TestRunWorkflowRecordsTerminalMetricsOnce(t *testing.T) {
 	// workflow code, not from a retried activity, so one run is one
 	// observation. A second observation per run would break this.
 	want := `
-# HELP agento_run_terminal_total Runs that reached a terminal status.
-# TYPE agento_run_terminal_total counter
-agento_run_terminal_total{status="succeeded"} 1
+# HELP agentarch_run_terminal_total Runs that reached a terminal status.
+# TYPE agentarch_run_terminal_total counter
+agentarch_run_terminal_total{status="succeeded"} 1
 `
 	if err := testutil.GatherAndCompare(env.metrics.Gatherer(), strings.NewReader(want),
-		"agento_run_terminal_total"); err != nil {
+		"agentarch_run_terminal_total"); err != nil {
 		t.Fatal(err)
 	}
-	if got := histogramSamples(t, env.metrics, "agento_run_duration_seconds"); got != 1 {
+	if got := histogramSamples(t, env.metrics, "agentarch_run_duration_seconds"); got != 1 {
 		t.Fatalf("run duration observations = %d, want 1", got)
 	}
 }

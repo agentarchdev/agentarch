@@ -17,7 +17,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bolacha/agento/internal/board"
+	"github.com/agentarchdev/agentarch/internal/board"
 )
 
 const (

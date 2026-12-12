@@ -110,10 +110,10 @@ while the root filesystem stays read-only.
 
 **Skills and MCP are mounted, never embedded.** A workspace with skill content
 has an immutable ConfigMap named by its snapshot; the adapter mounts it
-read-only at `/skills` and sets `AGENTO_SKILLS_DIR=/skills`, while `AGENTO_SKILLS`
+read-only at `/skills` and sets `AGENTARCH_SKILLS_DIR=/skills`, while `AGENTARCH_SKILLS`
 keeps the names. MCP servers declared in `mcp.yaml` are rendered into
 `mcp.json` in the per-run Secret, mounted read-only at `/run/secrets` and named
-by `AGENTO_MCP_CONFIG`; the credential never becomes an environment value. If a
+by `AGENTARCH_MCP_CONFIG`; the credential never becomes an environment value. If a
 workspace has no skill content or MCP servers, neither mount is added.
 
 ## What is fixed today
@@ -134,9 +134,9 @@ its own digest-pinned image in `runtime.yaml`; the adapter then omits this
 command and the image's entrypoint runs.
 
 **The OpenAI-shaped environment contract.** The adapter injects
-`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `AGENTO_CLAIMS_JWT`,
-`OTEL_RESOURCE_ATTRIBUTES`, `AGENTO_OTEL_RESOURCE`, `AGENTO_OTEL_SPAN_ATTRS`,
-`AGENTO_MODEL`, and `OTEL_EXPORTER_OTLP_ENDPOINT`
+`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `AGENTARCH_CLAIMS_JWT`,
+`OTEL_RESOURCE_ATTRIBUTES`, `AGENTARCH_OTEL_RESOURCE`, `AGENTARCH_OTEL_SPAN_ATTRS`,
+`AGENTARCH_MODEL`, and `OTEL_EXPORTER_OTLP_ENDPOINT`
 (`internal/sandbox/k8s/adapter.go:34-48`,
 `internal/sandbox/k8s/adapter.go:334-387`). The names `OPENAI_*` are literal,
 not a generic gateway contract. A harness that reads `ANTHROPIC_*`,
@@ -173,7 +173,7 @@ needs more than environment variables to point at the gateway.
 | Auth env | `ANTHROPIC_BASE_URL`, and either `ANTHROPIC_AUTH_TOKEN` (`Authorization: Bearer`) or `ANTHROPIC_API_KEY` (`x-api-key`) `[V1]` `[V2]` | `env_key` names an environment variable for the credential `[V5]` `[V6]`; the variable itself is chosen by the operator, so `OPENAI_API_KEY` is usable but not a fixed contract | Provider `env` lists the credential variables `[V7]`; LiteLLM mode also reads `LITELLM_API_KEY` or `LITELLM_PROXY_API_KEY` `[V7]` | Whatever the image reads; today `OPENAI_API_KEY` (`internal/sandbox/k8s/adapter.go:342-346`) |
 | API shape | Anthropic Messages, `POST {base}/v1/messages` `[V1]` `[V2]` | OpenAI Responses; `wire_api = "responses"` is the only supported value `[V4]` | Selectable by provider package, including `@opencode/ai/providers/openai-compatible` and `@opencode/ai/providers/anthropic-compatible` `[V7]` | Project's choice; the current shell uses `POST {OPENAI_BASE_URL}/chat/completions` (`deploy/templates/sandboxtemplate.yaml:69-79`) |
 | Config file needed | No; environment variables alone configure the gateway `[V1]` `[V2]` | Yes; `~/.codex/config.toml` with `[model_providers.<id>]` `[V4]` `[V5]` `[V6]` | Yes; `opencode.json(c)` with a `providers` entry `[V7]` `[V8]` | No, unless the wrapper wants one |
-| Model naming | `ANTHROPIC_MODEL`, plus default/opus/sonnet/haiku aliases; a background haiku-class model still runs when a main model is pinned `[V1]` | `model` plus `model_provider`; a custom alias may need model-catalog metadata `[V5]` `[V6]` | `provider/model`; `models.<id>.modelID` is the id sent upstream `[V7]` | Reads `AGENTO_MODEL` today (`internal/sandbox/k8s/adapter.go:365-368`) |
+| Model naming | `ANTHROPIC_MODEL`, plus default/opus/sonnet/haiku aliases; a background haiku-class model still runs when a main model is pinned `[V1]` | `model` plus `model_provider`; a custom alias may need model-catalog metadata `[V5]` `[V6]` | `provider/model`; `models.<id>.modelID` is the id sent upstream `[V7]` | Reads `AGENTARCH_MODEL` today (`internal/sandbox/k8s/adapter.go:365-368`) |
 | Telemetry | OTel metrics, log events, and beta spans; `claude_code.interaction` and `claude_code.llm_request` spans are prompt-level; prompt text is redacted unless gated `[V3]` | OTel log events and metrics through `[otel]`; prompt content is redacted unless `otel.log_user_prompt` `[V5]`; span export is unverified `[U3]` | Native OTel is unverified `[U2]`; community plugins exist `[U2]` | The current shell emits one synthetic span with the four dimensions (`deploy/templates/sandboxtemplate.yaml:88-98`) |
 | Isolation conflicts | Writes user state; by default sends nonessential traffic outside the gateway unless disabled `[V1]` `[V2]`; needs a writable home `[U4]` | Writes `~/.codex` and SQLite state; sends analytics to OpenAI unless disabled `[V5]`; needs a writable home `[U4]` | Starts a shared background server by default; `--standalone` avoids it `[V9]`; default permission is `ask` when no rule matches `[V10]` | None beyond the current shell |
 
@@ -247,7 +247,7 @@ needs the synthetic span until its own telemetry is verified.
 
 This one works today with no control-plane change. Replace the template's
 command and image with a program that reads `OPENAI_BASE_URL`, `OPENAI_API_KEY`,
-and `AGENTO_MODEL`, performs its work, and exits. The current shell is the
+and `AGENTARCH_MODEL`, performs its work, and exits. The current shell is the
 reference implementation (`deploy/templates/sandboxtemplate.yaml:58-99`). It
 already proves the whole path: the virtual key reaches the gateway, the model
 call completes, the span is exported, and the exit code becomes the run's
@@ -326,7 +326,7 @@ specific part is small but decisive:
 
 | Harness | Additional or changed values |
 | --- | --- |
-| `shell` | Today's `OPENAI_BASE_URL`, `AGENTO_MODEL`, and OTLP variables, unchanged. |
+| `shell` | Today's `OPENAI_BASE_URL`, `AGENTARCH_MODEL`, and OTLP variables, unchanged. |
 | `claude-code` | `ANTHROPIC_BASE_URL` (gateway host, `/v1` stripped), `ANTHROPIC_AUTH_TOKEN` from the Secret, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL` pinned to the same model, `CLAUDE_CONFIG_DIR` on a writable volume, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and `CLAUDE_CODE_PROPAGATE_TRACEPARENT=1`. |
 | `codex` | `CODEX_HOME` on a writable volume, a rendered `config.toml` with `model`, `model_provider`, `base_url`, `env_key = "OPENAI_API_KEY"`, `wire_api = "responses"`, and an `[otel]` block when tracing is on. |
 | `opencode` | A rendered `opencode.json` with a custom provider, `settings.baseURL`, `env: ["OPENAI_API_KEY"]`, and a model entry, then `opencode run` with `--standalone`. |
@@ -388,10 +388,10 @@ Each check then asserts the shell's specifics:
 
 | Check | Current assumption | What a harness matrix needs |
 | --- | --- | --- |
-| 2, pod env | Required presence of `OPENAI_API_KEY`, `AGENTO_CLAIMS_JWT`, `OPENAI_BASE_URL`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTO_OTEL_*`, `AGENTO_MODEL`, `AGENTO_RUNTIME`, `AGENTO_CONFIG_VERSION`, `AGENTO_INSTRUCTIONS`, `AGENTO_SKILLS`, and `OTEL_EXPORTER_OTLP_ENDPOINT` names, and Secret keys exactly `AGENTO_CLAIMS_JWT,OPENAI_API_KEY` (`scripts/acceptance/run-slice.sh:793-806`) | A per-harness expected env map and config-file assertion, plus the common Secret keys. |
-| 3, model call | Log markers `agento-run: calling .../chat/completions` and `agento-run-completion: ok`, then `.choices[0].message.content` and `.model` (`scripts/acceptance/run-slice.sh:850-908`) | A per-harness success signal, the expected request path (`/v1/chat/completions`, `/v1/messages`, or `/v1/responses`), and a provider-neutral way to read the response. |
+| 2, pod env | Required presence of `OPENAI_API_KEY`, `AGENTARCH_CLAIMS_JWT`, `OPENAI_BASE_URL`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTARCH_OTEL_*`, `AGENTARCH_MODEL`, `AGENTARCH_RUNTIME`, `AGENTARCH_CONFIG_VERSION`, `AGENTARCH_INSTRUCTIONS`, `AGENTARCH_SKILLS`, and `OTEL_EXPORTER_OTLP_ENDPOINT` names, and Secret keys exactly `AGENTARCH_CLAIMS_JWT,OPENAI_API_KEY` (`scripts/acceptance/run-slice.sh:793-806`) | A per-harness expected env map and config-file assertion, plus the common Secret keys. |
+| 3, model call | Log markers `agentarch-run: calling .../chat/completions` and `agentarch-run-completion: ok`, then `.choices[0].message.content` and `.model` (`scripts/acceptance/run-slice.sh:850-908`) | A per-harness success signal, the expected request path (`/v1/chat/completions`, `/v1/messages`, or `/v1/responses`), and a provider-neutral way to read the response. |
 | 4, status | Final status `succeeded` (`scripts/acceptance/run-slice.sh:910-949`) | Unchanged, provided the harness exits cleanly. |
-| 6, telemetry | One `agento.run` span with the trace id the pod logged, plus LiteLLM spans in the same trace (`scripts/acceptance/run-slice.sh:987-1214`) | A per-harness span expectation: native spans where documented, the synthetic span otherwise, and the `traceparent` flag for Claude Code. |
+| 6, telemetry | One `agentarch.run` span with the trace id the pod logged, plus LiteLLM spans in the same trace (`scripts/acceptance/run-slice.sh:987-1214`) | A per-harness span expectation: native spans where documented, the synthetic span otherwise, and the `traceparent` flag for Claude Code. |
 
 Add a check that the run's key cannot call a model outside the selected group.
 That is the acceptance proof for the key-scoping change, and it is cheaper than
@@ -461,14 +461,14 @@ Only Claude Code documents prompt-level spans: `claude_code.interaction`,
 `claude_code.llm_request`, and tool spans `[V3]`. Codex documents OTel log
 events and metrics `[V5]`; span-level export is unverified `[U3]`. opencode's
 native telemetry is unverified `[U2]`. The shell emits the synthetic
-`agento.run` span (`deploy/templates/sandboxtemplate.yaml:88-98`).
+`agentarch.run` span (`deploy/templates/sandboxtemplate.yaml:88-98`).
 
 Why it matters: the acceptance proof and the four-dimension query depend on a
 span that carries the run's resource attributes and joins LiteLLM's spans. A
 harness that emits its own spans in a different shape could satisfy the run but
 break attribution.
 
-Recommendation: keep the synthetic `agento.run` span as the baseline for every
+Recommendation: keep the synthetic `agentarch.run` span as the baseline for every
 harness, including Claude Code. Native spans are additive. For Claude Code, set
 `CLAUDE_CODE_PROPAGATE_TRACEPARENT=1`, because the default suppresses
 `traceparent` when `ANTHROPIC_BASE_URL` is custom `[V3]`. Revisit per harness
@@ -563,7 +563,7 @@ is `[U5]`.
 With no change to the contract or control-plane code, you can run any harness
 whose entrypoint is wrapped to read the injected environment:
 
-- `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `AGENTO_MODEL` are present in the
+- `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `AGENTARCH_MODEL` are present in the
   pod (`internal/sandbox/k8s/adapter.go:334-387`).
 - The key is scoped to the run's one model (`internal/httpapi/runs.go:298-303`).
 - The gateway `/v1` route reaches LiteLLM

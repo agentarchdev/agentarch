@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bolacha/agento/internal/factory"
-	"github.com/bolacha/agento/internal/litellm"
-	"github.com/bolacha/agento/internal/mcpconfig"
-	"github.com/bolacha/agento/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 const (

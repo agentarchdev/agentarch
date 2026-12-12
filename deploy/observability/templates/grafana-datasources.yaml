@@ -4,10 +4,10 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: agento-grafana-datasources
+  name: agentarch-grafana-datasources
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/part-of: agentarch-observability
     grafana_datasource: "1"
 data:
   loki.yaml: |
@@ -17,7 +17,7 @@ data:
         uid: loki
         type: loki
         access: proxy
-        url: http://agento-observability-loki.{{ .Release.Namespace }}.svc.cluster.local:3100
+        url: http://agentarch-observability-loki.{{ .Release.Namespace }}.svc.cluster.local:3100
         jsonData:
           maxLines: 1000
         editable: false

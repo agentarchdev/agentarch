@@ -5,16 +5,16 @@ import (
 	"testing"
 )
 
-const stubLog = `agento-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3
-agento-run: calling http://agentgateway.agentgateway-system.svc/v1/chat/completions
-agento-run: completion {"id":"a44ad560-3e0f-4068-98ba-c18db5435b6d","created":1797091162,"model":"deepseek-chat","object":"chat.completion","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"finish_reason":"stop","index":0,"message":{"content":"agento is running locally","role":"assistant"},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":5,"prompt_tokens":13,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":13}}
-agento-run-completion: ok
-agento-run-span: {"partialSuccess":{}}
+const stubLog = `agentarch-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3
+agentarch-run: calling http://agentgateway.agentgateway-system.svc/v1/chat/completions
+agentarch-run: completion {"id":"a44ad560-3e0f-4068-98ba-c18db5435b6d","created":1797091162,"model":"deepseek-chat","object":"chat.completion","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"finish_reason":"stop","index":0,"message":{"content":"agentarch is running locally","role":"assistant"},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":5,"prompt_tokens":13,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":13}}
+agentarch-run-completion: ok
+agentarch-run-span: {"partialSuccess":{}}
 `
 
 func TestBuildArtifactTakesTheTraceFromTheHead(t *testing.T) {
-	head := "agento-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n"
-	tail := `agento-run: completion {"choices":[{"message":{"content":"done"}}]}`
+	head := "agentarch-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n"
+	tail := `agentarch-run: completion {"choices":[{"message":{"content":"done"}}]}`
 	artifact := buildArtifact(head, tail, false, "http://localhost:3000")
 	if artifact.TraceURL != "http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1" {
 		t.Fatalf("TraceURL = %q, want the head's trace", artifact.TraceURL)
@@ -36,7 +36,7 @@ func TestBuildArtifactReportsATruncatedTailWithoutACompletion(t *testing.T) {
 
 func TestBuildArtifactFromTheStubLog(t *testing.T) {
 	artifact := BuildArtifact(stubLog, "http://localhost:3000/")
-	if artifact.Answer != "agento is running locally" {
+	if artifact.Answer != "agentarch is running locally" {
 		t.Fatalf("Answer = %q, want the completion content", artifact.Answer)
 	}
 	if artifact.Truncated {
@@ -52,8 +52,8 @@ func TestBuildArtifactFromTheStubLog(t *testing.T) {
 }
 
 func TestBuildArtifactWithoutACompletionMarker(t *testing.T) {
-	log := "agento-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n" +
-		"agento-run: calling http://gateway/chat/completions\n"
+	log := "agentarch-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n" +
+		"agentarch-run: calling http://gateway/chat/completions\n"
 	artifact := BuildArtifact(log, "http://localhost:3000")
 	if artifact.Answer != "" {
 		t.Fatalf("Answer = %q, want none", artifact.Answer)
@@ -67,7 +67,7 @@ func TestBuildArtifactWithoutACompletionMarker(t *testing.T) {
 }
 
 func TestBuildArtifactWithoutATrace(t *testing.T) {
-	log := `agento-run: completion {"choices":[{"message":{"content":"done"}}]}`
+	log := `agentarch-run: completion {"choices":[{"message":{"content":"done"}}]}`
 	artifact := BuildArtifact(log, "http://localhost:3000")
 	if artifact.TraceURL != "" {
 		t.Fatalf("TraceURL = %q, want none without a trace line", artifact.TraceURL)
@@ -100,7 +100,7 @@ func TestBuildArtifactReportsAnEmptyLog(t *testing.T) {
 }
 
 func TestBuildArtifactIgnoresAMalformedCompletion(t *testing.T) {
-	log := "agento-run: completion {\"choices\": [not json}\n"
+	log := "agentarch-run: completion {\"choices\": [not json}\n"
 	artifact := BuildArtifact(log, "")
 	if artifact.Answer != "" {
 		t.Fatalf("Answer = %q, want none", artifact.Answer)
@@ -111,7 +111,7 @@ func TestBuildArtifactIgnoresAMalformedCompletion(t *testing.T) {
 }
 
 func TestBuildArtifactReportsAnEmptyCompletion(t *testing.T) {
-	log := `agento-run: completion {"choices":[{"message":{"content":""}}]}`
+	log := `agentarch-run: completion {"choices":[{"message":{"content":""}}]}`
 	artifact := BuildArtifact(log, "")
 	if !strings.Contains(artifact.Absent, "completion in the run pod's log was empty") {
 		t.Fatalf("Absent = %q, want the empty completion named", artifact.Absent)

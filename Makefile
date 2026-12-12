@@ -72,7 +72,7 @@ helm-lint: helm-deps
 	helm lint deploy
 
 helm-template: helm-deps
-	helm template agento deploy > /dev/null
+	helm template agentarch deploy > /dev/null
 
 # Explicit, cluster-only step: Gateway API has no chart to depend on.
 gateway-api-crds:
@@ -80,7 +80,7 @@ gateway-api-crds:
 
 # Langfuse renders ClickHouseCluster/KeeperCluster custom resources, so its
 # bundled ClickHouse needs the ClickHouse operator, and the operator's webhooks
-# need cert-manager. Neither is a dependency of the agento chart: both are
+# need cert-manager. Neither is a dependency of the agentarch chart: both are
 # cluster-scoped platform prerequisites, installed once per cluster and pinned
 # here so a fresh machine reproduces the same install. `make verify` does not
 # run this because it does not touch a cluster.
@@ -96,7 +96,7 @@ telemetry-prereqs: helm-deps gateway-api-crds
 	# exceeds the 256 KiB client-side limit.
 	helm template agentgateway-crds deploy/charts/agentgateway-crds-$(AGENTGATEWAY_CRDS_VERSION).tgz | kubectl apply --server-side -f -
 	kubectl label crd agentgatewaybackends.agentgateway.dev agentgatewaymodels.agentgateway.dev agentgatewayparameters.agentgateway.dev agentgatewaypolicies.agentgateway.dev app.kubernetes.io/managed-by=Helm --overwrite
-	kubectl annotate crd agentgatewaybackends.agentgateway.dev agentgatewaymodels.agentgateway.dev agentgatewayparameters.agentgateway.dev agentgatewaypolicies.agentgateway.dev meta.helm.sh/release-name=agento meta.helm.sh/release-namespace=control-plane --overwrite
+	kubectl annotate crd agentgatewaybackends.agentgateway.dev agentgatewaymodels.agentgateway.dev agentgatewayparameters.agentgateway.dev agentgatewaypolicies.agentgateway.dev meta.helm.sh/release-name=agentarch meta.helm.sh/release-namespace=control-plane --overwrite
 	helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
 		--version $(CERT_MANAGER_VERSION) \
 		-n cert-manager --create-namespace \
@@ -116,9 +116,9 @@ telemetry-install: telemetry-prereqs
 	# fresh checkout reproduces the acceptance instead of relying on Secrets
 	# someone created by hand. See scripts/dev/bootstrap-secrets.sh.
 	bash scripts/dev/bootstrap-secrets.sh
-	helm upgrade --install agento deploy -f deploy/values-local.yaml --set control-plane.enabled=false --set temporal.enabled=false -n control-plane --timeout 15m
-	kubectl -n control-plane wait --for=condition=ready pod/agento-postgresql-0 --timeout=5m
-	helm upgrade --install agento deploy -f deploy/values-local.yaml --set control-plane.enabled=false -n control-plane --timeout 15m
+	helm upgrade --install agentarch deploy -f deploy/values-local.yaml --set control-plane.enabled=false --set temporal.enabled=false -n control-plane --timeout 15m
+	kubectl -n control-plane wait --for=condition=ready pod/agentarch-postgresql-0 --timeout=5m
+	helm upgrade --install agentarch deploy -f deploy/values-local.yaml --set control-plane.enabled=false -n control-plane --timeout 15m
 
 # End-to-end proof of the run API slice. It is re-runnable on an installed
 # cluster and writes ledger/evidence/acceptance-<timestamp>.md.
@@ -132,7 +132,7 @@ verify: lint test openapi factory-validate helm-lint helm-template
 # this chart, so a checkout without its downloaded dependencies still passes.
 # ==============================================================================
 OBSERVABILITY_NAMESPACE ?= observability
-OBSERVABILITY_RELEASE ?= agento-observability
+OBSERVABILITY_RELEASE ?= agentarch-observability
 
 # Resolve the observability dependencies from deploy/observability/Chart.lock.
 # Like helm-deps, this registers the HTTPS repositories only when a build is
@@ -155,15 +155,15 @@ observability-verify: observability-deps
 	helm lint deploy/observability -f deploy/observability/values-local.yaml
 	helm template $(OBSERVABILITY_RELEASE) deploy/observability \
 		-n $(OBSERVABILITY_NAMESPACE) \
-		-f deploy/observability/values-local.yaml > /tmp/agento-observability-rendered.yaml
-	@bash scripts/observability/check-rbac.sh /tmp/agento-observability-rendered.yaml
-	@bash scripts/observability/check-redaction.sh /tmp/agento-observability-rendered.yaml
+		-f deploy/observability/values-local.yaml > /tmp/agentarch-observability-rendered.yaml
+	@bash scripts/observability/check-rbac.sh /tmp/agentarch-observability-rendered.yaml
+	@bash scripts/observability/check-redaction.sh /tmp/agentarch-observability-rendered.yaml
 	@for f in deploy/observability/dashboards/*.json; do \
 		python3 -m json.tool "$$f" > /dev/null || exit 1; \
 	done
-	@rendered=/tmp/agento-observability-rendered.yaml; \
+	@rendered=/tmp/agentarch-observability-rendered.yaml; \
 		for f in deploy/observability/dashboards/*.json; do \
-			name=agento-dashboard-$$(basename "$$f" .json); \
+			name=agentarch-dashboard-$$(basename "$$f" .json); \
 			grep -q "name: $$name$$" "$$rendered" || { echo "dashboard ConfigMap $$name is missing"; exit 1; }; \
 			uid=$$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["uid"])' "$$f"); \
 			grep -q "$$uid" "$$rendered" || { echo "dashboard $$uid is not rendered"; exit 1; }; \

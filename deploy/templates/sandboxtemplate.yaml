@@ -19,13 +19,13 @@ metadata:
   name: {{ $sandbox.templateName | default "agent-run" }}
   namespace: {{ .Values.global.namespace | default .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: agento-run
-    app.kubernetes.io/part-of: agento
+    app.kubernetes.io/name: agentarch-run
+    app.kubernetes.io/part-of: agentarch
 spec:
   podTemplate:
     metadata:
       labels:
-        app.kubernetes.io/name: agento-run
+        app.kubernetes.io/name: agentarch-run
     spec:
       # The agent needs no API access. The run Secret is its only credential.
       automountServiceAccountToken: false
@@ -49,17 +49,17 @@ spec:
           # A real instrumented runner replaces this in a later phase.
           #
           # The adapter injects the per-run values:
-          #   AGENTO_MODEL            the model to request
-          #   AGENTO_RUNTIME          the runtime bundle name
-          #   AGENTO_CONFIG_VERSION   the factory snapshot digest
-          #   AGENTO_INSTRUCTIONS     the agent's prompt; empty keeps the stub
-          #   AGENTO_SKILLS           comma-separated skill names; empty is none
-          #   AGENTO_SKILLS_DIR       /skills when the run mounts skill content
-          #   AGENTO_MCP_CONFIG       /run/secrets/mcp.json when the workspace
+          #   AGENTARCH_MODEL            the model to request
+          #   AGENTARCH_RUNTIME          the runtime bundle name
+          #   AGENTARCH_CONFIG_VERSION   the factory snapshot digest
+          #   AGENTARCH_INSTRUCTIONS     the agent's prompt; empty keeps the stub
+          #   AGENTARCH_SKILLS           comma-separated skill names; empty is none
+          #   AGENTARCH_SKILLS_DIR       /skills when the run mounts skill content
+          #   AGENTARCH_MCP_CONFIG       /run/secrets/mcp.json when the workspace
           #                           declares MCP servers
           #   HOME                    /home/agent, a writable emptyDir
-          #   AGENTO_OTEL_RESOURCE    OTLP/JSON resource attributes (array)
-          #   AGENTO_OTEL_SPAN_ATTRS  OTLP/JSON span attributes (array contents)
+          #   AGENTARCH_OTEL_RESOURCE    OTLP/JSON resource attributes (array)
+          #   AGENTARCH_OTEL_SPAN_ATTRS  OTLP/JSON span attributes (array contents)
           # Both attribute values are encoded by the adapter, so an identifier
           # or model name cannot break the payload. The runner adds only the
           # integer usage attributes it reads from the completion.
@@ -73,42 +73,42 @@ spec:
               trace_id="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
               span_id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
               start_ns="$(( $(date +%s) * 1000000000 ))"
-              echo "agento-run: trace ${trace_id} span ${span_id}"
-              echo "agento-run: calling ${OPENAI_BASE_URL}/chat/completions"
+              echo "agentarch-run: trace ${trace_id} span ${span_id}"
+              echo "agentarch-run: calling ${OPENAI_BASE_URL}/chat/completions"
               # The agent's instructions are text, so escape them into the JSON
               # request: backslashes, quotes, tabs, and line breaks. An empty
               # value keeps the stub prompt this template shipped before
               # definitions existed, so a run with no agent still works.
-              instructions="${AGENTO_INSTRUCTIONS:-Reply with exactly: agento-run-ok}"
+              instructions="${AGENTARCH_INSTRUCTIONS:-Reply with exactly: agentarch-run-ok}"
               escaped_instructions="$(printf '%s' "${instructions}" | awk 'BEGIN{ORS=""} {gsub(/\r/,""); gsub(/\\/,"\\\\"); gsub(/\t/,"\\t"); gsub(/"/,"\\\""); if (NR>1) printf "\\n"; printf "%s", $0}')"
-              payload='{"model":"'"${AGENTO_MODEL}"'","messages":[{"role":"user","content":"'"${escaped_instructions}"'"}],"max_tokens":8}'
+              payload='{"model":"'"${AGENTARCH_MODEL}"'","messages":[{"role":"user","content":"'"${escaped_instructions}"'"}],"max_tokens":8}'
               response="$(wget -q -O - \
                 --header="Authorization: Bearer ${OPENAI_API_KEY}" \
                 --header="Content-Type: application/json" \
                 --header="traceparent: 00-${trace_id}-${span_id}-01" \
                 --post-data="${payload}" \
                 "${OPENAI_BASE_URL}/chat/completions")" || {
-                  echo "agento-run: model call failed"
+                  echo "agentarch-run: model call failed"
                   exit 1
                 }
               end_ns="$(( $(date +%s) * 1000000000 ))"
-              echo "agento-run: completion ${response}"
+              echo "agentarch-run: completion ${response}"
               case "${response}" in
-                *'"choices"'*) echo "agento-run-completion: ok" ;;
-                *) echo "agento-run-completion: missing"; exit 1 ;;
+                *'"choices"'*) echo "agentarch-run-completion: ok" ;;
+                *) echo "agentarch-run-completion: missing"; exit 1 ;;
               esac
               input_tokens="$(printf '%s' "${response}" | sed -n 's/.*"prompt_tokens":\([0-9][0-9]*\).*/\1/p')"
               output_tokens="$(printf '%s' "${response}" | sed -n 's/.*"completion_tokens":\([0-9][0-9]*\).*/\1/p')"
-              span='{"resourceSpans":[{"resource":{"attributes":'"${AGENTO_OTEL_RESOURCE}"'},"scopeSpans":[{"scope":{"name":"agento.run","version":"0.1.0"},"spans":[{"traceId":"'"${trace_id}"'","spanId":"'"${span_id}"'","name":"agento.run","kind":3,"startTimeUnixNano":"'"${start_ns}"'","endTimeUnixNano":"'"${end_ns}"'","attributes":['"${AGENTO_OTEL_SPAN_ATTRS}"',{"key":"gen_ai.usage.input_tokens","value":{"intValue":"'"${input_tokens:-0}"'"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"'"${output_tokens:-0}"'"}}],"status":{"code":1}}]}]}]}'
+              span='{"resourceSpans":[{"resource":{"attributes":'"${AGENTARCH_OTEL_RESOURCE}"'},"scopeSpans":[{"scope":{"name":"agentarch.run","version":"0.1.0"},"spans":[{"traceId":"'"${trace_id}"'","spanId":"'"${span_id}"'","name":"agentarch.run","kind":3,"startTimeUnixNano":"'"${start_ns}"'","endTimeUnixNano":"'"${end_ns}"'","attributes":['"${AGENTARCH_OTEL_SPAN_ATTRS}"',{"key":"gen_ai.usage.input_tokens","value":{"intValue":"'"${input_tokens:-0}"'"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"'"${output_tokens:-0}"'"}}],"status":{"code":1}}]}]}]}'
               # Telemetry is best effort: a Collector outage must not fail the
               # run. The acceptance check fails if the span never arrives.
               if span_response="$(wget -q -O - \
                   --header="Content-Type: application/json" \
                   --post-data="${span}" \
                   "${OTEL_EXPORTER_OTLP_ENDPOINT}/v1/traces")"; then
-                echo "agento-run-span: ${span_response}"
+                echo "agentarch-run-span: ${span_response}"
               else
-                echo "agento-run-span: failed"
+                echo "agentarch-run-span: failed"
               fi
               sleep {{ $sandbox.runSeconds | default 20 }}
           # The root filesystem stays read-only. A harness needs somewhere to
@@ -116,9 +116,9 @@ spec:
           # /home/agent. The adapter adds the per-run /skills and /run/secrets
           # mounts; they cannot live here because their names change per run.
           volumeMounts:
-            - name: agento-tmp
+            - name: agentarch-tmp
               mountPath: /tmp
-            - name: agento-home
+            - name: agentarch-home
               mountPath: /home/agent
           securityContext:
             allowPrivilegeEscalation: false
@@ -134,8 +134,8 @@ spec:
               cpu: 100m
               memory: 64Mi
       volumes:
-        - name: agento-tmp
+        - name: agentarch-tmp
           emptyDir: {}
-        - name: agento-home
+        - name: agentarch-home
           emptyDir: {}
 {{- end }}

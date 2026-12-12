@@ -45,7 +45,7 @@ You need:
   ids: `gh auth refresh -s project`.
 - A GitHub App, or a personal access token as the fallback below.
 - The App's private key on disk, outside this repository. The runbook uses
-  `~/.config/agento/board-smoke.pem`.
+  `~/.config/agentarch/board-smoke.pem`.
 
 ## Create the App and give it access
 
@@ -59,9 +59,9 @@ You need:
 3. Generate a private key and save it:
 
    ```bash
-   mkdir -p ~/.config/agento
-   mv ~/Downloads/<app-name>.*.private-key.pem ~/.config/agento/board-smoke.pem
-   chmod 600 ~/.config/agento/board-smoke.pem
+   mkdir -p ~/.config/agentarch
+   mv ~/Downloads/<app-name>.*.private-key.pem ~/.config/agentarch/board-smoke.pem
+   chmod 600 ~/.config/agentarch/board-smoke.pem
    ```
 
 4. Open the project, then **Settings → Manage access → Invite collaborators**
@@ -139,7 +139,7 @@ export SMOKE_ITEM=PVTI_<item-id>
 export SMOKE_COLUMN="In Progress"
 export SMOKE_APP_ID=<app-id>
 export SMOKE_INSTALLATION_ID=<installation-id>
-export SMOKE_PRIVATE_KEY_FILE="$HOME/.config/agento/board-smoke.pem"
+export SMOKE_PRIVATE_KEY_FILE="$HOME/.config/agentarch/board-smoke.pem"
 
 go run ./cmd/board-smoke
 ```

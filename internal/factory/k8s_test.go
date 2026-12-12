@@ -243,7 +243,7 @@ func TestSyncWritesSnapshotAndPointer(t *testing.T) {
 		t.Fatalf("snapshot agent is not JSON: %v", err)
 	}
 	if agent.Name != "coder" || agent.Image != catalogImage ||
-		!strings.Contains(agent.Instructions, "agento-run-ok") {
+		!strings.Contains(agent.Instructions, "agentarch-run-ok") {
 		t.Fatalf("snapshot agent = %+v, want the resolved definition", agent)
 	}
 
@@ -286,7 +286,7 @@ func TestSyncNewDigestWritesNewSnapshotAndMovesPointer(t *testing.T) {
 		t.Fatalf("first Sync() unexpected error: %v", err)
 	}
 
-	second := withInstructions(first, "Reply with exactly: agento-run-v2\n")
+	second := withInstructions(first, "Reply with exactly: agentarch-run-v2\n")
 	result, err := syncer.Sync(context.Background(), second, false)
 	if err != nil {
 		t.Fatalf("second Sync() unexpected error: %v", err)
@@ -469,14 +469,14 @@ func TestReaderCurrentChecksMCPCredentialSecrets(t *testing.T) {
 	if !errors.As(err, &missing) {
 		t.Fatalf("Current() error = %v, want a PreflightError", err)
 	}
-	for _, want := range []string{`mcp server "github"`, "agento-mcp-ws-github"} {
+	for _, want := range []string{`mcp server "github"`, "agentarch-mcp-ws-github"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error = %v, want %q", err, want)
 		}
 	}
 
 	if _, err := client.CoreV1().Secrets(testNamespace).Create(context.Background(), &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "agento-mcp-ws-github", Namespace: testNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "agentarch-mcp-ws-github", Namespace: testNamespace},
 		Data:       map[string][]byte{"token": []byte("s3cret")},
 	}, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Create(secret) unexpected error: %v", err)
@@ -496,7 +496,7 @@ func TestReaderMissingPointerNamesTheObject(t *testing.T) {
 	if !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("Current() error = %v, want ErrNotConfigured", err)
 	}
-	if !strings.Contains(err.Error(), "agento-factory-ws-missing") {
+	if !strings.Contains(err.Error(), "agentarch-factory-ws-missing") {
 		t.Fatalf("error does not name the pointer: %v", err)
 	}
 }
@@ -505,10 +505,10 @@ func TestReaderMalformedSnapshot(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	client.CoreV1().ConfigMaps(testNamespace).Create(context.Background(), &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: PointerName("ws"), Namespace: testNamespace},
-		Data:       map[string]string{"current": "agento-factory-ws-abc123", DataVersion: "abc123"},
+		Data:       map[string]string{"current": "agentarch-factory-ws-abc123", DataVersion: "abc123"},
 	}, metav1.CreateOptions{})
 	client.CoreV1().ConfigMaps(testNamespace).Create(context.Background(), &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "agento-factory-ws-abc123", Namespace: testNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "agentarch-factory-ws-abc123", Namespace: testNamespace},
 		Data: map[string]string{
 			DataVersion:          "abc123",
 			AgentKeyPrefix + "x": "{not json",
@@ -529,10 +529,10 @@ func TestReaderVersionMismatch(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	client.CoreV1().ConfigMaps(testNamespace).Create(context.Background(), &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: PointerName("ws"), Namespace: testNamespace},
-		Data:       map[string]string{"current": "agento-factory-ws-abc123", DataVersion: "abc123"},
+		Data:       map[string]string{"current": "agentarch-factory-ws-abc123", DataVersion: "abc123"},
 	}, metav1.CreateOptions{})
 	client.CoreV1().ConfigMaps(testNamespace).Create(context.Background(), &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "agento-factory-ws-abc123", Namespace: testNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "agentarch-factory-ws-abc123", Namespace: testNamespace},
 		Data:       map[string]string{DataVersion: "other", AgentKeyPrefix + "x": `{"name":"x","instructions":"hi","image":"img","model":"m","runtime":"r"}`},
 	}, metav1.CreateOptions{})
 

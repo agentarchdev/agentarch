@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: agento control plane
+  title: AgentArch control plane
   version: 0.2.0
   description: |
-    Frozen Phase 1 contract for the agento control plane. The service is the
+    Frozen Phase 1 contract for the AgentArch control plane. The service is the
     sole owner of run identity, LiteLLM virtual-key minting and revocation, and
     sandbox CRD creation. Run creation returns the virtual key exactly once;
     later reads expose only the key alias.
@@ -11,7 +11,7 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
 servers:
-  - url: https://control-plane.agento.internal
+  - url: https://control-plane.agentarch.internal
     description: Platform deployment
 security:
   - bearerAuth: []

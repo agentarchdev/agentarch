@@ -3,7 +3,7 @@ package k8s
 import (
 	"testing"
 
-	"github.com/bolacha/agento/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
 
 func TestStateFromConditions(t *testing.T) {

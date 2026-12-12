@@ -15,8 +15,8 @@ kind: Namespace
 metadata:
   name: {{ $ns }}
   labels:
-    app.kubernetes.io/part-of: agento
-    agento.dev/component: gateway
+    app.kubernetes.io/part-of: agentarch
+    agentarch.dev/component: gateway
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -24,8 +24,8 @@ metadata:
   name: {{ .Values.gateway.name }}
   namespace: {{ $ns }}
   labels:
-    app.kubernetes.io/part-of: agento
-    agento.dev/component: gateway
+    app.kubernetes.io/part-of: agentarch
+    agentarch.dev/component: gateway
 spec:
   gatewayClassName: {{ .Values.gateway.className }}
   listeners:
@@ -42,7 +42,7 @@ metadata:
   name: litellm
   namespace: {{ $ns }}
   labels:
-    app.kubernetes.io/part-of: agento
+    app.kubernetes.io/part-of: agentarch
 spec:
   parentRefs:
     - name: {{ .Values.gateway.name }}
@@ -66,7 +66,7 @@ metadata:
   name: agentgateway-litellm
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/part-of: agento
+    app.kubernetes.io/part-of: agentarch
 spec:
   # Permit only the route above, for only the LiteLLM Service.
   from:
@@ -84,7 +84,7 @@ metadata:
   name: {{ .Values.gateway.name }}
   namespace: {{ $ns }}
   labels:
-    app.kubernetes.io/part-of: agento
+    app.kubernetes.io/part-of: agentarch
 spec:
   # The proxy is provisioned per Gateway. Keep its footprint bounded on the
   # 12 GB local cluster.

@@ -2,7 +2,7 @@
 //
 // The tree names endpoints, transports and credential slots in mcp.yaml. The
 // platform resolves each slot to a Secret it owns and renders the common
-// {"mcpServers":{…}} document the agent pod reads through AGENTO_MCP_CONFIG.
+// {"mcpServers":{…}} document the agent pod reads through AGENTARCH_MCP_CONFIG.
 // A slot name is never a Secret name, so a configuration pull request cannot
 // point a run at another workspace's Secret.
 package mcpconfig
@@ -15,7 +15,7 @@ import (
 
 const (
 	// SecretPrefix begins every platform-owned MCP credential Secret.
-	SecretPrefix = "agento-mcp-"
+	SecretPrefix = "agentarch-mcp-"
 	// CredentialKey is the Secret key holding the server's token.
 	CredentialKey = "token"
 	// AuthorizationHeader is the header the rendered document sets.

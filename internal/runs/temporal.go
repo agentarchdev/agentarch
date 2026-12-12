@@ -9,7 +9,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/converter"
 
-	"github.com/bolacha/agento/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/metrics"
 )
 
 // QueryClient is the part of the Temporal client the projection needs.

@@ -1,9 +1,9 @@
 {
-  "uid": "agento-spend",
-  "title": "Agento / Model spend",
-  "description": "Spend observed at terminal classification, budget classifications, and where the per-run detail lives.",
+  "uid": "agentarch-handoff",
+  "title": "AgentArch / Board handoff",
+  "description": "Whether a finished run's card moved, was already in place, could not be confirmed, or was never configured.",
   "tags": [
-    "agento"
+    "agentarch"
   ],
   "timezone": "browser",
   "schemaVersion": 39,
@@ -19,7 +19,7 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Observed spend (range)",
+      "title": "Handoff attempts (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -33,7 +33,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(agento_run_spend_usd_sum[$__range])) or vector(0)",
+          "expr": "sum(increase(agentarch_board_handoff_total[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -44,7 +44,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "currencyUSD",
+          "unit": "short",
           "color": {
             "mode": "thresholds"
           },
@@ -76,7 +76,7 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Classified runs (range)",
+      "title": "Moved (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -84,13 +84,13 @@
       "gridPos": {
         "h": 4,
         "w": 6,
-        "x": 6,
+        "x": 8,
         "y": 0
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(agento_run_spend_usd_count[$__range])) or vector(0)",
+          "expr": "sum(increase(agentarch_board_handoff_total{result=\"moved\"}[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -133,7 +133,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Exhausted (range)",
+      "title": "Unconfirmed (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -141,13 +141,13 @@
       "gridPos": {
         "h": 4,
         "w": 6,
-        "x": 12,
+        "x": 16,
         "y": 0
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(agento_budget_classification_total{result=\"exhausted\"}[$__range])) or vector(0)",
+          "expr": "sum(increase(agentarch_board_handoff_total{result=\"unconfirmed\"}[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -190,7 +190,7 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Within budget (range)",
+      "title": "Unconfirmed share",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -198,13 +198,13 @@
       "gridPos": {
         "h": 4,
         "w": 6,
-        "x": 18,
-        "y": 0
+        "x": 0,
+        "y": 4
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(agento_budget_classification_total{result=\"within_budget\"}[$__range])) or vector(0)",
+          "expr": "sum(rate(agentarch_board_handoff_total{result=\"unconfirmed\"}[$__rate_interval])) / clamp_min(sum(rate(agentarch_board_handoff_total[$__rate_interval])), 0.000001)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -215,7 +215,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "percentunit",
           "color": {
             "mode": "thresholds"
           },
@@ -247,7 +247,7 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Spend per classified run",
+      "title": "Handoffs by result",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -255,128 +255,13 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 8,
         "y": 4
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(agento_run_spend_usd_bucket[$__rate_interval])))",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "p50"
-        },
-        {
-          "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(agento_run_spend_usd_bucket[$__rate_interval])))",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "p95"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "currencyUSD",
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 6,
-      "type": "timeseries",
-      "title": "Spend sample distribution",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 4
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (le) (rate(agento_run_spend_usd_bucket[$__rate_interval]))",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "{{le}}"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 7,
-      "type": "timeseries",
-      "title": "Budget classification results",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 12
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (result) (rate(agento_budget_classification_total[$__rate_interval]))",
+          "expr": "sum by (result) (rate(agentarch_board_handoff_total[$__rate_interval]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -413,57 +298,83 @@
       }
     },
     {
-      "id": 8,
-      "type": "text",
-      "title": "Where the per-model and per-run detail is",
+      "id": 6,
+      "type": "bargauge",
+      "title": "Attempts by result (range)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
       "gridPos": {
-        "h": 5,
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (increase(agentarch_board_handoff_total[$__range]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "legendFormat": "{{result}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "text",
+      "title": "What the results mean",
+      "gridPos": {
+        "h": 7,
         "w": 24,
         "x": 12,
         "y": 12
       },
       "options": {
         "mode": "markdown",
-        "content": "Each agent request's model, tokens, and cost live in Langfuse, linked from the run's trace. This dashboard reads `agento_run_spend_usd`, recorded once when the control plane classifies a failed run's budget; a run that succeeds never reaches classification, so its spend appears in Langfuse only. LiteLLM's own metrics server is off in this profile, so no `litellm_*` series are available.\n\n- [Open Langfuse](${langfuse_url}) (the `Langfuse URL` variable at the top; the acceptance port-forwards Langfuse on a free port, so paste that port)\n- Per-run spend: the `spend` field on the run's virtual key (`/key/info`)\n- Trace lookup: the run's `trace_id`, shown in the run response\n\nThe **Langfuse traces** link in the dashboard header opens the same address."
+        "content": "- `moved`: the card moved to the target column and a comment landed\n- `unchanged`: the handoff succeeded, but the card was already in the target column\n- `unconfirmed`: a permanent failure (missing workspace objects, unknown column, or a board that answered with a permanent error); the run records `board_move_unconfirmed`\n- `error`: a retryable failure; the workflow retries within its 20-attempt budget\n- `not_configured`: the deployment has no board runner\n"
       }
     }
   ],
   "templating": {
-    "list": [
-      {
-        "name": "langfuse_url",
-        "label": "Langfuse URL",
-        "type": "textbox",
-        "description": "Langfuse web UI address; the acceptance port-forwards it on a free port, so set it to that port to follow a run's trace.",
-        "query": "http://localhost:3000",
-        "current": {
-          "selected": false,
-          "text": "http://localhost:3000",
-          "value": "http://localhost:3000"
-        },
-        "options": [
-          {
-            "selected": true,
-            "text": "http://localhost:3000",
-            "value": "http://localhost:3000"
-          }
-        ],
-        "hide": 0
-      }
-    ]
+    "list": []
   },
   "annotations": {
     "list": []
-  },
-  "links": [
-    {
-      "title": "Langfuse traces",
-      "type": "link",
-      "url": "${langfuse_url}",
-      "targetBlank": true,
-      "icon": "external link",
-      "keepTime": true,
-      "asDropdown": false
-    }
-  ]
+  }
 }

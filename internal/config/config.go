@@ -30,16 +30,16 @@ const (
 	DefaultSandboxNamespace  = "control-plane"
 	DefaultSandboxTemplate   = "agent-run"
 	DefaultGatewayURL        = "http://agentgateway.agentgateway-system.svc/v1"
-	DefaultAgentOTLPEndpoint = "http://agento-otel-collector.control-plane.svc:4318"
-	DefaultClaimsIssuer      = "agento-control-plane"
-	DefaultClaimsAudience    = "agento-agent"
+	DefaultAgentOTLPEndpoint = "http://agentarch-otel-collector.control-plane.svc:4318"
+	DefaultClaimsIssuer      = "agentarch-control-plane"
+	DefaultClaimsAudience    = "agentarch-agent"
 )
 
 // Defaults for the run workflow.
 const (
 	DefaultTemporalHostPort  = "localhost:7233"
 	DefaultTemporalNamespace = "default"
-	DefaultTemporalTaskQueue = "agento-runs"
+	DefaultTemporalTaskQueue = "agentarch-runs"
 )
 
 // DefaultFactorySyncInterval is how often the control plane re-reads its
@@ -85,11 +85,11 @@ func MetricsAddr() (string, error) {
 	return raw, nil
 }
 
-// Environment returns the deployment environment from AGENTO_ENV, or def when
+// Environment returns the deployment environment from AGENTARCH_ENV, or def when
 // it is unset. Values are case-insensitive and limited to the known
 // environments, so a typo cannot silently disable the production guards.
 func Environment(def string) (string, error) {
-	raw := os.Getenv("AGENTO_ENV")
+	raw := os.Getenv("AGENTARCH_ENV")
 	if raw == "" {
 		return def, nil
 	}
@@ -99,7 +99,7 @@ func Environment(def string) (string, error) {
 		return environment, nil
 	default:
 		return "", fmt.Errorf(
-			"invalid AGENTO_ENV %q: must be %q, %q, or %q",
+			"invalid AGENTARCH_ENV %q: must be %q, %q, or %q",
 			raw, EnvDevelopment, EnvStaging, EnvProduction,
 		)
 	}
@@ -275,7 +275,7 @@ func TemporalNamespace() (string, error) {
 	return nonEmptyDefault("TEMPORAL_NAMESPACE", DefaultTemporalNamespace)
 }
 
-// TemporalTaskQueue returns TEMPORAL_TASK_QUEUE, or "agento-runs".
+// TemporalTaskQueue returns TEMPORAL_TASK_QUEUE, or "agentarch-runs".
 func TemporalTaskQueue() (string, error) {
 	return nonEmptyDefault("TEMPORAL_TASK_QUEUE", DefaultTemporalTaskQueue)
 }
@@ -420,27 +420,27 @@ func listSetting(name string) ([]string, error) {
 	return values, nil
 }
 
-// ClaimsIssuer returns AGENTO_CLAIMS_ISSUER, or the platform default.
+// ClaimsIssuer returns AGENTARCH_CLAIMS_ISSUER, or the platform default.
 func ClaimsIssuer() (string, error) {
-	return nonEmptyDefault("AGENTO_CLAIMS_ISSUER", DefaultClaimsIssuer)
+	return nonEmptyDefault("AGENTARCH_CLAIMS_ISSUER", DefaultClaimsIssuer)
 }
 
-// ClaimsAudience returns AGENTO_CLAIMS_AUDIENCE, or the platform default.
+// ClaimsAudience returns AGENTARCH_CLAIMS_AUDIENCE, or the platform default.
 func ClaimsAudience() (string, error) {
-	return nonEmptyDefault("AGENTO_CLAIMS_AUDIENCE", DefaultClaimsAudience)
+	return nonEmptyDefault("AGENTARCH_CLAIMS_AUDIENCE", DefaultClaimsAudience)
 }
 
-// ClaimsPrivateKey returns AGENTO_CLAIMS_PRIVATE_KEY, a PEM-encoded P-256
+// ClaimsPrivateKey returns AGENTARCH_CLAIMS_PRIVATE_KEY, a PEM-encoded P-256
 // key. The value is never echoed. An empty value lets the caller generate an
 // ephemeral key in development.
 func ClaimsPrivateKey() (string, error) {
-	return strings.TrimSpace(os.Getenv("AGENTO_CLAIMS_PRIVATE_KEY")), nil
+	return strings.TrimSpace(os.Getenv("AGENTARCH_CLAIMS_PRIVATE_KEY")), nil
 }
 
-// ClaimsPrivateKeyFile returns AGENTO_CLAIMS_PRIVATE_KEY_FILE, a path to a
+// ClaimsPrivateKeyFile returns AGENTARCH_CLAIMS_PRIVATE_KEY_FILE, a path to a
 // PEM-encoded P-256 key. The caller reads the file.
 func ClaimsPrivateKeyFile() (string, error) {
-	raw := strings.TrimSpace(os.Getenv("AGENTO_CLAIMS_PRIVATE_KEY_FILE"))
+	raw := strings.TrimSpace(os.Getenv("AGENTARCH_CLAIMS_PRIVATE_KEY_FILE"))
 	if raw == "" {
 		return "", nil
 	}

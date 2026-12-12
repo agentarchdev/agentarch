@@ -1,9 +1,9 @@
 {
-  "uid": "agento-platform",
-  "title": "Agento / Platform health",
-  "description": "Scrape health, control-plane request latency by route, Temporal service latencies, key revocation, and the board-relevant dependencies.",
+  "uid": "agentarch-runs",
+  "title": "AgentArch / Runs and outcomes",
+  "description": "Create outcomes, terminal statuses, wall-clock duration, and startup results, all from the control plane's own metrics.",
   "tags": [
-    "agento"
+    "agentarch"
   ],
   "timezone": "browser",
   "schemaVersion": 39,
@@ -19,7 +19,7 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Targets up",
+      "title": "Runs created (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -33,7 +33,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(up)",
+          "expr": "sum(increase(agentarch_run_creates_total{outcome=\"created\"}[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -76,7 +76,7 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Targets down",
+      "title": "Runs terminal (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -90,7 +90,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "count(up == 0) or vector(0)",
+          "expr": "sum(increase(agentarch_run_terminal_total[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -133,7 +133,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Collector target",
+      "title": "Replays served (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -147,7 +147,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "up{job=\"agento-otel-collector\"}",
+          "expr": "sum(increase(agentarch_run_creates_total{outcome=\"replayed\"}[$__range])) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -190,7 +190,7 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Temporal frontend up",
+      "title": "Workflow worker",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -204,7 +204,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "up{job=\"temporal-frontend-headless\"}",
+          "expr": "max(agentarch_worker_up)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -247,7 +247,7 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Scrape health by job",
+      "title": "Create outcomes",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -261,12 +261,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "min by (job) (up)",
+          "expr": "sum by (outcome) (rate(agentarch_run_creates_total[$__rate_interval]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{job}}"
+          "legendFormat": "{{outcome}}"
         }
       ],
       "fieldConfig": {
@@ -300,7 +300,7 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "HTTP requests by route",
+      "title": "Terminal runs by status",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -314,12 +314,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (route, status) (rate(agento_http_requests_total[$__rate_interval]))",
+          "expr": "sum by (status) (rate(agentarch_run_terminal_total[$__rate_interval]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{route}} {{status}}"
+          "legendFormat": "{{status}}"
         }
       ],
       "fieldConfig": {
@@ -353,7 +353,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "HTTP request p95 by route",
+      "title": "Run duration by status",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -367,12 +367,21 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(agento_http_request_duration_seconds_bucket[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le, status) (rate(agentarch_run_duration_seconds_bucket[$__rate_interval])))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{route}}"
+          "legendFormat": "p50 {{status}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, status) (rate(agentarch_run_duration_seconds_bucket[$__rate_interval])))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "legendFormat": "p95 {{status}}"
         }
       ],
       "fieldConfig": {
@@ -405,14 +414,14 @@
     },
     {
       "id": 8,
-      "type": "timeseries",
-      "title": "Temporal requests by service",
+      "type": "bargauge",
+      "title": "Startup outcomes (range)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 7,
         "w": 12,
         "x": 12,
         "y": 12
@@ -420,52 +429,57 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (service_name) (rate(service_latency_count[$__rate_interval]))",
+          "expr": "sum by (result) (increase(agentarch_run_startup_total[$__range]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{service_name}}"
+          "legendFormat": "{{result}}",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps",
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
           }
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
         }
       }
     },
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Temporal request p95 by service",
+      "title": "Create handling p95",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 7,
         "w": 12,
         "x": 0,
         "y": 20
@@ -473,12 +487,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, service_name) (rate(service_latency_bucket[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(agentarch_run_create_duration_seconds_bucket[$__rate_interval])))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "legendFormat": "{{service_name}}"
+          "legendFormat": "p95"
         }
       ],
       "fieldConfig": {
@@ -512,13 +526,13 @@
     {
       "id": 10,
       "type": "timeseries",
-      "title": "Run key revokes",
+      "title": "Budget classifications",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "h": 8,
+        "h": 7,
         "w": 12,
         "x": 12,
         "y": 20
@@ -526,118 +540,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result) (rate(agento_key_revoke_total[$__rate_interval]))",
+          "expr": "sum by (result) (rate(agentarch_budget_classification_total[$__rate_interval]))",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
           "legendFormat": "{{result}}"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 11,
-      "type": "timeseries",
-      "title": "Temporal run queries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 28
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (result) (rate(agento_temporal_query_total[$__rate_interval]))",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "{{result}}"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 12,
-      "type": "timeseries",
-      "title": "Gateway reconciliations",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prometheus"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 28
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "rate(agentgateway_controller_reconciliations_total[$__rate_interval])",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "legendFormat": "reconciliations"
         }
       ],
       "fieldConfig": {

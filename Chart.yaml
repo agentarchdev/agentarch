@@ -1,5 +1,5 @@
 apiVersion: v2
-name: agentic-platform
+name: agentarch-platform
 description: >
   Enterprise Open-Source Agentic Platform Umbrella Chart.
   Combines Keycloak OIDC, agentgateway (Gateway API + CEL RBAC),

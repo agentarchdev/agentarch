@@ -7,7 +7,7 @@ global:
     mode: sandbox
   telemetry:
     allowUnscrubbed: false
-    otlpEndpoint: http://agento-otel-collector.control-plane.svc:4317
+    otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
 
 runtime:
   # sandbox | kagent. kagent requires Kubernetes 1.37+ (ADR-008).
@@ -20,11 +20,11 @@ telemetry:
   # an allowed implementation behind the same endpoint. Every exporter in the
   # platform points here, and the Collector is the only process that talks to
   # Langfuse.
-  otlpEndpoint: http://agento-otel-collector.control-plane.svc:4317
+  otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
   collector:
     # Name of the Service the opentelemetry-collector subchart creates (its
     # fullnameOverride) and the gRPC OTLP port.
-    serviceName: agento-otel-collector
+    serviceName: agentarch-otel-collector
     port: 4317
   # Adds the debug exporter to the traces pipeline. Off by default: it prints
   # span contents. The local proof renders the same template with it on.
@@ -39,7 +39,7 @@ telemetry:
 control-plane:
   enabled: true
   image:
-    repository: ghcr.io/bolacha/agento/control-plane
+    repository: ghcr.io/agentarchdev/agentarch/control-plane
     tag: "0.1.0"
     pullPolicy: IfNotPresent
   replicaCount: 1
@@ -55,7 +55,7 @@ control-plane:
       memory: 256Mi
   # Pre-created Secret holding litellmMasterKey, internalToken, and (dev only)
   # devAuthToken.
-  existingSecret: agento-control-plane
+  existingSecret: agentarch-control-plane
   # LiteLLM proxy base URL. Empty leaves the key client stubbed.
   litellmURL: ""
   # Virtual-key lifetime used when a run sets no timeout.
@@ -89,10 +89,10 @@ control-plane:
   temporal:
     hostPort: temporal-frontend:7233
     namespace: default
-    taskQueue: agento-runs
+    taskQueue: agentarch-runs
     worker: true
   # Board handoff. An empty provider keeps it off. The per-workspace Secret and
-  # ConfigMap (agento-board-<workspace_id>) are provisioned per team, not by
+  # ConfigMap (agentarch-board-<workspace_id>) are provisioned per team, not by
   # this chart; the control plane reads them at handoff time.
   board:
     provider: ""
@@ -187,17 +187,17 @@ gateway:
 
 # In-cluster LiteLLM is the acceptance path; dev/compose.yaml remains the fast
 # harness for key-lifecycle work. The upstream DeepSeek key and salt come from
-# the agento-litellm-upstream Secret, created imperatively from dev/.env.local;
+# the agentarch-litellm-upstream Secret, created imperatively from dev/.env.local;
 # they are never a value or a file in this repository.
 litellm:
   enabled: false
   fullnameOverride: litellm
   # Reuse the control plane's master key instead of the chart generating a
   # second one, so both halves administer the same proxy.
-  masterkeySecretName: agento-control-plane
+  masterkeySecretName: agentarch-control-plane
   masterkeySecretKey: litellmMasterKey
   environmentSecrets:
-    - agento-litellm-upstream
+    - agentarch-litellm-upstream
   # OTel v2 (LITELLM_OTEL_V2) emits one trace per proxy request with the
   # canonical gen_ai.* attributes plus the virtual-key identity. Export goes to
   # the Collector over OTLP/HTTP so the langfuse exporter stays the only process
@@ -205,7 +205,7 @@ litellm:
   envVars:
     LITELLM_OTEL_V2: "true"
     OTEL_EXPORTER: otlp_http
-    OTEL_ENDPOINT: http://agento-otel-collector.control-plane.svc:4318
+    OTEL_ENDPOINT: http://agentarch-otel-collector.control-plane.svc:4318
     OTEL_SERVICE_NAME: litellm
   proxy_config:
     model_list:
@@ -229,7 +229,7 @@ litellm:
       memory: 2Gi
   # Bundled Postgres. Its Service is <release>-postgresql (the chart hardcodes
   # that name for DATABASE_HOST), which Temporal also uses; keep the release
-  # name `agento` or update temporal.server.config.persistence below.
+  # name `agentarch` or update temporal.server.config.persistence below.
   postgresql:
     auth:
       username: litellm
@@ -270,7 +270,7 @@ temporal:
               pluginName: postgres12
               driverName: postgres12
               databaseName: temporal
-              connectAddr: agento-postgresql:5432
+              connectAddr: agentarch-postgresql:5432
               connectProtocol: tcp
               user: litellm
               # Secret rendered by the litellm subchart for its bundled
@@ -287,7 +287,7 @@ temporal:
               pluginName: postgres12
               driverName: postgres12
               databaseName: temporal_visibility
-              connectAddr: agento-postgresql:5432
+              connectAddr: agentarch-postgresql:5432
               connectProtocol: tcp
               user: litellm
               existingSecret: litellm-dbcredentials
@@ -437,7 +437,7 @@ langfuse:
 
 opentelemetry-collector:
   enabled: false
-  fullnameOverride: agento-otel-collector
+  fullnameOverride: agentarch-otel-collector
   mode: deployment
   replicaCount: 1
   image:
@@ -447,7 +447,7 @@ opentelemetry-collector:
   # mounts it under the key it expects (`relay`).
   configMap:
     create: false
-    existingName: agento-otel-collector
+    existingName: agentarch-otel-collector
   extraEnvsFrom:
     # LANGFUSE_OTLP_AUTH = base64(public-key:secret-key), created imperatively
     # and optional so a config without Langfuse still starts.

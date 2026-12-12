@@ -54,7 +54,7 @@ payload() {
     {
       "resource": {
         "attributes": [
-          {"key": "service.name", "value": {"stringValue": "agento-emit-span"}},
+          {"key": "service.name", "value": {"stringValue": "agentarch-emit-span"}},
           {"key": "org.workspace_id", "value": {"stringValue": "${WORKSPACE_ID}"}},
           {"key": "app.project_id", "value": {"stringValue": "${PROJECT_ID}"}},
           {"key": "app.spec_id", "value": {"stringValue": "${SPEC_ID}"}},
@@ -64,12 +64,12 @@ payload() {
       },
       "scopeSpans": [
         {
-          "scope": {"name": "agento.dev/emit-span", "version": "0.1.0"},
+          "scope": {"name": "agentarch.dev/emit-span", "version": "0.1.0"},
           "spans": [
             {
               "traceId": "${trace_id}",
               "spanId": "${span_id}",
-              "name": "agento.synthetic.run",
+              "name": "agentarch.synthetic.run",
               "kind": 1,
               "startTimeUnixNano": "${now}",
               "endTimeUnixNano": "${now}",

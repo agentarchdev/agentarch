@@ -7,9 +7,9 @@ import (
 
 	"go.temporal.io/sdk/temporal"
 
-	"github.com/bolacha/agento/internal/board"
-	"github.com/bolacha/agento/internal/handoff"
-	"github.com/bolacha/agento/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/handoff"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // HandoffRunner lands a finished run on its card. The control plane supplies

@@ -13,7 +13,7 @@
 
 global:
   environment: local
-  domain: "agentic.local"
+  domain: "agentarch.local"
   # Leave empty on Colima (uses standard runc). Set to "gvisor" or "kata" in values-prod.yaml.
   sandboxRuntimeClassName: ""
 
@@ -60,7 +60,7 @@ agentgateway:
     request: "1800s"
     idle: "600s"
   oidc:
-    issuerUrl: "http://auth.agentic.local/realms/agentic-platform"
+    issuerUrl: "http://auth.agentarch.local/realms/agentarch-platform"
   telemetry:
     otlpEndpoint: "http://langfuse-web:3000/api/public/otel"
   resources:
@@ -110,7 +110,7 @@ langfuse:
   enabled: true
   langfuse:
     nextauth:
-      url: "http://traces.agentic.local"
+      url: "http://traces.agentarch.local"
       secret:
         value: "local-dev-nextauth-secret-change-me"
     salt:

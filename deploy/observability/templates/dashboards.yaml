@@ -9,11 +9,11 @@ files means a reviewer can diff a query without reading Helm templates.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ printf "agento-dashboard-%s" (base $path | trimSuffix ".json") }}
+  name: {{ printf "agentarch-dashboard-%s" (base $path | trimSuffix ".json") }}
   namespace: {{ $.Release.Namespace }}
   labels:
-    app.kubernetes.io/name: agento-observability
-    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/name: agentarch-observability
+    app.kubernetes.io/part-of: agentarch-observability
     grafana_dashboard: "1"
 data:
   {{ base $path }}: |-

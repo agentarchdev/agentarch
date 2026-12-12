@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bolacha/agento/internal/board"
+	"github.com/agentarchdev/agentarch/internal/board"
 )
 
 // ViewLayout is a GitHub Projects v2 view layout. The values are the GraphQL

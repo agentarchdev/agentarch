@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bolacha/agento/internal/board"
-	"github.com/bolacha/agento/internal/board/githubapp"
-	"github.com/bolacha/agento/internal/boardconfig"
+	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/board/githubapp"
+	"github.com/agentarchdev/agentarch/internal/boardconfig"
 )
 
 type fakeProvider struct {
@@ -110,7 +110,7 @@ func request() Request {
 
 func workspace() boardconfig.Workspace {
 	return boardconfig.Workspace{
-		Name: "agento-board-ws-1",
+		Name: "agentarch-board-ws-1",
 		Config: boardconfig.Config{
 			ProjectNumber: "7",
 			SuccessColumn: "Review",
@@ -188,7 +188,7 @@ func TestHandoffFallsBackAndWarnsOnce(t *testing.T) {
 // bare Kubernetes read error.
 func TestHandoffMissingSecretNamesTheSecretAndProject(t *testing.T) {
 	secrets := &fakeCredentials{err: fmt.Errorf(
-		"%w: Secret control-plane/agento-board-ws-1: not found", boardconfig.ErrNotConfigured)}
+		"%w: Secret control-plane/agentarch-board-ws-1: not found", boardconfig.ErrNotConfigured)}
 	svc := &Service{
 		Secrets:   secrets,
 		Tokens:    &fakeTokens{token: "tok"},
@@ -202,7 +202,7 @@ func TestHandoffMissingSecretNamesTheSecretAndProject(t *testing.T) {
 	}
 	for _, want := range []string{
 		`resolve workspace "ws-1"`,
-		"board Secret control-plane/agento-board-ws-1",
+		"board Secret control-plane/agentarch-board-ws-1",
 		"project 7",
 		"could not be read",
 	} {
@@ -233,7 +233,7 @@ func TestHandoffSecretReadFailureStaysRetryable(t *testing.T) {
 	if errors.Is(err, ErrPermanent) {
 		t.Fatalf("error = %v, want a retryable classification", err)
 	}
-	if !strings.Contains(err.Error(), "board Secret control-plane/agento-board-ws-1") {
+	if !strings.Contains(err.Error(), "board Secret control-plane/agentarch-board-ws-1") {
 		t.Fatalf("error = %q, want the Secret named", err)
 	}
 }
@@ -258,7 +258,7 @@ func TestHandoffCannotSeeProjectNamesTheSecretAndProject(t *testing.T) {
 			}
 			for _, want := range []string{
 				"cannot read card PVTI_1",
-				"board Secret control-plane/agento-board-ws-1",
+				"board Secret control-plane/agentarch-board-ws-1",
 				"the token cannot see project 7",
 			} {
 				if !strings.Contains(err.Error(), want) {
@@ -386,7 +386,7 @@ func TestHandoffKeepsTheUnconfirmedClassification(t *testing.T) {
 
 func TestHandoffReportsAFailedConfiguration(t *testing.T) {
 	provider := &fakeProvider{err: fmt.Errorf(
-		"%w: ConfigMap agento-board-ws-1 has no \"success_column\"", boardconfig.ErrNotConfigured,
+		"%w: ConfigMap agentarch-board-ws-1 has no \"success_column\"", boardconfig.ErrNotConfigured,
 	)}
 
 	_, err := service(provider, &fakeTokens{token: "tok"}, &fakeBoard{}).Handoff(context.Background(), request())
@@ -402,7 +402,7 @@ func TestHandoffReportsAFailedConfiguration(t *testing.T) {
 // objects may exist and the API server may have been busy.
 func TestHandoffKeepsAWorkspaceReadFailureRetryable(t *testing.T) {
 	provider := &fakeProvider{err: errors.New(
-		"board config: ConfigMap control-plane/agento-board-ws-1: the server is currently unable to handle the request",
+		"board config: ConfigMap control-plane/agentarch-board-ws-1: the server is currently unable to handle the request",
 	)}
 
 	_, err := service(provider, &fakeTokens{token: "tok"}, &fakeBoard{}).Handoff(context.Background(), request())
@@ -569,7 +569,7 @@ func TestHandoffPostsTheRunOutput(t *testing.T) {
 		"<details>",
 		"<summary>Run output</summary>",
 		"```text",
-		"agento is running locally",
+		"agentarch is running locally",
 		"http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1",
 		"- Run: `run-1`",
 		"- Workspace: `ws-1`",
@@ -603,9 +603,9 @@ func TestHandoffPostsALongAnswerTruncatedThroughTheReadPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal completion: %v", err)
 	}
-	log := "agento-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n" +
-		"agento-run: completion " + string(payload) + "\n" +
-		"agento-run-completion: ok\n"
+	log := "agentarch-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n" +
+		"agentarch-run: completion " + string(payload) + "\n" +
+		"agentarch-run-completion: ok\n"
 
 	b := &fakeBoard{item: board.Item{Column: "Review"}}
 	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
@@ -634,11 +634,11 @@ func TestHandoffPostsALongAnswerTruncatedThroughTheReadPath(t *testing.T) {
 // lines, so the separate head read must supply the link.
 func TestHandoffFindsTheTraceLineBeyondTheTailWindow(t *testing.T) {
 	var log strings.Builder
-	log.WriteString("agento-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n")
+	log.WriteString("agentarch-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n")
 	for i := 0; i < 250; i++ {
 		fmt.Fprintf(&log, "filler line %d\n", i)
 	}
-	log.WriteString(`agento-run: completion {"choices":[{"message":{"content":"after many lines"}}]}` + "\n")
+	log.WriteString(`agentarch-run: completion {"choices":[{"message":{"content":"after many lines"}}]}` + "\n")
 
 	b := &fakeBoard{item: board.Item{Column: "Review"}}
 	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
@@ -660,7 +660,7 @@ func TestHandoffFindsTheTraceLineBeyondTheTailWindow(t *testing.T) {
 // When the completion is older than the bounded tail, the comment must say
 // the log exceeded the bound, not claim the completion was never there.
 func TestHandoffReportsALogLargerThanTheReadBound(t *testing.T) {
-	log := `agento-run: completion {"choices":[{"message":{"content":"unreachable"}}]}` + "\n" +
+	log := `agentarch-run: completion {"choices":[{"message":{"content":"unreachable"}}]}` + "\n" +
 		strings.Repeat("x", MaxArtifactLogBytes+1024) + "\n"
 
 	b := &fakeBoard{item: board.Item{Column: "Review"}}
@@ -684,7 +684,7 @@ func TestHandoffReportsALogLargerThanTheReadBound(t *testing.T) {
 func TestHandoffReportsAGenuinelyMissingCompletion(t *testing.T) {
 	b := &fakeBoard{item: board.Item{Column: "Review"}}
 	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
-	svc.Logs = &fakeLogs{log: "agento-run: calling the model\nagento-run-completion: ok\n"}
+	svc.Logs = &fakeLogs{log: "agentarch-run: calling the model\nagentarch-run-completion: ok\n"}
 
 	if _, err := svc.Handoff(context.Background(), request()); err != nil {
 		t.Fatalf("handoff: %v", err)
@@ -707,7 +707,7 @@ func TestHandoffOmitsTheTraceLinkWithoutLangfuse(t *testing.T) {
 		t.Fatalf("handoff: %v", err)
 	}
 	body := b.comments[0]
-	if !strings.Contains(body, "agento is running locally") {
+	if !strings.Contains(body, "agentarch is running locally") {
 		t.Fatalf("comment = %q, want the answer", body)
 	}
 	if strings.Contains(body, "Trace: <") || strings.Contains(body, "/trace/") {
@@ -768,7 +768,7 @@ func TestHandoffStillCommentsWithoutALogReader(t *testing.T) {
 func TestBodyFencesAndTruncatesALongAnswer(t *testing.T) {
 	long := strings.Repeat("x", MaxArtifactAnswerRunes+100)
 	req := request()
-	req.Artifact = BuildArtifact(`agento-run: completion {"choices":[{"message":{"content":"`+long+`"}}]}`, "")
+	req.Artifact = BuildArtifact(`agentarch-run: completion {"choices":[{"message":{"content":"`+long+`"}}]}`, "")
 
 	body := Body(req)
 	for _, want := range []string{"<details>", "```text", truncationNote, "</details>"} {

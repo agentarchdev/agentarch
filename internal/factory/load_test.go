@@ -21,7 +21,7 @@ const validCatalog = `bundles:
     skills:
       - go-testing
     env:
-      - name: AGENTO_RUNNER
+      - name: AGENTARCH_RUNNER
         value: stub-shell
 models:
   deepseek-chat:
@@ -35,7 +35,7 @@ runtime: stub-shell
 skills:
   - go-testing
 instructions: |
-  Reply with exactly: agento-run-ok
+  Reply with exactly: agentarch-run-ok
 `
 
 func baseFiles() map[string]string {

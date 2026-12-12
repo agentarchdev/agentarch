@@ -1,6 +1,6 @@
 # Local development environment
 
-agento development runs on a single-node k3s cluster inside Colima.
+AgentArch development runs on a single-node k3s cluster inside Colima.
 `make telemetry-prereqs` and `make telemetry-install` install the platform
 stack; `make acceptance` starts a host control plane on `:18080` and proves the
 run API slice end to end. The control-plane subchart stays disabled locally
@@ -64,10 +64,10 @@ Agent Substrate requires Kubernetes 1.37+.
 | Component | Local workloads | Purpose |
 | --- | --- | --- |
 | agentgateway | `deployment/agentgateway`; Service in `agentgateway-system` | LLM/MCP data plane. The run pod's `OPENAI_BASE_URL` points here. |
-| LiteLLM | `deployment/litellm`, `agento-postgresql` | Virtual-key mint/revoke, model routing, OTel export. |
+| LiteLLM | `deployment/litellm`, `agentarch-postgresql` | Virtual-key mint/revoke, model routing, OTel export. |
 | Temporal | `temporal-frontend`, `temporal-history`, `temporal-matching`, `temporal-worker` | Durable run workflow. |
 | Langfuse | `langfuse-web`, `langfuse-worker`, `langfuse-clickhouse-0-0` (StatefulSet; its pod is `langfuse-clickhouse-0-0-0`), `langfuse-postgresql`, `langfuse-redis`, `langfuse-s3-all-in-one` | Traces and the five-dimension query. |
-| OpenTelemetry Collector | `deployment/agento-otel-collector` | Scrubs `sk-` values and fans traces out to Langfuse. |
+| OpenTelemetry Collector | `deployment/agentarch-otel-collector` | Scrubs `sk-` values and fans traces out to Langfuse. |
 | Cluster prerequisites | cert-manager, ClickHouse operator, Gateway API and agentgateway CRDs | Installed by `make telemetry-prereqs`; not part of the umbrella. |
 
 The control-plane subchart is intentionally disabled in `deploy/values-local.yaml`.
@@ -96,13 +96,13 @@ and the ClickHouse operator. `telemetry-install` runs
 `scripts/dev/bootstrap-secrets.sh` (the four Secrets the stack mounts; the
 script also creates the `control-plane` namespace because nothing else in the
 install does; see [secrets.md](secrets.md)), then runs two Helm passes: the
-first installs everything except Temporal and waits for `agento-postgresql-0`;
+first installs everything except Temporal and waits for `agentarch-postgresql-0`;
 the second enables Temporal. A single pass fails because Temporal's pre-upgrade
 hook reads the LiteLLM database Secret that the LiteLLM subchart creates after
 hooks. Both targets are idempotent.
 
-Within the bootstrap, `agento-control-plane` is re-applied from the fixed dev
-literals on every run; `agento-litellm-upstream` and `langfuse-init` are created
+Within the bootstrap, `agentarch-control-plane` is re-applied from the fixed dev
+literals on every run; `agentarch-litellm-upstream` and `langfuse-init` are created
 only when missing, so re-running keeps their generated credentials stable; and
 `langfuse-otel-auth` is derived from `langfuse-init` on every run. The script
 refuses to create a new `langfuse-init` while the Langfuse Postgres volume still
@@ -116,7 +116,7 @@ install has.
 The chart still renders as:
 
 ```sh
-helm template agento deploy -f deploy/values-local.yaml
+helm template agentarch deploy -f deploy/values-local.yaml
 ```
 
 Do not install `deploy/` into a shared cluster: its local values create
@@ -124,7 +124,7 @@ development-only Secrets by design.
 
 ## Optional observability stack
 
-`make observability` installs a second release (`agento-observability` in
+`make observability` installs a second release (`agentarch-observability` in
 namespace `observability`) with Prometheus, Grafana, Loki, and Alloy. It is
 optional: `make verify` and `make acceptance` never resolve or install it, and
 the platform stack runs the same with or without it.
@@ -132,7 +132,7 @@ the platform stack runs the same with or without it.
 ```sh
 make observability
 METRICS_ADDR=:9090 make acceptance
-kubectl -n observability port-forward svc/agento-observability-grafana 13001:80
+kubectl -n observability port-forward svc/agentarch-observability-grafana 13001:80
 ```
 
 The control plane only serves metrics when `METRICS_ADDR` is set; the
@@ -176,7 +176,7 @@ each workspace has a folder with `factory.yaml` and `agents/<agent>.yaml`.
 ```sh
 make factory-validate    # the loader CI and the platform run
 make factory-sync        # publish FACTORY_WORKSPACES (default ws-acceptance)
-kubectl -n control-plane get configmap -l agento/factory=pointer
+kubectl -n control-plane get configmap -l agentarch/factory=pointer
 ```
 
 `make factory-sync` writes one immutable snapshot per workspace version plus a

@@ -95,7 +95,7 @@ spec:
                   optional: true
             # PEM-encoded P-256 key for the run claims JWT. Absent in local
             # development, where the control plane generates an ephemeral key.
-            - name: AGENTO_CLAIMS_PRIVATE_KEY
+            - name: AGENTARCH_CLAIMS_PRIVATE_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "control-plane.secretName" . }}

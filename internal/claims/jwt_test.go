@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bolacha/agento/internal/claims"
+	"github.com/agentarchdev/agentarch/internal/claims"
 )
 
 func newSigner(t *testing.T) *claims.ES256 {

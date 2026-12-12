@@ -52,21 +52,21 @@ func TestLabelNamesAreBounded(t *testing.T) {
 	}
 
 	allowed := map[string][]string{
-		"agento_http_requests_total":             {"method", "route", "status"},
-		"agento_http_request_duration_seconds":   {"method", "route", "status"},
-		"agento_run_creates_total":               {"outcome"},
-		"agento_run_create_duration_seconds":     {"outcome"},
-		"agento_run_terminal_total":              {"status"},
-		"agento_run_duration_seconds":            {"status"},
-		"agento_run_startup_total":               {"result"},
-		"agento_run_spend_usd":                   nil,
-		"agento_key_revoke_total":                {"result"},
-		"agento_key_revoke_duration_seconds":     {"result"},
-		"agento_board_handoff_total":             {"result"},
-		"agento_temporal_query_total":            {"result"},
-		"agento_budget_classification_total":     {"result"},
-		"agento_sandbox_create_duration_seconds": nil,
-		"agento_worker_up":                       nil,
+		"agentarch_http_requests_total":             {"method", "route", "status"},
+		"agentarch_http_request_duration_seconds":   {"method", "route", "status"},
+		"agentarch_run_creates_total":               {"outcome"},
+		"agentarch_run_create_duration_seconds":     {"outcome"},
+		"agentarch_run_terminal_total":              {"status"},
+		"agentarch_run_duration_seconds":            {"status"},
+		"agentarch_run_startup_total":               {"result"},
+		"agentarch_run_spend_usd":                   nil,
+		"agentarch_key_revoke_total":                {"result"},
+		"agentarch_key_revoke_duration_seconds":     {"result"},
+		"agentarch_board_handoff_total":             {"result"},
+		"agentarch_temporal_query_total":            {"result"},
+		"agentarch_budget_classification_total":     {"result"},
+		"agentarch_sandbox_create_duration_seconds": nil,
+		"agentarch_worker_up":                       nil,
 	}
 
 	seen := make(map[string]bool, len(families))
@@ -101,9 +101,9 @@ func TestHTTPRequestUsesStatusText(t *testing.T) {
 	m.HTTPRequest("createRun", "POST", 201, 10*time.Millisecond)
 
 	want := `
-# HELP agento_http_requests_total HTTP requests by route, method, and status.
-# TYPE agento_http_requests_total counter
-agento_http_requests_total{method="POST",route="createRun",status="Created"} 1
+# HELP agentarch_http_requests_total HTTP requests by route, method, and status.
+# TYPE agentarch_http_requests_total counter
+agentarch_http_requests_total{method="POST",route="createRun",status="Created"} 1
 `
 	if err := testutil.CollectAndCompare(m.httpRequests, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -129,7 +129,7 @@ func TestHandlerServesTextFormat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read body: %v", err)
 	}
-	if !strings.Contains(string(body), "agento_worker_up 1") {
+	if !strings.Contains(string(body), "agentarch_worker_up 1") {
 		t.Fatalf("body does not report the worker gauge:\n%s", body)
 	}
 }

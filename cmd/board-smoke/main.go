@@ -22,10 +22,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bolacha/agento/internal/board"
-	boardgithub "github.com/bolacha/agento/internal/board/github"
-	"github.com/bolacha/agento/internal/board/githubapp"
-	"github.com/bolacha/agento/internal/config"
+	"github.com/agentarchdev/agentarch/internal/board"
+	boardgithub "github.com/agentarchdev/agentarch/internal/board/github"
+	"github.com/agentarchdev/agentarch/internal/board/githubapp"
+	"github.com/agentarchdev/agentarch/internal/config"
 )
 
 const (

@@ -30,12 +30,12 @@ data:
   SANDBOX_NAMESPACE: {{ $global.namespace | default .Release.Namespace | quote }}
   SANDBOX_TEMPLATE: {{ .Values.sandboxTemplate | default "agent-run" | quote }}
   GATEWAY_URL: {{ .Values.gatewayURL | default "http://agentgateway.agentgateway-system.svc/v1" | quote }}
-  AGENT_OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.agentOtelEndpoint | default "http://agento-otel-collector.control-plane.svc:4318" | quote }}
+  AGENT_OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.agentOtelEndpoint | default "http://agentarch-otel-collector.control-plane.svc:4318" | quote }}
   # The workflow is the run record. The worker runs in this pod so the
   # in-memory key store is shared with the activities.
   TEMPORAL_HOSTPORT: {{ $temporal.hostPort | default "temporal-frontend:7233" | quote }}
   TEMPORAL_NAMESPACE: {{ $temporal.namespace | default "default" | quote }}
-  TEMPORAL_TASK_QUEUE: {{ $temporal.taskQueue | default "agento-runs" | quote }}
+  TEMPORAL_TASK_QUEUE: {{ $temporal.taskQueue | default "agentarch-runs" | quote }}
   WORKFLOW_WORKER: {{ dig "worker" true $temporal | quote }}
   # An empty provider turns the board handoff off. The API URL is the REST
   # base; the adapter appends /graphql, so a stub answers the same shape.

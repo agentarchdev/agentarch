@@ -7,18 +7,18 @@
 # the process stage rewrites the line, and Loki stores only the redacted form.
 #
 # Requires an installed observability release (make observability) and kubectl
-# access. It creates one short-lived pod in AGENTO_NAMESPACE and removes it on
+# access. It creates one short-lived pod in AGENTARCH_NAMESPACE and removes it on
 # exit. Nothing here touches the control plane.
 #
 # Usage: check-loki-redaction.sh
 set -euo pipefail
 
-namespace=${AGENTO_NAMESPACE:-control-plane}
+namespace=${AGENTARCH_NAMESPACE:-control-plane}
 loki_namespace=${OBSERVABILITY_NAMESPACE:-observability}
-release=${OBSERVABILITY_RELEASE:-agento-observability}
+release=${OBSERVABILITY_RELEASE:-agentarch-observability}
 # A fresh name per run: pod names are the stream label, and reusing one would
 # mix this run's lines with an earlier pod's.
-pod="agento-log-fixture-$(date +%s)"
+pod="agentarch-log-fixture-$(date +%s)"
 # Not a real credential: the body is distinctive so a leak is detectable even
 # after the sk- prefix is stripped, and it cannot match a live key.
 key=sk-live-9Zx8Qw2Fixture

@@ -18,10 +18,10 @@ import (
 	"go.temporal.io/sdk/temporal"
 	sdkworkflow "go.temporal.io/sdk/workflow"
 
-	"github.com/bolacha/agento/internal/mcpconfig"
-	"github.com/bolacha/agento/internal/metrics"
-	"github.com/bolacha/agento/internal/runs"
-	"github.com/bolacha/agento/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
 
 const (

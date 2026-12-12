@@ -25,7 +25,7 @@ models:
 	testAgent    = `agent: coder
 runtime: stub-shell
 instructions: |
-  Reply with exactly: agento-run-ok
+  Reply with exactly: agentarch-run-ok
 `
 )
 
@@ -106,7 +106,7 @@ func TestRunBoardViewDryRunPrintsTheOperations(t *testing.T) {
 	code := run([]string{
 		"board-view",
 		"--project", "1",
-		"--name", "Agento status view",
+		"--name", "AgentArch status view",
 		"--layout", "board",
 		"--filter", "label:demo",
 		"--dry-run",
@@ -117,7 +117,7 @@ func TestRunBoardViewDryRunPrintsTheOperations(t *testing.T) {
 	out := stdout.String()
 	for _, want := range []string{
 		"no GitHub request sent",
-		`project #1 and a view named "Agento status view"`,
+		`project #1 and a view named "AgentArch status view"`,
 		"lookup query:",
 		"createProjectV2View",
 		"updateProjectV2View",
@@ -167,18 +167,18 @@ func TestRunBoardViewRequiresProjectNameAndLayout(t *testing.T) {
 }
 
 func TestRunBoardViewNamesTheEmptyTokenEnvironment(t *testing.T) {
-	t.Setenv("AGENTO_TEST_EMPTY_TOKEN", "")
+	t.Setenv("AGENTARCH_TEST_EMPTY_TOKEN", "")
 	var stdout, stderr bytes.Buffer
 	code := run([]string{
 		"board-view",
 		"--project", "1",
 		"--name", "View",
-		"--token-env", "AGENTO_TEST_EMPTY_TOKEN",
+		"--token-env", "AGENTARCH_TEST_EMPTY_TOKEN",
 	}, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("run(board-view) = %d, want 1; stderr %s", code, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), `token environment variable "AGENTO_TEST_EMPTY_TOKEN" is empty`) {
+	if !strings.Contains(stderr.String(), `token environment variable "AGENTARCH_TEST_EMPTY_TOKEN" is empty`) {
 		t.Fatalf("stderr = %q, want the environment variable named", stderr.String())
 	}
 }
@@ -210,10 +210,10 @@ func TestRunSyncSkipsAnUnlistedWorkspace(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("run(sync --dry-run) = %d, want 0; stderr %s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "agento-factory-ws ") {
+	if !strings.Contains(stdout.String(), "agentarch-factory-ws ") {
 		t.Fatalf("stdout = %q, want the listed workspace published", stdout.String())
 	}
-	if strings.Contains(stdout.String(), "agento-factory-other") {
+	if strings.Contains(stdout.String(), "agentarch-factory-other") {
 		t.Fatalf("stdout = %q, want the unlisted workspace skipped", stdout.String())
 	}
 }
@@ -226,9 +226,9 @@ func TestRunSyncDryRun(t *testing.T) {
 	}
 	out := stdout.String()
 	for _, want := range []string{
-		"would write configmap/agento-factory-ws-",
+		"would write configmap/agentarch-factory-ws-",
 		"(version ",
-		"would write configmap/agento-factory-ws ",
+		"would write configmap/agentarch-factory-ws ",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("stdout = %q, want %q", out, want)
@@ -246,7 +246,7 @@ func TestRunSyncNoticesAnAllowListedWorkspaceWithoutAFolder(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("run(sync --dry-run) = %d, want 0; stderr %s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "would write configmap/agento-factory-ws ") {
+	if !strings.Contains(stdout.String(), "would write configmap/agentarch-factory-ws ") {
 		t.Fatalf("stdout = %q, want the matched workspace published", stdout.String())
 	}
 	notice := stderr.String()
@@ -259,7 +259,7 @@ func TestRunSyncNoticesAnAllowListedWorkspaceWithoutAFolder(t *testing.T) {
 			t.Fatalf("stderr = %q, want %q", notice, want)
 		}
 	}
-	if strings.Contains(stdout.String(), "agento-factory-typo") {
+	if strings.Contains(stdout.String(), "agentarch-factory-typo") {
 		t.Fatalf("stdout = %q, want nothing for the missing workspace", stdout.String())
 	}
 }

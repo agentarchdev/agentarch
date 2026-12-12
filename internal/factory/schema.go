@@ -81,7 +81,7 @@ type Settings struct {
 	// Model is the model an agent uses when it names none.
 	Model string `yaml:"model" json:"model,omitempty"`
 	// Board is the workspace's project mapping. The credential stays in the
-	// platform-owned Secret agento-board-<workspace>; the tree never names a
+	// platform-owned Secret agentarch-board-<workspace>; the tree never names a
 	// Secret. Nil keeps today's behaviour: a run with an external reference is
 	// refused at create.
 	Board *BoardSettings `yaml:"board" json:"board,omitempty"`

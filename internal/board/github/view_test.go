@@ -9,7 +9,7 @@ import (
 const (
 	viewsPageOne = `{"data":{"viewer":{"projectV2":{"id":"PVT_1","title":"Test","views":{"nodes":[{"id":"PVTV_1","name":"View 1","number":1},{"id":"PVTV_3","name":"View 3","number":3}],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-2"}}}}}}`
 
-	viewsPageTwo = `{"data":{"viewer":{"projectV2":{"id":"PVT_1","title":"Test","views":{"nodes":[{"id":"PVTV_5","name":"Agento status view","number":5}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}`
+	viewsPageTwo = `{"data":{"viewer":{"projectV2":{"id":"PVT_1","title":"Test","views":{"nodes":[{"id":"PVTV_5","name":"AgentArch status view","number":5}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}`
 
 	viewsNoMatch = `{"data":{"viewer":{"projectV2":{"id":"PVT_1","title":"Test","views":{"nodes":[{"id":"PVTV_1","name":"View 1","number":1}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}`
 
@@ -96,7 +96,7 @@ func TestAdapterUpsertViewCreatesMissingView(t *testing.T) {
 
 	view, err := adapter.UpsertView(context.Background(), ViewSpec{
 		ProjectNumber: 1,
-		Name:          "Agento status view",
+		Name:          "AgentArch status view",
 		Layout:        ViewLayoutBoard,
 	})
 	if err != nil {
@@ -112,7 +112,7 @@ func TestAdapterUpsertViewCreatesMissingView(t *testing.T) {
 	}
 	requireCall(t, requests[0], wantProjectViewsQuery, viewsVariablesFor(1, ""))
 	requireCall(t, requests[1], wantCreateViewMutation,
-		createViewVariablesFor("PVT_1", "Agento status view", ViewLayoutBoard))
+		createViewVariablesFor("PVT_1", "AgentArch status view", ViewLayoutBoard))
 }
 
 func TestAdapterUpsertViewAddsAFilterAfterCreate(t *testing.T) {
@@ -125,7 +125,7 @@ func TestAdapterUpsertViewAddsAFilterAfterCreate(t *testing.T) {
 
 	view, err := adapter.UpsertView(context.Background(), ViewSpec{
 		ProjectNumber: 1,
-		Name:          "Agento status view",
+		Name:          "AgentArch status view",
 		Layout:        ViewLayoutBoard,
 		Filter:        "label:demo",
 	})
@@ -141,7 +141,7 @@ func TestAdapterUpsertViewAddsAFilterAfterCreate(t *testing.T) {
 		t.Fatalf("requests = %d, want lookup, create, and filter update", len(requests))
 	}
 	requireCall(t, requests[2], wantUpdateViewMutation,
-		updateViewVariablesFor("PVTV_9", "Agento status view", ViewLayoutBoard, "label:demo"))
+		updateViewVariablesFor("PVTV_9", "AgentArch status view", ViewLayoutBoard, "label:demo"))
 }
 
 func TestAdapterUpsertViewUpdatesViewByName(t *testing.T) {
@@ -154,7 +154,7 @@ func TestAdapterUpsertViewUpdatesViewByName(t *testing.T) {
 
 	view, err := adapter.UpsertView(context.Background(), ViewSpec{
 		ProjectNumber: 1,
-		Name:          "Agento status view",
+		Name:          "AgentArch status view",
 		Layout:        ViewLayoutTable,
 		Filter:        "label:demo",
 	})
@@ -172,7 +172,7 @@ func TestAdapterUpsertViewUpdatesViewByName(t *testing.T) {
 	requireCall(t, requests[0], wantProjectViewsQuery, viewsVariablesFor(1, ""))
 	requireCall(t, requests[1], wantProjectViewsQuery, viewsVariablesFor(1, "cursor-2"))
 	requireCall(t, requests[2], wantUpdateViewMutation,
-		updateViewVariablesFor("PVTV_5", "Agento status view", ViewLayoutTable, "label:demo"))
+		updateViewVariablesFor("PVTV_5", "AgentArch status view", ViewLayoutTable, "label:demo"))
 }
 
 func TestAdapterUpsertViewReportsUnknownProject(t *testing.T) {
@@ -181,7 +181,7 @@ func TestAdapterUpsertViewReportsUnknownProject(t *testing.T) {
 
 	_, err := adapter.UpsertView(context.Background(), ViewSpec{
 		ProjectNumber: 1,
-		Name:          "Agento status view",
+		Name:          "AgentArch status view",
 		Layout:        ViewLayoutBoard,
 	})
 	if err == nil || !strings.Contains(err.Error(), "project #1 was not found") {
@@ -198,7 +198,7 @@ func TestAdapterUpsertViewReportsGraphQLError(t *testing.T) {
 
 	_, err := adapter.UpsertView(context.Background(), ViewSpec{
 		ProjectNumber: 1,
-		Name:          "Agento status view",
+		Name:          "AgentArch status view",
 		Layout:        ViewLayoutBoard,
 	})
 	if err == nil || !strings.Contains(err.Error(), "boom") {
@@ -212,7 +212,7 @@ func TestPlanViewSendsNothing(t *testing.T) {
 
 	plan, err := PlanView(ViewSpec{
 		ProjectNumber: 1,
-		Name:          "Agento status view",
+		Name:          "AgentArch status view",
 		Layout:        ViewLayoutBoard,
 		Filter:        "label:demo",
 	})

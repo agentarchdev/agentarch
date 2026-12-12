@@ -23,8 +23,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
-	"github.com/bolacha/agento/internal/mcpconfig"
-	"github.com/bolacha/agento/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
 
 const (
@@ -35,16 +35,16 @@ const (
 	// per-run Secret; the rest are literals.
 	envOpenAIBaseURL    = "OPENAI_BASE_URL"
 	envOpenAIAPIKey     = "OPENAI_API_KEY"
-	envClaimsJWT        = "AGENTO_CLAIMS_JWT"
+	envClaimsJWT        = "AGENTARCH_CLAIMS_JWT"
 	envOTELResourceAttr = "OTEL_RESOURCE_ATTRIBUTES"
 	envOTLPEndpoint     = "OTEL_EXPORTER_OTLP_ENDPOINT"
-	envModel            = "AGENTO_MODEL"
-	envRuntime          = "AGENTO_RUNTIME"
-	envConfigVersion    = "AGENTO_CONFIG_VERSION"
-	envInstructions     = "AGENTO_INSTRUCTIONS"
-	envSkills           = "AGENTO_SKILLS"
-	envSkillsDir        = "AGENTO_SKILLS_DIR"
-	envMCPConfig        = "AGENTO_MCP_CONFIG"
+	envModel            = "AGENTARCH_MODEL"
+	envRuntime          = "AGENTARCH_RUNTIME"
+	envConfigVersion    = "AGENTARCH_CONFIG_VERSION"
+	envInstructions     = "AGENTARCH_INSTRUCTIONS"
+	envSkills           = "AGENTARCH_SKILLS"
+	envSkillsDir        = "AGENTARCH_SKILLS_DIR"
+	envMCPConfig        = "AGENTARCH_MCP_CONFIG"
 	// envHome points $HOME at a writable emptyDir. The root filesystem is
 	// read-only, so a harness that writes under the home directory needs one.
 	envHome = "HOME"
@@ -54,10 +54,10 @@ const (
 
 	// Volume names the adapter adds. The template declares tmp and home;
 	// skills and mcp are per-run and can only come from here.
-	volumeTmp    = "agento-tmp"
-	volumeHome   = "agento-home"
-	volumeSkills = "agento-skills"
-	volumeMCP    = "agento-mcp"
+	volumeTmp    = "agentarch-tmp"
+	volumeHome   = "agentarch-home"
+	volumeSkills = "agentarch-skills"
+	volumeMCP    = "agentarch-mcp"
 
 	skillsPath = "/skills"
 	mcpPath    = "/run/secrets"
@@ -69,11 +69,11 @@ const (
 	// envOTELResource is the resource `attributes` array.
 	// envOTELSpanAttrs is the span `attributes` array *contents* (no
 	// brackets), so the runner can append its integer usage attributes.
-	envOTELResource  = "AGENTO_OTEL_RESOURCE"
-	envOTELSpanAttrs = "AGENTO_OTEL_SPAN_ATTRS"
+	envOTELResource  = "AGENTARCH_OTEL_RESOURCE"
+	envOTELSpanAttrs = "AGENTARCH_OTEL_SPAN_ATTRS"
 
 	secretKeyOpenAI = "OPENAI_API_KEY"
-	secretKeyClaims = "AGENTO_CLAIMS_JWT"
+	secretKeyClaims = "AGENTARCH_CLAIMS_JWT"
 	secretKeyMCP    = mcpFile
 )
 
@@ -597,7 +597,7 @@ func otelResourceAttributes(req sandbox.RunRequest) string {
 		"app.project_id=" + url.QueryEscape(req.Attributes.ProjectID),
 		"app.spec_id=" + url.QueryEscape(req.Attributes.SpecID),
 		"gen_ai.agent.name=" + url.QueryEscape(req.Attributes.Agent),
-		"agento.config.version=" + url.QueryEscape(req.ConfigVersion),
+		"agentarch.config.version=" + url.QueryEscape(req.ConfigVersion),
 		"user_api_key_alias=" + url.QueryEscape(req.KeyAlias),
 	}
 	return strings.Join(pairs, ",")
@@ -623,14 +623,14 @@ func stringAttribute(key, value string) otelJSONAttribute {
 // spans, and the run id itself.
 func otelResourceJSON(req sandbox.RunRequest) string {
 	return marshalOTELAttributes([]otelJSONAttribute{
-		stringAttribute("service.name", "agento-run"),
+		stringAttribute("service.name", "agentarch-run"),
 		stringAttribute("org.workspace_id", req.Attributes.WorkspaceID),
 		stringAttribute("app.project_id", req.Attributes.ProjectID),
 		stringAttribute("app.spec_id", req.Attributes.SpecID),
 		stringAttribute("gen_ai.agent.name", req.Attributes.Agent),
-		stringAttribute("agento.config.version", req.ConfigVersion),
+		stringAttribute("agentarch.config.version", req.ConfigVersion),
 		stringAttribute("user_api_key_alias", req.KeyAlias),
-		stringAttribute("agento.run.id", req.RunID),
+		stringAttribute("agentarch.run.id", req.RunID),
 	})
 }
 
@@ -641,7 +641,7 @@ func otelSpanAttrsJSON(req sandbox.RunRequest) string {
 	rendered := marshalOTELAttributes([]otelJSONAttribute{
 		stringAttribute("gen_ai.operation.name", "chat"),
 		stringAttribute("gen_ai.request.model", req.Model),
-		stringAttribute("agento.run.id", req.RunID),
+		stringAttribute("agentarch.run.id", req.RunID),
 	})
 	return strings.TrimSuffix(strings.TrimPrefix(rendered, "["), "]")
 }
@@ -657,10 +657,10 @@ func marshalOTELAttributes(attributes []otelJSONAttribute) string {
 
 func runLabels(req sandbox.RunRequest) map[string]any {
 	return map[string]any{
-		"agento.run/id":             labelValue(req.RunID),
-		"agento.workspace":          labelValue(req.Attributes.WorkspaceID),
-		"agento.project":            labelValue(req.Attributes.ProjectID),
-		"app.kubernetes.io/part-of": "agento",
+		"agentarch.run/id":          labelValue(req.RunID),
+		"agentarch.workspace":       labelValue(req.Attributes.WorkspaceID),
+		"agentarch.project":         labelValue(req.Attributes.ProjectID),
+		"app.kubernetes.io/part-of": "agentarch",
 	}
 }
 

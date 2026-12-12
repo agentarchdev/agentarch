@@ -6,7 +6,7 @@
 # LiteLLM reads dev/.env.local (git-ignored) through env_file. That file must
 # define DEEPSEEK_API_KEY, DEEPSEEK_API_BASE, and LITELLM_MASTER_KEY; see
 # dev/.env.example. The proxy listens on http://localhost:4000.
-name: agento-dev
+name: agentarch-dev
 
 services:
   postgres:

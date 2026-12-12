@@ -18,8 +18,8 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/bolacha/agento/internal/mcpconfig"
-	"github.com/bolacha/agento/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
 
 const (
@@ -54,7 +54,7 @@ func templateObject() *unstructured.Unstructured {
 						map[string]any{
 							"name":    "agent",
 							"image":   "busybox:1.36",
-							"command": []any{"sh", "-c", "echo agento-run-started; sleep 20"},
+							"command": []any{"sh", "-c", "echo agentarch-run-started; sleep 20"},
 							"env": []any{
 								map[string]any{"name": "TEMPLATE_MARKER", "value": "kept"},
 								// A drifted template entry must be replaced, not duplicated.
@@ -183,8 +183,8 @@ func TestCreateWritesSecretAndSandbox(t *testing.T) {
 		t.Fatalf("spec.shutdownTime = %q, want %q", shutdown, wantShutdown)
 	}
 	labels := object.GetLabels()
-	if labels["agento.run/id"] != testRunID || labels["agento.workspace"] != "ws-1" ||
-		labels["agento.project"] != "proj-1" {
+	if labels["agentarch.run/id"] != testRunID || labels["agentarch.workspace"] != "ws-1" ||
+		labels["agentarch.project"] != "proj-1" {
 		t.Fatalf("Sandbox labels = %v, want the run identifiers", labels)
 	}
 
@@ -211,7 +211,7 @@ func TestCreateWritesSecretAndSandbox(t *testing.T) {
 		t.Fatalf("OPENAI_BASE_URL = %v, want %q", got, testGatewayURL)
 	}
 	assertSecretRef(t, env, "OPENAI_API_KEY", "run-"+testRunID, "OPENAI_API_KEY")
-	assertSecretRef(t, env, "AGENTO_CLAIMS_JWT", "run-"+testRunID, "AGENTO_CLAIMS_JWT")
+	assertSecretRef(t, env, "AGENTARCH_CLAIMS_JWT", "run-"+testRunID, "AGENTARCH_CLAIMS_JWT")
 	if _, literal := env["OPENAI_API_KEY"]["value"]; literal {
 		t.Fatal("OPENAI_API_KEY has a literal value, want valueFrom.secretKeyRef")
 	}
@@ -230,31 +230,31 @@ func TestCreateWritesSecretAndSandbox(t *testing.T) {
 			t.Fatalf("OTEL_RESOURCE_ATTRIBUTES = %q, want %q", resourceAttrs, want)
 		}
 	}
-	otelResource, _ := env["AGENTO_OTEL_RESOURCE"]["value"].(string)
+	otelResource, _ := env["AGENTARCH_OTEL_RESOURCE"]["value"].(string)
 	for _, want := range []string{
 		`"key":"org.workspace_id","value":{"stringValue":"ws-1"}`,
 		`"key":"app.project_id","value":{"stringValue":"proj-1"}`,
 		`"key":"gen_ai.agent.name","value":{"stringValue":"coder"}`,
 		`"key":"user_api_key_alias","value":{"stringValue":"` + testKeyAlias + `"}`,
-		`"key":"agento.run.id","value":{"stringValue":"` + testRunID + `"}`,
+		`"key":"agentarch.run.id","value":{"stringValue":"` + testRunID + `"}`,
 	} {
 		if !strings.Contains(otelResource, want) {
-			t.Fatalf("AGENTO_OTEL_RESOURCE = %q, want %q", otelResource, want)
+			t.Fatalf("AGENTARCH_OTEL_RESOURCE = %q, want %q", otelResource, want)
 		}
 	}
-	if got := env["AGENTO_MODEL"]["value"]; got != testModel {
-		t.Fatalf("AGENTO_MODEL = %v, want %q", got, testModel)
+	if got := env["AGENTARCH_MODEL"]["value"]; got != testModel {
+		t.Fatalf("AGENTARCH_MODEL = %v, want %q", got, testModel)
 	}
-	spanAttrs, _ := env["AGENTO_OTEL_SPAN_ATTRS"]["value"].(string)
+	spanAttrs, _ := env["AGENTARCH_OTEL_SPAN_ATTRS"]["value"].(string)
 	if strings.HasPrefix(spanAttrs, "[") || strings.HasSuffix(spanAttrs, "]") {
-		t.Fatalf("AGENTO_OTEL_SPAN_ATTRS = %q, want array contents without brackets", spanAttrs)
+		t.Fatalf("AGENTARCH_OTEL_SPAN_ATTRS = %q, want array contents without brackets", spanAttrs)
 	}
 	for _, want := range []string{
 		`"key":"gen_ai.operation.name","value":{"stringValue":"chat"}`,
 		`"key":"gen_ai.request.model","value":{"stringValue":"` + testModel + `"}`,
 	} {
 		if !strings.Contains(spanAttrs, want) {
-			t.Fatalf("AGENTO_OTEL_SPAN_ATTRS = %q, want %q", spanAttrs, want)
+			t.Fatalf("AGENTARCH_OTEL_SPAN_ATTRS = %q, want %q", spanAttrs, want)
 		}
 	}
 	if _, kept := env["TEMPLATE_MARKER"]; !kept {
@@ -263,10 +263,10 @@ func TestCreateWritesSecretAndSandbox(t *testing.T) {
 	// An unresolved agent leaves the template's stub behavior: no instruction
 	// or skill env is injected, so the runner's shell default applies.
 	if _, ok := env[envInstructions]; ok {
-		t.Fatal("AGENTO_INSTRUCTIONS is set for an empty agent")
+		t.Fatal("AGENTARCH_INSTRUCTIONS is set for an empty agent")
 	}
 	if _, ok := env[envSkills]; ok {
-		t.Fatal("AGENTO_SKILLS is set for an empty agent")
+		t.Fatal("AGENTARCH_SKILLS is set for an empty agent")
 	}
 
 	// The provider key must exist only in the Secret, never in the Sandbox
@@ -340,13 +340,13 @@ func TestCreateOmitsTheTemplateCommandForATeamImage(t *testing.T) {
 // env that points at them, and renders mcp.json only into the run Secret.
 func TestCreateMountsSkillsAndMCP(t *testing.T) {
 	const token = "s3cret-mcp-token-never-in-the-spec"
-	client := newFakeClient(t, templateObject(), credentialSecret("agento-mcp-ws-1-github", token))
+	client := newFakeClient(t, templateObject(), credentialSecret("agentarch-mcp-ws-1-github", token))
 	adapter := newTestAdapter(t, client)
 	req := testRequest()
 	req.Image = "ghcr.io/acme/runner@sha256:" + strings.Repeat("a", 64)
 	req.TeamImage = true
 	req.Skills = []string{"go-testing"}
-	req.SkillsConfigMap = "agento-factory-skills-ws-1-abc123"
+	req.SkillsConfigMap = "agentarch-factory-skills-ws-1-abc123"
 	req.MCPServers = map[string]mcpconfig.Server{
 		"github": {
 			Endpoint:   "https://mcp.acme.internal/github",
@@ -452,7 +452,7 @@ func TestCreateMissingMCPCredentialSecretNamesIt(t *testing.T) {
 	if err == nil {
 		t.Fatal("Create() succeeded without the credential Secret")
 	}
-	for _, want := range []string{`mcp server "github"`, "agento-mcp-ws-1-github"} {
+	for _, want := range []string{`mcp server "github"`, "agentarch-mcp-ws-1-github"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error = %v, want %q", err, want)
 		}
@@ -526,13 +526,13 @@ func TestCreateInjectsResolvedAgent(t *testing.T) {
 	req.Image = "ghcr.io/example/runner:1"
 	req.Runtime = "stub-shell"
 	req.ConfigVersion = "abc123def456"
-	req.Instructions = "Reply with exactly: agento-run-ok"
+	req.Instructions = "Reply with exactly: agentarch-run-ok"
 	req.Skills = []string{"go-testing", "review"}
 	req.Env = []sandbox.EnvVar{
-		{Name: "AGENTO_RUNNER", Value: "stub-shell"},
+		{Name: "AGENTARCH_RUNNER", Value: "stub-shell"},
 		{Name: "BUNDLE_SECRET", SecretName: "bundle-secret", SecretKey: "token"},
 		// A bundle entry cannot shadow a server-supplied value.
-		{Name: "AGENTO_MODEL", Value: "should-not-win"},
+		{Name: "AGENTARCH_MODEL", Value: "should-not-win"},
 	}
 
 	if _, err := adapter.Create(context.Background(), req); err != nil {
@@ -547,12 +547,12 @@ func TestCreateInjectsResolvedAgent(t *testing.T) {
 	}
 	env := envByName(t, container)
 	want := map[string]string{
-		"AGENTO_RUNNER":  "stub-shell",
-		envInstructions:  req.Instructions,
-		envSkills:        "go-testing,review",
-		envConfigVersion: req.ConfigVersion,
-		envRuntime:       req.Runtime,
-		"AGENTO_MODEL":   testModel,
+		"AGENTARCH_RUNNER": "stub-shell",
+		envInstructions:    req.Instructions,
+		envSkills:          "go-testing,review",
+		envConfigVersion:   req.ConfigVersion,
+		envRuntime:         req.Runtime,
+		"AGENTARCH_MODEL":  testModel,
 	}
 	for name, value := range want {
 		if got := env[name]["value"]; got != value {
@@ -776,12 +776,12 @@ func TestOTELJSONEscapesValues(t *testing.T) {
 	resource := otelResourceJSON(req)
 	var resourceAttrs []map[string]any
 	if err := json.Unmarshal([]byte(resource), &resourceAttrs); err != nil {
-		t.Fatalf("AGENTO_OTEL_RESOURCE is not valid JSON: %v", err)
+		t.Fatalf("AGENTARCH_OTEL_RESOURCE is not valid JSON: %v", err)
 	}
 	span := "[" + otelSpanAttrsJSON(req) + "]"
 	var spanAttrs []map[string]any
 	if err := json.Unmarshal([]byte(span), &spanAttrs); err != nil {
-		t.Fatalf("AGENTO_OTEL_SPAN_ATTRS is not valid JSON: %v", err)
+		t.Fatalf("AGENTARCH_OTEL_SPAN_ATTRS is not valid JSON: %v", err)
 	}
 	if value := attributeValue(t, spanAttrs, "gen_ai.request.model"); value != req.Model {
 		t.Fatalf("model attribute = %q, want %q", value, req.Model)

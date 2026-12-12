@@ -1,6 +1,6 @@
-# agento
+# AgentArch
 
-agento is a working vertical slice of a Kubernetes platform for running
+AgentArch is a working vertical slice of a Kubernetes platform for running
 autonomous agents. One run is one isolated pod: the control plane mints one
 run-scoped LiteLLM virtual key, a Temporal workflow creates the Sandbox and
 owns the run's status, the pod reaches models only through agentgateway, and
@@ -8,6 +8,10 @@ the workflow revokes the key when the run reaches a terminal state. A run can
 optionally hand its outcome to a GitHub Projects card: move it, comment on it,
 and read both changes back. The wider target platform is described by the
 design documents at the root; it is not what `deploy/` installs.
+
+Upgrading an existing install or runtime image from the old name? The
+`AGENTO_*` pod variables became `AGENTARCH_*` as a breaking change; see
+[docs/upgrade.md](docs/upgrade.md).
 
 ## What exists today
 
@@ -64,7 +68,7 @@ design documents at the root; it is not what `deploy/` installs.
 **Team-owned configuration**
 
 - A company installation keeps one configuration repository, for example
-  `company-agento-config-repo`. Teams onboard by pull request, CODEOWNERS per
+  `company-agentarch-config-repo`. Teams onboard by pull request, CODEOWNERS per
   folder makes each team the owner of its definitions, and the platform's
   workspace allow-list is the publish switch. The platform keeps the catalogue,
   credentials, and its own release. What the tree expresses today, and what is
@@ -192,7 +196,7 @@ cert-manager, and the ClickHouse operator. `make telemetry-install` runs
 installs everything except Temporal and waits for the LiteLLM Postgres
 StatefulSet; the second enables Temporal. The bootstrap creates the
 `control-plane` namespace, the four Secrets the stack mounts, and the local
-`agento-board-ws-acceptance` Secret and ConfigMap. To recreate those on an
+`agentarch-board-ws-acceptance` Secret and ConfigMap. To recreate those on an
 existing cluster, run the script directly:
 
 ```sh
@@ -231,8 +235,8 @@ logs, and it is not part of `deploy/`, `make verify`, or `make acceptance`.
 
 ```sh
 make observability
-kubectl -n observability port-forward svc/agento-observability-grafana 13001:80
-kubectl -n observability get secret agento-grafana-admin \
+kubectl -n observability port-forward svc/agentarch-observability-grafana 13001:80
+kubectl -n observability get secret agentarch-grafana-admin \
   -o jsonpath='{.data.admin-password}' | base64 -d
 ```
 
@@ -265,7 +269,7 @@ make verify
 - YAML parsing and the contract invariants in `scripts/check_openapi.py`
 - team definition validation (`factoryctl validate --source factory`, the
   `make factory-validate` target)
-- `helm lint deploy` and `helm template agento deploy`
+- `helm lint deploy` and `helm template agentarch deploy`
 
 The first `helm` step may resolve the dependencies under `deploy/charts`; it
 does not contact a cluster.
@@ -295,7 +299,7 @@ make test           # go test ./...
 make lint           # gofmt check and go vet
 make openapi        # contract parse and invariants
 make helm-lint      # helm lint deploy
-make helm-template  # helm template agento deploy
+make helm-template  # helm template agentarch deploy
 make observability-verify     # observability chart lint, render, dashboards, RBAC, redaction
 make observability-log-check  # needs the observability release: fixture key through Loki
 make dev-litellm-logs         # tail the compose LiteLLM proxy logs
@@ -312,6 +316,7 @@ and `docs/`. It does not run `make dev-up` or the acceptance.
 - [Team-owned agent configuration](docs/team-config.md)
 - [Local development environment](docs/dev-environment.md)
 - [Secrets and environment variables](docs/secrets.md)
+- [Upgrading from Agento to AgentArch](docs/upgrade.md)
 - [Board integration scope and status](docs/board-integration.md)
 - [Live GitHub board smoke check](docs/board-smoke.md)
 - [Observability stack: metrics, dashboards, logs](docs/observability.md)

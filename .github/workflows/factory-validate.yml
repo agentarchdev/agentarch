@@ -11,7 +11,7 @@ name: factory-validate
 #
 #   jobs:
 #     factory:
-#       uses: bolacha/agento/.github/workflows/factory-validate.yml@<commit>
+#       uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@<commit>
 #       secrets:
 #         validator-token: ${{ secrets.VALIDATOR_TOKEN }}
 #
@@ -42,7 +42,7 @@ on:
         description: Repository holding factoryctl. Override only to use a mirror.
         required: false
         type: string
-        default: bolacha/agento
+        default: agentarchdev/agentarch
       validator-ref:
         description: Commit or branch of the validator to run. Pin a commit for reproducible review.
         required: false

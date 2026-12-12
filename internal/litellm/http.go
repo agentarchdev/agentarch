@@ -216,7 +216,7 @@ func (c *HTTPClient) do(ctx context.Context, method, path, rawQuery string, in, 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "agento-control-plane")
+	req.Header.Set("User-Agent", "agentarch-control-plane")
 
 	resp, err := c.client.Do(req)
 	if err != nil {

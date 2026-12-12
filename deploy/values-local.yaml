@@ -15,14 +15,14 @@ global:
     mode: sandbox
   telemetry:
     allowUnscrubbed: false
-    otlpEndpoint: http://agento-otel-collector.control-plane.svc:4317
+    otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
 
 runtime:
   mode: sandbox
 
 telemetry:
   allowUnscrubbed: false
-  otlpEndpoint: http://agento-otel-collector.control-plane.svc:4317
+  otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
   # The local install runs the whole Phase 6 path: the Collector scrubs, then
   # forwards to Langfuse. Credentials come from the langfuse-otel-auth Secret.
   langfuse:
@@ -38,7 +38,7 @@ control-plane:
   # Secret the subchart would otherwise render.
   enabled: false
   image:
-    repository: ghcr.io/bolacha/agento/control-plane
+    repository: ghcr.io/agentarchdev/agentarch/control-plane
     tag: "0.1.0"
     pullPolicy: Never
   replicaCount: 1

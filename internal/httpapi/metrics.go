@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/bolacha/agento/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/metrics"
 )
 
 // instrument wraps one route handler with a fixed route name. The route name

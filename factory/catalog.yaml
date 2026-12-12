@@ -12,7 +12,7 @@ bundles:
     skills:
       - go-testing
     env:
-      - name: AGENTO_RUNNER
+      - name: AGENTARCH_RUNNER
         value: stub-shell
 models:
   deepseek-chat:

@@ -1,4 +1,4 @@
-module github.com/bolacha/agento
+module github.com/agentarchdev/agentarch
 
 go 1.27
 

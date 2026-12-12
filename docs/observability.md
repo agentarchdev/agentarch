@@ -4,7 +4,7 @@ The platform ships an optional local observability stack: Prometheus,
 Grafana with provisioned dashboards, Loki for logs, and Grafana Alloy as the
 shipper. It lives in
 `deploy/observability/`, is installed as its own Helm release
-(`agento-observability` in namespace `observability`), and is not a dependency
+(`agentarch-observability` in namespace `observability`), and is not a dependency
 of `deploy/` or of `make verify`/`make acceptance`.
 
 The control plane exposes its own metrics; the stack only scrapes them. The
@@ -59,17 +59,17 @@ other Prometheus operator on the cluster, so leave them.
 Grafana is the default entry point:
 
 ```sh
-kubectl -n observability port-forward svc/agento-observability-grafana 13001:80
+kubectl -n observability port-forward svc/agentarch-observability-grafana 13001:80
 # http://localhost:13001, user admin
-kubectl -n observability get secret agento-grafana-admin \
+kubectl -n observability get secret agentarch-grafana-admin \
   -o jsonpath='{.data.admin-password}' | base64 -d
 ```
 
 Prometheus and Loki are reachable the same way:
 
 ```sh
-kubectl -n observability port-forward svc/agento-observability-kube-prometheus 19090:9090
-kubectl -n observability port-forward svc/agento-observability-loki 13100:3100
+kubectl -n observability port-forward svc/agentarch-observability-kube-prometheus 19090:9090
+kubectl -n observability port-forward svc/agentarch-observability-loki 13100:3100
 ```
 
 The Grafana admin password is generated once by
@@ -90,7 +90,7 @@ The host control plane only publishes metrics when `METRICS_ADDR` is set:
 METRICS_ADDR=:9090 make acceptance
 ```
 
-Without it the `agento-control-plane` target is down and the run dashboards stay
+Without it the `agentarch-control-plane` target is down and the run dashboards stay
 empty; the platform dashboard's `Targets down` panel shows it.
 
 `192.168.5.2` is the Colima host gateway. On a different cluster or VM provider
@@ -100,8 +100,8 @@ controlPlane.host=<address>`.
 
 For an in-cluster control plane there is nothing to scrape at the host gateway,
 so set `controlPlane.enabled: false`; the chart renders no ServiceMonitor of its
-own for the platform's `agento-control-plane` Service, because that Service
-belongs to the `agento` release. Add a ServiceMonitor selecting it, or point
+own for the platform's `agentarch-control-plane` Service, because that Service
+belongs to the `agentarch` release. Add a ServiceMonitor selecting it, or point
 `controlPlane.host` at the Service's cluster address.
 
 The `Endpoints` object is deprecated in Kubernetes 1.33+; the chart still uses
@@ -114,7 +114,7 @@ prints that deprecation warning on every run.
 | Component | What runs | Notes |
 | --- | --- | --- |
 | kube-prometheus-stack 96.2.1 | Prometheus v3.17, kube-state-metrics, node-exporter | Alertmanager, the default rule groups, and the control-plane component scrapers (API server, controller manager, scheduler, etcd, proxy, CoreDNS) are off. Retention is `72h` with a `3GiB` size cap. |
-| Grafana 13.4 | one Grafana pod | Dashboards and the Loki datasource are provisioned from ConfigMaps; the admin password comes from the `agento-grafana-admin` Secret. |
+| Grafana 13.4 | one Grafana pod | Dashboards and the Loki datasource are provisioned from ConfigMaps; the admin password comes from the `agentarch-grafana-admin` Secret. |
 | Loki 7.7 | one single-binary Loki | Filesystem storage, `retention_period: 72h`, compactor enabled, caches and the canary off. |
 | Alloy 1.16 | one DaemonSet | Reads every pod's log files from the node's `/var/log/pods` and writes to Loki after redaction. |
 
@@ -125,8 +125,8 @@ Every component has an explicit CPU and memory request and limit; see
 
 | Target | Endpoint | What it carries |
 | --- | --- | --- |
-| Control plane | host `:9090` (`METRICS_ADDR`) | `agento_*` families below |
-| Collector | `agento-otel-collector` Service, port `metrics` | Prometheus exporter endpoint; it serves whatever OTLP metrics a pipeline sends, which today is nothing |
+| Control plane | host `:9090` (`METRICS_ADDR`) | `agentarch_*` families below |
+| Collector | `agentarch-otel-collector` Service, port `metrics` | Prometheus exporter endpoint; it serves whatever OTLP metrics a pipeline sends, which today is nothing |
 | Temporal | headless Services, port `9090` | frontend, history, matching service and persistence metrics |
 | agentgateway | `agentgateway` Service, port `9092` | controller and xDS metrics |
 | Sandbox controller | `agent-sandbox-controller` Service, port `8080` | controller-runtime metrics |
@@ -149,25 +149,25 @@ Prometheus index grows with run history.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `agento_http_requests_total` | counter | `route`, `method`, `status` | API requests by fixed route name |
-| `agento_http_request_duration_seconds` | histogram | `route`, `method`, `status` | API latency |
-| `agento_run_creates_total` | counter | `outcome` | `created`, `replayed`, `conflict`, `invalid`, `start_failed`, `error` |
-| `agento_run_create_duration_seconds` | histogram | `outcome` | time to answer a create |
-| `agento_run_terminal_total` | counter | `status` | one per run that reached a terminal status |
-| `agento_run_duration_seconds` | histogram | `status` | create-to-terminal wall clock |
-| `agento_run_startup_total` | counter | `result` | `ready`, `startup_timeout`, `observe_failed`, `create_failed` |
-| `agento_run_spend_usd` | histogram | none | spend observed when a failed run's budget is classified |
-| `agento_budget_classification_total` | counter | `result` | `within_budget`, `exhausted`, `error` |
-| `agento_key_revoke_total` | counter | `result` | `revoked`, `missing_key`, `error` |
-| `agento_key_revoke_duration_seconds` | histogram | `result` | revoke latency |
-| `agento_board_handoff_total` | counter | `result` | `moved`, `unchanged`, `unconfirmed`, `not_configured`, `error` |
-| `agento_temporal_query_total` | counter | `result` | `ok`, `not_found`, `not_ready`, `error` |
-| `agento_sandbox_create_duration_seconds` | histogram | none | sandbox creation latency |
-| `agento_worker_up` | gauge | none | 1 while the workflow worker is registered |
+| `agentarch_http_requests_total` | counter | `route`, `method`, `status` | API requests by fixed route name |
+| `agentarch_http_request_duration_seconds` | histogram | `route`, `method`, `status` | API latency |
+| `agentarch_run_creates_total` | counter | `outcome` | `created`, `replayed`, `conflict`, `invalid`, `start_failed`, `error` |
+| `agentarch_run_create_duration_seconds` | histogram | `outcome` | time to answer a create |
+| `agentarch_run_terminal_total` | counter | `status` | one per run that reached a terminal status |
+| `agentarch_run_duration_seconds` | histogram | `status` | create-to-terminal wall clock |
+| `agentarch_run_startup_total` | counter | `result` | `ready`, `startup_timeout`, `observe_failed`, `create_failed` |
+| `agentarch_run_spend_usd` | histogram | none | spend observed when a failed run's budget is classified |
+| `agentarch_budget_classification_total` | counter | `result` | `within_budget`, `exhausted`, `error` |
+| `agentarch_key_revoke_total` | counter | `result` | `revoked`, `missing_key`, `error` |
+| `agentarch_key_revoke_duration_seconds` | histogram | `result` | revoke latency |
+| `agentarch_board_handoff_total` | counter | `result` | `moved`, `unchanged`, `unconfirmed`, `not_configured`, `error` |
+| `agentarch_temporal_query_total` | counter | `result` | `ok`, `not_found`, `not_ready`, `error` |
+| `agentarch_sandbox_create_duration_seconds` | histogram | none | sandbox creation latency |
+| `agentarch_worker_up` | gauge | none | 1 while the workflow worker is registered |
 
-Workflow-level families (`agento_run_terminal_total`,
-`agento_run_duration_seconds`, `agento_run_startup_total`,
-`agento_budget_classification_total`) are emitted from workflow code through a
+Workflow-level families (`agentarch_run_terminal_total`,
+`agentarch_run_duration_seconds`, `agentarch_run_startup_total`,
+`agentarch_budget_classification_total`) are emitted from workflow code through a
 `client.MetricsHandler` adapter, which the Temporal SDK wraps in its
 replay-aware handler. A replayed workflow execution does not double-count, and
 each terminal run is counted once even though the cleanup block runs on every
@@ -187,17 +187,17 @@ dashboard sidecar loads them; there is nothing to import by hand.
 
 | UID | Title | Answers |
 | --- | --- | --- |
-| `agento-runs` | Runs and outcomes | create outcomes, terminal statuses, wall-clock duration, startup results |
-| `agento-platform` | Platform health | scrape health, API latency by route, Temporal service latencies, key revokes, Temporal query results, gateway reconciliations |
-| `agento-spend` | Model spend | spend per classified run, budget classification, and where the per-request detail lives |
-| `agento-handoff` | Board handoff | moved, unchanged, unconfirmed, and not-configured handoffs, plus the unconfirmed share |
-| `agento-capacity` | Pod resources and capacity | requests and limits against allocatable, working set by namespace, top pods, PVC usage |
+| `agentarch-runs` | Runs and outcomes | create outcomes, terminal statuses, wall-clock duration, startup results |
+| `agentarch-platform` | Platform health | scrape health, API latency by route, Temporal service latencies, key revokes, Temporal query results, gateway reconciliations |
+| `agentarch-spend` | Model spend | spend per classified run, budget classification, and where the per-request detail lives |
+| `agentarch-handoff` | Board handoff | moved, unchanged, unconfirmed, and not-configured handoffs, plus the unconfirmed share |
+| `agentarch-capacity` | Pod resources and capacity | requests and limits against allocatable, working set by namespace, top pods, PVC usage |
 
 The capacity dashboard is the reason the stack exists for sizing: memory limits
 sit above allocatable on the local profile (about 130% measured), which is the
 overcommit the research measured rather than an empty panel.
 
-`agento-spend` carries a `Langfuse URL` dashboard variable (default
+`agentarch-spend` carries a `Langfuse URL` dashboard variable (default
 `http://localhost:3000`) and a `Langfuse traces` link in its header; both point
 at the same address, which is the local Langfuse web UI.
 

@@ -1,7 +1,7 @@
 apiVersion: v2
-name: agento
+name: agentarch
 description: >
-  agento platform umbrella chart. Phase 0 ships only the control-plane
+  AgentArch platform umbrella chart. Phase 0 ships only the control-plane
   subchart; Phase 1 adds the identity, gateway, telemetry, orchestration, and
   runtime dependencies.
 type: application

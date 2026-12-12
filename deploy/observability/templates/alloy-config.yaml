@@ -10,7 +10,7 @@ metadata:
   name: alloy-config
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/part-of: agento-observability
+    app.kubernetes.io/part-of: agentarch-observability
     app.kubernetes.io/name: alloy
 data:
   config.alloy: |
@@ -98,6 +98,6 @@ data:
 
     loki.write "default" {
       endpoint {
-        url = "http://agento-observability-loki.{{ .Release.Namespace }}.svc.cluster.local:3100/loki/api/v1/push"
+        url = "http://agentarch-observability-loki.{{ .Release.Namespace }}.svc.cluster.local:3100/loki/api/v1/push"
       }
     }

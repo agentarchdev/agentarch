@@ -18,10 +18,10 @@ import (
 // handler. The handler records an incident once per workflow execution, so a
 // retried activity cannot double count.
 const (
-	TerminalCounterName = "agento_run_terminal_total"
-	RunDurationName     = "agento_run_duration_seconds"
-	StartupCounterName  = "agento_run_startup_total"
-	BudgetCounterName   = "agento_budget_classification_total"
+	TerminalCounterName = "agentarch_run_terminal_total"
+	RunDurationName     = "agentarch_run_duration_seconds"
+	StartupCounterName  = "agentarch_run_startup_total"
+	BudgetCounterName   = "agentarch_budget_classification_total"
 )
 
 // Metrics is the process-wide collector set. A nil *Metrics is safe to call:
@@ -54,71 +54,71 @@ func New() *Metrics {
 	m := &Metrics{
 		registry: prometheus.NewRegistry(),
 		httpRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "agento_http_requests_total",
+			Name: "agentarch_http_requests_total",
 			Help: "HTTP requests by route, method, and status.",
 		}, []string{"route", "method", "status"}),
 		httpDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "agento_http_request_duration_seconds",
+			Name:    "agentarch_http_request_duration_seconds",
 			Help:    "HTTP request latency by route, method, and status.",
 			Buckets: prometheus.DefBuckets,
 		}, []string{"route", "method", "status"}),
 		runCreates: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "agento_run_creates_total",
+			Name: "agentarch_run_creates_total",
 			Help: "Run create attempts by outcome.",
 		}, []string{"outcome"}),
 		createDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "agento_run_create_duration_seconds",
+			Name:    "agentarch_run_create_duration_seconds",
 			Help:    "Run create handling time by outcome.",
 			Buckets: prometheus.DefBuckets,
 		}, []string{"outcome"}),
 		runTerminal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "agento_run_terminal_total",
+			Name: "agentarch_run_terminal_total",
 			Help: "Runs that reached a terminal status.",
 		}, []string{"status"}),
 		runDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name: "agento_run_duration_seconds",
+			Name: "agentarch_run_duration_seconds",
 			Help: "Run wall-clock time from create to terminal status.",
 			Buckets: []float64{
 				30, 60, 120, 300, 600, 900, 1800, 3600, 7200,
 			},
 		}, []string{"status"}),
 		runStartup: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "agento_run_startup_total",
+			Name: "agentarch_run_startup_total",
 			Help: "Run startup outcomes.",
 		}, []string{"result"}),
 		runSpend: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Name:    "agento_run_spend_usd",
+			Name:    "agentarch_run_spend_usd",
 			Help:    "Run spend at terminal classification, in USD.",
 			Buckets: []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10},
 		}),
 		keyRevokes: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "agento_key_revoke_total",
+			Name: "agentarch_key_revoke_total",
 			Help: "Run key revoke attempts by result.",
 		}, []string{"result"}),
 		revokeDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "agento_key_revoke_duration_seconds",
+			Name:    "agentarch_key_revoke_duration_seconds",
 			Help:    "Run key revoke latency by result.",
 			Buckets: prometheus.DefBuckets,
 		}, []string{"result"}),
 		handoffs: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "agento_board_handoff_total",
+			Name: "agentarch_board_handoff_total",
 			Help: "Board handoff attempts by result.",
 		}, []string{"result"}),
 		temporalQuery: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "agento_temporal_query_total",
+			Name: "agentarch_temporal_query_total",
 			Help: "Temporal run query attempts by result.",
 		}, []string{"result"}),
 		budgetClass: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "agento_budget_classification_total",
+			Name: "agentarch_budget_classification_total",
 			Help: "Budget classifications by result.",
 		}, []string{"result"}),
 		sandboxCreate: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Name:    "agento_sandbox_create_duration_seconds",
+			Name:    "agentarch_sandbox_create_duration_seconds",
 			Help:    "Sandbox creation latency.",
 			Buckets: prometheus.DefBuckets,
 		}),
 		workerUp: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "agento_worker_up",
+			Name: "agentarch_worker_up",
 			Help: "1 when the run workflow worker is running.",
 		}),
 	}

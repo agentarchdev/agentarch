@@ -212,10 +212,11 @@ func TestUntouchedAcceptanceWorkspaceKeepsItsDigest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
 	}
-	// The catalogue image is now digest-pinned, which is a real content
-	// change and moves the shipped workspace's version once. New optional
-	// fields must not move it again.
-	const want = "d0ac4f211de7bcf985be4e6c551c7fb43e2f6043e3540d586aab6bcd94da5271"
+	// The catalogue image is digest-pinned, which is a real content
+	// change and moves the shipped workspace's version once. The AgentArch
+	// rename moved the instruction text once more. New optional fields must
+	// not move it again.
+	const want = "f9e4eb4d121c6ec52bdae1cc0fd8643370761a91b8121a5b7c8ee8205cc48603"
 	if snapshot.Version != want {
 		t.Fatalf("ws-acceptance digest = %s, want %s (the untouched tree must not move)", snapshot.Version, want)
 	}

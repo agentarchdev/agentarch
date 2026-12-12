@@ -164,7 +164,7 @@ v2 project, so a new workspace gets its board layout without opening the GitHub
 UI. It is the only board write the command performs.
 
 ```sh
-factoryctl board-view --project 1 --name "Agento status view" \
+factoryctl board-view --project 1 --name "AgentArch status view" \
   --layout board --filter "label:demo"
 ```
 
@@ -365,7 +365,7 @@ platform owns the run. The platform never infers a move from run state. If the
 read-back does not show the intended column, the run's `error` records
 `board_move_unconfirmed:` and the card stays where the board says it is. A
 workspace's mapping and credential live in one Secret and one ConfigMap, both
-named `agento-board-<workspace_id>`, read at handoff time. The Secret holds an
+named `agentarch-board-<workspace_id>`, read at handoff time. The Secret holds an
 App installation or a static token; the ConfigMap holds the project number and
 the two columns.
 
@@ -382,8 +382,8 @@ model the local proxy has no deployment for, in `Blocked` with its own comment
 and no `board_move_unconfirmed:`; an injected 504 on the move, which leaves
 `board_move_unconfirmed:` in the run's `error` and the card where it was; a
 workspace with no ConfigMap, whose error names
-`ConfigMap control-plane/agento-board-ws-unconfigured`; a workspace with no
-Secret, whose error names `Secret control-plane/agento-board-ws-nosecret`; and a
+`ConfigMap control-plane/agentarch-board-ws-unconfigured`; a workspace with no
+Secret, whose error names `Secret control-plane/agentarch-board-ws-nosecret`; and a
 workspace missing `private_key` or naming a success column the board does not
 define (`"Deployed"`), whose error names the key or the column. Each of the
 four error scenarios leaves the card where it was.

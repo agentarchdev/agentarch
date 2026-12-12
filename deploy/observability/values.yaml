@@ -36,7 +36,7 @@ targets:
   platformNamespace: control-plane
   sandboxNamespace: agent-sandbox-system
   # The Helm release label the vendored charts stamp on their Services.
-  releaseLabel: agento
+  releaseLabel: agentarch
 
 logs:
   # Framing of the node's pod log files: "docker" for the JSON format
@@ -175,7 +175,7 @@ kube-prometheus-stack:
     admin:
       # Created by scripts/observability/bootstrap-grafana-secret.sh; the
       # password never appears in a values file.
-      existingSecret: agento-grafana-admin
+      existingSecret: agentarch-grafana-admin
       userKey: admin-user
       passwordKey: admin-password
     resources:

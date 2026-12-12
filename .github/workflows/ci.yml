@@ -40,7 +40,7 @@ jobs:
       # local checks on one code path.
       - run: make helm-deps
       - run: helm lint deploy
-      - run: helm template agento deploy > /dev/null
+      - run: helm template agentarch deploy > /dev/null
 
   guard:
     name: guard

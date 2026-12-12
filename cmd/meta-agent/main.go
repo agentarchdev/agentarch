@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bolacha/agento/internal/config"
+	"github.com/agentarchdev/agentarch/internal/config"
 )
 
 const version = "0.1.0"

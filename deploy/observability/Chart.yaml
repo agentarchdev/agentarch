@@ -1,6 +1,6 @@
 apiVersion: v2
 name: observability
-description: Prometheus, Grafana, Loki and Alloy for the agento platform
+description: Prometheus, Grafana, Loki and Alloy for the AgentArch platform
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
