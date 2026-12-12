@@ -2,35 +2,30 @@ name: factory-validate
 
 # A reusable validator for a company configuration repository.
 #
-# The caller owns the tree; this workflow checks out that tree, then checks out
-# the platform's loader at a ref the caller can pin, and runs the same
-# `factoryctl validate` the platform runs at publish time. A tree that would
-# not load fails in review, naming the file and the field.
+# The caller owns the tree; this workflow runs the platform's own loader over
+# it, the same `factoryctl validate` the platform runs at publish time. A tree
+# that would not load fails in review, naming the file and the field.
 #
-# Example caller (see docs/team-config.md):
+# The default path pulls the published validator image and needs no checkout of
+# the platform, no Go toolchain, and no secret:
 #
 #   jobs:
 #     factory:
 #       uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@<commit>
-#       secrets:
-#         validator-token: ${{ secrets.VALIDATOR_TOKEN }}
+#       with:
+#         source-path: .
 #
-# The validator repository is private, so two things are needed:
-#  1. Its Actions access setting must allow workflows from the caller's
-#     repository. With access none, the run fails before any job.
-#  2. actions/checkout runs with the caller's GITHUB_TOKEN, which is scoped to
-#     the caller repository and cannot read this one, so the caller must supply
-#     validator-token: a fine-grained PAT with Contents: Read on this
-#     repository, or a GitHub App installation token. A caller in this
-#     repository may omit it and the step falls back to the caller's token.
+# This repository and its image are public. `validator-token` exists only for a
+# caller that points `validator-repository` at a private mirror and selects the
+# source fallback; a normal caller passes no secrets at all.
 #
-# The workflow also needs a GitHub-hosted runner, Go 1.27, and network access
-# to github.com and proxy.golang.org: there is no published factoryctl image.
+# Pin `validator-image` to a digest for a reproducible review, and match it to
+# the loader that will publish the tree. See docs/validator-image.md.
 on:
   workflow_call:
     secrets:
       validator-token:
-        description: Token with read access to the validator repository. Used only by the validator checkout.
+        description: Optional. Only used to check out a private `validator-repository` in the source fallback. A public caller needs no secret.
         required: false
     inputs:
       source-path:
@@ -38,21 +33,46 @@ on:
         required: false
         type: string
         default: .
+      validator-image:
+        description: Validator image, ideally pinned by digest. Defaults to the v0.1.0 digest. Set to "source" to build factoryctl from the repository instead of using the image.
+        required: false
+        type: string
+        default: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:29aaff1e2332463f66d641083a59193672a1a03e47ac274ab046c146a6603942
       validator-repository:
-        description: Repository holding factoryctl. Override only to use a mirror.
+        description: Repository holding factoryctl. Only used by the source fallback, for example a private mirror.
         required: false
         type: string
         default: agentarchdev/agentarch
       validator-ref:
-        description: Commit or branch of the validator to run. Pin a commit for reproducible review.
+        description: Commit or branch of the validator to run in the source fallback. Pin a commit for reproducible review.
         required: false
         type: string
         default: main
       go-version:
-        description: Go toolchain for the validator module.
+        description: Go toolchain for the source fallback.
         required: false
         type: string
         default: 1.27.x
+      policy-max-timeout-seconds:
+        description: Platform ceiling on a workspace's timeout policy. Omit to use the loader's default.
+        required: false
+        type: string
+        default: ''
+      policy-max-budget-usd:
+        description: Platform ceiling on a workspace's budget policy. Omit to use the loader's default.
+        required: false
+        type: string
+        default: ''
+      allowed-registries:
+        description: Comma-separated registry allow-list for runtime.yaml images. Omit to allow none, as the platform does.
+        required: false
+        type: string
+        default: ''
+      mcp-hosts:
+        description: Comma-separated MCP endpoint host allow-list. Omit to allow none, as the platform does.
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -68,27 +88,77 @@ jobs:
         with:
           path: config
           persist-credentials: false
+
+      - name: Validate with the published image
+        if: inputs.validator-image != 'source'
+        env:
+          IMAGE: ${{ inputs.validator-image }}
+          FACTORY_SOURCE_PATH: ${{ inputs.source-path }}
+          POLICY_MAX_TIMEOUT_SECONDS: ${{ inputs.policy-max-timeout-seconds }}
+          POLICY_MAX_BUDGET_USD: ${{ inputs.policy-max-budget-usd }}
+          ALLOWED_REGISTRIES: ${{ inputs.allowed-registries }}
+          MCP_HOSTS: ${{ inputs.mcp-hosts }}
+        run: |
+          set -euo pipefail
+          args=(validate "--source=/config/${FACTORY_SOURCE_PATH}")
+          if [ -n "${POLICY_MAX_TIMEOUT_SECONDS}" ]; then
+            args+=("--policy-max-timeout-seconds=${POLICY_MAX_TIMEOUT_SECONDS}")
+          fi
+          if [ -n "${POLICY_MAX_BUDGET_USD}" ]; then
+            args+=("--policy-max-budget-usd=${POLICY_MAX_BUDGET_USD}")
+          fi
+          if [ -n "${ALLOWED_REGISTRIES}" ]; then
+            args+=("--allowed-registries=${ALLOWED_REGISTRIES}")
+          fi
+          if [ -n "${MCP_HOSTS}" ]; then
+            args+=("--mcp-hosts=${MCP_HOSTS}")
+          fi
+          docker run --rm --network none \
+            -v "${GITHUB_WORKSPACE}/config:/config:ro" \
+            "${IMAGE}" "${args[@]}"
+
       - name: Check out the validator
+        if: inputs.validator-image == 'source'
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.validator-repository }}
           ref: ${{ inputs.validator-ref }}
           path: validator
           persist-credentials: false
-          # The caller's token cannot read this private repository. The
-          # supplied token is scoped to this one checkout; nothing else uses it.
+          # Public repositories clone with the caller's token; the optional
+          # secret is for a private mirror only, and is scoped to that checkout.
           token: ${{ secrets.validator-token || github.token }}
-      - name: Install Go
+
+      - name: Install Go for the source fallback
+        if: inputs.validator-image == 'source'
         uses: actions/setup-go@v5
         with:
           go-version: ${{ inputs.go-version }}
           cache: true
           cache-dependency-path: validator/go.sum
-      - name: Validate the tree
+
+      - name: Validate from source
+        if: inputs.validator-image == 'source'
         working-directory: validator
         env:
           FACTORY_SOURCE_PATH: ${{ inputs.source-path }}
+          POLICY_MAX_TIMEOUT_SECONDS: ${{ inputs.policy-max-timeout-seconds }}
+          POLICY_MAX_BUDGET_USD: ${{ inputs.policy-max-budget-usd }}
+          ALLOWED_REGISTRIES: ${{ inputs.allowed-registries }}
+          MCP_HOSTS: ${{ inputs.mcp-hosts }}
         run: |
           set -euo pipefail
-          go run ./cmd/factoryctl validate \
-            --source "${GITHUB_WORKSPACE}/config/${FACTORY_SOURCE_PATH}"
+          args=(validate "--source=${GITHUB_WORKSPACE}/config/${FACTORY_SOURCE_PATH}")
+          if [ -n "${POLICY_MAX_TIMEOUT_SECONDS}" ]; then
+            args+=("--policy-max-timeout-seconds=${POLICY_MAX_TIMEOUT_SECONDS}")
+          fi
+          if [ -n "${POLICY_MAX_BUDGET_USD}" ]; then
+            args+=("--policy-max-budget-usd=${POLICY_MAX_BUDGET_USD}")
+          fi
+          if [ -n "${ALLOWED_REGISTRIES}" ]; then
+            args+=("--allowed-registries=${ALLOWED_REGISTRIES}")
+          fi
+          if [ -n "${MCP_HOSTS}" ]; then
+            args+=("--mcp-hosts=${MCP_HOSTS}")
+          fi
+          go run ./cmd/factoryctl "${args[@]}"

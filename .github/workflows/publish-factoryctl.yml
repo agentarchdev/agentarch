@@ -1,0 +1,155 @@
+name: factoryctl-image
+
+# Publish the configuration-tree validator as a container image, so a
+# configuration repository can run the platform's own loader without cloning
+# this repository, installing Go, or holding a token.
+#
+# Every v* tag publishes one multi-architecture image
+# (linux/amd64, linux/arm64) tagged with the version and latest. Before the
+# push is announced, the image is pulled back from the registry and run
+# against this repository's factory/ tree: a publish whose image cannot
+# validate the platform's own tree fails.
+#
+# Visibility: the package inherits nothing from GITHUB_TOKEN. The first
+# publish creates it, and an organization owner must make it public in the
+# package settings before an unauthenticated caller can pull it. See
+# docs/validator-image.md.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/agentarchdev/agentarch/factoryctl
+
+concurrency:
+  group: factoryctl-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      # The release records the digest; the package is pushed with the token
+      # GitHub mints for this run. No other credential is used.
+      contents: write
+      packages: write
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          provenance: true
+          sbom: true
+
+      - name: Smoke-test the published image against factory/
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # Pull by digest, not by tag: this is the artifact the release and
+          # the summary name. Then run the same command a configuration
+          # repository runs.
+          docker pull "${REF}"
+          docker run --rm --network none \
+            -v "${PWD}/factory:/config:ro" \
+            "${REF}" validate --source /config
+
+      - name: Write the digest to the job summary
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### factoryctl image"
+            echo ""
+            echo '```'
+            echo "${IMAGE}:${GITHUB_REF_NAME#v}"
+            echo "${IMAGE}:latest"
+            echo "${IMAGE}@${DIGEST}"
+            echo '```'
+            echo ""
+            echo "Platforms: linux/amd64, linux/arm64."
+            echo ""
+            echo "Pin a configuration repository's validator to the digest line above."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Record the digest in the release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          notes="$(mktemp)"
+          {
+            echo "## factoryctl validator image"
+            echo ""
+            echo "A configuration repository can validate its tree with this image:"
+            echo ""
+            echo '```'
+            echo "docker run --rm -v \"\$PWD:/config:ro\" ${IMAGE}@${DIGEST} validate --source /config"
+            echo '```'
+            echo ""
+            echo "- Version tag: \`${IMAGE}:${tag#v}\`"
+            echo "- Latest: \`${IMAGE}:latest\`"
+            echo "- Digest: \`${IMAGE}@${DIGEST}\`"
+            echo "- Platforms: linux/amd64, linux/arm64"
+            echo ""
+            echo "See docs/validator-image.md for the ceilings and allow-lists, and for"
+            echo "how to run the image from a configuration repository."
+          } > "${notes}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            # Keep notes someone already wrote; append the image section.
+            existing="$(mktemp)"
+            gh release view "${tag}" --json body -q .body > "${existing}"
+            {
+              cat "${existing}"
+              echo
+              cat "${notes}"
+            } > "${notes}.combined"
+            gh release edit "${tag}" --notes-file "${notes}.combined"
+          else
+            gh release create "${tag}" --title "${tag}" --notes-file "${notes}" --verify-tag
+          fi
