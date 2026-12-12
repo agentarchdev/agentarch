@@ -2,11 +2,13 @@
 
 A harness is the agent program that runs inside the per-run pod: the thing that
 reads a prompt, calls tools, and talks to a model. The platform can host several
-harnesses in principle, because the runtime seam is harness-neutral. Today it
-runs exactly one, a shell runner, and it cannot choose another per run. The
-contract has no selector, the `SandboxTemplate` hardcodes the command, and the
-injected environment is OpenAI-shaped. A second harness needs either a wrapper
-entrypoint inside the image or the contract and adapter change sketched below.
+harnesses in principle, because the runtime seam is harness-neutral. The
+shipped catalogue runs a shell runner; a workspace may pin its own digest-pinned
+image in `runtime.yaml`, whose entrypoint then replaces the shell for that
+workspace. There is still no per-run selector: the contract has no `harness`
+field, and the injected environment is OpenAI-shaped. Another harness needs
+either a wrapper entrypoint inside the image or the contract and adapter change
+sketched below.
 
 This document separates the three layers, records what is already neutral, gives
 a per-harness matrix, and sketches the delta that would make a harness
@@ -41,8 +43,9 @@ That is a runtime seam, not a harness seam. `runtime.mode = sandbox` or
 the pod. A kagent adapter would still need to decide which harness image and
 command to run. The harness is currently a property of the `SandboxTemplate`
 blueprint, and the adapter copies that blueprint into every `Sandbox`
-(`internal/sandbox/k8s/template.go:24`). One template means one harness for
-every run.
+(`internal/sandbox/k8s/template.go:24`). One template means one default harness
+for every run; a workspace's `runtime.yaml` image overrides the command for that
+workspace.
 
 ```text
 POST /v1/runs -> control plane -> AgentRun (runtime seam) -> Sandbox
@@ -245,24 +248,25 @@ needs the synthetic span until its own telemetry is verified.
 
 ### A custom OpenAI-compatible harness
 
-This one works today with no control-plane change. Replace the template's
-command and image with a program that reads `OPENAI_BASE_URL`, `OPENAI_API_KEY`,
-and `AGENTARCH_MODEL`, performs its work, and exits. The current shell is the
-reference implementation (`deploy/templates/sandboxtemplate.yaml:58-99`). It
-already proves the whole path: the virtual key reaches the gateway, the model
-call completes, the span is exported, and the exit code becomes the run's
-terminal state.
+This one works today with no control-plane change. Build an image whose
+entrypoint reads `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `AGENTARCH_MODEL`,
+performs its work, and exits, then pin it per bundle in the workspace's
+`runtime.yaml`; the adapter drops the template's command and runs the
+entrypoint. The current shell is the reference
+(`deploy/templates/sandboxtemplate.yaml:58-99`). It already proves the whole
+path: the virtual key reaches the gateway, the model call completes, the span is
+exported, and the exit code becomes the run's terminal state.
 
-The cost is that it is one harness for the whole cluster, not one per run.
-Changing the template changes every run. A per-run choice needs the selector and
-the template lookup described below.
+The cost is that the choice is per workspace and bundle, not per run. Changing
+`runtime.yaml` and publishing a version changes the next run in that workspace;
+a per-run choice needs the selector and the template lookup described below.
 
 The same trick, a wrapper entrypoint inside the image, is the bridge for the
 other three. The wrapper can map `OPENAI_BASE_URL` and `OPENAI_API_KEY` to the
 harness's variables, write the config file into a writable `HOME`, and exec the
-harness. That is not "no change": it is an image change plus a template edit.
-But it needs no contract change and no control-plane code, and it is the
-shortest path to running a real harness before the selector exists.
+harness. That is an image change and a `runtime.yaml` digest, not a contract
+change or control-plane code, and it is the shortest path to running a real
+harness before the selector exists.
 
 ## The change that would make a harness selectable per run
 

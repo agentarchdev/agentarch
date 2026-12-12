@@ -57,9 +57,11 @@ agentOtelEndpoint: http://agentarch-otel-collector.control-plane.svc:4318
 # Board handoff. An empty provider disables it: a run with an external
 # reference then ends without a card, which is what a deployment with no
 # tracker runs. apiURL is the GitHub REST base; the adapter appends /graphql,
-# so a stub endpoint works the same way. The per-workspace Secret and
-# ConfigMap (agentarch-board-<workspace_id>) are not chart objects: they are
-# provisioned per team, and the control plane reads them at handoff time.
+# so a stub endpoint works the same way. The per-workspace Secret
+# (agentarch-board-<workspace_id>) is not a chart object: it is provisioned per
+# team, and the handoff reads it. The mapping comes from the workspace's
+# factory.yaml and is pinned at create; the ConfigMap of the same name is only a
+# fallback for a run created before pinning.
 board:
   provider: ""
   apiURL: "https://api.github.com"

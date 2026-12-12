@@ -1,8 +1,9 @@
 # Team-owned agent configuration
 
 A team owns the agents its workspace runs: their instructions, model choice,
-and skills. The platform owns the runtime images, the model catalogue, the
-credentials, and the store that versions a workspace's configuration. Teams
+skills, and the optional board mapping, run policy, runtime image and MCP
+servers. The platform owns the runtime images it ships, the model catalogue,
+the credentials, and the store that versions a workspace's configuration. Teams
 write YAML in the company's configuration repository; the platform publishes
 it as an immutable snapshot, and every run records which snapshot it used.
 
@@ -29,42 +30,48 @@ one audit trail:
 
 The platform keeps what a team must not control. The catalogue file,
 `factory/catalog.yaml`, is in the tree but platform-owned: a team file may only
-name what it declares, and the images and model allowance behind those names
-come from the platform release, not from the team's file. Credentials stay in
-Kubernetes Secrets and never enter the repository. The platform's own release
-is not a team artifact.
+name entries the catalogue declares, and the model allowance and bundle
+environment behind those names come from the platform release, not from the
+team's file. A team
+may pin the image for a catalogue bundle in `runtime.yaml`, but only to a
+digest-pinned image from a registry the platform's `ALLOWED_IMAGE_REGISTRIES`
+names. Credentials stay in Kubernetes Secrets and never enter the repository.
+The platform's own release is not a team artifact.
 
 ### What the tree expresses today
 
 | Item | Today |
 | --- | --- |
 | Agent and instructions | Yes; `instructions` is required and capped at 64 KiB |
-| Runtime | A bundle name from `factory/catalog.yaml`; the image is the bundle's, not the team's |
+| Runtime | A bundle name from `factory/catalog.yaml`; the image is the bundle's, or the workspace's `runtime.yaml` override |
 | Model | A name from the catalogue and the bundle's allowed list |
-| Skills | Names the bundle already ships; no skill content |
+| Skills | Names the bundle ships, plus optional workspace skill content under `skills/` |
 | Workspace defaults | `runtime` and `model` for its agents |
 | Team | No entity; the workspace folder is the unit |
-| Project and board settings | YAML and snapshot shipped; the run pins the mapping at create |
-| Per-team run policy | YAML and snapshot shipped; create enforces timeout and budget bounds, and the workflow runs an approval gate |
+| Project and board settings | `board:` in `factory.yaml`; the mapping is pinned into a run at create |
+| Per-team run policy | `policy:` in `factory.yaml`; create enforces timeout and budget bounds, and the workflow runs an approval gate |
 | A runtime image pinned by a team | Yes; `runtime.yaml`, digest-pinned and checked against the platform registry allow-list |
 | Skill content | Yes; `skills/<name>/` published as an immutable ConfigMap and mounted at `/skills` |
 | MCP servers | Yes; `mcp.yaml`, rendered into `mcp.json` in the run Secret and mounted at `/run/secrets` |
 | Workflows | No; the run workflow is platform code |
 
-All five capabilities ship. Per-team policy is enforced: create computes the
-effective timeout and budget, refuses an over-cap request with `422`, and the
-workflow waits for an approval decision when the workspace requires one. A
-`max_seconds` or `max` must be paired with its `default_seconds` or `default`:
-publish rejects a max without one, because a silent request would otherwise
-fall back to the platform's timeout or to an uncapped key instead of staying
-under the team's ceiling
-([Run API › Policy and approval](run-api.md#policy-and-approval)).
+All five optional shapes ship: `board:`, `policy:`, `runtime.yaml`, `mcp.yaml`,
+and `skills/`. A tree that uses none keeps the behaviour it had before they
+existed. Per-team policy is enforced: create computes the effective timeout and
+budget, refuses an over-cap request with `422`, and the workflow waits for an
+approval decision when the workspace requires one. A `max_seconds` or `max`
+must be paired with its `default_seconds` or `default`: publish rejects a max
+without one, because a silent request would otherwise fall back to the
+platform's timeout or to an uncapped key instead of staying under the team's
+ceiling ([Run API › Policy and approval](run-api.md#policy-and-approval)).
+
 Team-pinned runtime images, skill content and MCP servers are part of the
 run's pod contract: a team image runs its own entrypoint, skill content is
 mounted read-only at `/skills`, and MCP configuration reaches the pod only as
-the rendered `mcp.json` in its Secret. The registry allow-list fails closed: an
-empty `ALLOWED_IMAGE_REGISTRIES` refuses every `runtime.yaml` image, so a
-deployment that enables team images must name the registries it trusts.
+the rendered `mcp.json` in its Secret. The registry allow-list and the MCP host
+allow-list both fail closed: an empty `ALLOWED_IMAGE_REGISTRIES` refuses every
+`runtime.yaml` image, and an empty `MCP_ALLOWED_HOSTS` approves no MCP host, so
+a deployment that enables either capability must name what it trusts.
 
 The source tree is:
 
@@ -72,7 +79,7 @@ The source tree is:
 factory/
 ├── catalog.yaml                  platform-owned: runtime bundles, model catalogue
 └── <workspace>/                  workspace slug; the folder name is the workspace id
-    ├── factory.yaml              team defaults: runtime, model
+    ├── factory.yaml              team defaults, optional board: and policy:
     ├── runtime.yaml              optional: digest-pinned image per bundle
     ├── mcp.yaml                  optional: MCP servers and credential slots
     ├── agents/
@@ -83,7 +90,7 @@ factory/
 
 ## Authoring
 
-An agent file is strict YAML: an unknown key is an error, not something the
+Every file is strict YAML: an unknown key is an error, not something the
 loader ignores. Every key below is required except `runtime`, `model`, and
 `skills`.
 
@@ -93,41 +100,174 @@ agent: agent-acceptance
 runtime: stub-shell              # bundle name from catalog.yaml
 model: deepseek-flash            # optional; see the model order below
 skills:
-  - go-testing                   # must appear in the bundle's skills list
+  - go-testing                   # a bundle skill or a workspace skill
 instructions: |
   Reply with exactly: agentarch-run-ok
 ```
 
-`factory.yaml` sets the defaults an agent inherits when it names nothing:
-
-```yaml
-# factory/ws-acceptance/factory.yaml
-runtime: stub-shell
-model: deepseek-flash
-```
-
-A workspace default is a fallback, not a constraint. An agent may name any
-bundle and model the catalogue allows. A default that is unused still has to
-reference something the catalogue knows, so a typo is caught before an agent
-inherits it.
-
-Rules the loader enforces:
+Rules the loader enforces for an agent:
 
 - the file and the field are named in every finding, and the loader returns
   every finding at once, so one pull request fixes all of them;
 - two agents with one name in a workspace fail, naming both files. The
   duplicate is reported once both files decode strictly; a file that also has
   an unknown key reports that decode error first;
-- a runtime bundle, model, or skill not in `catalog.yaml` is an error;
+- a runtime bundle or model not in `catalog.yaml` is an error; a skill must be
+  in the bundle's `skills` list or be a workspace skill directory, and a name
+  that is both is an error;
 - an agent's model must be in both the catalogue and the bundle's `models`
   list;
 - `instructions` is required and capped at 64 KiB;
 - workspace and agent names are lowercase letters, digits, dot, underscore, or
   dash, at most 63 characters.
 
+### Workspace settings (`factory.yaml`)
+
+`factory.yaml` sets the defaults an agent inherits when it names nothing, and
+carries the optional `board:` and `policy:` blocks. Every block is optional; a
+file that omits them keeps the behaviour the platform had before they existed.
+
+```yaml
+# factory/<workspace>/factory.yaml
+runtime: stub-shell
+model: deepseek-flash
+
+board:
+  provider: github
+  project_number: "7"            # quoted: the loader rejects an unquoted number
+  success_column: Review
+  failure_column: Blocked
+
+policy:
+  timeout:
+    default_seconds: 900         # required when max_seconds is set
+    max_seconds: 7200
+  budget_usd:
+    default: 1.00                # required when max is set
+    max: 10.00
+  approval:
+    required: true
+    timeout_seconds: 3600        # required when required is true
+```
+
+Rules the loader enforces:
+
+- `board.provider` must be `github`; `project_number` must be a quoted string;
+  `success_column` and `failure_column` are required and must differ.
+- A run that names an `external_ref` needs a workspace with a `board:` mapping.
+  Create compares the request's `board` with the pinned `project_number`; a
+  workspace with no mapping, or a card on another project, is refused with
+  `422` before a key is minted or a pod exists.
+- `policy.timeout.default_seconds` must not exceed `max_seconds`; the same rule
+  applies to `policy.budget_usd.default` and `max`. Values must be greater than
+  zero. A `max_seconds` or `max` without its default is a publish error, so a
+  request that omits the field stays under the team's ceiling instead of
+  falling back to the platform's timeout or to an uncapped key.
+- `policy.approval.required: true` requires a positive
+  `policy.approval.timeout_seconds`; no default window is invented.
+- A team maximum above the platform ceilings fails publish. The ceilings are
+  `POLICY_MAX_TIMEOUT_SECONDS` (default `86400`) and `POLICY_MAX_BUDGET_USD`
+  (default `50`), set from the chart's `control-plane.factory` values.
+- Create applies the request's value, then the workspace default, then the
+  platform fallback. A supplied value above the workspace max is refused with
+  `422`, never clamped, and the effective value is checked against the platform
+  ceilings too.
+
+The board mapping is pinned into the workflow input at create, so a merge
+during a run cannot move its card to a different column. The platform reads the
+workspace's credentials from the Secret `agentarch-board-<workspace_id>` at
+handoff time. A run created before the mapping was pinned falls back to the
+ConfigMap of the same name for one release; the ConfigMap is not the primary
+mapping for a current run.
+
+### Runtime image (`runtime.yaml`)
+
+A workspace may pin its own image for a catalogue bundle. The map key must name
+a bundle in `catalog.yaml`; the image must be digest-pinned, and its registry
+must appear in `ALLOWED_IMAGE_REGISTRIES`:
+
+```yaml
+# factory/<workspace>/runtime.yaml
+images:
+  coding: ghcr.io/acme/coding-harness@sha256:<64 hex characters>
+```
+
+The image replaces the bundle's catalogue image. The adapter removes the
+SandboxTemplate's `command` and `args` for a team image, so the image's
+`ENTRYPOINT` is the harness. A catalogue image keeps the template's shell
+runner. The bundle still supplies the model allowance, environment entries and
+skill contract; `runtime.yaml` changes only the image.
+
+A tag is rejected because a moving tag would make the snapshot's digest lie
+about what runs. An unknown bundle and a registry outside the allow-list are
+publish errors. The allow-list fails closed: with `ALLOWED_IMAGE_REGISTRIES`
+empty, every team image is refused, while a catalogue-only tree still loads.
+
+### MCP servers (`mcp.yaml`)
+
+A workspace may declare MCP endpoints. Each entry has an HTTPS endpoint, a
+transport (`http` or `sse`), and an optional credential slot:
+
+```yaml
+# factory/<workspace>/mcp.yaml
+servers:
+  docs:
+    endpoint: https://mcp.internal.example/mcp
+    transport: http
+    credential: docs-token       # a slot name, never a Secret name
+```
+
+Rules:
+
+- An endpoint must be HTTPS, must not carry a user or password, and its host
+  must appear in `MCP_ALLOWED_HOSTS`. An empty host list approves no host.
+- `transport` is `http` or `sse`. `stdio` is not accepted: that would run a
+  command from the tree with the platform's identity.
+- `credential` is a slot name, not a Secret name. The platform resolves it to
+  the Secret `agentarch-mcp-<workspace>-<slot>`, reads the `token` key, and
+  renders the document `{"mcpServers":{...}}` with an
+  `Authorization: Bearer <token>` header. The tree never names the Secret.
+- A slot whose Secret is missing fails create with `422` naming the object,
+  before a key is minted or a pod exists. An empty `token` is caught when the
+  adapter renders `mcp.json`, so the run fails instead of starting with an
+  unauthenticated server.
+- The rendered `mcp.json` lives only in the run Secret; the adapter mounts it
+  read-only at `/run/secrets` and sets `AGENTARCH_MCP_CONFIG` to its path. The
+  credential never becomes an environment value.
+
+### Skill content (`skills/`)
+
+Every directory under `skills/` is one skill. The directory name follows the
+same lowercase/digits/dot/underscore/dash grammar as a workspace or agent name,
+and the directory must contain `SKILL.md`:
+
+```text
+factory/<workspace>/skills/<skill>/SKILL.md
+factory/<workspace>/skills/<skill>/<supporting files>
+```
+
+Rules:
+
+- Only regular UTF-8 files are accepted; symlinks and binaries are errors. A
+  binary belongs in the runtime image.
+- One skill is at most 256 KiB; all skill content in a workspace is at most
+  768 KiB. Content is published as a separate immutable ConfigMap, so a change
+  versions the workspace without putting the files in the snapshot ConfigMap.
+- A skill named in an agent must resolve to either a bundle skill or a
+  workspace skill, never both. An unreferenced workspace skill is still
+  validated and published; it is not an error.
+- Skill content is mounted read-only at `/skills`; `AGENTARCH_SKILLS` carries
+  the comma-separated names and `AGENTARCH_SKILLS_DIR` is set when the run has
+  workspace content. The shipped stub runner does not read either; a real
+  runner resolves one level from `AGENTARCH_SKILLS` and does not follow skill
+  dependencies.
+
+### Catalogue
+
 The catalogue is platform-owned. A team file may name what appears there and
-nothing else; images, credentials, and the model allowance stay with the
-platform.
+nothing else; credentials and the model allowance stay with the platform, and
+a `runtime.yaml` image override is checked against the platform's registry
+allow-list.
 
 ```yaml
 # factory/catalog.yaml
@@ -197,12 +337,24 @@ typo fails with the file and the field:
 factory/ws-acceptance/agents/agent-acceptance.yaml: field "runtime": unknown runtime bundle "stub-shll": bundles are defined in catalog.yaml
 ```
 
+The same loader applies the platform limits when a tree is published:
+`allowed-registries`, `mcp-hosts`, `policy-max-timeout-seconds` and
+`policy-max-budget-usd` default from `ALLOWED_IMAGE_REGISTRIES`,
+`MCP_ALLOWED_HOSTS`, `POLICY_MAX_TIMEOUT_SECONDS` and `POLICY_MAX_BUDGET_USD`.
+CI runs with its own defaults, so it reports the same findings unless the
+deployment narrows an allow-list or lowers a ceiling; those limits always apply
+at publish.
+
 ### In the configuration repository
 
 A company's configuration repository does not copy the loader: it calls
 `.github/workflows/factory-validate.yml` in the platform repository, which is
 a `workflow_call` workflow. The caller's tree is checked out, the validator is
 checked out at a ref the caller pins, and the same command runs.
+
+This repository is public, so a caller in another repository needs no secret:
+the validator checkout falls back to the caller's `GITHUB_TOKEN`, which can
+read a public repository.
 
 ```yaml
 # .github/workflows/factory.yml in company-agentarch-config-repo
@@ -211,19 +363,16 @@ on:
   pull_request:
   push:
     branches: [main]
+permissions:
+  contents: read
 jobs:
   validate:
-    uses: acme/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
+    uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-repository: acme/agentarch      # the platform repository
+      validator-repository: agentarchdev/agentarch
       validator-ref: 0123456789abcdef0123456789abcdef01234567
-    secrets:
-      validator-token: ${{ secrets.VALIDATOR_TOKEN }}   # Contents: Read on acme/agentarch
 ```
-
-`acme/agentarch` stands for the platform repository: the company's copy of this
-repository, in the same organization as the config repository.
 
 Inputs:
 
@@ -236,10 +385,12 @@ Inputs:
 
 The workflow needs a GitHub-hosted Ubuntu runner, Go 1.27 through
 `actions/setup-go`, and network access to `github.com` and
-`proxy.golang.org` for the validator's module graph.
+`proxy.golang.org` for the validator's module graph. Today the workflow checks
+out the validator source and runs `go run ./cmd/factoryctl`; it does not pull a
+published image.
 
-**Access to the validator.** Two things must be true before a caller in another
-repository can use this workflow.
+**A private copy of the platform repository** keeps the older two
+requirements:
 
 1. **The validator repository must allow the call.** Its Actions settings must
    configure *Access* for workflows outside the repository. When access is
@@ -258,16 +409,29 @@ repository can use this workflow.
    caller's token. Store the value as the config repository's
    `VALIDATOR_TOKEN` secret.
 
-With access allowed and no token, the job starts and the validator checkout
-fails (observed):
+```yaml
+jobs:
+  validate:
+    uses: acme/private-agentarch/.github/workflows/factory-validate.yml@<commit>
+    with:
+      source-path: .
+      validator-repository: acme/private-agentarch
+      validator-ref: <commit>
+    secrets:
+      validator-token: ${{ secrets.VALIDATOR_TOKEN }}   # Contents: Read
+```
+
+With access allowed and no token against a private validator, the job starts
+and the validator checkout fails (observed):
 
 ```text
 remote: Repository not found.
-##[error]fatal: repository 'https://github.com/agentarchdev/agentarch/' not found
+##[error]fatal: repository 'https://github.com/acme/private-agentarch/' not found
 The process '/usr/bin/git' failed with exit code 128
 ```
 
-Where the token comes from depends on who owns the two repositories:
+Where a private validator's token comes from depends on who owns the two
+repositories:
 
 - **Same organization.** Store it once as an organization secret and grant it
   to the config repositories that call the workflow.
@@ -280,9 +444,8 @@ Where the token comes from depends on who owns the two repositories:
 `permissions: contents: read` is enough for the caller's tree and the run; the
 workflow accepts no other secrets. A caller in the validator repository itself
 may omit the secret, because the step falls back to the caller's `GITHUB_TOKEN`.
-There is no published `factoryctl` image, and a reusable workflow cannot target
-a self-hosted runner. A config repository with no egress to the Go proxy must
-vendor the module cache or copy the steps.
+A reusable workflow cannot target a self-hosted runner. A config repository
+with no egress to the Go proxy must vendor the module cache or copy the steps.
 
 A tree that would not load fails the pull request with the same file-and-field
 finding `make factory-validate` prints, so the bad definition never reaches the
@@ -291,22 +454,32 @@ platform's allow-list.
 ## Publish and roll out
 
 `factoryctl sync` validates the tree, then writes one immutable ConfigMap per
-workspace version plus one pointer per listed workspace:
+workspace version, one immutable ConfigMap for its skill content when it has
+any, and one pointer per listed workspace:
 
 ```text
-agentarch-factory-<workspace>-<digest12>   immutable: version=<digest>, factory=<workspace settings JSON>, agent.<name>=<json>
-agentarch-factory-<workspace>              pointer: current=<name>, version=<digest>
+agentarch-factory-<workspace>-<digest12>         immutable: version=<digest>, factory=<workspace settings JSON>, agent.<name>=<json>, mcp=<servers JSON when declared>, skills=<skills ConfigMap and digests when present>
+agentarch-factory-skills-<workspace>-<digest12>  immutable: index.json plus the skill files, when the workspace has skill content
+agentarch-factory-<workspace>                    pointer: current=<snapshot name>, version=<digest>, skills=<skills ConfigMap name>
 ```
 
-When the tree came from a Git checkout, both objects also carry the source
-annotations `agentarch/factory.source.repository` and
+The snapshot ConfigMap keys are `version`, `factory` (the `factory.yaml`
+settings as JSON), `agent.<name>` (one resolved agent per key), and
+`mcp`/`skills` when the workspace declares them. Kubernetes ConfigMap keys
+cannot contain `/`, so an agent is stored as `agent.<name>` rather than
+`agents/<name>`.
+
+When the tree came from a Git checkout, the snapshot, the skills ConfigMap and
+the pointer also carry the source annotations
+`agentarch/factory.source.repository` and
 `agentarch/factory.source.commit`; see
 [Which commit produced a version](#which-commit-produced-a-version).
 
 `<digest>` is the SHA-256 of canonical JSON of the resolved workspace: agents
-sorted, defaults applied, platform bundle values included. Comments and file
-order do not change it. The object name uses the first 12 characters; the run
-records the full digest.
+sorted, defaults applied, platform bundle values included, and the board
+mapping, policy, MCP servers and skill content digests included when declared.
+Comments and file order do not change it. The object name uses the first 12
+characters; the run records the full digest.
 
 Two callers use the same code path:
 
@@ -327,7 +500,7 @@ The version stays the content digest. Provenance is recorded beside it and
 never inside it, so two commits that resolve to the same content are still one
 version; the object name, the data, and what a run records do not change.
 
-- The immutable snapshot and the pointer carry
+- The immutable snapshot, the skills ConfigMap and the pointer carry
   `agentarch/factory.source.repository` and `agentarch/factory.source.commit`.
 - `factoryctl sync` prints `source <repository>@<commit>`, and the control
   plane's watcher logs the same pair on each pass.
@@ -381,14 +554,20 @@ Each run returns and stores:
 
 - `config_version`: the full digest of the workspace snapshot the create
   resolved;
+- `config_source`: the checkout's `repository` and `commit` when the snapshot
+  has provenance, omitted when it does not; both fields are read-only and the
+  create body never accepts them;
 - `model_source`: `agent` when the request omitted `model`, `request` when it
-  supplied one.
+  supplied one;
+- the effective `timeout_seconds` and `budget_usd`, and the create's
+  `external_ref` when one was supplied.
 
-The workflow copies the resolved agent into its own state at start
-(`AGENTARCH_RUNTIME`, `AGENTARCH_MODEL`, `AGENTARCH_CONFIG_VERSION`,
-`AGENTARCH_INSTRUCTIONS`, `AGENTARCH_SKILLS`, plus the bundle's env). A definition
-change after the create cannot alter an in-flight run; a run keeps the version
-it started with.
+The resolved agent, the pinned board mapping, the skills ConfigMap name and the
+MCP server endpoints travel in the workflow input. The workflow holds the
+agent's runtime, model, image, skills, instructions and bundle env in its own
+state; the adapter turns them into the pod's `AGENTARCH_*` environment. A
+definition change after the create cannot alter an in-flight run; a run keeps
+the version it started with.
 
 ## Failure semantics
 
@@ -400,6 +579,11 @@ it started with.
 | No snapshot for the workspace | `POST /v1/runs` returns 422 naming the missing ConfigMap and the workspace. No pod is created. |
 | Snapshot ConfigMap malformed or version mismatch | The create returns 422 with the parse error or the mismatched names, not a startup failure. |
 | Agent absent from the snapshot | The create returns 422 naming the agent, the snapshot, and its version. |
+| `external_ref` with no board mapping | The create returns 422 naming the workspace and telling the caller to add `board:` or omit `external_ref`. |
+| `external_ref.board` differs from `board.project_number` | The create returns 422 naming the card, both project numbers, and the workspace. |
+| Request above the workspace policy max | The create returns 422 naming the field, the requested value and the cap; no run, key or workflow is created. |
+| Approval required but the snapshot has no window | The create returns 422; a malformed or pre-check snapshot cannot run unapproved. |
+| Skills ConfigMap or MCP credential Secret missing | The create returns 422 naming the missing object before a key is minted. |
 | Definition changes while a run is in flight | The run keeps its recorded `config_version`; the next create uses the new one. |
 | Source is not a Git checkout | Published normally; no repository or commit is recorded, and the sync prints `source unknown@unknown`. |
 | More than five versions for one workspace | The sync retains five, ordered by creation time then object name, and never deletes the current pointer's target. |
@@ -408,7 +592,7 @@ it started with.
 
 | Path | Owner |
 | --- | --- |
-| `factory/<workspace>/**` | the workspace's team |
+| `factory/<workspace>/**` (including `runtime.yaml`, `mcp.yaml`, `skills/`) | the workspace's team |
 | `factory/catalog.yaml` | platform |
 | `.github/workflows/factory-validate.yml` | platform |
 | `deploy/` runtime images, model allowance, credentials | platform |
@@ -431,7 +615,7 @@ with the real teams):
 A company's configuration repository keeps the same shape: one folder per
 workspace, CODEOWNERS naming the owning team for each folder, and the platform
 as reviewer for the catalogue. Credentials are never in the tree: the board
-token and provider keys are Kubernetes Secrets.
+token, MCP tokens and provider keys are Kubernetes Secrets.
 
 A team's change to an already-enabled `factory/<workspace>/` needs no platform
 file change. Adding a new workspace does: its folder alone publishes nothing,
@@ -485,6 +669,12 @@ control-plane:
     workspaces:
       - ws-acceptance
       - ws-teamconfig
+    allowedImageRegistries:
+      - ghcr.io
+    mcpAllowedHosts:
+      - mcp.internal.example
+    policyMaxTimeoutSeconds: 86400
+    policyMaxBudgetUSD: 50
     gitSync:
       enabled: true
       repository: https://github.com/example/agentarch.git
@@ -505,13 +695,14 @@ image's `--dest` flag is deprecated in favour of `--link`, and the chart's
 
 ## Version and size limits
 
-- **Version.** The digest covers the resolved tree, including the platform
-  bundle's image and env. A catalogue change that alters an agent's resolved
-  values versions the workspaces that use the bundle, even when no team file
-  changed; a change to an allowed model or skill no agent uses does not. The
-  digest pins a `secret_key_ref` name and key, not the Secret's contents, so
-  rotating a Secret changes the pod's credentials without changing
-  `config_version`.
+- **Version.** The digest covers the resolved tree: agents, defaults, the
+  platform bundle's image and env, the `board:` mapping, the `policy:` block,
+  the declared MCP servers, and the skill content digests. A catalogue change
+  that alters an agent's resolved values versions the workspaces that use the
+  bundle, even when no team file changed; a change to an allowed model or skill
+  no agent uses does not. The digest pins a `secret_key_ref` or MCP credential
+  slot name and key, not the Secret's contents, so rotating a Secret changes
+  the pod's credentials without changing `config_version`.
 - **Digest trust.** The reader compares the pointer's version with the stored
   object's version and does not recompute the content digest. It relies on
   snapshots being immutable and on the ConfigMap RBAC boundary; a cluster
@@ -521,10 +712,32 @@ image's `--dest` flag is deprecated in favour of `--link`, and the chart's
   snapshot ConfigMap has a 1 MiB limit and shares it with the rest of the pod
   env; Kubernetes' own encoding adds overhead. A volume for larger instructions
   is deferred until an agent needs more than the cap.
-- **Skills.** A skill is a name in the bundle's `skills` list. The shipped stub
-  runner does not read `AGENTARCH_SKILLS`; the acceptance proves the variable and
-  its value reach the pod. A real bundle's runner resolves one level from
-  `AGENTARCH_SKILLS` and does not follow skill dependencies; a bundle that ships a
-  skill is responsible for its own tools.
+- **Skills.** A skill is a bundle skill name or a workspace `skills/<name>/`
+  directory. Workspace content is limited to 256 KiB per skill and 768 KiB per
+  workspace, published in its own ConfigMap and mounted at `/skills`. The
+  shipped stub runner does not read `AGENTARCH_SKILLS`; the acceptance proves
+  the variable and its value reach the pod. A real bundle's runner resolves one
+  level from `AGENTARCH_SKILLS` and does not follow skill dependencies; a
+  bundle that ships a skill is responsible for its own tools.
+- **Runtime images.** A team image is limited to a digest-pinned reference from
+  a registry in `ALLOWED_IMAGE_REGISTRIES`. The adapter removes the template's
+  command and args, so the image must provide an entrypoint that reads the pod
+  contract.
+- **MCP.** A workspace declares only HTTPS `http` or `sse` endpoints on hosts
+  in `MCP_ALLOWED_HOSTS`. The rendered `mcp.json` is one file in the run
+  Secret; a credential is a slot name, and the platform owns the Secret
+  `agentarch-mcp-<workspace>-<slot>`.
 - **ConfigMap keys.** Kubernetes ConfigMap keys cannot contain `/`, so one
   agent's data is stored under `agent.<name>` rather than `agents/<name>`.
+
+## The shipped example
+
+`factory/ws-acceptance` is the acceptance fixture: it carries the required
+keys, a `board:` mapping to the acceptance's stub project, and a `policy:` with
+timeout and budget bounds but no approval gate. It deliberately does not carry
+`runtime.yaml`, `mcp.yaml` or `skills/`: the acceptance pins the catalogue
+image because its stub runner is the shell in the SandboxTemplate, runs with no
+MCP host or credential, and the shell does not read skill content. Adding any
+of those would change the path the acceptance is proving, not add coverage. The
+public `agentarchdev/agentarch-config` repository is the full reference tree,
+including board, policy and workspace skill content.

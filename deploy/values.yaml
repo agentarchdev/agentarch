@@ -91,9 +91,11 @@ control-plane:
     namespace: default
     taskQueue: agentarch-runs
     worker: true
-  # Board handoff. An empty provider keeps it off. The per-workspace Secret and
-  # ConfigMap (agentarch-board-<workspace_id>) are provisioned per team, not by
-  # this chart; the control plane reads them at handoff time.
+  # Board handoff. An empty provider keeps it off. The per-workspace credential
+  # Secret (agentarch-board-<workspace_id>) is provisioned per team, not by this
+  # chart; the handoff reads it at handoff time. The workspace's mapping comes
+  # from factory.yaml's board: block and is pinned at create; the ConfigMap of
+  # the same name is only a fallback for a run created before pinning.
   board:
     provider: ""
     apiURL: https://api.github.com

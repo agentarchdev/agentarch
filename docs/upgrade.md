@@ -19,7 +19,10 @@ names starts with the values missing and fails, usually at its first model
 call or when it looks for its instructions, skills, or MCP configuration.
 
 Update the image to read the new names, then deploy it. The acceptance and the
-adapter tests still assert the exact variable names.
+adapter tests still assert the exact variable names. `AGENTARCH_SKILLS` appears
+only when the agent selects skills, `AGENTARCH_SKILLS_DIR` only when the
+workspace has skill content, and `AGENTARCH_MCP_CONFIG` only when the workspace
+declares MCP servers; a runner must treat those as optional.
 
 | Old (removed) | New |
 | --- | --- |

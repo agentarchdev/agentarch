@@ -170,8 +170,10 @@ and Secret are deleted, and the test-only factory snapshots are removed on exit
 ## Team-owned configuration
 
 Agent definitions live in `factory/`: `catalog.yaml` is platform-owned, and
-each workspace has a folder with `factory.yaml` and `agents/<agent>.yaml`.
-`docs/team-config.md` describes the schema and the ownership split.
+each workspace has a folder with `factory.yaml` (defaults and optional `board:`
+and `policy:` blocks), `agents/<agent>.yaml`, and optional `runtime.yaml`,
+`mcp.yaml` and `skills/` content. `docs/team-config.md` describes the schema
+and the ownership split.
 
 ```sh
 make factory-validate    # the loader CI and the platform run
@@ -179,11 +181,13 @@ make factory-sync        # publish FACTORY_WORKSPACES (default ws-acceptance)
 kubectl -n control-plane get configmap -l agentarch/factory=pointer
 ```
 
-`make factory-sync` writes one immutable snapshot per workspace version plus a
+`make factory-sync` writes one immutable snapshot per workspace version, a
+separate immutable ConfigMap for skill content when the workspace has it, and a
 pointer for each workspace in `FACTORY_WORKSPACES` (default `ws-acceptance`);
-an empty list publishes nothing. A run resolves its agent from the current
-pointer at create, records `config_version`, and keeps it for the run's
-lifetime.
+an empty list publishes nothing. A run resolves its agent and policy from the
+current pointer at create, pins the board mapping, skills ConfigMap and MCP
+servers, records `config_version` and (when known) `config_source`, and keeps
+them for the run's lifetime.
 
 The deployed control plane does the same on an interval: with
 `FACTORY_SOURCE_DIR` set, it re-reads that directory every

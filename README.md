@@ -71,31 +71,44 @@ Upgrading an existing install or runtime image from the old name? The
   `company-agentarch-config-repo`. Teams onboard by pull request, CODEOWNERS per
   folder makes each team the owner of its definitions, and the platform's
   workspace allow-list is the publish switch. The platform keeps the catalogue,
-  credentials, and its own release. What the tree expresses today, and what is
-  specified but not shipped, is in [docs/team-config.md](docs/team-config.md).
-- Each workspace owns an agent folder under `factory/<workspace>/`: a
-  `factory.yaml` with defaults and one file per agent. `factory/catalog.yaml`
-  is platform-owned and lists the runtime bundles, models, and skills a team
-  may name.
+  credentials, and its own release. The shapes and the ownership split are in
+  [docs/team-config.md](docs/team-config.md).
+- Each workspace owns a folder under `factory/<workspace>/`: a `factory.yaml`
+  with defaults and optional `board:` and `policy:` blocks, one file per agent
+  under `agents/`, and optional `runtime.yaml`, `mcp.yaml` and `skills/`
+  content. `factory/catalog.yaml` is platform-owned and lists the runtime
+  bundles, models, and bundle skills a team may name.
 - One loader validates the tree in CI, in `make factory-validate`, and in the
-  platform. It rejects unknown keys, unresolved references, and oversized
-  instructions, naming the file and the field and returning every finding.
+  platform. It rejects unknown keys, unresolved references, a max policy
+  without its default, and oversized instructions, naming the file and the
+  field and returning every finding. The platform limits are enforced at
+  publish too: an empty `ALLOWED_IMAGE_REGISTRIES` refuses every team image, an
+  empty `MCP_ALLOWED_HOSTS` approves no host, and
+  `POLICY_MAX_TIMEOUT_SECONDS` / `POLICY_MAX_BUDGET_USD` (defaults 86400
+  seconds and $50) cap a workspace's policy.
 - `factoryctl sync` (and the control plane's watcher) publishes each
-  allow-listed workspace as an immutable, digest-versioned ConfigMap plus a
-  pointer. The platform owns that list; an empty list publishes nothing, so a
-  team's merged folder is not live until the platform adds it. A merged change
-  reaches the next run with no restart. The snapshot and pointer record the
-  source repository and commit they came from, and `factoryctl sync` prints
+  allow-listed workspace as an immutable, digest-versioned ConfigMap, its skill
+  content as a second immutable ConfigMap when present, and a pointer. The
+  platform owns that list; an empty list publishes nothing, so a team's merged
+  folder is not live until the platform adds it. A merged change reaches the
+  next run with no restart. The snapshots and pointer record the source
+  repository and commit they came from, and `factoryctl sync` prints
   `repository@commit`; the digest alone remains the version.
+- A create applies the workspace's `policy:` defaults and caps, refuses an
+  over-cap request with `422` instead of clamping it, and pins the workspace's
+  `board:` mapping, skills ConfigMap and MCP servers into the run. When the
+  policy requires approval, the workflow waits in `waiting_for_approval` for
+  `POST /v1/runs/{run_id}/approval` before the Sandbox exists.
 - `factoryctl board-view` creates or updates a GitHub Projects v2 view from the
   flags you pass it, idempotent by view name. It writes only the view: columns
   are the project's existing `Status` options and are never created by the
   platform. `--dry-run` prints the GraphQL without calling GitHub.
 - A create resolves its agent from the workspace's current snapshot before it
-  mints a key or creates a pod, records `config_version`, and defaults an
-  omitted `model` to the agent's (`model_source=agent`) or records an explicit
-  one (`model_source=request`). An in-flight run keeps its version. See
-  [docs/team-config.md](docs/team-config.md).
+  mints a key or creates a pod, records `config_version` and, when the snapshot
+  has provenance, the read-only `config_source` (repository and commit). It
+  defaults an omitted `model` to the agent's (`model_source=agent`) or records
+  an explicit one (`model_source=request`). An in-flight run keeps its version.
+  See [docs/team-config.md](docs/team-config.md).
 
 **Chart and tooling**
 

@@ -363,11 +363,13 @@ output is absent; the handoff never fails because of the artifact.
 This applies Option A narrowly: the tracker owns the card's column and the
 platform owns the run. The platform never infers a move from run state. If the
 read-back does not show the intended column, the run's `error` records
-`board_move_unconfirmed:` and the card stays where the board says it is. A
-workspace's mapping and credential live in one Secret and one ConfigMap, both
-named `agentarch-board-<workspace_id>`, read at handoff time. The Secret holds an
-App installation or a static token; the ConfigMap holds the project number and
-the two columns.
+`board_move_unconfirmed:` and the card stays where the board says it is. The
+workspace's mapping comes from `factory.yaml`'s `board:` block and is pinned
+into the run at create; the credential comes from the Secret
+`agentarch-board-<workspace_id>`, read at handoff time. The ConfigMap of the
+same name is a one-release fallback for a run created before the mapping was
+pinned; it holds the project number and the two columns, and a current run does
+not read it.
 
 ### What the stub proves
 
@@ -381,12 +383,13 @@ run in `Blocked` with its own comment; a failed run, made deterministic by a
 model the local proxy has no deployment for, in `Blocked` with its own comment
 and no `board_move_unconfirmed:`; an injected 504 on the move, which leaves
 `board_move_unconfirmed:` in the run's `error` and the card where it was; a
-workspace with no ConfigMap, whose error names
-`ConfigMap control-plane/agentarch-board-ws-unconfigured`; a workspace with no
-Secret, whose error names `Secret control-plane/agentarch-board-ws-nosecret`; and a
-workspace missing `private_key` or naming a success column the board does not
-define (`"Deployed"`), whose error names the key or the column. Each of the
-four error scenarios leaves the card where it was.
+workspace with no Secret, whose error names
+`Secret control-plane/agentarch-board-ws-nosecret`; a pre-pinning run whose
+ConfigMap fallback is absent, whose error names
+`ConfigMap control-plane/agentarch-board-ws-unconfigured`; and a workspace
+missing `private_key` or naming a success column the board does not define
+(`"Deployed"`), whose error names the key or the column. Each error scenario
+leaves the card where it was.
 
 Check 7 does not drive `budget_exhausted`. The workflow classifies only a
 failed pod as budget exhaustion, and the shell runner makes one model call;

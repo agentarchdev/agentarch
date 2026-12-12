@@ -69,6 +69,25 @@ effective values once, before any key is minted:
   grant an unbounded run. A value above the ceiling is
   `timeout_seconds 100000 exceeds the platform ceiling 86400`.
 
+The shape the tree uses is:
+
+```yaml
+policy:
+  timeout:
+    default_seconds: 900          # required when max_seconds is set
+    max_seconds: 7200
+  budget_usd:
+    default: 1.00                 # required when max is set
+    max: 10.00
+  approval:
+    required: true
+    timeout_seconds: 3600         # required when required is true
+```
+
+Each block is optional. The loader rejects a max without its default, a
+default above the max, a non-positive value, and a maximum above the platform
+ceiling.
+
 The effective values go on the run record (`timeout_seconds` is read-only;
 `budget_usd` already existed), into the start request, and into the key's
 `max_budget`. The workflow receives numbers, never the tree, so a merge during
@@ -195,9 +214,10 @@ the idempotency hash is the raw request body, so a replay with the same
 re-points a run. Every read returns it, because it is part of the run record.
 
 The request answers 422 when `provider` is anything but `github`, when `board`
-or `item` is empty, when `external_ref` carries a field the contract does not
-define, or when strict decoding rejects any other unknown field. A run without
-a reference makes no board calls.
+or `item` is empty, when the workspace has no `board:` mapping, when `board`
+differs from the workspace's `project_number`, when `external_ref` carries a
+field the contract does not define, or when strict decoding rejects any other
+unknown field. A run without a reference makes no board calls.
 
 When the run reaches a terminal status, the workflow's deferred cleanup lands
 the handoff. It runs after `RevokeKey` on a disconnected context, so a board
@@ -242,24 +262,32 @@ workspace read that failed for any other reason, and credential-minting
 failures stay retryable, under the workflow's policy of a one-minute
 start-to-close timeout and at most 20 attempts.
 
-The handoff resolves the workspace at handoff time, so a workspace provisioned
-after the control plane starts works without a restart. It reads two objects in
-the platform namespace (`SANDBOX_NAMESPACE`), both named
-`agentarch-board-<workspace_id>`:
+The board mapping is pinned into the workflow input at create from the
+workspace's `factory.yaml` `board:` block, so a merge during a run cannot change
+the column it lands in. Create refuses (`422`) an `external_ref` when the
+workspace has no mapping, or when the card's project differs from
+`board.project_number`, before a key is minted.
 
-- The Secret carries either an App identity (`app_id`, `installation_id`,
-  `private_key`, `webhook_secret`) or a static `token`. When `token` is set,
-  the App fields are not required and the token is used as it is.
-- The ConfigMap carries `project_number`, `success_column`, and
-  `failure_column`.
+The handoff reads the workspace's Secret in the platform namespace
+(`SANDBOX_NAMESPACE`), named `agentarch-board-<workspace_id>`. It carries either
+an App identity (`app_id`, `installation_id`, `private_key`, `webhook_secret`)
+or a static `token`. When `token` is set, the App fields are not required and
+the token is used as it is. The Secret is required even for a pinned run.
 
-Every ConfigMap key must be present and non-empty; every App key must be
-present unless `token` replaces them. A missing object or key is a
+A run created before the mapping was pinned has no board values in its
+workflow input and falls back, for one release, to the ConfigMap
+`agentarch-board-<workspace_id>`, which carries `project_number`,
+`success_column`, and `failure_column`; the fallback logs one warning per
+workspace. A current run does not read that ConfigMap.
+
+In fallback mode every ConfigMap key must be present and non-empty; every App
+key must be present unless `token` replaces them. A missing object or key is a
 non-retryable failure whose message names the object, and the key when one is
 missing, because only the operator can create it. `webhook_secret` is required
 by this object shape but no outbound call reads it; it is reserved for the
-inbound phase. The run's `external_ref.board` must equal the ConfigMap's
-`project_number`; a card on another project is refused rather than moved.
+inbound phase. In either mode the run's `external_ref.board` must equal the
+pinned (or, for fallback, ConfigMap) `project_number`; a card on another
+project is refused rather than moved.
 
 A deployment with `BOARD_PROVIDER` empty has no handoff runner. A run that then
 carries an external reference records
@@ -353,8 +381,18 @@ The adapter injects:
 | `AGENTARCH_MODEL` | adapter, from the resolved agent or the request override | The model the pod asks the gateway for. |
 | `AGENTARCH_RUNTIME` | adapter, from the snapshot | The runtime bundle the agent resolved to. |
 | `AGENTARCH_CONFIG_VERSION` | adapter, from the run | The full digest of the workspace snapshot the create read. |
-| `AGENTARCH_INSTRUCTIONS` | adapter, from the snapshot | The agent's instructions; the SandboxTemplate prompt falls back to its stub text when empty. |
+| `AGENTARCH_INSTRUCTIONS` | adapter, from the snapshot | The agent's instructions. |
 | `AGENTARCH_SKILLS` | adapter, from the snapshot | Comma-separated skill names; the stub runner does not load them. |
+| `AGENTARCH_SKILLS_DIR` | adapter, when the run has workspace skill content | `/skills`, the read-only mount of the version's skills ConfigMap. |
+| `AGENTARCH_MCP_CONFIG` | adapter, when the workspace declares MCP servers | `/run/secrets/mcp.json`, the read-only mount of the rendered MCP document. |
+| `HOME` | adapter literal | `/home/agent`, backed by an `emptyDir`; the root filesystem stays read-only. |
+| bundle `env` entries | catalogue, platform-owned | Injected first; a name the adapter owns is dropped, so a bundle cannot shadow a per-run value. |
+
+The adapter also adds a read-only `/skills` mount when the run has workspace
+skill content and a read-only `/run/secrets/mcp.json` mount when it declares MCP
+servers. A team image pinned in `runtime.yaml` drops the SandboxTemplate's
+`command` and `args`, so the image's entrypoint runs instead of the shell
+runner; a catalogue image keeps the shell runner.
 
 The two OTLP/JSON values are built by the adapter with `encoding/json`, so an
 identifier or model name cannot break or inject into the payload. The image is
@@ -429,7 +467,7 @@ The eleven checks, in order:
 | 4 | `GET` walked `pending → running → succeeded` | status timeline, `pod_name`, null `error` |
 | 5 | The key is gone and a second revoke returns 204 | first and second revoke `204`; `/key/info` `status=deleted`; `/v1/models` `401` |
 | 6 | The run's own trace is sliceable by five dimensions; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, LiteLLM spans in the same trace, and the Langfuse v2 five-dimension match; then a synthetic fake-key span read back with `[REDACTED]` |
-| 7 | Eight handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no ConfigMap: error names `ConfigMap control-plane/agentarch-board-ws-unconfigured`; no Secret: error names `Secret control-plane/agentarch-board-ws-nosecret`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
+| 7 | Eight handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no Secret: error names `Secret control-plane/agentarch-board-ws-nosecret`; a pre-pinning run with no ConfigMap: the fallback error names `ConfigMap control-plane/agentarch-board-ws-unconfigured`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
 | 8 | A bad definition names its file and field; an undefined agent is rejected before a Sandbox | validator and sync exit 1 naming `unknown_field`; the pointer digest is unchanged; create returns `422` naming the agent, the snapshot, and its version, and the Sandbox count does not change |
 | 9 | A run without `model` uses the agent's default and records `model_source=agent` | `config_version` equals the pointer digest; the pod carries `AGENTARCH_MODEL=deepseek-flash`, `AGENTARCH_CONFIG_VERSION`, `AGENTARCH_INSTRUCTIONS`, and `AGENTARCH_SKILLS`; the read echoes `model_source=agent` |
 | 10 | An explicit model records `model_source=request` | create and read `model_source=request`; the pod's `AGENTARCH_MODEL` is the requested model |
@@ -550,6 +588,10 @@ The control plane reads:
 | `FACTORY_SOURCE_DIR` | empty | Directory of team-owned definitions to publish. Empty disables the in-process sync, and `factoryctl sync` is the writer. |
 | `FACTORY_SYNC_INTERVAL` | `30s` | How often the in-process sync republishes. A failed sync leaves the previous pointer in place. |
 | `FACTORY_WORKSPACES` | empty | Comma-separated publication allow-list. Empty publishes nothing: a folder a team merged cannot run until the platform names it here. A non-empty list publishes exactly those folders and skips the rest. |
+| `ALLOWED_IMAGE_REGISTRIES` | empty | Comma-separated registries a `runtime.yaml` image may come from. Empty refuses every team image; a catalogue-only tree still loads. Chart key `control-plane.factory.allowedImageRegistries`. |
+| `MCP_ALLOWED_HOSTS` | empty | Comma-separated hosts an `mcp.yaml` endpoint may name. Empty approves no host. Chart key `control-plane.factory.mcpAllowedHosts`. |
+| `POLICY_MAX_TIMEOUT_SECONDS` | `86400` | Platform ceiling on a workspace's `policy.timeout` maximum. Chart key `control-plane.factory.policyMaxTimeoutSeconds`. |
+| `POLICY_MAX_BUDGET_USD` | `50` | Platform ceiling on a workspace's `policy.budget_usd` maximum. Chart key `control-plane.factory.policyMaxBudgetUSD`. |
 | `AGENTARCH_CLAIMS_PRIVATE_KEY` | empty | PEM-encoded P-256 claims signing key, inline. Set at most one of this and `_FILE`. Empty generates an ephemeral key in development and is a startup error when `AGENTARCH_ENV=production`. |
 | `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` | empty | Path to the same PEM key, for a mounted Secret volume. |
 | `AGENTARCH_CLAIMS_ISSUER` | `agentarch-control-plane` | `iss` claim on every run token. |

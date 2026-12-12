@@ -58,20 +58,30 @@ instead (`cmd/control-plane/main.go:195-238`).
 
 The board pair is re-applied on every run, like `agentarch-control-plane`: the
 stub accepts any token, so there is nothing to preserve. A workspace's objects
-are named `agentarch-board-<workspace_id>` in the platform namespace, and the
-handoff reads both at handoff time. The Secret carries either an App identity
-(`app_id`, `installation_id`, `private_key`, `webhook_secret`) or a static
-`token`, which wins when set. The ConfigMap of the same name carries
-`project_number`, `success_column`, and `failure_column`; it holds no secret
-material, which is why the mapping is a ConfigMap. The run-runtime Role grants
-the same seven verbs on ConfigMaps as on Secrets
+are named `agentarch-board-<workspace_id>` in the platform namespace. The
+Secret carries either an App identity (`app_id`, `installation_id`,
+`private_key`, `webhook_secret`) or a static `token`, which wins when set; the
+handoff reads it at handoff time. The board mapping itself comes from
+`factory.yaml`'s `board:` block and is pinned into the run at create. The
+ConfigMap of the same name is a one-release fallback for a run created before
+pinning: it carries `project_number`, `success_column`, and `failure_column`
+and holds no secret material. A current run does not read it.
+
+MCP credentials follow the same rule. The tree names a slot, never a Secret, and
+the platform reads the token from the Secret
+`agentarch-mcp-<workspace>-<slot>` (key `token`). A missing Secret fails create
+with `422` before a key is minted; an empty `token` fails the run when the
+adapter renders `mcp.json`, rather than starting an unauthenticated server.
+
+The run-runtime Role grants the same seven verbs on ConfigMaps as on Secrets
 (`deploy/templates/rbac.yaml:49-84`): Secrets because every run's Secret carries
-an ownerReference to its Sandbox, ConfigMaps because the handoff reads this
-mapping and the factory sync writes one immutable snapshot per version plus a
-pointer per workspace. That ConfigMap grant is namespace-wide rather than
-per-name because a snapshot's name embeds a content digest the sync computes;
-`resourceNames` cannot scope an object that does not exist yet. The sync's code,
-not RBAC, bounds creation to `agentarch-factory-*` objects.
+an ownerReference to its Sandbox and the adapter reads MCP credential Secrets,
+ConfigMaps because the factory sync writes one immutable snapshot per version
+plus a pointer per workspace and a pre-pinning run may read the fallback
+mapping. That ConfigMap grant is namespace-wide rather than per-name because a
+snapshot's name embeds a content digest the sync computes; `resourceNames`
+cannot scope an object that does not exist yet. The sync's code, not RBAC,
+bounds creation to `agentarch-factory-*` objects.
 
 If `langfuse-init` is missing while the Langfuse Postgres volume still exists,
 the bootstrap script stops instead of generating new keys: that database keeps
@@ -92,6 +102,10 @@ run starts.
 | `FACTORY_SOURCE_DIR` | ConfigMap `FACTORY_SOURCE_DIR` | Directory of team definitions for the in-process sync; empty disables it in favour of `factoryctl sync`. |
 | `FACTORY_SYNC_INTERVAL` | ConfigMap `FACTORY_SYNC_INTERVAL` | Republish interval for the in-process sync; default `30s`. |
 | `FACTORY_WORKSPACES` | ConfigMap `FACTORY_WORKSPACES` | Comma-separated publication allow-list. Empty publishes nothing. |
+| `ALLOWED_IMAGE_REGISTRIES` | ConfigMap `ALLOWED_IMAGE_REGISTRIES` | Comma-separated registries a `runtime.yaml` image may come from. Empty refuses every team image. |
+| `MCP_ALLOWED_HOSTS` | ConfigMap `MCP_ALLOWED_HOSTS` | Comma-separated hosts an `mcp.yaml` endpoint may name. Empty approves no host. |
+| `POLICY_MAX_TIMEOUT_SECONDS` | ConfigMap `POLICY_MAX_TIMEOUT_SECONDS` | Platform ceiling on a workspace's timeout maximum; default `86400`. |
+| `POLICY_MAX_BUDGET_USD` | ConfigMap `POLICY_MAX_BUDGET_USD` | Platform ceiling on a workspace's budget maximum; default `50`. |
 | `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds` and the workspace policy declares no default. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m` (a 3m create-and-scheduling margin plus 1m for the revoke), plus the workspace's approval window when its policy requires approval, because the key is minted before the pod exists (`internal/runs/lifetime.go`). |
 | `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
@@ -108,12 +122,14 @@ values as `env` literals.
 ## Run Secret
 
 The Kubernetes adapter creates `run-<id>` before the Sandbox and attaches it
-with an ownerReference. It has exactly two keys:
+with an ownerReference. It has two keys, plus `mcp.json` when the workspace
+declares MCP servers:
 
 | Key | Use |
 | --- | --- |
 | `OPENAI_API_KEY` | The run-scoped LiteLLM virtual key. The pod reads it with `secretKeyRef`. |
 | `AGENTARCH_CLAIMS_JWT` | The short-lived claims token the gateway would validate when the policy lands. |
+| `mcp.json` | The rendered MCP document, when `mcp.yaml` declares servers. The adapter mounts only this key at `/run/secrets`; the credential is an `Authorization` header in the document, never an environment value. |
 
 The pod template never contains the key value. `OPENAI_API_KEY` and
 `AGENTARCH_CLAIMS_JWT` are `secretKeyRef`s; there is no provider key
