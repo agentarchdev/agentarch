@@ -65,9 +65,10 @@ variable named, before any clone.
    `go build ./...` and `make verify`.
 9. Refuses a change under `.github/workflows/` (the token has no `workflows`
    permission) and a diff matching a credential shape.
-10. Commits anything left uncommitted, pushes `HEAD:refs/heads/agentarch/run-<id>`,
-    and opens a **draft** pull request against `main` through the REST API. An
-    open pull request for the branch is reused, not duplicated.
+10. Commits anything left uncommitted, accepts commits the harness made
+    itself, pushes `HEAD:refs/heads/agentarch/run-<id>`, and opens a **draft**
+    pull request against `main` through the REST API. An open pull request for
+    the branch is reused, not duplicated.
 11. Prints the markers the platform parses:
 
 ```text

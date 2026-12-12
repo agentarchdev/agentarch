@@ -80,26 +80,21 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if err := runGate(ctx, cfg); err != nil {
 		return Result{}, err
 	}
-	added, err := stageChanges(ctx, cfg)
-	if err != nil {
+	if err := stageChanges(ctx, cfg); err != nil {
 		return Result{}, err
 	}
-	if err := guardWorkflowFiles(ctx, cfg, added); err != nil {
+	if err := guardWorkflowFiles(ctx, cfg, baseCommit); err != nil {
 		return Result{}, err
 	}
-	if err := scanDiff(ctx, cfg); err != nil {
+	if err := scanDiff(ctx, cfg, baseCommit); err != nil {
 		return Result{}, err
 	}
 
-	committed, err := commitChanges(ctx, cfg)
-	if err != nil {
+	if _, err := commitChanges(ctx, cfg); err != nil {
 		return Result{}, err
 	}
-	if !committed && added == 0 {
-		return Result{}, errors.New("the run produced no changes; no pull request was opened")
-	}
-	// A harness may commit on its own; make sure the branch is ahead of the
-	// base whatever produced the commit.
+	// A harness may commit on its own; the branch, not the index, is what
+	// matters.
 	ahead, err := branchAhead(ctx, cfg, baseCommit)
 	if err != nil {
 		return Result{}, err
@@ -478,25 +473,21 @@ func copyFile(source, destination string) error {
 	return out.Close()
 }
 
-// stageChanges stages everything and returns the staged change count.
-func stageChanges(ctx context.Context, cfg Config) (int, error) {
+// stageChanges stages everything so untracked files count as a change.
+func stageChanges(ctx context.Context, cfg Config) error {
 	if _, err := runGit(ctx, cfg, cfg.RepoDir, "add", "-A"); err != nil {
-		return 0, fmt.Errorf("stage changes: %w", err)
+		return fmt.Errorf("stage changes: %w", err)
 	}
-	out, err := runGit(ctx, cfg, cfg.RepoDir, "diff", "--cached", "--name-only")
-	if err != nil {
-		return 0, fmt.Errorf("list staged changes: %w", err)
-	}
-	return len(lines(out)), nil
+	return nil
 }
 
-// guardWorkflowFiles refuses a workflow change before the push. GitHub would
-// refuse it too, because the token has no workflows permission; failing here
-// names the reason.
-func guardWorkflowFiles(ctx context.Context, cfg Config, _ int) error {
-	out, err := runGit(ctx, cfg, cfg.RepoDir, "diff", "--cached", "--name-only")
+// guardWorkflowFiles refuses a workflow change before the push, whether the
+// wrapper or the harness committed it. GitHub would refuse it too, because the
+// token has no workflows permission; failing here names the reason.
+func guardWorkflowFiles(ctx context.Context, cfg Config, baseCommit string) error {
+	out, err := runGit(ctx, cfg, cfg.RepoDir, "diff", "--name-only", baseCommit)
 	if err != nil {
-		return fmt.Errorf("list staged changes: %w", err)
+		return fmt.Errorf("list changes: %w", err)
 	}
 	for _, path := range lines(out) {
 		if strings.HasPrefix(path, ".github/workflows/") {
@@ -509,11 +500,12 @@ func guardWorkflowFiles(ctx context.Context, cfg Config, _ int) error {
 	return nil
 }
 
-// scanDiff rejects a staged diff matching a credential shape.
-func scanDiff(ctx context.Context, cfg Config) error {
-	out, err := runGit(ctx, cfg, cfg.RepoDir, "diff", "--cached")
+// scanDiff rejects a change matching a credential shape, including one the
+// harness committed itself.
+func scanDiff(ctx context.Context, cfg Config, baseCommit string) error {
+	out, err := runGit(ctx, cfg, cfg.RepoDir, "diff", baseCommit)
 	if err != nil {
-		return fmt.Errorf("read staged diff: %w", err)
+		return fmt.Errorf("read diff: %w", err)
 	}
 	for _, pattern := range gitCredentialPatterns {
 		if match := pattern.Find(out); match != nil {

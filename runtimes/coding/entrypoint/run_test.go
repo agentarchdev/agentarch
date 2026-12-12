@@ -239,6 +239,49 @@ func TestRunFailsWhenTheHarnessChangesNothing(t *testing.T) {
 	}
 }
 
+func TestRunPushesCommitsTheHarnessMakesItself(t *testing.T) {
+	requireGit(t)
+	bare, _ := seedRemote(t)
+	fake := &fakeGitHub{}
+	server := httptest.NewServer(fake.handler(t))
+	defer server.Close()
+
+	cfg := testConfig(t, bare, server.URL)
+	// opencode sometimes commits instead of leaving changes in the index.
+	cfg.HarnessCommand = []string{"sh", "-c", `echo change > committed.txt && git add committed.txt && git -c user.name=Harness -c user.email=harness@example.com commit -q -m "change it"`}
+	cfg.GateCommands = nil
+
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	if result.PullRequestURL == "" {
+		t.Fatal("the harness commit did not produce a pull request")
+	}
+	if len(fake.bodies) != 1 {
+		t.Fatalf("pull request creates = %d, want 1", len(fake.bodies))
+	}
+	if got := git(t, bare, "show", "--name-only", "--format=", cfg.BranchName()); strings.TrimSpace(got) != "committed.txt" {
+		t.Fatalf("branch contents = %q, want committed.txt", got)
+	}
+}
+
+func TestRunRefusesAWorkflowFileTheHarnessCommitted(t *testing.T) {
+	requireGit(t)
+	bare, _ := seedRemote(t)
+	server := httptest.NewServer((&fakeGitHub{}).handler(t))
+	defer server.Close()
+
+	cfg := testConfig(t, bare, server.URL)
+	cfg.HarnessCommand = []string{"sh", "-c", `mkdir -p .github/workflows && echo "on: push" > .github/workflows/new.yml && git add .github/workflows/new.yml && git -c user.name=Harness -c user.email=harness@example.com commit -q -m "workflow"`}
+	cfg.GateCommands = nil
+
+	_, err := Run(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "cannot modify .github/workflows") {
+		t.Fatalf("Run() = %v, want the workflows refusal", err)
+	}
+}
+
 func TestRunRefusesAWorkflowFileChange(t *testing.T) {
 	requireGit(t)
 	bare, _ := seedRemote(t)
