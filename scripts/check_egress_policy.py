@@ -214,6 +214,43 @@ def check_template(documents, template: str) -> None:
             f"SandboxTemplate {template} networkPolicyManagement is {management!r}; it must be "
             "'Unmanaged' or the controller adds agent-run-network-policy, which admits every public address"
         )
+    check_runner_proxy(documents, template)
+
+
+def check_runner_proxy(documents, template: str) -> None:
+    """The runner must not proxy its in-cluster calls.
+
+    The pod carries HTTP_PROXY so its external egress is filtered, but busybox
+    wget reads that variable and ignores NO_PROXY. A bare call to the gateway
+    or the Collector therefore goes to the egress proxy, which refuses a host
+    it does not allow-list: the model call dies with a 403 and the telemetry
+    export fails silently.
+    """
+    resource = named(documents, "SandboxTemplate", template)
+    containers = resource.get("spec", {}).get("podTemplate", {}).get("spec", {}).get("containers") or []
+    script = "\n".join("".join(container.get("command") or []) for container in containers)
+    if not script.strip():
+        fail(f"SandboxTemplate {template} has no container command to inspect")
+
+    for endpoint in ("${OPENAI_BASE_URL}/chat/completions", "${OTEL_EXPORTER_OTLP_ENDPOINT}/v1/traces"):
+        if endpoint not in script:
+            fail(
+                f"the runner no longer calls {endpoint}; this check asserts how that call reaches "
+                "the cluster, so update it together with the runner"
+            )
+    # "wget -q -O -" is not a substring of "wget -q -Y off -O -", so this catches
+    # a call that was added back without the switch.
+    if "wget -q -O -" in script:
+        fail(
+            "a runner wget call carries no -Y off: busybox wget ignores NO_PROXY, so an in-cluster "
+            "call goes to the egress proxy, which refuses a host it does not allow-list"
+        )
+    direct = script.count("wget -q -Y off -O -")
+    if direct < 2:
+        fail(
+            f"the runner has {direct} wget call(s) with -Y off; the gateway call and the OTLP export "
+            "both name cluster endpoints and both need it"
+        )
 
 
 def check_proxy_objects(documents, release: str) -> None:

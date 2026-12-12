@@ -58,6 +58,12 @@ spec:
           # busybox:1.36 ships wget and od and is already on the local node.
           # A real instrumented runner replaces this in a later phase.
           #
+          # Both requests below name a cluster endpoint, so they pass -Y off.
+          # The pod is given HTTP_PROXY so its external egress is filtered, but
+          # busybox wget ignores no_proxy: without -Y off it would hand the
+          # gateway call to the egress proxy, which refuses a host that is not
+          # on its allow-list and never returns a completion.
+          #
           # The adapter injects the per-run values:
           #   AGENTARCH_MODEL            the model to request
           #   AGENTARCH_RUNTIME          the runtime bundle name
@@ -96,7 +102,7 @@ spec:
               # thinking and allow enough tokens for a short reply; the legacy
               # chat alias accepts the same field.
               payload='{"model":"'"${AGENTARCH_MODEL}"'","messages":[{"role":"user","content":"'"${escaped_instructions}"'"}],"max_tokens":64,"thinking":{"type":"disabled"}}'
-              response="$(wget -q -O - \
+              response="$(wget -q -Y off -O - \
                 --header="Authorization: Bearer ${OPENAI_API_KEY}" \
                 --header="Content-Type: application/json" \
                 --header="traceparent: 00-${trace_id}-${span_id}-01" \
@@ -116,7 +122,7 @@ spec:
               span='{"resourceSpans":[{"resource":{"attributes":'"${AGENTARCH_OTEL_RESOURCE}"'},"scopeSpans":[{"scope":{"name":"agentarch.run","version":"0.1.0"},"spans":[{"traceId":"'"${trace_id}"'","spanId":"'"${span_id}"'","name":"agentarch.run","kind":3,"startTimeUnixNano":"'"${start_ns}"'","endTimeUnixNano":"'"${end_ns}"'","attributes":['"${AGENTARCH_OTEL_SPAN_ATTRS}"',{"key":"gen_ai.usage.input_tokens","value":{"intValue":"'"${input_tokens:-0}"'"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"'"${output_tokens:-0}"'"}}],"status":{"code":1}}]}]}]}'
               # Telemetry is best effort: a Collector outage must not fail the
               # run. The acceptance check fails if the span never arrives.
-              if span_response="$(wget -q -O - \
+              if span_response="$(wget -q -Y off -O - \
                   --header="Content-Type: application/json" \
                   --post-data="${span}" \
                   "${OTEL_EXPORTER_OTLP_ENDPOINT}/v1/traces")"; then
