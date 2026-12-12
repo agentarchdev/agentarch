@@ -23,8 +23,10 @@ design documents at the root; it is not what `deploy/` installs.
   `timeout_seconds` counts execution from the moment the Sandbox reports
   `running`. In the normal path the workflow revokes the key at the terminal
   state; a control-plane restart that loses the in-memory key record is the
-  documented exception. The key's lifetime is startup plus the execution window
-  plus a one-minute margin.
+  documented exception. The key's lifetime is startup plus the execution
+  window plus four minutes: a three-minute margin for create and scheduling
+  before the readiness clock starts, and one minute so the revoke still
+  authenticates after the pod's deadline (`internal/runs/lifetime.go`).
 - Budget exhaustion is classified from LiteLLM spend before the terminal write.
   The behavior and its limits are in [docs/run-api.md](docs/run-api.md).
 
@@ -111,7 +113,8 @@ built.
 │   └── meta-agent/                  # Liveness/version stub only
 ├── internal/                        # config, httpapi, runs, workflow, litellm,
 │                                    # claims, sandbox, telemetry, handoff, auth,
-│                                    # keys, board/{github,githubapp}, boardconfig
+│                                    # keys, board/{github,githubapp}, boardconfig,
+│                                    # factory, metrics
 ├── deploy/                          # Runnable umbrella chart and local values
 │   ├── charts/control-plane/        # Control-plane subchart
 │   └── values-local.yaml            # Profile used by the local install
@@ -239,6 +242,8 @@ make verify
 - `gofmt` and `go vet` over the tree
 - `go test ./...`
 - YAML parsing and the contract invariants in `scripts/check_openapi.py`
+- team definition validation (`factoryctl validate --source factory`, the
+  `make factory-validate` target)
 - `helm lint deploy` and `helm template agento deploy`
 
 The first `helm` step may resolve the dependencies under `deploy/charts`; it
@@ -272,10 +277,13 @@ make helm-lint      # helm lint deploy
 make helm-template  # helm template agento deploy
 make observability-verify     # observability chart lint, render, dashboards, RBAC, redaction
 make observability-log-check  # needs the observability release: fixture key through Loki
+make dev-litellm-logs         # tail the compose LiteLLM proxy logs
 ```
 
-CI runs the Go build, vet, and tests, the chart lint and render, and the
-OpenAPI parse and invariants. It does not run `make dev-up` or the acceptance.
+CI runs the Go build, vet, and tests, the factory definition validator, the
+chart lint and render, and the OpenAPI parse and invariants. A `guard` job
+rejects the dev-only literal outside the local profile, the bootstrap script,
+and `docs/`. It does not run `make dev-up` or the acceptance.
 
 ## Where to read more
 

@@ -1,10 +1,12 @@
 # External board integration
 
-The platform has no board integration. The documents contain one requirement
-line about a task board, and the shipped slice has no card, column, or board at
-all. The user wants the opposite shape: agents working boards a team already
-uses (GitHub Projects, Jira, Linear), moving cards and landing handoffs on
-columns, with each team owning its runtime, agents, skills, and MCP servers.
+The platform's outbound board integration is implemented for GitHub Projects
+v2; inbound is not built. A run may name a project item, and its terminal
+status moves the card to the workspace's success or failure column and posts
+one comment naming the run, reading each mutation back. The user wants the
+fuller shape: agents working boards a team already uses (GitHub Projects,
+Jira, Linear), moving cards and landing handoffs on columns, with each team
+owning its runtime, agents, skills, and MCP servers.
 
 This note is scoping, not design. It records what the documents do and do not
 contain, isolates the decision that has to be made before any design work,
@@ -33,19 +35,21 @@ external board (`product_requirements_document_prd.md:4`, `:47`,
 | --- | --- | --- |
 | A board as the work queue | FR-4 names "task boards" and "persistent ticket threads" once, with no model | `product_requirements_document_prd.md:21` |
 | An external board the team already uses | No mention of any tracker; Paperclip and Multica are platform-owned | `product_requirements_document_prd.md:4`, `:47`, `infrastructure_helm_kubernetes_specification.md:19` |
-| Agents that move cards | No card or column concept; a run is created and watched, nothing else | `api/openapi/control-plane.yaml:243-276`, `docs/run-api.md:10-27` |
-| A handoff that lands on a column | Approval gates and A2A delegation; risk routing to a PR or review gate | `product_requirements_document_prd.md:23`, `meta_agent_evaluation_upgrade_handoff_specification.md:22-28` |
+| Agents that move cards | A terminal run moves its card to a column and comments; nothing reads a card | `internal/workflow/workflow.go:221-244`, `internal/handoff/handoff.go:79-157` |
+| A handoff that lands on a column | Move and comment, each read back; a refused read-back records `board_move_unconfirmed:` | `internal/handoff/handoff.go:79-157` |
 | A per-team runtime | Isolation is designed: namespace, queue, and database per team | `product_requirements_document_prd.md:41`, `infrastructure_helm_kubernetes_specification.md:30-31`, `architecture_decision_records_adrs.md:6` |
 | Per-team agents, skills, and MCP servers as one unit | Skills are `SKILL.md` diffs the Meta-Agent proposes; MCP is gateway filtering keyed on JWT claims | `product_requirements_document_prd.md:37`, `architecture_decision_records_adrs.md:30`, `infrastructure_helm_kubernetes_specification.md:38-46` |
 
 The shipped slice makes the gap sharper. `RunCreate` requires `workspace_id`,
-`project_id`, `spec_id`, `agent`, and `model`
-(`api/openapi/control-plane.yaml:243-276`). The first four are attribution
-strings copied onto a run and its telemetry; they provision nothing and
-configure nothing. The contract has four paths, all about runs
-(`api/openapi/control-plane.yaml:24-135`). A per-team runtime, a per-team set of
-agents, skills, and MCP servers, and a board connection are new control-plane
-concerns, not a configuration flag on an existing resource.
+`project_id`, `spec_id`, and `agent`; `model` is optional and, when present,
+overrides the resolved agent's default
+(`api/openapi/control-plane.yaml:273-315`). `workspace_id`, `project_id`, and
+`spec_id` are attribution strings copied onto a run and its telemetry; `agent`
+selects one definition from the workspace snapshot. None of them describes the
+runtime, the skills, or the board connection. The contract has four paths, all
+about runs (`api/openapi/control-plane.yaml:24-123`). A per-team runtime, a
+per-team set of agents, skills, and MCP servers, and a board connection are new
+control-plane concerns, not a configuration flag on an existing resource.
 
 ## The gating decision
 
@@ -134,7 +138,7 @@ should not make by accident.
 
 | Asset | What it gives a board integration | Citation |
 | --- | --- | --- |
-| Per-run identity and four attribution dimensions | `workspace_id`, `project_id`, `spec_id`, and `agent` are required on every run; the claims JWT binds the same values | `api/openapi/control-plane.yaml:243-276`, `architecture_decision_records_adrs.md:54`, `product_requirements_document_prd.md:28` |
+| Per-run identity and four attribution dimensions | `workspace_id`, `project_id`, `spec_id`, and `agent` are required on every run; the claims JWT binds the same values | `api/openapi/control-plane.yaml:273-315`, `architecture_decision_records_adrs.md:54`, `product_requirements_document_prd.md:28` |
 | A per-run key that dies with the run | The workflow revokes on every terminal path and the revoke is idempotent | `docs/run-api.md:44-46`, `:62-78` |
 | One pod per run | The Sandbox and pod are named `run-<id>`, and the template never restarts | `docs/harness-support.md:60-66` |
 | Terminal state from the pod, not a board | `succeeded` and `failed` come from the Sandbox/pod condition; the workflow is the only writer of `Run.status` | `docs/run-api.md:10-27` |

@@ -293,17 +293,19 @@ def check(doc) -> list[str]:
         if "key" not in created_required:
             errors.append("RunCreated does not require key")
 
-    # 2. Reads never expose the key, and nothing is request-only in a response.
+    # 2. Reads never expose the key.
     if "key" in run_properties:
         errors.append("Run must not define a key property")
+
+    # 3. Nothing is request-only in a response.
     _find_write_only(doc, "#", errors)
 
-    # 3. Run.status carries exactly the seven public states.
+    # 4. Run.status carries exactly the seven public states.
     status = run_properties.get("status", {}).get("enum")
     if status != RUN_STATES:
         errors.append(f"Run.status enum must be {RUN_STATES}, got {status!r}")
 
-    # 4. Create requires the Idempotency-Key header.
+    # 5. Create requires the Idempotency-Key header.
     parameters = post.get("parameters", [])
     idempotency = next(
         (param for param in parameters if param.get("name") == "Idempotency-Key"),
@@ -317,7 +319,7 @@ def check(doc) -> list[str]:
         if idempotency.get("required") is not True:
             errors.append("Idempotency-Key must be required")
 
-    # 5. Revoke deletes the key and never writes run state.
+    # 6. Revoke deletes the key and never writes run state.
     revoke = doc["paths"]["/v1/internal/runs/{run_id}/revoke"]["post"]
     revoke_description = revoke.get("description", "")
     if "marks the run terminal" in revoke_description:
@@ -328,7 +330,7 @@ def check(doc) -> list[str]:
     if "Idempotent" not in revoke_description:
         errors.append("revoke description must state that revocation is idempotent")
 
-    # 6. The external reference is closed and required wherever it appears, so
+    # 7. The external reference is closed and required wherever it appears, so
     # a run cannot name a card without naming all of its parts.
     external_ref = schemas.get("ExternalRef")
     if external_ref is None:
@@ -346,6 +348,7 @@ def check(doc) -> list[str]:
         if "github" not in (provider.get("enum") or []):
             errors.append("ExternalRef.provider must enumerate github")
 
+    # 8. RunCreate and Run point external_ref at that closed schema.
     for schema_name in ("RunCreate", "Run"):
         properties, _ = _collect(schemas.get(schema_name, {}), doc)
         reference = properties.get("external_ref", {}).get("$ref")

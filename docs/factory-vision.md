@@ -9,7 +9,7 @@ acceptance for each phase, and ranks the decisions the user has to make. It is
 scoping: no code, no contract change, and no chart change follow from it.
 
 Claims are marked. A `file:line` citation was checked against the working tree
-on 2026-12-11, whose `HEAD` is `08503f7`. `docs/run-api.md` and
+on 2026-12-12, whose `HEAD` is `9e97c27`. `docs/run-api.md` and
 `docs/board-integration.md` are being edited while this note is written, so
 citations into them name the section instead of a line. An external claim
 carries a source number from [Sources](#sources) and the date it was checked.
@@ -23,29 +23,32 @@ runs.
 | --- | --- | --- |
 | A run the platform owns end to end | Seven statuses, a Temporal workflow, one pod per run, a revoked key at the end | `internal/runs/runs.go:27-33`, `internal/workflow/workflow.go:123-345` |
 | A contract for starting and watching a run | Four routes: create, read, cancel, internal revoke | `internal/httpapi/router.go:53-59` |
-| A card a run belongs to | `ExternalRef {provider, board, item}`, accepted only at create; a replay with a different reference is a 409 | `internal/runs/runs.go:51-55`, `api/openapi/control-plane.yaml:231-256`, `docs/run-api.md`, Board handoff |
+| A card a run belongs to | `ExternalRef {provider, board, item}`, accepted only at create; a replay with a different reference is a 409 | `internal/runs/runs.go:51-55`, `api/openapi/control-plane.yaml:237-259`, `docs/run-api.md`, Board handoff |
 | An outcome landed on the board | Move to a column, then a comment, each read back; after key revoke; failure becomes `board_move_unconfirmed:` in `error` | `internal/workflow/workflow.go:221-244`, `internal/handoff/handoff.go:79-157` |
 | A board connection per workspace | Secret `agento-board-<workspace_id>` (App identity or static token) and a ConfigMap (project, success and failure columns) | `internal/boardconfig/config.go:27-98`, `internal/boardconfig/k8s.go:29-102` |
 | A decision about a column | One rule, in Go: `succeeded` lands in the success column, every other terminal status in the failure column | `internal/boardconfig/config.go:59-64` |
 | A principal that acts | One static dev bearer token, constant-time compared; it refuses to start in production; no user, no roles | `internal/auth/auth.go:45-76` |
 | Attribution on a run | Claims carry run, workspace, project, spec, and agent; five telemetry attributes name the same fields plus the key alias | `internal/claims/jwt.go:42-46`, `internal/sandbox/k8s/adapter.go:352-388` |
 | A key that belongs to someone | One key per run, alias `run-<id>`; `GenerateRequest.UserID` exists and the caller leaves it empty | `internal/httpapi/runs.go:126-132`, `internal/httpapi/runs.go:172-177`, `internal/litellm/litellm.go:32-33` |
-| A state for "someone must answer" | `waiting_for_approval` is in the contract and no workflow path writes it | `internal/runs/runs.go:29`, `api/openapi/control-plane.yaml:205`, `docs/harness-support.md:403-406` |
-| Proof the handoff works | Seven acceptance checks; the seventh runs the handoff against `cmd/board-stub` | `scripts/acceptance/run-slice.sh:1124-1288`, `docs/run-api.md`, End-to-end acceptance |
+| A state for "someone must answer" | `waiting_for_approval` is in the contract and no workflow path writes it | `internal/runs/runs.go:29`, `api/openapi/control-plane.yaml:188`, `docs/harness-support.md:407-410` |
+| Proof the handoff works | Eleven acceptance checks; the seventh runs the handoff against `cmd/board-stub` | `scripts/acceptance/run-slice.sh`, `docs/run-api.md`, End-to-end acceptance |
 
 The shape of the gap is narrow and specific. Everything the slice does is
 outbound: a run that already exists stamps a card. Nothing reads a card, so a
 team cannot start work from its board, and the only way to start a run is to
-call `POST /v1/runs` with five attribution strings
-(`api/openapi/control-plane.yaml:269-305`). Those strings provision nothing:
-`agent`, `model`, and `spec_id` are labels on a run and its telemetry, not
-definitions of a factory. The credential for inbound already exists and is
-unused — `webhook_secret` is required in the Secret shape, and
-`docs/run-api.md` (Board handoff) says it is reserved for the inbound phase —
-and the config code says the same about writing the run id onto the card
-(`internal/boardconfig/config.go:35-38`). The slice also does not claim that
-the credential works against a real project: no handoff has run against live
-GitHub, and the App-cannot-see-a-private-project question is open
+call `POST /v1/runs` with `workspace_id`, `project_id`, `spec_id`, and `agent`
+(`model` is optional and only overrides the agent's default)
+(`api/openapi/control-plane.yaml:273-315`). The first three are labels on a run
+and its telemetry; `agent` names a definition in the workspace snapshot. None
+of them describes the runtime, the skills, or the board connection. The
+credential for inbound already exists and is unused — `webhook_secret` is
+required in the Secret shape, and `docs/run-api.md` (Board handoff) says it is
+reserved for the inbound phase — and the config code says the same about
+writing the run id onto the card (`internal/boardconfig/config.go:35-38`). The
+slice has proved the write path once against live GitHub, on the static-token
+credential: the 2026-12-11T21:09Z handoff moved a card, read it back, commented,
+read the comment back, and restored the column. The App installation path has
+not run against a private project, so that question stays open
 (`docs/run-api.md`, Board handoff → Limits; `docs/board-integration.md`, The
 App credential question).
 
@@ -308,11 +311,12 @@ happens without calling the API.
 
 The counter-argument deserves stating, because it is the strongest one against
 this order: inbound inherits every unknown the outbound slice has not settled.
-No handoff has run against a live GitHub project, and the App credential may not
-see a private project's items at all (`docs/run-api.md`, Board handoff →
-Limits; `docs/board-integration.md`, The App credential question). Building a
-card-triggered run on a credential that might not be able to read the card
-would be building on sand.
+The handoff has run once against a live GitHub project, but only on a static
+token. The App credential has not shown that it can see a private project's
+items, and the installation flow has never run
+(`docs/run-api.md`, Board handoff → Limits; `docs/board-integration.md`, The App
+credential question). Building a card-triggered run on a credential that might
+not be able to read the card would be building on sand.
 That is why Phase 1 is gated on one live outbound handoff rather than starting
 with it. If that handoff fails, the credential decision (D1's third option)
 comes first and the phase order shifts by one.
@@ -557,6 +561,15 @@ teaching a team `kubectl`; the commit becomes the version the run records, which
 is the cheapest versioning story that satisfies H3. A CRD later if teams want
 `kubectl apply` semantics, without moving the source of truth.
 
+**Decided 2026-12-12T13:11Z: (a), as an in-repo source directory.** Teams own
+`factory/<workspace>/`: the workspace settings plus one folder per agent, so
+review and blame happen in the repository that already holds the code. The
+control plane publishes the folder as digest-versioned snapshot ConfigMaps and
+pins the version the run records; a mounted source directory or the git-sync
+sidecar supplies it in-cluster. The catalogue of runtimes, images, and skills at
+`factory/catalog.yaml` stays platform-owned, so a team selects a bundle rather
+than defining one.
+
 **Unblocks.** Phase 2, and the version pin Phase 3 needs.
 
 ### D5. Who may approve a card's next phase?
@@ -596,13 +609,13 @@ tools, secret references, and default model — and a run names only the agent.
 (b) `RunCreate` gains an optional `image`, so a caller picks the image per run.
 (c) One platform-wide image, chosen at install time.
 
-**Recommendation.** (a). The tempting shortcut is already coded: the sandbox
-request carries an `Image` override (`internal/sandbox/agentrun.go:44-45`), the
-adapter applies it to the pod template (`internal/sandbox/k8s/adapter.go:158`),
-and no production caller sets it — only the adapter test does
-(`internal/sandbox/k8s/adapter_test.go:272-276`) and the workflow's request does
-not (`internal/workflow/activities.go:86-101`). Wiring it to `RunCreate` is a few
-lines and it would be wrong. The pod receives the run's virtual key
+**Recommendation.** (a). The tempting shortcut is still visible: the sandbox
+request carries an `Image` override (`internal/sandbox/agentrun.go:44-45`) and
+the adapter applies it to the pod template (`internal/sandbox/k8s/adapter.go:158`).
+The workflow now fills it from the resolved agent's catalogue bundle
+(`internal/workflow/activities.go:104`), so a team chooses an image only through
+the platform-owned `factory/catalog.yaml`. Wiring the override to `RunCreate`
+remains unbuilt and would be wrong. The pod receives the run's virtual key
 (`internal/sandbox/k8s/adapter.go:165-177`) and the signed claims token
 (`internal/sandbox/agentrun.go:50-51`), so a request-level image is an "execute
 arbitrary code with my credentials" parameter: a caller who can name an image can
@@ -656,9 +669,9 @@ artifact, ask a person — ship in the base image, versioned with the API and
 backed by a small CLI, so the prose calls the CLI instead of quoting a request
 shape. The OpenAPI checker should assert that the endpoints a skill names still
 exist: it already holds the contract to eight invariant groups
-(`scripts/check_openapi.py:273`, `:376`), and the routes a skill would name are
-the three user-facing ones (`api/openapi/control-plane.yaml:24`, `:86`, `:107`)
-with the internal revoke route beside them (`:135`). Operator skills — write an
+(`scripts/check_openapi.py:273-358`, `:379`), and the routes a skill would name
+are the three user-facing ones (`api/openapi/control-plane.yaml:24`, `:74`,
+`:95`) with the internal revoke route beside them (`:123`). Operator skills — write an
 agent definition, read a failed run, choose a column policy — live in the
 repository like the prebuilt skills here
 (`.factory/skills/rpi/SKILL.md`, `.factory/skills/visual-pr/SKILL.md`), which
@@ -673,10 +686,11 @@ the contract: skills are `SKILL.md` diffs the Meta-Agent proposes
 `architecture_decision_records_adrs.md:30`), and the one checker in `scripts/`
 reads the OpenAPI file, not a skill.
 
-**Open question: the CLI does not exist.** `cmd/` holds `control-plane`,
-`board-stub`, `board-smoke`, and `meta-agent`, none of which is a client for a
-running platform. Whether the runtime CLI is a new command or a subcommand of an
-existing binary is not decided here.
+**Open question: the CLI is not a run client.** `cmd/` holds `control-plane`,
+`board-stub`, `board-smoke`, `meta-agent`, and `factoryctl`, which validates and
+publishes team definitions but does not create or watch runs. Whether the
+runtime CLI is a new command or a subcommand of an existing binary is not
+decided here.
 
 **What a wrong choice forecloses.** Runtime skills in the repository forecloses a
 coherent image: the image and its prose version separately, and an old image with

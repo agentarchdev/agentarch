@@ -66,7 +66,7 @@ Agent Substrate requires Kubernetes 1.37+.
 | agentgateway | `deployment/agentgateway`; Service in `agentgateway-system` | LLM/MCP data plane. The run pod's `OPENAI_BASE_URL` points here. |
 | LiteLLM | `deployment/litellm`, `agento-postgresql` | Virtual-key mint/revoke, model routing, OTel export. |
 | Temporal | `temporal-frontend`, `temporal-history`, `temporal-matching`, `temporal-worker` | Durable run workflow. |
-| Langfuse | `langfuse-web`, `langfuse-worker`, `langfuse-clickhouse-0-0`, `langfuse-postgresql`, `langfuse-redis`, `langfuse-s3-all-in-one` | Traces and the five-dimension query. |
+| Langfuse | `langfuse-web`, `langfuse-worker`, `langfuse-clickhouse-0-0` (StatefulSet; its pod is `langfuse-clickhouse-0-0-0`), `langfuse-postgresql`, `langfuse-redis`, `langfuse-s3-all-in-one` | Traces and the five-dimension query. |
 | OpenTelemetry Collector | `deployment/agento-otel-collector` | Scrubs `sk-` values and fans traces out to Langfuse. |
 | Cluster prerequisites | cert-manager, ClickHouse operator, Gateway API and agentgateway CRDs | Installed by `make telemetry-prereqs`; not part of the umbrella. |
 

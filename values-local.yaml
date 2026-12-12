@@ -206,24 +206,9 @@ temporal:
 # ------------------------------------------------------------------------------
 # 6. Paperclip (Primary Workspace UI, Kanban Board, Heartbeats & Review Gates)
 # ------------------------------------------------------------------------------
-paperclip:
-  enabled: true
-  # Upstream single-replica constraint; scale via one release per org in prod
-  replicaCount: 1
-  auth:
-    mode: oidc
-    oidcIssuer: "http://auth.agentic.local/realms/agentic-platform"
-  gateway:
-    baseUrl: "http://agentgateway:80"
-  telemetry:
-    otlpEndpoint: "http://langfuse-web:3000/api/public/otel"
-  resources:
-    requests:
-      cpu: 100m
-      memory: 256Mi
-    limits:
-      cpu: 500m
-      memory: 512Mi
+# Part of the target design, but no Paperclip chart is vendored, so the root
+# chart has no `paperclip` dependency and there is no block to enable here.
+# The intended shape was one isolated release per org/department.
 
 # ------------------------------------------------------------------------------
 # 7. Agent Execution Runtime (Colima-Safe Defaults)

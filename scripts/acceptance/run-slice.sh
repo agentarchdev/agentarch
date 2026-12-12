@@ -3,7 +3,7 @@
 # End-to-end acceptance for the run-api vertical slice. It brings the cluster
 # telemetry stack to the state `make telemetry-install` describes, starts a
 # host control plane on :18080 against in-cluster LiteLLM and Temporal, creates
-# a run, and checks the six results from the Phase 7 outline in order:
+# a run, and checks the eleven results from the Phase 7 outline in order:
 #
 #   1. create returns a key, a replay is stable, and reads hide it
 #   2. one Ready Sandbox, env from the run Secret, no provider key in the pod

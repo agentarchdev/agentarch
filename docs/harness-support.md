@@ -95,25 +95,26 @@ harness that exits successfully is `succeeded`; any other exit is `failed`
 (`docs/run-api.md:16-23`). The harness does not need to speak a platform
 protocol to finish.
 
-**The image override is plumbed but never set.** `RunRequest.Image` overrides
-the template's agent container image
+**The image override is set by the factory, not by the request.** `RunRequest.Image`
+overrides the template's agent container image
 (`internal/sandbox/agentrun.go:45`, `internal/sandbox/k8s/template.go:76-80`,
-`internal/sandbox/k8s/adapter.go:158`). The workflow never populates it: its
-`RunRequest` literal has no `Image` field
-(`internal/workflow/activities.go:76-91`). The chart's values choose the image
-instead (`deploy/values.yaml:95-99`). The field is a ready hook for a per-run
-image, not a working feature.
+`internal/sandbox/k8s/adapter.go:158`). The workflow fills it from the resolved
+agent's catalogue bundle (`internal/workflow/activities.go:104`), so a team
+changes the image through `factory/catalog.yaml`; the shipped `stub-shell`
+bundle pins `busybox:1.36`. A per-request `RunCreate.image` is still not
+accepted; the chart's values choose the template image used when a definition
+carries none (`deploy/values.yaml:95-99`).
 
 ## What is fixed today
 
 **No selector in `RunCreate`.** The schema allows `workspace_id`, `project_id`,
 `spec_id`, `agent`, `model`, `budget_usd`, and `timeout_seconds`, and sets
-`additionalProperties: false` (`api/openapi/control-plane.yaml:243-276`). The
+`additionalProperties: false` (`api/openapi/control-plane.yaml:273-315`). The
 handler mirrors that struct and rejects unknown fields
 (`internal/httpapi/runs.go:33-41`, `internal/httpapi/runs.go:87-93`). Sending a
 `harness` field today is a `422`, before any runtime choice is made. `agent`
-and `spec_id` are attribution identifiers, not selectors
-(`internal/httpapi/runs.go:110-125`).
+selects the workspace's definition and `spec_id` is an attribution identifier
+(`internal/httpapi/runs.go:30-125`).
 
 **The hardcoded `busybox` command.** The template's agent container is
 `busybox:1.36` by default (`deploy/templates/sandboxtemplate.yaml:43`,
@@ -371,13 +372,14 @@ key that can reach the auxiliary model too. Two options:
 
 ### 6. Acceptance checks that would have to grow
 
-`make acceptance` is written around the shell runner. The body is the five
-required fields (`scripts/acceptance/run-slice.sh:247-248`); each check then
-asserts the shell's specifics:
+`make acceptance` is written around the shell runner. The create request body
+carries the four required fields plus an explicit `model`
+(`scripts/acceptance/run-slice.sh:247-248`); each check then asserts the shell's
+specifics:
 
 | Check | Current assumption | What a harness matrix needs |
 | --- | --- | --- |
-| 2, pod env | Required presence of `OPENAI_API_KEY`, `AGENTO_CLAIMS_JWT`, `OPENAI_BASE_URL`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTO_OTEL_*`, `AGENTO_MODEL`, and `OTEL_EXPORTER_OTLP_ENDPOINT` names, and Secret keys exactly `AGENTO_CLAIMS_JWT,OPENAI_API_KEY` (`scripts/acceptance/run-slice.sh:366-380`) | A per-harness expected env map and config-file assertion, plus the common Secret keys. |
+| 2, pod env | Required presence of `OPENAI_API_KEY`, `AGENTO_CLAIMS_JWT`, `OPENAI_BASE_URL`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTO_OTEL_*`, `AGENTO_MODEL`, `AGENTO_RUNTIME`, `AGENTO_CONFIG_VERSION`, `AGENTO_INSTRUCTIONS`, `AGENTO_SKILLS`, and `OTEL_EXPORTER_OTLP_ENDPOINT` names, and Secret keys exactly `AGENTO_CLAIMS_JWT,OPENAI_API_KEY` (`scripts/acceptance/run-slice.sh:366-380`) | A per-harness expected env map and config-file assertion, plus the common Secret keys. |
 | 3, model call | Log markers `agento-run: calling .../chat/completions` and `agento-run-completion: ok`, then `.choices[0].message.content` and `.model` (`scripts/acceptance/run-slice.sh:383-415`) | A per-harness success signal, the expected request path (`/v1/chat/completions`, `/v1/messages`, or `/v1/responses`), and a provider-neutral way to read the response. |
 | 4, status | Final status `succeeded` (`scripts/acceptance/run-slice.sh:443-462`) | Unchanged, provided the harness exits cleanly. |
 | 6, telemetry | One `agento.run` span with the trace id the pod logged, plus LiteLLM spans in the same trace (`scripts/acceptance/run-slice.sh:530-613`) | A per-harness span expectation: native spans where documented, the synthetic span otherwise, and the `traceparent` flag for Claude Code. |
@@ -388,20 +390,22 @@ inspecting the key object.
 
 ### What breaks
 
-The OpenAPI checker does not currently inspect `RunCreate`. Its five invariant
-groups are the create response, the absence of a key on read, the exact
-seven-state status enum, the required `Idempotency-Key`, and the revoke
-semantics (`scripts/check_openapi.py:273-331`). An additive optional field
-passes it unchanged. What rejects the field today is the schema's
-`additionalProperties: false` (`api/openapi/control-plane.yaml:245`) and the
+The OpenAPI checker does not currently inspect `RunCreate`'s fields. It prints
+eight invariant groups: the create response, the absence of a key on read (and
+no response-only fields), the exact seven-state status enum, the required
+`Idempotency-Key`, the revoke semantics, the closed required `ExternalRef`, and
+`external_ref`'s `$ref` in both `RunCreate` and `Run`
+(`scripts/check_openapi.py:273-358`). An additive optional field passes it
+unchanged. What rejects the field today is the schema's
+`additionalProperties: false` (`api/openapi/control-plane.yaml:275`) and the
 handler's `DisallowUnknownFields` (`internal/httpapi/runs.go:89`). Both must
 change in the same release.
 
 If `harness` becomes required rather than optional, the checker still passes,
 but generated clients, the acceptance body, and every external caller break.
-The status enum check (`scripts/check_openapi.py:301-304`) does not change
+The status enum check (`scripts/check_openapi.py:303-306`) does not change
 unless a harness introduces a new state. `waiting_for_approval` is already in
-the enum (`api/openapi/control-plane.yaml:205`) and in the run model
+the enum (`api/openapi/control-plane.yaml:188`) and in the run model
 (`internal/runs/runs.go:30`), but no workflow path sets it, so a harness that
 waits for approval would block rather than report that state.
 
@@ -424,7 +428,7 @@ has a non-interactive mode (`-p`) `[V1]`; Codex has `approval_policy = "never"`
 for non-interactive runs `[V4]`; opencode has ordered `allow`/`deny`/`ask`
 permission rules and defaults to `ask` when none match `[V10]`. The platform's
 approval gate is out of scope: the contract carries `waiting_for_approval`
-(`api/openapi/control-plane.yaml:205`), but the workflow never writes it and the
+(`api/openapi/control-plane.yaml:188`), but the workflow never writes it and the
 runtime state is narrower than the public status
 (`internal/sandbox/agentrun.go:70-80`).
 
@@ -477,10 +481,12 @@ one.
 
 ### Whether a harness may bring its own image from an untrusted registry
 
-Today the image is a chart value
-(`deploy/values.yaml:95-99`), so it is server-side. `RunRequest.Image` exists
-but is never set (`internal/workflow/activities.go:76-91`). A caller-supplied
-image would run with the run's virtual key and claims JWT mounted.
+Today the image comes from the resolved agent's catalogue bundle in
+`factory/catalog.yaml`, or from the chart value when a bundle carries none
+(`deploy/values.yaml:95-99`), so it is server-side. `RunRequest.Image` is set
+from that definition (`internal/workflow/activities.go:104`); only a
+caller-supplied `RunCreate.image` is unbuilt. Such an image would run with the
+run's virtual key and claims JWT mounted.
 
 Why it matters: the key is budget-bounded and revocable, so the direct damage is
 limited to that run's spend. The pod still sits on the cluster network and can

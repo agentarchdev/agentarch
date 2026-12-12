@@ -130,7 +130,7 @@ factory/ws-acceptance/agents/agent-acceptance.yaml: field "runtime": unknown run
 workspace version plus one pointer per listed workspace:
 
 ```text
-agento-factory-<workspace>-<digest12>   immutable: version=<digest>, factory=<json>, agent.<name>=<json>
+agento-factory-<workspace>-<digest12>   immutable: version=<digest>, factory=<workspace settings JSON>, agent.<name>=<json>
 agento-factory-<workspace>              pointer: current=<name>, version=<digest>
 ```
 

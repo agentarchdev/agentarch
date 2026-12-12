@@ -71,18 +71,6 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
-        '429':
-          description: The workspace or project budget is exhausted.
-          headers:
-            Retry-After:
-              description: Seconds until the budget window resets.
-              schema:
-                type: integer
-                minimum: 0
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
   /v1/runs/{run_id}:
     get:
       operationId: getRun

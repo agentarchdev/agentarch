@@ -204,9 +204,11 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
 - **GitHub's filter escaping is unobserved.** This adapter reads by item id and
   does not filter, so the limit does not bite here; a future lookup that
   filters on a field value has to settle it first.
-- **GitHub's semantics are unobserved.** No handoff has run against a live
-  GitHub project. Concurrent-writer behaviour, read-after-write visibility for
-  comments, and rate-limit responses are not recorded; the automated check
+- **GitHub's App semantics are unobserved.** A static-token handoff has run
+  against a live project (move, read-back, comment, read-back, restore;
+  `ledger/evidence/board-smoke-live.md`), but not through an App installation.
+  Concurrent-writer behaviour, read-after-write visibility for comments under
+  an App token, and rate-limit responses are not recorded; the automated check
   exercises a stub that answers the same GraphQL shapes.
 
 ## Runner
@@ -408,8 +410,11 @@ The control plane reads:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP listen port. Acceptance starts its own process on `:18080`. |
-| `LITELLM_URL` | empty | LiteLLM base URL. Empty keeps the key client stubbed; the chart uses `http://litellm:4000` in-cluster. |
-| `RUN_KEY_TTL` | `24h` | Default execution window when a run sets no `timeout_seconds`; the window starts at `running`. The key is minted at create, before the pod exists, so its lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `1m`: a pod can wait minutes to be scheduled. |
+| `METRICS_ADDR` | empty | Second listener for the Prometheus registry, for example `:9090`. Empty turns it off. The chart key is `control-plane.metricsAddr`; the observability stack's ServiceMonitor scrapes it. |
+| `AGENTO_ENV` | `development` | One of `development`, `staging`, `production`, case-insensitive. `production` turns on the guards: it refuses to start without a claims signing key or with a dev auth token set. |
+| `LITELLM_URL` | empty | LiteLLM base URL. Empty keeps the key client stubbed. The chart leaves it empty; an in-cluster operator sets `http://litellm:4000`, the Service the chart's LiteLLM subchart renders. |
+| `LITELLM_MASTER_KEY` | empty | Admin credential for `/key/*`, read from Secret key `litellmMasterKey`. Empty leaves the key client stubbed. |
+| `RUN_KEY_TTL` | `24h` | Default execution window when a run sets no `timeout_seconds`; the window starts at `running`. The key is minted at create, before the pod exists, so its lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m`: a 3m create-and-scheduling margin plus 1m so the revoke still authenticates (`internal/runs/lifetime.go`). |
 | `RUN_STARTUP_TIMEOUT` | `15m` | Readiness budget for the Sandbox to report `Ready=True`. Chart key `control-plane.runStartupTimeout` (subchart `runStartupTimeout`). Startup time is not charged to `timeout_seconds`. |
 | `RUNTIME_MODE` | `sandbox` | Runtime adapter. `kagent` is accepted by parsing but not implemented. |
 | `BOARD_PROVIDER` | empty | Board handoff provider. Empty lands no cards. `github` is the only accepted value; any other value fails startup. |
@@ -422,12 +427,23 @@ The control plane reads:
 | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace. |
 | `TEMPORAL_TASK_QUEUE` | `agento-runs` | Queue shared by the starter and worker. |
 | `WORKFLOW_WORKER` | `false` | Start the worker in this process. The chart sets it to `true`. |
+| `FACTORY_SOURCE_DIR` | empty | Directory of team-owned definitions to publish. Empty disables the in-process sync, and `factoryctl sync` is the writer. |
+| `FACTORY_SYNC_INTERVAL` | `30s` | How often the in-process sync republishes. A failed sync leaves the previous pointer in place. |
+| `FACTORY_WORKSPACES` | empty | Comma-separated publication allow-list. Empty publishes nothing: a folder a team merged cannot run until the platform names it here. A non-empty list publishes exactly those folders and skips the rest. |
+| `AGENTO_CLAIMS_PRIVATE_KEY` | empty | PEM-encoded P-256 claims signing key, inline. Set at most one of this and `_FILE`. Empty generates an ephemeral key in development and is a startup error when `AGENTO_ENV=production`. |
+| `AGENTO_CLAIMS_PRIVATE_KEY_FILE` | empty | Path to the same PEM key, for a mounted Secret volume. |
+| `AGENTO_CLAIMS_ISSUER` | `agento-control-plane` | `iss` claim on every run token. |
+| `AGENTO_CLAIMS_AUDIENCE` | `agento-agent` | `aud` claim on every run token. |
+| `CONTROL_PLANE_DEV_AUTH_TOKEN` | empty | Dev-only bearer for user-facing routes, read from Secret key `devAuthToken`. Empty rejects every user-facing request. |
+| `INTERNAL_SERVICE_TOKEN` | empty | Bearer for the internal revoke route, read from Secret key `internalToken`. |
 
 The chart also sets `OTEL_EXPORTER_OTLP_ENDPOINT` and
 `TELEMETRY_ALLOW_UNSCRUBBED` in the control-plane ConfigMap. The current
 control plane emits no telemetry of its own and reads neither; the keys are
 reserved for that exporter. Scrubbing is enforced by the Collector on every
 agent span, so the acceptance does not depend on an application-side switch.
+Which of these values come from Secrets or ConfigMaps, and how the Secrets are
+created, is in [secrets.md](secrets.md#control-plane-environment).
 
 The chart exposes the Temporal values as `control-plane.temporal.hostPort`,
 `control-plane.temporal.namespace`, `control-plane.temporal.taskQueue`, and

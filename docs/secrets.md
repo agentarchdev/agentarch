@@ -39,7 +39,7 @@ would.
 
 | Secret | Keys | Source |
 | --- | --- | --- |
-| `agento-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken` | The `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. |
+| `agento-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true` (`deploy/charts/control-plane/templates/deployment.yaml:96-103`). |
 | `agento-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `langfuse-init` | `LANGFUSE_INIT_ORG_*`, `LANGFUSE_INIT_PROJECT_*`, `LANGFUSE_INIT_USER_*` | Generated once (`pk-lf-`/`sk-lf-` keys). Langfuse's headless init consumes it through `langfuse.additionalEnvFrom`. |
 | `langfuse-otel-auth` | `LANGFUSE_OTLP_AUTH` | Always derived from `langfuse-init` as `base64(public:secret)`, so deleting this Secret repairs the exporter instead of leaving a stale pair. |
@@ -50,6 +50,12 @@ the install keeps the running deployment's credentials stable. The first run
 needs `DEEPSEEK_API_KEY`; copy `dev/.env.example` to `dev/.env.local` and fill
 it in. No script prints a secret value.
 
+The optional `claimsPrivateKey` is the exception to "generated once": when it
+is absent the binary generates an ephemeral P-256 key at startup, which is what
+local development uses, so every restart invalidates tokens signed by the
+previous one. With `AGENTO_ENV=production` an absent key is a startup error
+instead (`cmd/control-plane/main.go:195-238`).
+
 The board pair is re-applied on every run, like `agento-control-plane`: the
 stub accepts any token, so there is nothing to preserve. A workspace's objects
 are named `agento-board-<workspace_id>` in the platform namespace, and the
@@ -58,7 +64,14 @@ handoff reads both at handoff time. The Secret carries either an App identity
 `token`, which wins when set. The ConfigMap of the same name carries
 `project_number`, `success_column`, and `failure_column`; it holds no secret
 material, which is why the mapping is a ConfigMap. The run-runtime Role grants
-`get`, `list`, and `watch` on ConfigMaps for exactly this read.
+the same seven verbs on ConfigMaps as on Secrets
+(`deploy/templates/rbac.yaml:49-84`): Secrets because every run's Secret carries
+an ownerReference to its Sandbox, ConfigMaps because the handoff reads this
+mapping and the factory sync writes one immutable snapshot per version plus a
+pointer per workspace. That ConfigMap grant is namespace-wide rather than
+per-name because a snapshot's name embeds a content digest the sync computes;
+`resourceNames` cannot scope an object that does not exist yet. The sync's code,
+not RBAC, bounds creation to `agento-factory-*` objects.
 
 If `langfuse-init` is missing while the Langfuse Postgres volume still exists,
 the bootstrap script stops instead of generating new keys: that database keeps
@@ -75,12 +88,23 @@ run starts.
 | --- | --- | --- |
 | `LITELLM_MASTER_KEY` | Secret key `litellmMasterKey` | Admin credential for `/key/*`. Empty leaves the key client stubbed. |
 | `LITELLM_URL` | ConfigMap `LITELLM_URL` | LiteLLM base URL. Empty keeps the stub; the compose proxy is `http://localhost:4000` from the host. |
-| `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds`. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `1m`, because the key is minted before the pod exists. |
+| `METRICS_ADDR` | ConfigMap `METRICS_ADDR` | Prometheus listener, for example `:9090`. Empty turns it off. |
+| `FACTORY_SOURCE_DIR` | ConfigMap `FACTORY_SOURCE_DIR` | Directory of team definitions for the in-process sync; empty disables it in favour of `factoryctl sync`. |
+| `FACTORY_SYNC_INTERVAL` | ConfigMap `FACTORY_SYNC_INTERVAL` | Republish interval for the in-process sync; default `30s`. |
+| `FACTORY_WORKSPACES` | ConfigMap `FACTORY_WORKSPACES` | Comma-separated publication allow-list. Empty publishes nothing. |
+| `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds`. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m` (a 3m create-and-scheduling margin plus 1m for the revoke), because the key is minted before the pod exists (`internal/runs/lifetime.go`). |
 | `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
 
-Secret keys are referenced with `optional: true`, so a deployment without them starts and answers 401 instead of crash-looping. The chart never inlines these values as `env` literals.
+| `AGENTO_CLAIMS_PRIVATE_KEY` | Secret key `claimsPrivateKey`, optional | PEM-encoded P-256 signing key. Absent, the binary generates an ephemeral key, or refuses to start when `AGENTO_ENV=production`. `AGENTO_CLAIMS_PRIVATE_KEY_FILE` takes a path instead, for a mounted volume. |
+
+The chart does not set `AGENTO_ENV`, `AGENTO_CLAIMS_ISSUER`, or
+`AGENTO_CLAIMS_AUDIENCE`: the defaults are `development`,
+`agento-control-plane`, and `agento-agent` (`internal/config/config.go:73-105,285-356`).
+Secret keys are referenced with `optional: true`, so a deployment without them
+starts and answers 401 instead of crash-looping. The chart never inlines these
+values as `env` literals.
 
 ## Run Secret
 
@@ -99,7 +123,9 @@ The pod template never contains the key value. `OPENAI_API_KEY` and
 by LiteLLM in the control-plane namespace, not by the run pod.
 
 The adapter sets `shutdownPolicy: Delete` with a `shutdownTime` equal to the
-run's timeout, so the Sandbox and its owner-referenced Secret are deleted with
+Sandbox lifetime — the startup budget + `timeout_seconds` + the 3m
+create-and-scheduling margin (`internal/runs/lifetime.go`) — so the Sandbox and
+its owner-referenced Secret outlive the execution window and are deleted after
 the pod. The acceptance script also deletes `run-<id>` and its Secret after the
 checks (unless `KEEP_RESOURCES=1`), so repeated runs do not accumulate
 credentials.

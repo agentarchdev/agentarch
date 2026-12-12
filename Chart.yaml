@@ -10,8 +10,18 @@ type: application
 version: 0.1.0
 appVersion: "2026.12"
 
+# ILLUSTRATIVE TARGET DESIGN. This chart sketches the platform the vision
+# describes. It is not what `deploy/` installs, and no target in the README or
+# Makefile renders it. Its dependencies are not vendored, so
+# `helm dependency build` is required before `helm template` can succeed.
+#
+# The pins below lag `deploy/` (langfuse 1.5.x vs 2.4.0, temporal 0.50.x vs
+# 1.9.0, agent-sandbox 1.0.x vs 0.1.6); read the runnable chart for what is
+# installed.
+#
 # NOTE FOR CODING AGENTS:
-# Run `helm dependency update ./deploy/helm` to pull charts and generate Chart.lock.
+# Run `helm dependency update ./deploy` to pull the runnable chart's
+# dependencies and generate its Chart.lock.
 # Pin exact digest/version tags in Chart.lock before promoting to staging/prod.
 dependencies:
   # 1. Identity Broker (OIDC / Google Workspace Federation)
@@ -47,11 +57,10 @@ dependencies:
     condition: temporal.enabled
 
   # 6. Team Workspace, Org Chart, Kanban Board & Heartbeat Wakeups (MIT)
-  # Deploy one isolated release per org/department in prod.
-  - name: paperclip
-    version: "0.1.x"
-    repository: "file://./charts/paperclip"
-    condition: paperclip.enabled
+  # Part of the target design, but no Paperclip chart is vendored in this
+  # repository, so a `file://./charts/paperclip` entry could never resolve.
+  # Add the chart before restoring the dependency. Deploy one isolated release
+  # per org/department in prod.
 
   # 7A. Kubernetes-Native Agent Runtime (Requires Kubernetes 1.37+ for Agent Substrate)
   - name: kagent
