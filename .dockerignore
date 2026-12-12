@@ -1,0 +1,18 @@
+# Keep the build context to the Go sources the binary needs. The Dockerfile
+# never reads the rendered charts, the test fixtures under deploy/, or the
+# checkout metadata, and excluding them keeps a local build fast.
+.git
+.github
+.factory
+.agents
+ledger
+deploy
+docs
+dev
+scripts
+api
+factory
+*.md
+!LICENSE
+Dockerfile
+.dockerignore
