@@ -14,6 +14,12 @@ The platform adapter injects these into the pod (see
 `internal/sandbox/k8s/adapter.go`). A missing required value fails with the
 variable named, before any clone.
 
+It also injects `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`: the run pod has no
+public route, so every internet client the wrapper runs (git, `go`, and the
+GitHub REST calls) goes through the egress proxy. The proxy forwards only the
+hosts in `deploy/values.yaml` → `egressProxy.hosts` and refuses the rest; the
+gateway and the Collector stay on the direct path through `NO_PROXY`.
+
 | Variable | Meaning | Required |
 | --- | --- | --- |
 | `AGENTARCH_RUN_ID` | The run's UUID; names the branch `agentarch/run-<id>` | yes |
