@@ -94,7 +94,16 @@ jobs:
 
           echo "IMAGE_DIGEST=${{ steps.build.outputs.digest }}" >> "$GITHUB_ENV"
 
-      - name: Verify the pushed reference
+      - name: Assert the pushed image is multi-arch
+        # A single-arch harness only fails later, inside a run pod on the other
+        # architecture ("no matching manifest"). Refuse to publish one.
         run: |
-          docker buildx imagetools inspect \
-            "ghcr.io/agentarchdev/agentarch/coding-harness@${{ steps.build.outputs.digest }}"
+          ref="ghcr.io/agentarchdev/agentarch/coding-harness@${{ steps.build.outputs.digest }}"
+          docker buildx imagetools inspect "$ref"
+          manifest="$(docker manifest inspect "$ref")"
+          for arch in amd64 arm64; do
+            if ! grep -q "\"architecture\": \"$arch\"" <<<"$manifest"; then
+              echo "$ref has no linux/$arch manifest; refusing a single-arch coding harness" >&2
+              exit 1
+            fi
+          done
