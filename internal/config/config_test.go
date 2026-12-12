@@ -43,6 +43,43 @@ func TestPort(t *testing.T) {
 	}
 }
 
+func TestMetricsAddr(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    string
+		wantErr bool
+	}{
+		{name: "unset is off", env: "", want: ""},
+		{name: "blank is off", env: "   ", want: ""},
+		{name: "port only", env: ":9090", want: ":9090"},
+		{name: "host and port", env: "127.0.0.1:9090", want: "127.0.0.1:9090"},
+		{name: "surrounding space is trimmed", env: " :9090 ", want: ":9090"},
+		{name: "port name is invalid", env: "localhost:http", wantErr: true},
+		{name: "missing port is invalid", env: "localhost", wantErr: true},
+		{name: "empty port is invalid", env: "localhost:", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("METRICS_ADDR", tt.env)
+			got, err := MetricsAddr()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("MetricsAddr() with METRICS_ADDR=%q: want error, got %q", tt.env, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MetricsAddr() with METRICS_ADDR=%q: unexpected error: %v", tt.env, err)
+			}
+			if got != tt.want {
+				t.Fatalf("MetricsAddr() with METRICS_ADDR=%q = %q, want %q", tt.env, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestEnvironment(t *testing.T) {
 	tests := []struct {
 		name    string

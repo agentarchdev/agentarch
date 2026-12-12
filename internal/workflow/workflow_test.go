@@ -12,8 +12,11 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/bolacha/agento/internal/claims"
 	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/metrics"
 	"github.com/bolacha/agento/internal/runs"
 	"github.com/bolacha/agento/internal/sandbox"
 )
@@ -128,6 +131,7 @@ type testEnv struct {
 	store      *runs.MemoryStore
 	claims     *fakeClaims
 	activities *Activities
+	metrics    *metrics.Metrics
 }
 
 func newTestEnv(t *testing.T, states ...sandbox.RunState) *testEnv {
@@ -164,6 +168,7 @@ func newTestEnv(t *testing.T, states ...sandbox.RunState) *testEnv {
 		keys:    &fakeKeys{},
 		store:   store,
 		claims:  &fakeClaims{},
+		metrics: metrics.New(),
 	}
 	env.activities = &Activities{
 		Runtime:      env.runtime,
@@ -172,6 +177,7 @@ func newTestEnv(t *testing.T, states ...sandbox.RunState) *testEnv {
 		Claims:       env.claims,
 		Namespace:    "control-plane",
 		PollInterval: time.Millisecond,
+		Metrics:      env.metrics,
 	}
 	return env
 }
@@ -245,6 +251,7 @@ func (e *testEnv) executeInput(t *testing.T, in Input, setup func(*testsuite.Tes
 	t.Helper()
 
 	var suite testsuite.WorkflowTestSuite
+	suite.SetMetricsHandler(NewMetricsHandler(e.metrics))
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(RunWorkflow)
 	env.RegisterActivity(e.activities)
@@ -319,6 +326,52 @@ func TestRunWorkflowSucceeds(t *testing.T) {
 	if env.runtime.statusCalls < 4 {
 		t.Fatalf("status polls = %d, want at least 4", env.runtime.statusCalls)
 	}
+}
+
+func TestRunWorkflowRecordsTerminalMetricsOnce(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+
+	if _, err := env.execute(t, nil); err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+
+	// The terminal counter and the duration distribution are recorded from
+	// workflow code, not from a retried activity, so one run is one
+	// observation. A second observation per run would break this.
+	want := `
+# HELP agento_run_terminal_total Runs that reached a terminal status.
+# TYPE agento_run_terminal_total counter
+agento_run_terminal_total{status="succeeded"} 1
+`
+	if err := testutil.GatherAndCompare(env.metrics.Gatherer(), strings.NewReader(want),
+		"agento_run_terminal_total"); err != nil {
+		t.Fatal(err)
+	}
+	if got := histogramSamples(t, env.metrics, "agento_run_duration_seconds"); got != 1 {
+		t.Fatalf("run duration observations = %d, want 1", got)
+	}
+}
+
+// histogramSamples returns the sample count of the single family, which has
+// one series in these tests.
+func histogramSamples(t *testing.T, m *metrics.Metrics, name string) uint64 {
+	t.Helper()
+	families, err := m.Gatherer().Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		var total uint64
+		for _, metric := range family.GetMetric() {
+			total += metric.GetHistogram().GetSampleCount()
+		}
+		return total
+	}
+	t.Fatalf("metric family %q not found", name)
+	return 0
 }
 
 func TestRunWorkflowStartupBudgetExpires(t *testing.T) {

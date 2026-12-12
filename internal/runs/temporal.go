@@ -8,6 +8,8 @@ import (
 
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/converter"
+
+	"github.com/bolacha/agento/internal/metrics"
 )
 
 // QueryClient is the part of the Temporal client the projection needs.
@@ -38,6 +40,8 @@ type TemporalProjection struct {
 	// FallbackWindow bounds how old a stored create record may be for the
 	// fallback to answer it. Values below 1 mean DefaultFallbackWindow.
 	FallbackWindow time.Duration
+	// Metrics records query outcomes. A nil Metrics records nothing.
+	Metrics *metrics.Metrics
 }
 
 // DefaultFallbackWindow is the narrow window between a create response and
@@ -89,15 +93,20 @@ func (p *TemporalProjection) Get(ctx context.Context, id string) (Run, error) {
 		case err == nil:
 			var view View
 			if err := value.Get(&view); err != nil {
+				p.Metrics.TemporalQuery("error")
 				return Run{}, fmt.Errorf("runs: decode run query for %q: %w", id, err)
 			}
+			p.Metrics.TemporalQuery("ok")
 			return view.Run, nil
 		case isNotFound(err):
+			p.Metrics.TemporalQuery("not_found")
 			lastErr = ErrNotFound
 		case isQueryNotReady(err):
+			p.Metrics.TemporalQuery("not_ready")
 			lastErr = fmt.Errorf("runs: query run %q: %w", id, err)
 			notReady = true
 		default:
+			p.Metrics.TemporalQuery("error")
 			return Run{}, fmt.Errorf("runs: query run %q: %w", id, err)
 		}
 	}

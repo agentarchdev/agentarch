@@ -76,6 +76,13 @@ type runCreated struct {
 }
 
 func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
+	// invalid is the outcome unless a branch reaches further: every early
+	// return below is a rejected request. The deferred call records exactly
+	// one create attempt per request, whatever the exit.
+	started := time.Now()
+	outcome := "invalid"
+	defer func() { h.deps.Metrics.CreateOutcome(outcome, time.Since(started)) }()
+
 	idempotencyKey := r.Header.Get("Idempotency-Key")
 	if idempotencyKey == "" || len(idempotencyKey) > maxHeaderVal {
 		writeProblem(w, r, http.StatusUnprocessableEntity, "Idempotency-Key header is required and must be at most 255 characters")
@@ -180,10 +187,12 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		},
 	)
 	if errors.Is(err, runs.ErrIdempotencyConflict) {
+		outcome = "conflict"
 		writeProblem(w, r, http.StatusConflict, "Idempotency-Key was already used with a different request body")
 		return
 	}
 	if err != nil {
+		outcome = "error"
 		if h.deps.Logger != nil {
 			h.deps.Logger.Error("create run failed", "run_id", run.ID, "error", err)
 		}
@@ -220,10 +229,15 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 				_ = h.deps.Store.ReleaseIdempotency(cleanupCtx, creation.Run.ID, idempotencyKey)
 			}
 			writeProblem(w, r, http.StatusInternalServerError, "could not start the run workflow")
+			outcome = "start_failed"
 			return
 		}
 	}
 
+	outcome = "created"
+	if creation.Replayed {
+		outcome = "replayed"
+	}
 	w.Header().Set("Location", "/v1/runs/"+creation.Run.ID)
 	writeJSON(w, http.StatusCreated, runCreated{Run: creation.Run, Key: creation.Key})
 }

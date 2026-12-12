@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/converter"
+
+	"github.com/bolacha/agento/internal/metrics"
 )
 
 // jsonValue is a converter.EncodedValue backed by JSON, which is what the
@@ -60,6 +64,26 @@ type countingProjection struct {
 func (c *countingProjection) Get(context.Context, string) (Run, error) {
 	c.calls++
 	return c.run, c.err
+}
+
+func TestTemporalProjectionRecordsQueryOutcomes(t *testing.T) {
+	metricSet := metrics.New()
+	client := &fakeQueryClient{err: serviceerror.NewQueryFailed("workflow is not ready")}
+	projection := &TemporalProjection{Client: client, Attempts: 1, Metrics: metricSet}
+
+	if _, err := projection.Get(context.Background(), "run-1"); err == nil {
+		t.Fatal("Get() = nil error, want the query failure")
+	}
+
+	want := `
+# HELP agento_temporal_query_total Temporal run query attempts by result.
+# TYPE agento_temporal_query_total counter
+agento_temporal_query_total{result="not_ready"} 1
+`
+	if err := testutil.GatherAndCompare(metricSet.Gatherer(), strings.NewReader(want),
+		"agento_temporal_query_total"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestTemporalProjectionMapsQueryResult(t *testing.T) {

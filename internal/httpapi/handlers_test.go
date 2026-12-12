@@ -13,9 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/bolacha/agento/internal/auth"
 	"github.com/bolacha/agento/internal/httpapi"
 	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/metrics"
 	"github.com/bolacha/agento/internal/runs"
 )
 
@@ -147,6 +150,7 @@ type harness struct {
 	store    *runs.MemoryStore
 	keys     *fakeKeys
 	workflow *fakeWorkflow
+	metrics  *metrics.Metrics
 }
 
 func newHarness(t *testing.T) *harness {
@@ -174,6 +178,7 @@ func newHarnessWithOptions(t *testing.T, keyTTL, startup time.Duration) *harness
 	store := runs.NewMemoryStore()
 	keys := &fakeKeys{}
 	runWorkflow := &fakeWorkflow{}
+	metricSet := metrics.New()
 	handler := httpapi.New(httpapi.Deps{
 		Store:          store,
 		Projection:     store,
@@ -183,8 +188,11 @@ func newHarnessWithOptions(t *testing.T, keyTTL, startup time.Duration) *harness
 		Workflow:       runWorkflow,
 		UserAuth:       userAuth,
 		InternalAuth:   auth.NewInternal(internalToken),
+		Metrics:        metricSet,
 	})
-	return &harness{handler: handler, store: store, keys: keys, workflow: runWorkflow}
+	return &harness{
+		handler: handler, store: store, keys: keys, workflow: runWorkflow, metrics: metricSet,
+	}
 }
 
 func (h *harness) do(t *testing.T, method, path, token, body, idempotencyKey string) *httptest.ResponseRecorder {
@@ -886,4 +894,95 @@ func TestCreateRunStartFailureAfterRevokeErrorAllowsFreshRetry(t *testing.T) {
 	if got := len(h.workflow.started()); got != 1 {
 		t.Fatalf("workflow starts = %d, want 1 after the retry", got)
 	}
+}
+
+func TestCreateRunRecordsOneCreateOutcome(t *testing.T) {
+	h := newHarness(t)
+
+	resp := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-metrics")
+	if resp.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", resp.Code, resp.Body.String())
+	}
+
+	want := `
+# HELP agento_run_creates_total Run create attempts by outcome.
+# TYPE agento_run_creates_total counter
+agento_run_creates_total{outcome="created"} 1
+`
+	if err := testutil.GatherAndCompare(h.metrics.Gatherer(), strings.NewReader(want),
+		"agento_run_creates_total"); err != nil {
+		t.Fatal(err)
+	}
+	if got := histogramSamples(t, h.metrics, "agento_run_create_duration_seconds"); got != 1 {
+		t.Fatalf("create duration observations = %d, want 1", got)
+	}
+}
+
+func TestCreateRunRejectsAreCountedWithoutRecordingTheAttempt(t *testing.T) {
+	h := newHarness(t)
+
+	// An invalid body is one attempt with its own outcome; it must not be
+	// counted as a created run.
+	bad := h.do(t, "POST", "/v1/runs", userToken, `{"workspace_id":"ws-1"}`, "idem-invalid")
+	if bad.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422; body %s", bad.Code, bad.Body.String())
+	}
+
+	want := `
+# HELP agento_run_creates_total Run create attempts by outcome.
+# TYPE agento_run_creates_total counter
+agento_run_creates_total{outcome="invalid"} 1
+`
+	if err := testutil.GatherAndCompare(h.metrics.Gatherer(), strings.NewReader(want),
+		"agento_run_creates_total"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRoutesRecordStatusWithFixedRouteNames(t *testing.T) {
+	h := newHarness(t)
+
+	// Unknown run: getRun answers 404 with its own route label, never the
+	// request path, so cardinality cannot grow with client input.
+	missing := h.do(t, "GET", "/v1/runs/does-not-exist", userToken, "", "")
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404; body %s", missing.Code, missing.Body.String())
+	}
+	// No credentials: the wrapper records the rejection too.
+	unauthorized := h.do(t, "GET", "/v1/runs/anything", "", "", "")
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401; body %s", unauthorized.Code, unauthorized.Body.String())
+	}
+
+	want := `
+# HELP agento_http_requests_total HTTP requests by route, method, and status.
+# TYPE agento_http_requests_total counter
+agento_http_requests_total{method="GET",route="getRun",status="Not Found"} 1
+agento_http_requests_total{method="GET",route="getRun",status="Unauthorized"} 1
+`
+	if err := testutil.GatherAndCompare(h.metrics.Gatherer(), strings.NewReader(want),
+		"agento_http_requests_total"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// histogramSamples sums a family's observations; these tests use one series.
+func histogramSamples(t *testing.T, m *metrics.Metrics, name string) uint64 {
+	t.Helper()
+	families, err := m.Gatherer().Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		var total uint64
+		for _, metric := range family.GetMetric() {
+			total += metric.GetHistogram().GetSampleCount()
+		}
+		return total
+	}
+	t.Fatalf("metric family %q not found", name)
+	return 0
 }

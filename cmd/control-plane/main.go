@@ -34,6 +34,7 @@ import (
 	"github.com/bolacha/agento/internal/handoff"
 	"github.com/bolacha/agento/internal/httpapi"
 	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/metrics"
 	"github.com/bolacha/agento/internal/runs"
 	"github.com/bolacha/agento/internal/sandbox"
 	"github.com/bolacha/agento/internal/sandbox/k8s"
@@ -247,6 +248,13 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	metricsAddr, err := config.MetricsAddr()
+	if err != nil {
+		return err
+	}
+	// The collector set exists even when the endpoint is off: activity and
+	// workflow code record into it unconditionally.
+	metricSet := metrics.New()
 
 	environment, err := config.Environment(config.EnvDevelopment)
 	if err != nil {
@@ -309,6 +317,9 @@ func run(logger *slog.Logger) error {
 	temporalClient, err := client.NewLazyClient(client.Options{
 		HostPort:  temporalHostPort,
 		Namespace: temporalNamespace,
+		// The worker emits the run workflow's per-run counters through this
+		// handler; the SDK suppresses them during replay.
+		MetricsHandler: runworkflow.NewMetricsHandler(metricSet),
 	})
 	if err != nil {
 		return fmt.Errorf("create Temporal client: %w", err)
@@ -328,6 +339,7 @@ func run(logger *slog.Logger) error {
 		Handoff:     handoffRunner,
 		Namespace:   namespace,
 		SpendSettle: time.Second,
+		Metrics:     metricSet,
 	}
 
 	if runWorker {
@@ -342,7 +354,11 @@ func run(logger *slog.Logger) error {
 		if err := worker.Start(); err != nil {
 			return fmt.Errorf("start run workflow worker: %w", err)
 		}
-		defer worker.Stop()
+		metricSet.SetWorkerUp(true)
+		defer func() {
+			metricSet.SetWorkerUp(false)
+			worker.Stop()
+		}()
 		logger.Info("run workflow worker started",
 			"hostport", temporalHostPort, "namespace", temporalNamespace, "taskQueue", taskQueue)
 	}
@@ -352,6 +368,7 @@ func run(logger *slog.Logger) error {
 	// the pending run instead of a 500.
 	projection := runs.NewTemporalProjection(temporalClient)
 	projection.Fallback = store
+	projection.Metrics = metricSet
 
 	mux := httpapi.New(httpapi.Deps{
 		Store:            store,
@@ -364,6 +381,7 @@ func run(logger *slog.Logger) error {
 		UserAuth:         userAuth,
 		InternalAuth:     auth.NewInternal(internalToken),
 		Logger:           logger,
+		Metrics:          metricSet,
 	})
 
 	// The public half of the claims key, for any workload that verifies a
@@ -389,17 +407,33 @@ func run(logger *slog.Logger) error {
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	// The metrics endpoint is a second listener on purpose: the public API
+	// authenticates every route, and scraping must not need a bearer token.
+	metricsSrv := &http.Server{
+		Addr:              metricsAddr,
+		Handler:           metricSet.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	metricsEnabled := metricsAddr != ""
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		logger.Info("control-plane listening", "addr", srv.Addr, "version", version)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
+	if metricsEnabled {
+		go func() {
+			logger.Info("metrics listening", "addr", metricsSrv.Addr)
+			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("metrics endpoint: %w", err)
+			}
+		}()
+	}
 
 	select {
 	case err := <-errCh:
@@ -410,5 +444,14 @@ func run(logger *slog.Logger) error {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	var errs []error
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		errs = append(errs, err)
+	}
+	if metricsEnabled {
+		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+			errs = append(errs, fmt.Errorf("metrics endpoint: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }

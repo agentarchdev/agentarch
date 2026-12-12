@@ -12,6 +12,7 @@ import (
 	"github.com/bolacha/agento/internal/claims"
 	"github.com/bolacha/agento/internal/handoff"
 	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/metrics"
 	"github.com/bolacha/agento/internal/runs"
 	"github.com/bolacha/agento/internal/sandbox"
 )
@@ -39,6 +40,9 @@ type Activities struct {
 	// is below the budget. Phase 3 measured the spend accounting lag at about
 	// one second. Zero disables the re-read.
 	SpendSettle time.Duration
+	// Metrics records attempt counters and latencies. A nil Metrics records
+	// nothing.
+	Metrics *metrics.Metrics
 }
 
 // CreateRun creates the run's Sandbox. It signs the run claims here, so the
@@ -83,7 +87,8 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 	if namespace == "" {
 		namespace = a.Namespace
 	}
-	return a.Runtime.Create(ctx, sandbox.RunRequest{
+	started := time.Now()
+	ref, err := a.Runtime.Create(ctx, sandbox.RunRequest{
 		RunID:      in.RunID,
 		Namespace:  namespace,
 		SecretName: "run-" + in.RunID,
@@ -99,6 +104,8 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		},
 		Timeout: lifetime,
 	})
+	a.Metrics.SandboxCreate(time.Since(started))
+	return ref, err
 }
 
 // WaitReady watches until the Sandbox is running or has already reached a
@@ -179,13 +186,17 @@ func (a *Activities) CancelRun(ctx context.Context, ref sandbox.RunRef) error {
 // control-plane restart, and no number of retries can recover it. The
 // workflow ends with this error instead of retrying for the retention window.
 func (a *Activities) RevokeKey(ctx context.Context, runID string) error {
+	started := time.Now()
 	key, err := a.key(ctx, runID)
 	if err != nil {
+		a.Metrics.KeyRevoke("missing_key", time.Since(started))
 		return err
 	}
 	if err := a.Keys.Delete(ctx, key); err != nil {
+		a.Metrics.KeyRevoke("error", time.Since(started))
 		return fmt.Errorf("revoke key for run %s: %w", runID, err)
 	}
+	a.Metrics.KeyRevoke("revoked", time.Since(started))
 	return nil
 }
 
@@ -213,6 +224,7 @@ func (a *Activities) ClassifyBudget(ctx context.Context, runID string, budgetUSD
 		return false, nil
 	}
 	if info.Spend >= limit {
+		a.Metrics.RunSpend(info.Spend)
 		return true, nil
 	}
 
@@ -227,6 +239,7 @@ func (a *Activities) ClassifyBudget(ctx context.Context, runID string, budgetUSD
 			info = settled
 		}
 	}
+	a.Metrics.RunSpend(info.Spend)
 	return info.Spend >= limit, nil
 }
 
@@ -239,6 +252,7 @@ func (a *Activities) ClassifyBudget(ctx context.Context, runID string, budgetUSD
 // mistake or a board that already answered.
 func (a *Activities) HandoffBoard(ctx context.Context, req HandoffRequest) (HandoffOutcome, error) {
 	if a.Handoff == nil {
+		a.Metrics.BoardHandoff("not_configured")
 		return HandoffOutcome{}, temporal.NewNonRetryableApplicationError(
 			"board handoff is not configured", "BoardUnavailable", nil,
 		)
@@ -247,12 +261,21 @@ func (a *Activities) HandoffBoard(ctx context.Context, req HandoffRequest) (Hand
 	result := HandoffOutcome{Column: outcome.Column, Moved: outcome.Moved, Commented: outcome.Commented}
 	if err != nil {
 		if errors.Is(err, handoff.ErrPermanent) {
+			a.Metrics.BoardHandoff("unconfirmed")
 			// No cause: the message already carries the reason, and a cause
 			// chain would only have to survive Temporal's serialization to
 			// say the same thing.
 			return result, temporal.NewNonRetryableApplicationError(err.Error(), "BoardHandoffPermanent", nil)
 		}
+		a.Metrics.BoardHandoff("error")
 		return result, err
+	}
+	if outcome.Moved {
+		a.Metrics.BoardHandoff("moved")
+	} else {
+		// The handoff succeeded without needing a move: the card was already
+		// in the target column.
+		a.Metrics.BoardHandoff("unchanged")
 	}
 	return result, nil
 }

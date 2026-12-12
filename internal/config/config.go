@@ -63,6 +63,24 @@ func Port(def int) (int, error) {
 	return port, nil
 }
 
+// MetricsAddr returns METRICS_ADDR, the listen address for the Prometheus
+// endpoint, for example ":9090". An empty value turns the endpoint off, so
+// nothing listens on a second port unless it is asked for.
+func MetricsAddr() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("METRICS_ADDR"))
+	if raw == "" {
+		return "", nil
+	}
+	_, port, err := net.SplitHostPort(raw)
+	if err != nil || port == "" {
+		return "", fmt.Errorf("invalid METRICS_ADDR %q: must be host:port such as :9090", raw)
+	}
+	if n, convErr := strconv.Atoi(port); convErr != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("invalid METRICS_ADDR %q: port must be an integer between 1 and 65535", raw)
+	}
+	return raw, nil
+}
+
 // Environment returns the deployment environment from AGENTO_ENV, or def when
 // it is unset. Values are case-insensitive and limited to the known
 // environments, so a typo cannot silently disable the production guards.

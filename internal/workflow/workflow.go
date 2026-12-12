@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	sdkworkflow "go.temporal.io/sdk/workflow"
 
+	"github.com/bolacha/agento/internal/metrics"
 	"github.com/bolacha/agento/internal/runs"
 	"github.com/bolacha/agento/internal/sandbox"
 )
@@ -242,6 +243,10 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 					"column", outcome.Column, "moved", outcome.Moved, "commented", outcome.Commented)
 			}
 		}
+
+		// The run is terminal by now on every path, so this is the one place
+		// the terminal observation is recorded.
+		recordTerminal(ctx, in, view)
 	}()
 
 	// Creation belongs to the workflow. The handler has already minted the
@@ -259,6 +264,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			return view, nil
 		}
 		setStatus(runs.StatusFailed)
+		recordStartup(ctx, "create_failed")
 		view.Run.Error = errorPtr("could not create the agent sandbox")
 		sdkworkflow.GetLogger(ctx).Error("create run sandbox", "error", createErr)
 		return view, nil
@@ -290,10 +296,16 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			return view, nil
 		}
 		setStatus(runs.StatusFailed)
+		if startupTimedOut(readyErr) {
+			recordStartup(ctx, "startup_timeout")
+		} else {
+			recordStartup(ctx, "observe_failed")
+		}
 		view.Run.Error = errorPtr(startupFailure(readyErr, in.StartupTimeout))
 		sdkworkflow.GetLogger(ctx).Error("wait for run sandbox", "error", readyErr)
 		return view, nil
 	}
+	recordStartup(ctx, "ready")
 
 	// A very short run can finish before Ready. Record running first so the
 	// public sequence is still pending, running, terminal.
@@ -359,10 +371,50 @@ func classifyBudget(ctx sdkworkflow.Context, runID string, budgetUSD float64) bo
 		ctx, (*Activities).ClassifyBudget, runID, budgetUSD,
 	).Get(ctx, &exhausted); err != nil {
 		// Classification is best-effort: a failure leaves the run failed.
+		recordBudget(ctx, "error")
 		sdkworkflow.GetLogger(ctx).Warn("classify run budget", "error", err)
 		return false
 	}
-	return exhausted
+	if exhausted {
+		recordBudget(ctx, "exhausted")
+		return true
+	}
+	recordBudget(ctx, "within_budget")
+	return false
+}
+
+// recordStartup, recordBudget, and recordTerminal publish one observation per
+// workflow execution through the replay-aware metrics handler. A retried
+// activity or workflow task cannot duplicate them, which is why per-run
+// counters do not live in activity code.
+func recordStartup(ctx sdkworkflow.Context, result string) {
+	sdkworkflow.GetMetricsHandler(ctx).
+		WithTags(map[string]string{"result": result}).
+		Counter(metrics.StartupCounterName).
+		Inc(1)
+}
+
+func recordBudget(ctx sdkworkflow.Context, result string) {
+	sdkworkflow.GetMetricsHandler(ctx).
+		WithTags(map[string]string{"result": result}).
+		Counter(metrics.BudgetCounterName).
+		Inc(1)
+}
+
+// recordTerminal records a run's final status and wall-clock duration. Every
+// exit path from RunWorkflow reaches it through the deferred cleanup, and it
+// skips a run that somehow ended without a terminal status.
+func recordTerminal(ctx sdkworkflow.Context, in Input, view runs.View) {
+	status := view.Run.Status
+	if !status.Terminal() {
+		return
+	}
+	handler := sdkworkflow.GetMetricsHandler(ctx).
+		WithTags(map[string]string{"status": string(status)})
+	handler.Counter(metrics.TerminalCounterName).Inc(1)
+	if d := view.Run.UpdatedAt.Sub(in.CreatedAt); d > 0 {
+		handler.Timer(metrics.RunDurationName).Record(d)
+	}
 }
 
 func errorPtr(message string) *string {
@@ -374,21 +426,25 @@ func errorPtr(message string) *string {
 // able to tell apart from the agent crashing. Other observation failures
 // keep the generic message.
 func startupFailure(err error, budget time.Duration) string {
-	var timeoutErr *temporal.TimeoutError
-	if errors.As(err, &timeoutErr) {
-		switch timeoutErr.TimeoutType() {
-		case enumspb.TIMEOUT_TYPE_START_TO_CLOSE, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE:
-			return fmt.Sprintf(
-				"agent sandbox did not become ready within the %s startup budget", budget,
-			)
-		}
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if startupTimedOut(err) {
 		return fmt.Sprintf(
 			"agent sandbox did not become ready within the %s startup budget", budget,
 		)
 	}
 	return "could not observe the agent sandbox"
+}
+
+// startupTimedOut reports whether a WaitReady failure consumed the readiness
+// budget rather than failing to observe the Sandbox.
+func startupTimedOut(err error) bool {
+	var timeoutErr *temporal.TimeoutError
+	if errors.As(err, &timeoutErr) {
+		switch timeoutErr.TimeoutType() {
+		case enumspb.TIMEOUT_TYPE_START_TO_CLOSE, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE:
+			return true
+		}
+	}
+	return errors.Is(err, context.DeadlineExceeded)
 }
 
 // Starter starts and cancels run workflows through Temporal.

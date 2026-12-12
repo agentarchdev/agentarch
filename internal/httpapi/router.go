@@ -13,6 +13,7 @@ import (
 
 	"github.com/bolacha/agento/internal/auth"
 	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/metrics"
 	"github.com/bolacha/agento/internal/runs"
 )
 
@@ -43,6 +44,9 @@ type Deps struct {
 	// Logger records failures whose cause the client cannot see. A nil
 	// Logger discards them.
 	Logger *slog.Logger
+	// Metrics records request latency and create outcomes. A nil Metrics
+	// records nothing.
+	Metrics *metrics.Metrics
 }
 
 // New builds the run API router. Register /healthz and /version on the
@@ -50,13 +54,18 @@ type Deps struct {
 func New(d Deps) *http.ServeMux {
 	h := &handlers{deps: d, locks: newKeyLocks()}
 	mux := http.NewServeMux()
-	mux.Handle("POST /v1/runs", requireAuth(d.UserAuth, http.HandlerFunc(h.createRun)))
-	mux.Handle("GET /v1/runs/{run_id}", requireAuth(d.UserAuth, http.HandlerFunc(h.getRun)))
-	mux.Handle("POST /v1/runs/{run_id}/cancel", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRun)))
-	mux.Handle(
-		"POST /v1/internal/runs/{run_id}/revoke",
-		requireAuth(d.InternalAuth, http.HandlerFunc(h.revokeRun)),
-	)
+	mux.Handle("POST /v1/runs", instrument(
+		d.Metrics, "createRun", requireAuth(d.UserAuth, http.HandlerFunc(h.createRun)),
+	))
+	mux.Handle("GET /v1/runs/{run_id}", instrument(
+		d.Metrics, "getRun", requireAuth(d.UserAuth, http.HandlerFunc(h.getRun)),
+	))
+	mux.Handle("POST /v1/runs/{run_id}/cancel", instrument(
+		d.Metrics, "cancelRun", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRun)),
+	))
+	mux.Handle("POST /v1/internal/runs/{run_id}/revoke", instrument(
+		d.Metrics, "revokeRun", requireAuth(d.InternalAuth, http.HandlerFunc(h.revokeRun)),
+	))
 	return mux
 }
 
