@@ -29,6 +29,27 @@ func TestLoadRuntimeImages(t *testing.T) {
 	if agent.Image != image {
 		t.Fatalf("resolved image = %q, want the team image", agent.Image)
 	}
+	if !agent.TeamImage {
+		t.Fatal("snapshot agent is not marked as a team image; the adapter would keep the template command")
+	}
+}
+
+// A catalogue image is not a team image: the adapter keeps the template's
+// runner command for it.
+func TestCatalogueImageIsNotATeamImage(t *testing.T) {
+	root := writeTree(t, workspaceFiles(nil))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	snapshot, err := BuildSnapshot(tree.Workspaces[0])
+	if err != nil {
+		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
+	}
+	agent, _ := snapshot.Agent("coder")
+	if agent.TeamImage {
+		t.Fatal("catalogue image is marked as a team image")
+	}
 }
 
 func TestLoadRuntimeImagesRejectsATag(t *testing.T) {
@@ -108,13 +129,39 @@ func TestLoadAgentFileRejectsAnImage(t *testing.T) {
 	}
 }
 
+// The registry allow-list fails closed: a tree that pins a team image cannot
+// load until the platform names the registry it trusts. Otherwise an
+// unconfigured deployment would approve any registry a config PR names.
+func TestLoadRuntimeImagesWithoutAnAllowListFailsClosed(t *testing.T) {
+	root := writeTree(t, workspaceFiles(map[string]string{
+		"ws/runtime.yaml": "images:\n  stub-shell: ghcr.io/acme/runner@sha256:" + testDigest + "\n",
+	}))
+	_, err := Load(root, LoadOptions{})
+	if err == nil {
+		t.Fatal("Load() succeeded with an empty registry allow-list, want a fail-closed error")
+	}
+	if !strings.Contains(err.Error(), "ALLOWED_IMAGE_REGISTRIES") ||
+		!strings.Contains(err.Error(), `registry "ghcr.io" is not allowed`) {
+		t.Fatalf("error = %v, want the unconfigured allow-list named", err)
+	}
+}
+
+// A tree with no runtime.yaml is unaffected: the platform can deploy before
+// it decides which registries a team may use.
+func TestLoadWithoutRuntimeImagesNeedsNoAllowList(t *testing.T) {
+	root := writeTree(t, workspaceFiles(nil))
+	if _, err := Load(root, LoadOptions{}); err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+}
+
 // A runtime image change versions the workspace through the resolved agent.
 func TestRuntimeImageChangeMovesTheDigest(t *testing.T) {
 	digest := func(image string) string {
 		root := writeTree(t, workspaceFiles(map[string]string{
 			"ws/runtime.yaml": "images:\n  stub-shell: " + image + "\n",
 		}))
-		tree, err := Load(root, LoadOptions{})
+		tree, err := Load(root, LoadOptions{AllowedRegistries: []string{"ghcr.io"}})
 		if err != nil {
 			t.Fatalf("Load() unexpected error: %v", err)
 		}

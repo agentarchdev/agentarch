@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	sdkworkflow "go.temporal.io/sdk/workflow"
 
+	"github.com/bolacha/agento/internal/mcpconfig"
 	"github.com/bolacha/agento/internal/metrics"
 	"github.com/bolacha/agento/internal/runs"
 	"github.com/bolacha/agento/internal/sandbox"
@@ -89,6 +90,13 @@ type Input struct {
 	// Definition is the resolved agent pinned at create. It is copied into
 	// workflow state, so a later snapshot cannot change this run.
 	Definition runs.AgentConfig `json:"definition,omitempty"`
+	// SkillsConfigMap is the immutable ConfigMap the run mounts at /skills.
+	// The name embeds the snapshot digest, so mounting it pins the content.
+	SkillsConfigMap string `json:"skills_configmap,omitempty"`
+	// MCPServers are declared endpoints and credential slots. The adapter
+	// resolves the slots to Secrets and renders mcp.json, so no credential
+	// enters workflow history.
+	MCPServers map[string]mcpconfig.Server `json:"mcp_servers,omitempty"`
 	// StartupTimeout is how long the Sandbox may take to become ready. It is
 	// platform configuration, so it is not part of the run's public timeout.
 	StartupTimeout time.Duration `json:"startup_timeout"`
@@ -119,6 +127,8 @@ func InputFromRequest(req runs.StartRequest) Input {
 		ConfigVersion:   req.Run.ConfigVersion,
 		ModelSource:     req.Run.ModelSource,
 		Definition:      req.Run.Definition,
+		SkillsConfigMap: req.SkillsConfigMap,
+		MCPServers:      req.MCPServers,
 	}
 }
 
@@ -491,6 +501,13 @@ func startupFailure(err error, budget time.Duration) string {
 		return fmt.Sprintf(
 			"agent sandbox did not become ready within the %s startup budget", budget,
 		)
+	}
+	// An unpullable image is diagnosed by the adapter and made non-retryable,
+	// so the run fails at once with the reason instead of spending the
+	// readiness budget on a pull that cannot succeed.
+	var pullErr *temporal.ApplicationError
+	if errors.As(err, &pullErr) && pullErr.Type() == sandbox.ImagePullErrorType {
+		return pullErr.Message()
 	}
 	return "could not observe the agent sandbox"
 }

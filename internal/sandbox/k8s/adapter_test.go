@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/bolacha/agento/internal/mcpconfig"
 	"github.com/bolacha/agento/internal/sandbox"
 )
 
@@ -74,6 +76,7 @@ func newFakeClient(t *testing.T, objects ...runtime.Object) *dynamicfake.FakeDyn
 			sandboxGVR:         "SandboxList",
 			sandboxTemplateGVR: "SandboxTemplateList",
 			secretGVR:          "SecretList",
+			podGVR:             "PodList",
 		},
 		objects...,
 	)
@@ -292,6 +295,227 @@ func TestCreateOverridesImage(t *testing.T) {
 	container := containers[0].(map[string]any)
 	if image, _, _ := unstructured.NestedString(container, "image"); image != "busybox:custom" {
 		t.Fatalf("container.image = %q, want the request override", image)
+	}
+}
+
+// The template's shell runner belongs to a catalogue image. A team image is
+// the harness, so the adapter must not force the shell over its entrypoint.
+func TestCreateKeepsTheTemplateCommandForACatalogueImage(t *testing.T) {
+	client := newFakeClient(t, templateObject())
+	adapter := newTestAdapter(t, client)
+	req := testRequest()
+	req.Image = "busybox:custom"
+	req.TeamImage = false
+
+	if _, err := adapter.Create(context.Background(), req); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	container := agentContainer(t, mustGetSandbox(t, client))
+	command, found, _ := unstructured.NestedSlice(container, "command")
+	if !found || len(command) == 0 {
+		t.Fatal("catalogue image lost the template command")
+	}
+}
+
+func TestCreateOmitsTheTemplateCommandForATeamImage(t *testing.T) {
+	client := newFakeClient(t, templateObject())
+	adapter := newTestAdapter(t, client)
+	req := testRequest()
+	req.Image = "ghcr.io/acme/runner@sha256:" + strings.Repeat("a", 64)
+	req.TeamImage = true
+
+	if _, err := adapter.Create(context.Background(), req); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	container := agentContainer(t, mustGetSandbox(t, client))
+	if _, found := container["command"]; found {
+		t.Fatal("team image kept the template command, want the image entrypoint")
+	}
+	if _, found := container["args"]; found {
+		t.Fatal("team image kept the template args, want the image entrypoint")
+	}
+}
+
+// A run with skill content and MCP servers mounts both read-only, sets the
+// env that points at them, and renders mcp.json only into the run Secret.
+func TestCreateMountsSkillsAndMCP(t *testing.T) {
+	const token = "s3cret-mcp-token-never-in-the-spec"
+	client := newFakeClient(t, templateObject(), credentialSecret("agento-mcp-ws-1-github", token))
+	adapter := newTestAdapter(t, client)
+	req := testRequest()
+	req.Image = "ghcr.io/acme/runner@sha256:" + strings.Repeat("a", 64)
+	req.TeamImage = true
+	req.Skills = []string{"go-testing"}
+	req.SkillsConfigMap = "agento-factory-skills-ws-1-abc123"
+	req.MCPServers = map[string]mcpconfig.Server{
+		"github": {
+			Endpoint:   "https://mcp.acme.internal/github",
+			Transport:  "http",
+			Credential: "github",
+		},
+	}
+
+	if _, err := adapter.Create(context.Background(), req); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+
+	secret, err := client.Resource(secretGVR).Namespace(testNamespace).
+		Get(context.Background(), "run-"+testRunID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get Secret unexpected error: %v", err)
+	}
+	stringData, _, _ := unstructured.NestedStringMap(secret.Object, "stringData")
+	rendered := stringData[secretKeyMCP]
+	for _, want := range []string{
+		`"mcpServers"`, `"url": "https://mcp.acme.internal/github"`,
+		`"Authorization": "Bearer ` + token + `"`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("mcp.json = %q, want %q", rendered, want)
+		}
+	}
+
+	sandbox := mustGetSandbox(t, client)
+	container := agentContainer(t, sandbox)
+	env := envByName(t, container)
+	if got := env[envSkillsDir]["value"]; got != skillsPath {
+		t.Fatalf("%s = %v, want %q", envSkillsDir, got, skillsPath)
+	}
+	if got := env[envMCPConfig]["value"]; got != mcpPath+"/"+mcpFile {
+		t.Fatalf("%s = %v, want the mounted path", envMCPConfig, got)
+	}
+	if got := env[envHome]["value"]; got != homePath {
+		t.Fatalf("%s = %v, want %q", envHome, got, homePath)
+	}
+
+	mounts := mountsByPath(t, container)
+	for path, wantReadOnly := range map[string]bool{
+		"/tmp":     false,
+		homePath:   false,
+		skillsPath: true,
+		mcpPath:    true,
+	} {
+		mount, ok := mounts[path]
+		if !ok {
+			t.Fatalf("no mount at %s; mounts = %v", path, mounts)
+		}
+		readOnly, _ := mount["readOnly"].(bool)
+		if readOnly != wantReadOnly {
+			t.Fatalf("mount %s readOnly = %v, want %v", path, readOnly, wantReadOnly)
+		}
+	}
+
+	volumes := volumesByName(t, sandbox)
+	skillsVolume, _ := volumes[volumeSkills]["configMap"].(map[string]any)
+	if skillsVolume["name"] != req.SkillsConfigMap {
+		t.Fatalf("skills volume = %v, want ConfigMap %q", volumes[volumeSkills], req.SkillsConfigMap)
+	}
+	for _, name := range []string{volumeTmp, volumeHome} {
+		if _, ok := volumes[name]["emptyDir"]; !ok {
+			t.Fatalf("volume %s is not an emptyDir: %v", name, volumes[name])
+		}
+	}
+	mcpVolume, _ := volumes[volumeMCP]["secret"].(map[string]any)
+	if mcpVolume["secretName"] != "run-"+testRunID {
+		t.Fatalf("mcp volume = %v, want the run Secret", mcpVolume)
+	}
+	items, _ := mcpVolume["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("mcp volume items = %v, want only mcp.json", items)
+	}
+	item, _ := items[0].(map[string]any)
+	if item["key"] != mcpFile || item["path"] != mcpFile {
+		t.Fatalf("mcp volume item = %v, want key and path %q", item, mcpFile)
+	}
+
+	serialized, err := json.Marshal(sandbox.Object)
+	if err != nil {
+		t.Fatalf("marshal Sandbox: %v", err)
+	}
+	if strings.Contains(string(serialized), token) {
+		t.Fatal("the Sandbox spec carries the MCP token, want it only in the run Secret")
+	}
+}
+
+func TestCreateMissingMCPCredentialSecretNamesIt(t *testing.T) {
+	client := newFakeClient(t, templateObject())
+	adapter := newTestAdapter(t, client)
+	req := testRequest()
+	req.MCPServers = map[string]mcpconfig.Server{
+		"github": {
+			Endpoint:   "https://mcp.acme.internal/github",
+			Transport:  "http",
+			Credential: "github",
+		},
+	}
+	_, err := adapter.Create(context.Background(), req)
+	if err == nil {
+		t.Fatal("Create() succeeded without the credential Secret")
+	}
+	for _, want := range []string{`mcp server "github"`, "agento-mcp-ws-1-github"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	}
+	if _, err := client.Resource(secretGVR).Namespace(testNamespace).
+		Get(context.Background(), "run-"+testRunID, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("run Secret was created: %v", err)
+	}
+}
+
+// An unpullable image is reported from the pod at once, with the reference and
+// the waiting reason, instead of waiting out the readiness budget.
+func TestStatusReportsAnUnpullableImage(t *testing.T) {
+	image := "ghcr.io/acme/runner@sha256:" + strings.Repeat("a", 64)
+	client := newFakeClient(t, templateObject())
+	seedSandbox(t, client, runSandboxObject())
+	if _, err := client.Resource(podGVR).Namespace(testNamespace).
+		Create(context.Background(), runPodObject(image, "ImagePullBackOff"), metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed Pod unexpected error: %v", err)
+	}
+	adapter := newTestAdapter(t, client)
+
+	_, err := adapter.Status(context.Background(), sandbox.RunRef{Name: "run-" + testRunID})
+	var pullErr *sandbox.ImagePullError
+	if !errors.As(err, &pullErr) {
+		t.Fatalf("Status() error = %v, want an ImagePullError", err)
+	}
+	if pullErr.Image != image || pullErr.Reason != "ImagePullBackOff" {
+		t.Fatalf("ImagePullError = %+v, want the image and reason", pullErr)
+	}
+	if got := pullErr.Error(); got != "run pod cannot pull image "+image+": ImagePullBackOff" {
+		t.Fatalf("message = %q, want the documented failure text", got)
+	}
+}
+
+func TestImagePullProblemRecognisesEveryReason(t *testing.T) {
+	for _, reason := range []string{"ImagePullBackOff", "ErrImagePull", "InvalidImageName"} {
+		pod := map[string]any{
+			"status": map[string]any{
+				"containerStatuses": []any{
+					map[string]any{
+						"image": "ghcr.io/acme/runner:latest",
+						"state": map[string]any{"waiting": map[string]any{"reason": reason}},
+					},
+				},
+			},
+		}
+		got, image := imagePullProblem(pod)
+		if got != reason || image != "ghcr.io/acme/runner:latest" {
+			t.Fatalf("imagePullProblem() = %q, %q for %q", got, image, reason)
+		}
+	}
+	creating := map[string]any{
+		"status": map[string]any{
+			"containerStatuses": []any{
+				map[string]any{
+					"state": map[string]any{"waiting": map[string]any{"reason": "ContainerCreating"}},
+				},
+			},
+		},
+	}
+	if reason, _ := imagePullProblem(creating); reason != "" {
+		t.Fatalf("imagePullProblem() = %q for a normal start, want none", reason)
 	}
 }
 
@@ -641,6 +865,122 @@ func mustGetSandbox(t *testing.T, client *dynamicfake.FakeDynamicClient) *unstru
 		t.Fatalf("get Sandbox unexpected error: %v", err)
 	}
 	return object
+}
+
+func agentContainer(t *testing.T, object *unstructured.Unstructured) map[string]any {
+	t.Helper()
+	containers, found, err := unstructured.NestedSlice(
+		object.Object, "spec", "podTemplate", "spec", "containers")
+	if err != nil || !found {
+		t.Fatalf("read containers: found %v err %v", found, err)
+	}
+	for _, raw := range containers {
+		container, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _, _ := unstructured.NestedString(container, "name"); name == agentContainerName {
+			return container
+		}
+	}
+	t.Fatalf("no %s container", agentContainerName)
+	return nil
+}
+
+func mountsByPath(t *testing.T, container map[string]any) map[string]map[string]any {
+	t.Helper()
+	mounts, _, err := unstructured.NestedSlice(container, "volumeMounts")
+	if err != nil {
+		t.Fatalf("read volumeMounts: %v", err)
+	}
+	byPath := make(map[string]map[string]any, len(mounts))
+	for _, raw := range mounts {
+		mount, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		path, _ := mount["mountPath"].(string)
+		byPath[path] = mount
+	}
+	return byPath
+}
+
+func volumesByName(t *testing.T, object *unstructured.Unstructured) map[string]map[string]any {
+	t.Helper()
+	volumes, _, err := unstructured.NestedSlice(object.Object, "spec", "podTemplate", "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read volumes: %v", err)
+	}
+	byName := make(map[string]map[string]any, len(volumes))
+	for _, raw := range volumes {
+		volume, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := volume["name"].(string)
+		byName[name] = volume
+	}
+	return byName
+}
+
+func credentialSecret(name, token string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": testNamespace,
+		},
+		"data": map[string]any{
+			mcpconfig.CredentialKey: base64.StdEncoding.EncodeToString([]byte(token)),
+		},
+	}}
+}
+
+func runSandboxObject() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": sandboxAPIVersion,
+		"kind":       "Sandbox",
+		"metadata": map[string]any{
+			"name":      "run-" + testRunID,
+			"namespace": testNamespace,
+		},
+		"spec": map[string]any{
+			"operatingMode": "Running",
+			"podTemplate": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{
+							"name":  agentContainerName,
+							"image": "ghcr.io/acme/runner:latest",
+						},
+					},
+				},
+			},
+		},
+	}}
+}
+
+func runPodObject(image, reason string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "run-" + testRunID,
+			"namespace": testNamespace,
+		},
+		"status": map[string]any{
+			"containerStatuses": []any{
+				map[string]any{
+					"name":  agentContainerName,
+					"image": image,
+					"state": map[string]any{
+						"waiting": map[string]any{"reason": reason},
+					},
+				},
+			},
+		},
+	}}
 }
 
 // schemaGVR keeps the list-kind map readable without another import in the

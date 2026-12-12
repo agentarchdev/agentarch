@@ -13,6 +13,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/bolacha/agento/internal/mcpconfig"
 )
 
 // Object naming and labels. One snapshot per digest and one pointer per
@@ -61,6 +63,17 @@ func SkillsConfigMapName(workspace, version string) string {
 		short = short[:12]
 	}
 	return ObjectPrefix + "skills-" + workspace + "-" + short
+}
+
+// labelVersion keeps a version digest inside a Kubernetes label value's
+// 63-character limit. A sha256 digest is 64 characters, so the full value
+// cannot be a label; the prefix is still specific enough to identify a
+// retained version.
+func labelVersion(version string) string {
+	if len(version) <= 63 {
+		return version
+	}
+	return version[:63]
 }
 
 // Reader resolves a workspace's current snapshot from immutable ConfigMaps.
@@ -185,7 +198,56 @@ func (r Reader) Current(ctx context.Context, workspace string) (Snapshot, error)
 				ErrNotConfigured, r.Namespace, current, DataMCP, err)
 		}
 	}
+	if err := r.preflight(ctx, snapshot); err != nil {
+		return Snapshot{}, err
+	}
 	return snapshot, nil
+}
+
+// preflight checks the objects a snapshot names but does not embed: the
+// immutable skills ConfigMap and each server's platform-owned credential
+// Secret. Both are resolved here, before create mints a key, so a missing
+// object is a 422 that names it rather than a pod that never starts. Skill
+// content itself is not read: the run mounts the ConfigMap the snapshot pins.
+func (r Reader) preflight(ctx context.Context, snapshot Snapshot) error {
+	if snapshot.SkillsConfigMap != "" {
+		if _, err := r.Client.CoreV1().ConfigMaps(r.Namespace).
+			Get(ctx, snapshot.SkillsConfigMap, metav1.GetOptions{}); err != nil {
+			if apierrors.IsNotFound(err) {
+				return &PreflightError{Problem: fmt.Sprintf(
+					"skills ConfigMap %s/%s is missing; publish the workspace with factoryctl sync",
+					r.Namespace, snapshot.SkillsConfigMap,
+				)}
+			}
+			return fmt.Errorf("factory config: read skills ConfigMap %s/%s: %w",
+				r.Namespace, snapshot.SkillsConfigMap, err)
+		}
+	}
+
+	names := make([]string, 0, len(snapshot.MCPServers))
+	for name := range snapshot.MCPServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		slot := snapshot.MCPServers[name].Credential
+		if slot == "" {
+			continue
+		}
+		secretName := mcpconfig.SecretName(snapshot.Workspace, slot)
+		if _, err := r.Client.CoreV1().Secrets(r.Namespace).
+			Get(ctx, secretName, metav1.GetOptions{}); err != nil {
+			if apierrors.IsNotFound(err) {
+				return &PreflightError{Problem: fmt.Sprintf(
+					"mcp server %q needs Secret %s/%s, which is missing",
+					name, r.Namespace, secretName,
+				)}
+			}
+			return fmt.Errorf("factory config: read mcp credential Secret %s/%s: %w",
+				r.Namespace, secretName, err)
+		}
+	}
+	return nil
 }
 
 // Syncer publishes a validated tree as immutable snapshots plus one pointer per
@@ -342,7 +404,7 @@ func (s Syncer) writeSnapshot(ctx context.Context, snapshot Snapshot) error {
 			Labels: map[string]string{
 				LabelKind:      KindSnapshot,
 				LabelWorkspace: snapshot.Workspace,
-				LabelVersion:   snapshot.Version,
+				LabelVersion:   labelVersion(snapshot.Version),
 			},
 			Annotations: snapshot.Provenance.annotations(),
 		},
@@ -378,7 +440,7 @@ func (s Syncer) writeSkills(ctx context.Context, snapshot Snapshot) error {
 	configMaps := s.Client.CoreV1().ConfigMaps(s.Namespace)
 	existing, err := configMaps.Get(ctx, snapshot.SkillsConfigMap, metav1.GetOptions{})
 	if err == nil {
-		if existing.Labels[LabelVersion] != snapshot.Version {
+		if existing.Labels[LabelVersion] != labelVersion(snapshot.Version) {
 			return fmt.Errorf("factory sync: ConfigMap %s/%s exists with a different version %q",
 				s.Namespace, snapshot.SkillsConfigMap, existing.Labels[LabelVersion])
 		}
@@ -400,7 +462,7 @@ func (s Syncer) writeSkills(ctx context.Context, snapshot Snapshot) error {
 			Labels: map[string]string{
 				LabelKind:      KindSkills,
 				LabelWorkspace: snapshot.Workspace,
-				LabelVersion:   snapshot.Version,
+				LabelVersion:   labelVersion(snapshot.Version),
 			},
 			Annotations: snapshot.Provenance.annotations(),
 		},
@@ -575,6 +637,12 @@ func (s Syncer) retain(ctx context.Context, snapshot Snapshot) error {
 	for i := len(snapshots) - 1; i >= 0 && len(retained) < keep; i-- {
 		retained[snapshots[i].Data[DataVersion]] = true
 	}
+	// Skills ConfigMaps carry the truncated digest as their label, so the
+	// retention set is compared in the same form.
+	retainedLabels := make(map[string]bool, len(retained))
+	for version := range retained {
+		retainedLabels[labelVersion(version)] = true
+	}
 
 	configMaps := s.Client.CoreV1().ConfigMaps(s.Namespace)
 	for _, object := range snapshots {
@@ -588,7 +656,7 @@ func (s Syncer) retain(ctx context.Context, snapshot Snapshot) error {
 	}
 	for _, object := range skills {
 		version := object.Labels[LabelVersion]
-		if retained[version] || object.Name == snapshot.SkillsConfigMap {
+		if retainedLabels[version] || object.Name == snapshot.SkillsConfigMap {
 			continue
 		}
 		if err := configMaps.Delete(ctx, object.Name, metav1.DeleteOptions{}); err != nil {

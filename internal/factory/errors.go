@@ -30,6 +30,18 @@ func (e *FieldError) Error() string {
 	}
 }
 
+// PreflightError is a snapshot that names an object a run needs but the
+// cluster does not hold. Create reports it as a rejected request before a key
+// is minted, so the caller sees the missing object instead of a pod that never
+// starts. The message names the object without a wrapper prefix, matching the
+// failure text the run API documents.
+type PreflightError struct {
+	Problem string
+}
+
+// Error implements error.
+func (e *PreflightError) Error() string { return e.Problem }
+
 // fieldError is the constructor the loader uses.
 func fieldError(file, field, format string, args ...any) error {
 	return &FieldError{File: file, Field: field, Problem: fmt.Sprintf(format, args...)}

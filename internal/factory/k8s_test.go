@@ -79,6 +79,18 @@ func skillsTree(t *testing.T, content string) Tree {
 	return tree
 }
 
+// A sha256 digest is 64 characters; a Kubernetes label value allows 63. The
+// version label must be truncated or the API server rejects the object.
+func TestVersionLabelFitsKubernetesLimit(t *testing.T) {
+	long := strings.Repeat("a", 64)
+	if got := labelVersion(long); len(got) != 63 || got != long[:63] {
+		t.Fatalf("labelVersion() = %q, want the 63-character prefix", got)
+	}
+	if got := labelVersion("short"); got != "short" {
+		t.Fatalf("labelVersion(short) = %q, want it unchanged", got)
+	}
+}
+
 func TestSyncWritesSkillsConfigMapAndPointerNamesIt(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	tree := skillsTree(t, "Run the workspace's tests.\n")
@@ -107,7 +119,7 @@ func TestSyncWritesSkillsConfigMapAndPointerNamesIt(t *testing.T) {
 	if skills.Immutable == nil || !*skills.Immutable {
 		t.Fatal("skills ConfigMap is not immutable")
 	}
-	if skills.Labels[LabelVersion] != snapshot.Version {
+	if skills.Labels[LabelVersion] != labelVersion(snapshot.Version) {
 		t.Fatalf("skills version label = %q, want %q", skills.Labels[LabelVersion], snapshot.Version)
 	}
 	if _, ok := skills.Data["index.json"]; !ok {
@@ -230,7 +242,7 @@ func TestSyncWritesSnapshotAndPointer(t *testing.T) {
 	if err := json.Unmarshal([]byte(object.Data[AgentKeyPrefix+"coder"]), &agent); err != nil {
 		t.Fatalf("snapshot agent is not JSON: %v", err)
 	}
-	if agent.Name != "coder" || agent.Image != "busybox:1.36" ||
+	if agent.Name != "coder" || agent.Image != catalogImage ||
 		!strings.Contains(agent.Instructions, "agento-run-ok") {
 		t.Fatalf("snapshot agent = %+v, want the resolved definition", agent)
 	}
@@ -404,9 +416,77 @@ func TestReaderCurrent(t *testing.T) {
 	if !ok {
 		t.Fatal("snapshot has no coder agent")
 	}
-	if agent.Model != "deepseek-chat" || agent.Image != "busybox:1.36" ||
+	if agent.Model != "deepseek-chat" || agent.Image != catalogImage ||
 		len(agent.Skills) != 1 || len(agent.Env) != 1 {
 		t.Fatalf("agent = %+v, want the resolved definition", agent)
+	}
+}
+
+// A snapshot whose skills ConfigMap disappeared cannot be mounted. Create
+// reports the missing object before a key is minted, instead of letting the
+// pod fail to start.
+func TestReaderCurrentFailsWhenSkillsConfigMapIsMissing(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	tree := skillsTree(t, "content\n")
+	syncer := Syncer{Client: client, Namespace: testNamespace}
+	if _, err := syncer.Sync(context.Background(), tree, false); err != nil {
+		t.Fatalf("Sync() unexpected error: %v", err)
+	}
+	snapshot, _ := BuildSnapshot(tree.Workspaces[0])
+	if err := client.CoreV1().ConfigMaps(testNamespace).Delete(
+		context.Background(), snapshot.SkillsConfigMap, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("Delete() unexpected error: %v", err)
+	}
+
+	reader := Reader{Client: client, Namespace: testNamespace}
+	_, err := reader.Current(context.Background(), "ws")
+	var missing *PreflightError
+	if !errors.As(err, &missing) {
+		t.Fatalf("Current() error = %v, want a PreflightError", err)
+	}
+	if !strings.Contains(err.Error(), snapshot.SkillsConfigMap) {
+		t.Fatalf("error = %v, want the ConfigMap named", err)
+	}
+}
+
+// Each credential slot resolves to the platform-owned Secret. A missing one
+// is a create-time refusal naming the Secret, not a pod that never starts.
+func TestReaderCurrentChecksMCPCredentialSecrets(t *testing.T) {
+	root := writeTree(t, workspaceFiles(map[string]string{"ws/mcp.yaml": validMCP}))
+	tree, err := Load(root, LoadOptions{MCPHosts: []string{"mcp.acme.internal"}})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	client := fake.NewSimpleClientset()
+	syncer := Syncer{Client: client, Namespace: testNamespace}
+	if _, err := syncer.Sync(context.Background(), tree, false); err != nil {
+		t.Fatalf("Sync() unexpected error: %v", err)
+	}
+
+	reader := Reader{Client: client, Namespace: testNamespace}
+	_, err = reader.Current(context.Background(), "ws")
+	var missing *PreflightError
+	if !errors.As(err, &missing) {
+		t.Fatalf("Current() error = %v, want a PreflightError", err)
+	}
+	for _, want := range []string{`mcp server "github"`, "agento-mcp-ws-github"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	}
+
+	if _, err := client.CoreV1().Secrets(testNamespace).Create(context.Background(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "agento-mcp-ws-github", Namespace: testNamespace},
+		Data:       map[string][]byte{"token": []byte("s3cret")},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Create(secret) unexpected error: %v", err)
+	}
+	snapshot, err := reader.Current(context.Background(), "ws")
+	if err != nil {
+		t.Fatalf("Current() with the credential Secret: %v", err)
+	}
+	if snapshot.MCPServers["github"].Credential != "github" {
+		t.Fatalf("snapshot servers = %+v, want the declared slot", snapshot.MCPServers)
 	}
 }
 

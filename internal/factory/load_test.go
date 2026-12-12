@@ -8,9 +8,13 @@ import (
 	"testing"
 )
 
+// catalogImage is the catalogue's digest-pinned acceptance image. The loader
+// refuses a tag: the snapshot's digest must describe exactly what runs.
+const catalogImage = "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+
 const validCatalog = `bundles:
   stub-shell:
-    image: busybox:1.36
+    image: ` + catalogImage + `
     default_model: deepseek-chat
     models:
       - deepseek-chat
@@ -220,6 +224,17 @@ func TestLoadFixtures(t *testing.T) {
 			wantText:  []string{"missing-model"},
 		},
 		{
+			name: "catalogue image must be digest-pinned",
+			files: func() map[string]string {
+				files := baseFiles()
+				files["catalog.yaml"] = strings.Replace(validCatalog, catalogImage, "busybox:1.36", 1)
+				return files
+			},
+			wantFile:  "catalog.yaml",
+			wantField: "bundles.stub-shell.image",
+			wantText:  []string{"must be pinned by digest", "busybox:1.36"},
+		},
+		{
 			name: "missing agents directory",
 			files: func() map[string]string {
 				files := baseFiles()
@@ -243,7 +258,7 @@ func TestLoadFixtures(t *testing.T) {
 				}
 				agent := tree.Workspaces[0].Agents[0]
 				if agent.Name != "coder" || agent.Runtime != "stub-shell" ||
-					agent.Model != "deepseek-chat" || agent.Bundle.Image != "busybox:1.36" {
+					agent.Model != "deepseek-chat" || agent.Bundle.Image != catalogImage {
 					t.Fatalf("agent = %+v, want resolved stub-shell defaults", agent)
 				}
 				return

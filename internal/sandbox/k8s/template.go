@@ -9,6 +9,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+
+	"github.com/bolacha/agento/internal/sandbox"
 )
 
 // ErrTemplateNotFound reports a missing SandboxTemplate blueprint.
@@ -45,10 +47,14 @@ func (a *Adapter) podTemplate(ctx context.Context) (map[string]any, error) {
 	return runtime.DeepCopyJSON(blueprint), nil
 }
 
-// injectRunEnv adds the per-run environment to the template's agent container.
-// Server-supplied values replace a template entry with the same name, so a
-// drifted template cannot shadow the mounted key.
-func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, image string) error {
+// injectRunEnv adds the per-run image, environment, and mounts to the
+// template's agent container. Server-supplied values replace a template entry
+// with the same name, so a drifted template cannot shadow the mounted key.
+//
+// A team image runs its own entrypoint: the template's shell command is
+// removed. A catalogue image keeps it. Both get writable /tmp and $HOME; the
+// root filesystem stays read-only.
+func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandbox.RunRequest, secretName string) error {
 	containers, found, err := unstructured.NestedSlice(podTemplate, "spec", "containers")
 	if err != nil {
 		return fmt.Errorf("decode podTemplate containers: %w", err)
@@ -73,10 +79,15 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, image str
 	if !ok {
 		return fmt.Errorf("podTemplate containers[%d]: not an object", index)
 	}
-	if image != "" {
-		if err := unstructured.SetNestedField(container, image, "image"); err != nil {
+	if req.Image != "" {
+		if err := unstructured.SetNestedField(container, req.Image, "image"); err != nil {
 			return fmt.Errorf("override template image: %w", err)
 		}
+	}
+	if req.TeamImage {
+		// The image is the harness; the template's shell stub would replace it.
+		delete(container, "command")
+		delete(container, "args")
 	}
 
 	existing, found, err := unstructured.NestedSlice(container, "env")
@@ -87,9 +98,137 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, image str
 		existing = nil
 	}
 	container["env"] = mergeEnv(existing, runEnv)
+
+	mounts := []volumeMount{
+		{name: volumeTmp, path: "/tmp"},
+		{name: volumeHome, path: homePath},
+	}
+	if req.SkillsConfigMap != "" {
+		mounts = append(mounts, volumeMount{name: volumeSkills, path: skillsPath, readOnly: true})
+	}
+	if len(req.MCPServers) > 0 {
+		mounts = append(mounts, volumeMount{name: volumeMCP, path: mcpPath, readOnly: true})
+	}
+	if err := ensureMounts(container, mounts); err != nil {
+		return err
+	}
 	containers[index] = container
 	if err := unstructured.SetNestedSlice(podTemplate, containers, "spec", "containers"); err != nil {
 		return fmt.Errorf("write podTemplate containers: %w", err)
+	}
+
+	volumes := []volume{
+		{name: volumeTmp, source: map[string]any{"emptyDir": map[string]any{}}},
+		{name: volumeHome, source: map[string]any{"emptyDir": map[string]any{}}},
+	}
+	if req.SkillsConfigMap != "" {
+		volumes = append(volumes, volume{
+			name: volumeSkills,
+			source: map[string]any{
+				"configMap": map[string]any{"name": req.SkillsConfigMap},
+			},
+		})
+	}
+	if len(req.MCPServers) > 0 {
+		// Mount only mcp.json. The same Secret holds the virtual key and the
+		// claims JWT; a whole-Secret mount would put those on disk too.
+		volumes = append(volumes, volume{
+			name: volumeMCP,
+			source: map[string]any{
+				"secret": map[string]any{
+					"secretName": secretName,
+					"items": []any{
+						map[string]any{"key": mcpFile, "path": mcpFile},
+					},
+				},
+			},
+		})
+	}
+	return ensureVolumes(podTemplate, volumes)
+}
+
+type volumeMount struct {
+	name     string
+	path     string
+	readOnly bool
+}
+
+type volume struct {
+	name   string
+	source map[string]any
+}
+
+// ensureMounts adds each mount, replacing an existing entry with the same
+// name or path so a drifted template cannot produce two mounts on one path.
+func ensureMounts(container map[string]any, wanted []volumeMount) error {
+	existing, _, err := unstructured.NestedSlice(container, "volumeMounts")
+	if err != nil {
+		return fmt.Errorf("decode podTemplate volumeMounts: %w", err)
+	}
+	for _, want := range wanted {
+		entry := map[string]any{"name": want.name, "mountPath": want.path}
+		if want.readOnly {
+			entry["readOnly"] = true
+		}
+		replaced := false
+		for i, raw := range existing {
+			mount, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := mount["name"].(string)
+			path, _ := mount["mountPath"].(string)
+			if name != want.name && path != want.path {
+				continue
+			}
+			existing[i] = entry
+			replaced = true
+		}
+		if !replaced {
+			existing = append(existing, entry)
+		}
+	}
+	container["volumeMounts"] = existing
+	return nil
+}
+
+// ensureVolumes adds each volume, replacing an entry with the same name. The
+// per-run volumes must win: a template that declared them cannot keep an older
+// image or ConfigMap in place.
+func ensureVolumes(podTemplate map[string]any, wanted []volume) error {
+	spec, found, err := unstructured.NestedMap(podTemplate, "spec")
+	if err != nil {
+		return fmt.Errorf("decode podTemplate spec: %w", err)
+	}
+	if !found {
+		return errors.New("podTemplate has no spec")
+	}
+	existing, _, err := unstructured.NestedSlice(spec, "volumes")
+	if err != nil {
+		return fmt.Errorf("decode podTemplate volumes: %w", err)
+	}
+	for _, want := range wanted {
+		entry := map[string]any{"name": want.name}
+		for key, value := range want.source {
+			entry[key] = value
+		}
+		replaced := false
+		for i, raw := range existing {
+			current, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, _ := current["name"].(string); name == want.name {
+				existing[i] = entry
+				replaced = true
+			}
+		}
+		if !replaced {
+			existing = append(existing, entry)
+		}
+	}
+	if err := unstructured.SetNestedSlice(podTemplate, existing, "spec", "volumes"); err != nil {
+		return fmt.Errorf("write podTemplate volumes: %w", err)
 	}
 	return nil
 }

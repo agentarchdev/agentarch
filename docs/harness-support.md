@@ -95,15 +95,26 @@ harness that exits successfully is `succeeded`; any other exit is `failed`
 (`docs/run-api.md:16-23`). The harness does not need to speak a platform
 protocol to finish.
 
-**The image override is set by the factory, not by the request.** `RunRequest.Image`
-overrides the template's agent container image
-(`internal/sandbox/agentrun.go:53-54`, `internal/sandbox/k8s/template.go:76-80`,
-`internal/sandbox/k8s/adapter.go:183`). The workflow fills it from the resolved
-agent's catalogue bundle (`internal/workflow/activities.go:104`), so a team
-changes the image through `factory/catalog.yaml`; the shipped `stub-shell`
-bundle pins `busybox:1.36`. A per-request `RunCreate.image` is still not
-accepted; the chart's values choose the template image used when a definition
-carries none (`deploy/values.yaml:115-122`).
+**The image is set by the factory, not by the request.** The adapter overrides
+the template's agent container image from the resolved agent. The image is the
+bundle's digest-pinned image from `factory/catalog.yaml`, or the one the
+workspace pins for that bundle in `factory/runtime.yaml`; the shipped
+`stub-shell` bundle pins `busybox` by digest. A per-request `RunCreate.image` is
+not accepted.
+
+**A team image runs its own entrypoint.** When `runtime.yaml` supplied the
+image, the adapter omits the template's `command` and `args`, so the image's
+`ENTRYPOINT` is the harness. A catalogue image keeps the template's shell
+runner. In both cases the pod gets writable `/tmp` and `$HOME` from `emptyDir`s
+while the root filesystem stays read-only.
+
+**Skills and MCP are mounted, never embedded.** A workspace with skill content
+has an immutable ConfigMap named by its snapshot; the adapter mounts it
+read-only at `/skills` and sets `AGENTO_SKILLS_DIR=/skills`, while `AGENTO_SKILLS`
+keeps the names. MCP servers declared in `mcp.yaml` are rendered into
+`mcp.json` in the per-run Secret, mounted read-only at `/run/secrets` and named
+by `AGENTO_MCP_CONFIG`; the credential never becomes an environment value. If a
+workspace has no skill content or MCP servers, neither mount is added.
 
 ## What is fixed today
 
@@ -116,13 +127,11 @@ handler mirrors that struct and rejects unknown fields
 selects the workspace's definition and `spec_id` is an attribution identifier
 (`resolveAgent`, `internal/httpapi/runs.go:89-127`).
 
-**The hardcoded `busybox` command.** The template's agent container is
-`busybox:1.36` by default (`deploy/templates/sandboxtemplate.yaml:43`,
-`deploy/values.yaml:115-122`), and its command is an inline shell script that
-performs one chat completion and posts one OTLP span
-(`deploy/templates/sandboxtemplate.yaml:58-99`). There is no harness binary in
-the image and no entrypoint hook that could start one. Replacing the harness
-today means editing this template, which changes every run.
+**The catalogue template's shell command.** For a catalogue image the template
+runs an inline shell script that performs one chat completion and posts one
+OTLP span. It is a stub, not a harness. A team that needs a real harness pins
+its own digest-pinned image in `runtime.yaml`; the adapter then omits this
+command and the image's entrypoint runs.
 
 **The OpenAI-shaped environment contract.** The adapter injects
 `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `AGENTO_CLAIMS_JWT`,

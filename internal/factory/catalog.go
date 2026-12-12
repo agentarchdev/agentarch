@@ -27,6 +27,8 @@ func validateCatalog(file string, catalog Catalog) []error {
 		}
 		if bundle.Image == "" {
 			errs = append(errs, fieldError(file, field+".image", "is required"))
+		} else if _, err := imageRegistry(bundle.Image); err != nil {
+			errs = append(errs, fieldError(file, field+".image", "%v", err))
 		}
 		if len(bundle.Models) == 0 {
 			errs = append(errs, fieldError(file, field+".models", "at least one model is required"))

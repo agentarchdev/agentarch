@@ -14,6 +14,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/bolacha/agento/internal/mcpconfig"
 )
 
 // QueryName is the workflow query that returns a View. The workflow handler
@@ -95,9 +97,12 @@ type EnvVar struct {
 // workflow state, so a definition edited after the create cannot change an
 // in-flight run.
 type AgentConfig struct {
-	Name         string   `json:"name"`
-	Runtime      string   `json:"runtime"`
-	Image        string   `json:"image,omitempty"`
+	Name    string `json:"name"`
+	Runtime string `json:"runtime"`
+	Image   string `json:"image,omitempty"`
+	// TeamImage marks an image runtime.yaml pinned. The adapter then runs the
+	// image's own entrypoint instead of the catalogue template's command.
+	TeamImage    bool     `json:"team_image,omitempty"`
 	Model        string   `json:"model"`
 	Skills       []string `json:"skills,omitempty"`
 	Instructions string   `json:"instructions,omitempty"`
@@ -220,6 +225,14 @@ type StartRequest struct {
 	// gate. The window is a number, not the tree: a mid-run merge cannot
 	// change an in-flight run.
 	ApprovalTimeout time.Duration
+	// SkillsConfigMap is the immutable ConfigMap the run mounts at /skills.
+	// Pinning the name means a publish during the run cannot change content.
+	SkillsConfigMap string
+	// MCPServers are the declared endpoints and credential slots. Only slot
+	// names travel; the adapter reads the platform-owned Secrets and renders
+	// mcp.json into the run Secret, so no credential enters workflow input or
+	// the run record.
+	MCPServers map[string]mcpconfig.Server
 }
 
 // BoardConfig is a workspace's board mapping copied into a run at create.

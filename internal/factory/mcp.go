@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+
+	"github.com/bolacha/agento/internal/mcpconfig"
 )
 
 // MCPServer is one workspace MCP endpoint from mcp.yaml.
@@ -11,11 +13,7 @@ import (
 // Credential is a slot name, never a Secret name: the platform resolves it to
 // agento-mcp-<workspace>-<slot>, so a configuration pull request cannot point
 // a run at another workspace's Secret.
-type MCPServer struct {
-	Endpoint   string `yaml:"endpoint" json:"endpoint"`
-	Transport  string `yaml:"transport" json:"transport"`
-	Credential string `yaml:"credential" json:"credential,omitempty"`
-}
+type MCPServer = mcpconfig.Server
 
 // mcpFile is the strict on-disk shape of mcp.yaml.
 type mcpFile struct {

@@ -87,8 +87,8 @@ factory:
   # land before the platform enables it.
   workspaces: []
   # Platform-owned allow-list for the registries a runtime.yaml image may come
-  # from. Empty leaves registries unrestricted; team images are still pinned by
-  # digest.
+  # from. Empty refuses every runtime.yaml image: a deployment with team-pinned
+  # images must name the registries it trusts. Catalogue-only trees still load.
   allowedImageRegistries: []
   # Platform-owned allow-list for mcp.yaml endpoint hosts. Empty approves no
   # host: a workspace that declares an MCP server fails validation until its

@@ -73,9 +73,9 @@ control-plane:
     # one workspace, so the default publishes exactly it.
     workspaces:
       - ws-acceptance
-    # Platform-owned allow-lists and ceilings. Empty registries leave
-    # registries unrestricted (team images are digest-pinned); empty MCP hosts
-    # approve no host.
+    # Platform-owned allow-lists and ceilings. Both fail closed: an empty
+    # registry list refuses every runtime.yaml image, and an empty MCP host
+    # list approves no host.
     allowedImageRegistries: []
     mcpAllowedHosts: []
     policyMaxTimeoutSeconds: 86400

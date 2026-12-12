@@ -51,9 +51,9 @@ data:
   FACTORY_SOURCE_DIR: {{ $factorySource | quote }}
   FACTORY_SYNC_INTERVAL: {{ $factory.syncInterval | default "30s" | quote }}
   FACTORY_WORKSPACES: {{ join "," ($factory.workspaces | default (list)) | quote }}
-  # Platform limits on the tree the sync publishes. An empty registry list
-  # leaves registries unrestricted (digests are still required); an empty MCP
-  # host list approves no host.
+  # Platform limits on the tree the sync publishes. Both lists fail closed: an
+  # empty registry list refuses every runtime.yaml image (digests are still
+  # required), and an empty MCP host list approves no host.
   ALLOWED_IMAGE_REGISTRIES: {{ join "," ($factory.allowedImageRegistries | default (list)) | quote }}
   MCP_ALLOWED_HOSTS: {{ join "," ($factory.mcpAllowedHosts | default (list)) | quote }}
   POLICY_MAX_TIMEOUT_SECONDS: {{ $factory.policyMaxTimeoutSeconds | default 86400 | quote }}

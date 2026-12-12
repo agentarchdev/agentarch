@@ -16,6 +16,7 @@ import (
 
 	"github.com/bolacha/agento/internal/factory"
 	"github.com/bolacha/agento/internal/litellm"
+	"github.com/bolacha/agento/internal/mcpconfig"
 	"github.com/bolacha/agento/internal/runs"
 )
 
@@ -82,6 +83,12 @@ type resolvedAgent struct {
 	board       *factory.BoardSettings
 	policy      *factory.Policy
 	provenance  factory.Provenance
+	// skillsConfigMap is the immutable ConfigMap this run mounts. A later
+	// publish writes a different name, so the run keeps what it started with.
+	skillsConfigMap string
+	// mcpServers are the workspace's declared endpoints. Only the slot names
+	// travel; the adapter resolves them to Secrets and renders mcp.json.
+	mcpServers map[string]mcpconfig.Server
 }
 
 // boardConfig copies the workspace's board mapping into the run's start
@@ -131,14 +138,17 @@ func (h *handlers) resolveAgent(ctx context.Context, req createRequest) (resolve
 			Model:        agent.Model,
 			Skills:       agent.Skills,
 			Instructions: agent.Instructions,
+			TeamImage:    agent.TeamImage,
 			Env:          envFromFactory(agent.Env),
 		},
-		model:       agent.Model,
-		modelSource: "agent",
-		version:     snapshot.Version,
-		board:       snapshot.Settings.Board,
-		policy:      snapshot.Settings.Policy,
-		provenance:  snapshot.Provenance,
+		model:           agent.Model,
+		modelSource:     "agent",
+		version:         snapshot.Version,
+		board:           snapshot.Settings.Board,
+		policy:          snapshot.Settings.Policy,
+		provenance:      snapshot.Provenance,
+		skillsConfigMap: snapshot.SkillsConfigMap,
+		mcpServers:      snapshot.MCPServers,
 	}
 	if req.Model != nil {
 		resolved.model = *req.Model
@@ -244,8 +254,9 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 	resolved, err := h.resolveAgent(r.Context(), req)
 	if err != nil {
 		var declined *rejection
+		var missing *factory.PreflightError
 		switch {
-		case errors.As(err, &declined), errors.Is(err, factory.ErrNotConfigured):
+		case errors.As(err, &declined), errors.As(err, &missing), errors.Is(err, factory.ErrNotConfigured):
 			writeProblem(w, r, http.StatusUnprocessableEntity, err.Error())
 		default:
 			outcome = "error"
@@ -409,6 +420,8 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 			Timeout:         plan.Timeout,
 			ApprovalTimeout: plan.ApprovalTimeout,
 			Board:           resolved.boardConfig(),
+			SkillsConfigMap: resolved.skillsConfigMap,
+			MCPServers:      resolved.mcpServers,
 		}); err != nil {
 			// No workflow will own this key, so revoke it now. Only drop the
 			// record once the key is gone: an unrecovered key must stay

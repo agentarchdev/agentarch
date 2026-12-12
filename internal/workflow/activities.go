@@ -89,19 +89,22 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 	}
 	started := time.Now()
 	ref, err := a.Runtime.Create(ctx, sandbox.RunRequest{
-		RunID:         in.RunID,
-		Namespace:     namespace,
-		SecretName:    "run-" + in.RunID,
-		Key:           key,
-		Claims:        token,
-		Model:         in.Model,
-		KeyAlias:      in.KeyAlias,
-		Runtime:       in.Definition.Runtime,
-		ConfigVersion: in.ConfigVersion,
-		Instructions:  in.Definition.Instructions,
-		Skills:        in.Definition.Skills,
-		Env:           envVars(in.Definition.Env),
-		Image:         in.Definition.Image,
+		RunID:           in.RunID,
+		Namespace:       namespace,
+		SecretName:      "run-" + in.RunID,
+		Key:             key,
+		Claims:          token,
+		Model:           in.Model,
+		KeyAlias:        in.KeyAlias,
+		Runtime:         in.Definition.Runtime,
+		ConfigVersion:   in.ConfigVersion,
+		Instructions:    in.Definition.Instructions,
+		Skills:          in.Definition.Skills,
+		Env:             envVars(in.Definition.Env),
+		Image:           in.Definition.Image,
+		TeamImage:       in.Definition.TeamImage,
+		SkillsConfigMap: in.SkillsConfigMap,
+		MCPServers:      in.MCPServers,
 		Attributes: sandbox.Attributes{
 			WorkspaceID: in.WorkspaceID,
 			ProjectID:   in.ProjectID,
@@ -143,6 +146,15 @@ func (a *Activities) WaitReady(ctx context.Context, ref sandbox.RunRef) (sandbox
 		if err != nil {
 			if errors.Is(err, sandbox.ErrRunNotFound) {
 				return sandbox.RunFailed, fmt.Errorf("sandbox %s disappeared before becoming ready: %w", ref.Name, err)
+			}
+			// A bad image reference cannot be fixed by waiting. Surface the
+			// adapter's diagnosis as non-retryable so the readiness budget is
+			// not spent on a pull that will never succeed.
+			var pullErr *sandbox.ImagePullError
+			if errors.As(err, &pullErr) {
+				return sandbox.RunFailed, temporal.NewNonRetryableApplicationError(
+					pullErr.Error(), sandbox.ImagePullErrorType, pullErr,
+				)
 			}
 			return "", err
 		}

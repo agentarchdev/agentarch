@@ -3,7 +3,10 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
+
+	"github.com/bolacha/agento/internal/mcpconfig"
 )
 
 // ErrNotImplemented is returned by Stub. It is never wrapped, so callers can
@@ -46,12 +49,32 @@ type EnvVar struct {
 	SecretKey  string
 }
 
+// ImagePullErrorType labels the non-retryable activity error a bad image
+// produces. The workflow maps it to the run's failure message without waiting
+// for the readiness budget.
+const ImagePullErrorType = "ImagePull"
+
+// ImagePullError reports an image the pod cannot pull. Image is the reference
+// and Reason the container runtime's waiting reason.
+type ImagePullError struct {
+	Image  string
+	Reason string
+}
+
+// Error implements error with the message the run records.
+func (e *ImagePullError) Error() string {
+	return fmt.Sprintf("run pod cannot pull image %s: %s", e.Image, e.Reason)
+}
+
 // RunRequest is everything a runtime adapter needs to create an agent pod.
 type RunRequest struct {
 	RunID     string
 	Namespace string
 	// Image overrides the template's agent container image when set.
-	Image      string
+	Image string
+	// TeamImage is true when runtime.yaml pinned Image. The adapter then
+	// omits the template's command and args so the image's entrypoint runs.
+	TeamImage  bool
 	SecretName string
 	// Key is the run-scoped virtual key. The adapter writes it to the run's
 	// Secret and never logs it.
@@ -74,6 +97,13 @@ type RunRequest struct {
 	// Skills are the skill names the agent selected. Empty leaves the
 	// template's stub behavior.
 	Skills []string
+	// SkillsConfigMap is the immutable ConfigMap mounted at /skills, already
+	// pinned to the run's snapshot version.
+	SkillsConfigMap string
+	// MCPServers are the declared endpoints and credential slots. The adapter
+	// reads the platform-owned Secrets and renders mcp.json into the run
+	// Secret; the values never travel as environment entries.
+	MCPServers map[string]mcpconfig.Server
 	// Env is the platform-owned environment the bundle contributes.
 	Env []EnvVar
 	// Attributes become pod labels and OTEL_RESOURCE_ATTRIBUTES entries.

@@ -4,7 +4,8 @@ bundles:
   stub-shell:
     # The acceptance runner. A real bundle pins a versioned runner image and
     # the tools it ships; the shell runner only proves the runtime path.
-    image: busybox:1.36
+    # Digest-pinned: a tag would make the snapshot's digest lie about what runs.
+    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
     default_model: deepseek-chat
     models:
       - deepseek-chat

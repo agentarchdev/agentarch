@@ -8,6 +8,7 @@ package k8s
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/bolacha/agento/internal/mcpconfig"
 	"github.com/bolacha/agento/internal/sandbox"
 )
 
@@ -41,6 +43,25 @@ const (
 	envConfigVersion    = "AGENTO_CONFIG_VERSION"
 	envInstructions     = "AGENTO_INSTRUCTIONS"
 	envSkills           = "AGENTO_SKILLS"
+	envSkillsDir        = "AGENTO_SKILLS_DIR"
+	envMCPConfig        = "AGENTO_MCP_CONFIG"
+	// envHome points $HOME at a writable emptyDir. The root filesystem is
+	// read-only, so a harness that writes under the home directory needs one.
+	envHome = "HOME"
+
+	// homePath is where the writable home emptyDir is mounted.
+	homePath = "/home/agent"
+
+	// Volume names the adapter adds. The template declares tmp and home;
+	// skills and mcp are per-run and can only come from here.
+	volumeTmp    = "agento-tmp"
+	volumeHome   = "agento-home"
+	volumeSkills = "agento-skills"
+	volumeMCP    = "agento-mcp"
+
+	skillsPath = "/skills"
+	mcpPath    = "/run/secrets"
+	mcpFile    = "mcp.json"
 	// The shell runner has no OTel SDK, so the adapter renders the OTLP/JSON
 	// forms it needs. Both are JSON-encoded here: an identifier or model
 	// cannot break the payload the pod posts.
@@ -53,6 +74,7 @@ const (
 
 	secretKeyOpenAI = "OPENAI_API_KEY"
 	secretKeyClaims = "AGENTO_CLAIMS_JWT"
+	secretKeyMCP    = mcpFile
 )
 
 var (
@@ -71,6 +93,9 @@ var (
 		envSkills:           true,
 		envOTELResource:     true,
 		envOTELSpanAttrs:    true,
+		envSkillsDir:        true,
+		envMCPConfig:        true,
+		envHome:             true,
 	}
 )
 
@@ -84,6 +109,9 @@ var (
 		Group: "extensions.agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxtemplates",
 	}
 	secretGVR = schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	// podGVR is read-only: the adapter inspects the run pod for an image pull
+	// failure so a bad reference fails at once instead of at the budget.
+	podGVR = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
 
 	labelValuePattern = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 )
@@ -179,13 +207,26 @@ func (a *Adapter) Create(ctx context.Context, req sandbox.RunRequest) (sandbox.R
 	if err != nil {
 		return sandbox.RunRef{}, err
 	}
-	runEnv := a.runEnv(secretName, req)
-	if err := injectRunEnv(blueprint, runEnv, req.Image); err != nil {
+	if err := injectRunEnv(blueprint, a.runEnv(secretName, req), req, secretName); err != nil {
 		return sandbox.RunRef{}, fmt.Errorf("prepare pod template: %w", err)
 	}
 
 	labels := runLabels(req)
 	shutdownTime := a.now().Add(req.Timeout).UTC().Format(time.RFC3339)
+
+	stringData := map[string]any{
+		secretKeyOpenAI: req.Key,
+		secretKeyClaims: req.Claims,
+	}
+	if len(req.MCPServers) > 0 {
+		// mcp.json carries the resolved Authorization headers. It exists only
+		// in this Secret, mounted at mcpPath; it never becomes an env value.
+		rendered, err := a.renderMCP(ctx, req)
+		if err != nil {
+			return sandbox.RunRef{}, err
+		}
+		stringData[secretKeyMCP] = string(rendered)
+	}
 
 	secret := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
@@ -195,11 +236,8 @@ func (a *Adapter) Create(ctx context.Context, req sandbox.RunRequest) (sandbox.R
 			"namespace": a.namespace,
 			"labels":    labels,
 		},
-		"type": "Opaque",
-		"stringData": map[string]any{
-			secretKeyOpenAI: req.Key,
-			secretKeyClaims: req.Claims,
-		},
+		"type":       "Opaque",
+		"stringData": stringData,
 	}}
 	createdSecret, err := a.client.Resource(secretGVR).Namespace(a.namespace).
 		Create(ctx, secret, metav1.CreateOptions{})
@@ -251,7 +289,10 @@ func (a *Adapter) Create(ctx context.Context, req sandbox.RunRequest) (sandbox.R
 	return sandbox.RunRef{Namespace: a.namespace, Name: name}, nil
 }
 
-// Status reads the Sandbox conditions and maps them to a run state.
+// Status reads the Sandbox conditions and maps them to a run state. While the
+// Sandbox is not terminal it also inspects the run pod, so an image the
+// runtime cannot pull reports the reason at once instead of leaving the
+// workflow to spend its whole readiness budget.
 func (a *Adapter) Status(ctx context.Context, ref sandbox.RunRef) (sandbox.RunState, error) {
 	object, err := a.getSandbox(ctx, ref)
 	if err != nil {
@@ -261,7 +302,136 @@ func (a *Adapter) Status(ctx context.Context, ref sandbox.RunRef) (sandbox.RunSt
 	if err != nil {
 		return "", err
 	}
-	return StateFromConditions(conditions), nil
+	state := StateFromConditions(conditions)
+	if state != sandbox.RunSucceeded && state != sandbox.RunFailed && state != sandbox.RunCanceled {
+		if err := a.checkImagePull(ctx, ref, object.Object); err != nil {
+			return "", err
+		}
+	}
+	return state, nil
+}
+
+// checkImagePull reports an unpullable image from the run pod's container
+// statuses. A missing pod is normal before the controller creates it, and a
+// read failure leaves the normal readiness path in charge rather than turning
+// a transient or misconfigured read into a run failure.
+func (a *Adapter) checkImagePull(ctx context.Context, ref sandbox.RunRef, sandboxObject map[string]any) error {
+	pod, err := a.client.Resource(podGVR).Namespace(a.namespace).
+		Get(ctx, ref.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil
+	}
+	reason, image := imagePullProblem(pod.Object)
+	if reason == "" {
+		return nil
+	}
+	if image == "" {
+		image = podTemplateImage(sandboxObject)
+	}
+	return &sandbox.ImagePullError{Image: image, Reason: reason}
+}
+
+// imagePullReasons are the container waiting reasons a pull cannot outgrow.
+var imagePullReasons = map[string]bool{
+	"ImagePullBackOff": true,
+	"ErrImagePull":     true,
+	"InvalidImageName": true,
+}
+
+func imagePullProblem(pod map[string]any) (reason, image string) {
+	for _, list := range []string{"initContainerStatuses", "containerStatuses"} {
+		statuses, found, err := unstructured.NestedSlice(pod, "status", list)
+		if err != nil || !found {
+			continue
+		}
+		for _, raw := range statuses {
+			status, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			waiting, _, _ := unstructured.NestedString(status, "state", "waiting", "reason")
+			if !imagePullReasons[waiting] {
+				continue
+			}
+			image, _, _ = unstructured.NestedString(status, "image")
+			return waiting, image
+		}
+	}
+	return "", ""
+}
+
+// podTemplateImage is the fallback reference when a container status carries
+// no image, so the message still names what could not be pulled.
+func podTemplateImage(sandboxObject map[string]any) string {
+	containers, found, err := unstructured.NestedSlice(
+		sandboxObject, "spec", "podTemplate", "spec", "containers",
+	)
+	if err != nil || !found {
+		return ""
+	}
+	for _, raw := range containers {
+		container, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _, _ := unstructured.NestedString(container, "name"); name != agentContainerName {
+			continue
+		}
+		image, _, _ := unstructured.NestedString(container, "image")
+		return image
+	}
+	return ""
+}
+
+// renderMCP resolves each credential slot to the platform-owned Secret and
+// renders the mcp.json document. It runs inside the create activity, so the
+// resolved header reaches only the run Secret.
+func (a *Adapter) renderMCP(ctx context.Context, req sandbox.RunRequest) ([]byte, error) {
+	tokens := make(map[string]string, len(req.MCPServers))
+	for name, server := range req.MCPServers {
+		if server.Credential == "" {
+			continue
+		}
+		secretName := mcpconfig.SecretName(req.Attributes.WorkspaceID, server.Credential)
+		data, err := a.secretData(ctx, secretName)
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("mcp server %q needs Secret %s/%s, which is missing",
+				name, a.namespace, secretName)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read mcp credential Secret %s/%s: %w", a.namespace, secretName, err)
+		}
+		token := strings.TrimSpace(string(data[mcpconfig.CredentialKey]))
+		if token == "" {
+			return nil, fmt.Errorf("mcp server %q needs key %q in Secret %s/%s",
+				name, mcpconfig.CredentialKey, a.namespace, secretName)
+		}
+		tokens[name] = token
+	}
+	return mcpconfig.Build(req.Attributes.WorkspaceID, req.MCPServers, tokens)
+}
+
+// secretData decodes a Secret's data entries. A missing Secret returns the API
+// not-found error so the caller can name it.
+func (a *Adapter) secretData(ctx context.Context, name string) (map[string][]byte, error) {
+	object, err := a.client.Resource(secretGVR).Namespace(a.namespace).
+		Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	encoded, _, err := unstructured.NestedStringMap(object.Object, "data")
+	if err != nil {
+		return nil, fmt.Errorf("decode Secret %s/%s: %w", a.namespace, name, err)
+	}
+	data := make(map[string][]byte, len(encoded))
+	for key, value := range encoded {
+		decoded, err := base64.StdEncoding.DecodeString(value)
+		if err != nil {
+			return nil, fmt.Errorf("decode Secret %s/%s key %q: %w", a.namespace, name, key, err)
+		}
+		data[key] = decoded
+	}
+	return data, nil
 }
 
 // Cancel suspends the Sandbox without deleting it, so the terminal condition
@@ -383,6 +553,13 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 	if len(req.Skills) > 0 {
 		env = append(env, map[string]any{"name": envSkills, "value": strings.Join(req.Skills, ",")})
 	}
+	if req.SkillsConfigMap != "" {
+		env = append(env, map[string]any{"name": envSkillsDir, "value": skillsPath})
+	}
+	if len(req.MCPServers) > 0 {
+		env = append(env, map[string]any{"name": envMCPConfig, "value": mcpPath + "/" + mcpFile})
+	}
+	env = append(env, map[string]any{"name": envHome, "value": homePath})
 	return env
 }
 

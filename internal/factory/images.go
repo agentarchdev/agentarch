@@ -38,16 +38,20 @@ func validateRuntimeImages(file string, images map[string]string, catalog Catalo
 }
 
 // validateTeamImage checks one image from runtime.yaml. A team image must be
-// pinned by digest, and when the platform configures a registry allow-list its
-// registry must be on it. The catalogue is platform-owned and is not checked
-// here: it keeps its own review, and its images are not named by a team file.
+// pinned by digest, and its registry must be on the platform's allow-list.
+//
+// The allow-list fails closed: an empty ALLOWED_IMAGE_REGISTRIES refuses every
+// team image instead of approving every registry. A deployment with no team
+// images is unaffected; one that has a runtime.yaml cannot publish an image
+// until the platform names the registries it trusts.
 func validateTeamImage(file, field, reference string, allowedRegistries []string) []error {
 	registry, err := imageRegistry(reference)
 	if err != nil {
 		return []error{fieldError(file, field, "%v", err)}
 	}
 	if len(allowedRegistries) == 0 {
-		return nil
+		return []error{fieldError(file, field,
+			"registry %q is not allowed: the platform has not configured ALLOWED_IMAGE_REGISTRIES", registry)}
 	}
 	for _, allowed := range allowedRegistries {
 		if strings.EqualFold(strings.TrimSpace(allowed), registry) {

@@ -83,11 +83,13 @@ rules:
       - update
       - patch
       - delete
-  # The board handoff reads the run pod's tail for the card's collapsed
-  # run-output block. Read-only and scoped to this namespace.
+  # Read-only pod access: the readiness watch inspects the run pod's container
+  # statuses so an image the runtime cannot pull fails at once, and the board
+  # handoff reads the pod's tail for the card's run-output block.
   - apiGroups:
       - ""
     resources:
+      - pods
       - pods/log
     verbs:
       - get

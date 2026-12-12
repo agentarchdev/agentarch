@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 
 	"k8s.io/client-go/kubernetes"
@@ -19,6 +18,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	boardgithub "github.com/bolacha/agento/internal/board/github"
+	"github.com/bolacha/agento/internal/config"
 	"github.com/bolacha/agento/internal/factory"
 )
 
@@ -52,12 +52,21 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("validate", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	source := flags.String("source", "factory", "factory source tree to validate")
-	load := addLoadFlags(flags)
+	load, err := addLoadFlags(flags)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryctl validate: %v\n", err)
+		return 2
+	}
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
 
-	tree, err := factory.Load(*source, load.options(nil))
+	options, err := load.options(nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryctl validate: %v\n", err)
+		return 2
+	}
+	tree, err := factory.Load(*source, options)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -71,7 +80,11 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("sync", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	source := flags.String("source", "factory", "factory source tree to publish")
-	load := addLoadFlags(flags)
+	load, err := addLoadFlags(flags)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryctl sync: %v\n", err)
+		return 2
+	}
 	namespace := flags.String("namespace", "control-plane", "namespace holding the snapshot ConfigMaps")
 	workspaces := flags.String("workspaces", "", "comma-separated workspace allow-list (default: all)")
 	keep := flags.Int("keep", factory.DefaultKeep, "snapshot versions to retain per workspace")
@@ -86,7 +99,12 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	tree, err := factory.Load(*source, load.options(workspaceList))
+	options, err := load.options(workspaceList)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryctl sync: %v\n", err)
+		return 2
+	}
+	tree, err := factory.Load(*source, options)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -246,47 +264,80 @@ type loadFlags struct {
 	policyBudget  *float64
 }
 
-func addLoadFlags(flags *flag.FlagSet) *loadFlags {
+// addLoadFlags parses the platform limits the loader applies. The environment
+// defaults come from the same config functions the control plane reads, so an
+// invalid value fails the command instead of silently using a different limit
+// than the platform. A flag still overrides the default.
+func addLoadFlags(flags *flag.FlagSet) (*loadFlags, error) {
+	// Validate the environment even though the flags carry its raw string:
+	// the control plane refuses a malformed value at startup, and CI must not
+	// pass with a limit the platform would reject.
+	if _, err := config.AllowedImageRegistries(); err != nil {
+		return nil, err
+	}
+	if _, err := config.MCPAllowedHosts(); err != nil {
+		return nil, err
+	}
+	timeout, err := config.PolicyMaxTimeoutSeconds()
+	if err != nil {
+		return nil, err
+	}
+	budget, err := config.PolicyMaxBudgetUSD()
+	if err != nil {
+		return nil, err
+	}
 	return &loadFlags{
 		catalog: flags.String("catalog", "", "catalogue path (default: <source>/catalog.yaml)"),
 		registries: flags.String("allowed-registries", os.Getenv("ALLOWED_IMAGE_REGISTRIES"),
 			"comma-separated registry allow-list for runtime.yaml images (default: $ALLOWED_IMAGE_REGISTRIES)"),
 		mcpHosts: flags.String("mcp-hosts", os.Getenv("MCP_ALLOWED_HOSTS"),
 			"comma-separated MCP endpoint host allow-list (default: $MCP_ALLOWED_HOSTS)"),
-		policyTimeout: flags.Int("policy-max-timeout-seconds",
-			envInt("POLICY_MAX_TIMEOUT_SECONDS", factory.DefaultPolicyMaxTimeoutSeconds),
+		policyTimeout: flags.Int("policy-max-timeout-seconds", timeout,
 			"platform ceiling on a workspace's timeout policy"),
-		policyBudget: flags.Float64("policy-max-budget-usd",
-			envFloat("POLICY_MAX_BUDGET_USD", factory.DefaultPolicyMaxBudgetUSD),
+		policyBudget: flags.Float64("policy-max-budget-usd", budget,
 			"platform ceiling on a workspace's budget policy"),
-	}
+	}, nil
 }
 
-func (l loadFlags) options(workspaces []string) factory.LoadOptions {
+func (l loadFlags) options(workspaces []string) (factory.LoadOptions, error) {
+	registries, err := parseListFlag("--allowed-registries", *l.registries)
+	if err != nil {
+		return factory.LoadOptions{}, err
+	}
+	hosts, err := parseListFlag("--mcp-hosts", *l.mcpHosts)
+	if err != nil {
+		return factory.LoadOptions{}, err
+	}
 	return factory.LoadOptions{
 		CatalogPath:             *l.catalog,
 		Workspaces:              workspaces,
-		AllowedRegistries:       splitList(*l.registries),
-		MCPHosts:                splitList(*l.mcpHosts),
+		AllowedRegistries:       registries,
+		MCPHosts:                hosts,
 		PolicyMaxTimeoutSeconds: *l.policyTimeout,
 		PolicyMaxBudgetUSD:      *l.policyBudget,
-	}
+	}, nil
 }
 
-func envInt(name string, def int) int {
-	value, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name)))
-	if err != nil || value <= 0 {
-		return def
+// parseListFlag applies the control plane's list rules to a flag value: an
+// empty string means an empty list, and an empty or whitespace-bearing entry
+// is an error rather than being dropped.
+func parseListFlag(name, raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
 	}
-	return value
-}
-
-func envFloat(name string, def float64) float64 {
-	value, err := strconv.ParseFloat(strings.TrimSpace(os.Getenv(name)), 64)
-	if err != nil || value <= 0 {
-		return def
+	parts := strings.Split(raw, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		value := strings.TrimSpace(part)
+		if value == "" {
+			return nil, fmt.Errorf("invalid %s %q: contains an empty entry", name, raw)
+		}
+		if strings.ContainsAny(value, " \t\r\n") {
+			return nil, fmt.Errorf("invalid %s %q: entry %q contains whitespace", name, raw, value)
+		}
+		values = append(values, value)
 	}
-	return value
+	return values, nil
 }
 
 // kubeClient prefers in-cluster credentials and falls back to the standard

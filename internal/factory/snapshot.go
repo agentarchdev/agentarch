@@ -17,7 +17,10 @@ type SnapshotAgent struct {
 	Skills       []string `json:"skills,omitempty"`
 	Instructions string   `json:"instructions"`
 	Image        string   `json:"image"`
-	Env          []EnvVar `json:"env,omitempty"`
+	// TeamImage marks an image the team pinned in runtime.yaml. The adapter
+	// omits the template command for one, so the image's entrypoint runs.
+	TeamImage bool     `json:"team_image,omitempty"`
+	Env       []EnvVar `json:"env,omitempty"`
 }
 
 // Snapshot is one immutable configuration version of one workspace.
@@ -83,6 +86,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 			Skills:       agent.Skills,
 			Instructions: agent.Instructions,
 			Image:        agent.Image,
+			TeamImage:    agent.TeamImage,
 			Env:          agent.Bundle.Env,
 		})
 	}

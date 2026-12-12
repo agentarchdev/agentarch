@@ -46,24 +46,25 @@ is not a team artifact.
 | Team | No entity; the workspace folder is the unit |
 | Project and board settings | YAML and snapshot shipped; the run pins the mapping at create |
 | Per-team run policy | YAML and snapshot shipped; create enforces timeout and budget bounds, and the workflow runs an approval gate |
-| A runtime image pinned by a team | No |
-| Skill content | No |
-| MCP servers | No field |
+| A runtime image pinned by a team | Yes; `runtime.yaml`, digest-pinned and checked against the platform registry allow-list |
+| Skill content | Yes; `skills/<name>/` published as an immutable ConfigMap and mounted at `/skills` |
+| MCP servers | Yes; `mcp.yaml`, rendered into `mcp.json` in the run Secret and mounted at `/run/secrets` |
 | Workflows | No; the run workflow is platform code |
 
-These capabilities are **specified in an approved design**: project and board
-settings, per-team run policy (timeout, budget cap, approval gate), runtimes a
-team pins by digest, skill content, and MCP servers. The loader, snapshot and
-publish layer accept all five; their control-plane and runtime behaviour lands
-in phases. Per-team policy is enforced: create computes the effective timeout
-and budget, refuses an over-cap request with `422`, and the workflow waits for
-an approval decision when the workspace requires one. A `max_seconds` or `max`
-must be paired with its `default_seconds` or `default`: publish rejects a max
-without one, because a silent request would otherwise fall back to the
-platform's timeout or to an uncapped key instead of staying under the team's
-ceiling
-([Run API › Policy and approval](run-api.md#policy-and-approval)). Do not treat
-a capability as available from the tree, CLI, or chart until its phase ships.
+All five capabilities ship. Per-team policy is enforced: create computes the
+effective timeout and budget, refuses an over-cap request with `422`, and the
+workflow waits for an approval decision when the workspace requires one. A
+`max_seconds` or `max` must be paired with its `default_seconds` or `default`:
+publish rejects a max without one, because a silent request would otherwise
+fall back to the platform's timeout or to an uncapped key instead of staying
+under the team's ceiling
+([Run API › Policy and approval](run-api.md#policy-and-approval)).
+Team-pinned runtime images, skill content and MCP servers are part of the
+run's pod contract: a team image runs its own entrypoint, skill content is
+mounted read-only at `/skills`, and MCP configuration reaches the pod only as
+the rendered `mcp.json` in its Secret. The registry allow-list fails closed: an
+empty `ALLOWED_IMAGE_REGISTRIES` refuses every `runtime.yaml` image, so a
+deployment that enables team images must name the registries it trusts.
 
 The source tree is:
 
@@ -72,8 +73,12 @@ factory/
 ├── catalog.yaml                  platform-owned: runtime bundles, model catalogue
 └── <workspace>/                  workspace slug; the folder name is the workspace id
     ├── factory.yaml              team defaults: runtime, model
-    └── agents/
-        └── <agent>.yaml          one agent: bundle, model, skills, instructions
+    ├── runtime.yaml              optional: digest-pinned image per bundle
+    ├── mcp.yaml                  optional: MCP servers and credential slots
+    ├── agents/
+    │   └── <agent>.yaml          one agent: bundle, model, skills, instructions
+    └── skills/
+        └── <skill>/SKILL.md      optional: workspace skill content
 ```
 
 ## Authoring
@@ -128,7 +133,8 @@ platform.
 # factory/catalog.yaml
 bundles:
   stub-shell:
-    image: busybox:1.36
+    # Digest-pinned: a tag would let the image move under a fixed version.
+    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
     default_model: deepseek-chat
     models:
       - deepseek-chat

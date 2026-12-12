@@ -11,7 +11,7 @@ import (
 const (
 	testCatalog = `bundles:
   stub-shell:
-    image: busybox:1.36
+    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
     default_model: deepseek-chat
     models:
       - deepseek-chat
@@ -59,6 +59,30 @@ func TestRunValidate(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "valid") {
 		t.Fatalf("stdout = %q, want a valid summary", stdout.String())
+	}
+}
+
+// The control plane refuses a malformed limit at startup. CI must not pass
+// with a silently defaulted value that disagrees with the platform.
+func TestRunValidateRejectsInvalidPolicyEnv(t *testing.T) {
+	t.Setenv("POLICY_MAX_TIMEOUT_SECONDS", "not-a-number")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"validate", "--source", validTree(t)}, &stdout, &stderr); code == 0 {
+		t.Fatal("run(validate) = 0, want the invalid environment rejected")
+	}
+	if !strings.Contains(stderr.String(), "POLICY_MAX_TIMEOUT_SECONDS") {
+		t.Fatalf("stderr = %q, want the variable named", stderr.String())
+	}
+}
+
+func TestRunValidateRejectsMalformedRegistryEnv(t *testing.T) {
+	t.Setenv("ALLOWED_IMAGE_REGISTRIES", "ghcr.io,,quay.io")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"validate", "--source", validTree(t)}, &stdout, &stderr); code == 0 {
+		t.Fatal("run(validate) = 0, want the malformed list rejected")
+	}
+	if !strings.Contains(stderr.String(), "ALLOWED_IMAGE_REGISTRIES") {
+		t.Fatalf("stderr = %q, want the variable named", stderr.String())
 	}
 }
 

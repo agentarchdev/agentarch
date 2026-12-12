@@ -287,6 +287,15 @@ func (f *fakeFactory) setProvenance(provenance factory.Provenance) {
 	f.snapshot.Provenance = provenance
 }
 
+// setRunInputs simulates a snapshot with skill content and MCP servers, so a
+// test can assert what create pins into the start request.
+func (f *fakeFactory) setRunInputs(skillsConfigMap string, servers map[string]factory.MCPServer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapshot.SkillsConfigMap = skillsConfigMap
+	f.snapshot.MCPServers = servers
+}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	return newHarnessWithOptions(t, 0, testStartupTimeout)
@@ -727,6 +736,56 @@ func TestCreateRunMissingSnapshotIsRejected(t *testing.T) {
 	}
 	if generated, _, _ := h.keys.stats(); generated != 0 {
 		t.Fatalf("keys minted = %d, want none", generated)
+	}
+}
+
+// A preflight finding is the platform refusing before it mints a key: a
+// missing skills ConfigMap or MCP credential Secret is a 422 that names it.
+func TestCreateRunMissingPrerequisiteIsRejected(t *testing.T) {
+	h := newHarness(t)
+	h.factory.setError(&factory.PreflightError{
+		Problem: `mcp server "github" needs Secret control-plane/agento-mcp-ws-1-github, which is missing`,
+	})
+	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-missing-prereq")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+	}
+	detail, _ := decode(t, rec)["detail"].(string)
+	if !strings.Contains(detail, "agento-mcp-ws-1-github") {
+		t.Fatalf("detail = %q, want the missing Secret named", detail)
+	}
+	if generated, _, _ := h.keys.stats(); generated != 0 {
+		t.Fatalf("keys minted = %d, want none", generated)
+	}
+	if starts := h.workflow.started(); len(starts) != 0 {
+		t.Fatalf("workflow starts = %d, want none", len(starts))
+	}
+}
+
+// Create pins the skills ConfigMap and the MCP server declarations into the
+// start request; a later publish cannot change what the run mounts.
+func TestCreateRunPinsSkillsAndMCPServers(t *testing.T) {
+	h := newHarness(t)
+	h.factory.setRunInputs("agento-factory-skills-ws-1-abc123", map[string]factory.MCPServer{
+		"github": {
+			Endpoint:   "https://mcp.acme.internal/github",
+			Transport:  "http",
+			Credential: "github",
+		},
+	})
+	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-pinned-inputs")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	starts := h.workflow.started()
+	if len(starts) != 1 {
+		t.Fatalf("workflow starts = %d, want 1", len(starts))
+	}
+	if starts[0].SkillsConfigMap != "agento-factory-skills-ws-1-abc123" {
+		t.Fatalf("start skills ConfigMap = %q, want the pinned name", starts[0].SkillsConfigMap)
+	}
+	if starts[0].MCPServers["github"].Credential != "github" {
+		t.Fatalf("start MCP servers = %+v, want the declared slot", starts[0].MCPServers)
 	}
 }
 

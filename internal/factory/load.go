@@ -28,8 +28,9 @@ type LoadOptions struct {
 	// workspace's definitions can land before the platform enables it.
 	Workspaces []string
 	// AllowedRegistries is the platform's registry allow-list for team images
-	// in runtime.yaml. Empty leaves the list unconfigured: the digest rule
-	// still applies, but no registry is refused.
+	// in runtime.yaml. It fails closed: empty refuses every team image, so a
+	// deployment that has not named its registries cannot publish one. A tree
+	// without runtime images loads either way.
 	AllowedRegistries []string
 	// MCPHosts is the platform's allow-list for mcp.yaml endpoints. Empty
 	// approves no host, so a workspace that declares a server must have the

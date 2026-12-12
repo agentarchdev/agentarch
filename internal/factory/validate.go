@@ -48,8 +48,10 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 			"unknown runtime bundle %q: bundles are defined in catalog.yaml", runtime))
 	}
 	image := bundle.Image
+	teamImage := false
 	if override, ok := runtimeImages[runtime]; ok {
 		image = override
+		teamImage = true
 	}
 
 	model := raw.Model
@@ -108,6 +110,7 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 		Name:         raw.Agent,
 		Runtime:      runtime,
 		Image:        image,
+		TeamImage:    teamImage,
 		Model:        model,
 		Skills:       raw.Skills,
 		Instructions: raw.Instructions,

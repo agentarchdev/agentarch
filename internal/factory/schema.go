@@ -35,7 +35,10 @@ type Catalog struct {
 // Bundle is one pinned runtime a team may select. The platform owns its image,
 // tools, environment, and the model allowance; a team only names it.
 type Bundle struct {
-	// Image is the agent container image, pinned by tag or digest.
+	// Image is the agent container image, pinned by digest. The catalogue is
+	// platform-owned, so it is not checked against the team registry
+	// allow-list, but a moving tag would make the snapshot's digest lie about
+	// what runs.
 	Image string `yaml:"image"`
 	// DefaultModel is used when neither the agent nor the workspace settings
 	// name a model.
@@ -109,9 +112,12 @@ type agentFile struct {
 // Agent is a validated, resolved agent. Defaults are already applied and the
 // bundle is already looked up, so readers do not re-resolve anything.
 type Agent struct {
-	Name         string
-	Runtime      string
-	Image        string
+	Name    string
+	Runtime string
+	Image   string
+	// TeamImage is true when runtime.yaml pinned Image for the bundle. The run
+	// then uses the image's own entrypoint instead of the catalogue runner.
+	TeamImage    bool
 	Model        string
 	Skills       []string
 	Instructions string

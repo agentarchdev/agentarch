@@ -54,6 +54,10 @@ spec:
           #   AGENTO_CONFIG_VERSION   the factory snapshot digest
           #   AGENTO_INSTRUCTIONS     the agent's prompt; empty keeps the stub
           #   AGENTO_SKILLS           comma-separated skill names; empty is none
+          #   AGENTO_SKILLS_DIR       /skills when the run mounts skill content
+          #   AGENTO_MCP_CONFIG       /run/secrets/mcp.json when the workspace
+          #                           declares MCP servers
+          #   HOME                    /home/agent, a writable emptyDir
           #   AGENTO_OTEL_RESOURCE    OTLP/JSON resource attributes (array)
           #   AGENTO_OTEL_SPAN_ATTRS  OTLP/JSON span attributes (array contents)
           # Both attribute values are encoded by the adapter, so an identifier
@@ -107,6 +111,15 @@ spec:
                 echo "agento-run-span: failed"
               fi
               sleep {{ $sandbox.runSeconds | default 20 }}
+          # The root filesystem stays read-only. A harness needs somewhere to
+          # write, so /tmp and $HOME are emptyDirs; the adapter sets HOME to
+          # /home/agent. The adapter adds the per-run /skills and /run/secrets
+          # mounts; they cannot live here because their names change per run.
+          volumeMounts:
+            - name: agento-tmp
+              mountPath: /tmp
+            - name: agento-home
+              mountPath: /home/agent
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -120,4 +133,9 @@ spec:
             limits:
               cpu: 100m
               memory: 64Mi
+      volumes:
+        - name: agento-tmp
+          emptyDir: {}
+        - name: agento-home
+          emptyDir: {}
 {{- end }}

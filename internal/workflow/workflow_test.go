@@ -29,6 +29,7 @@ type fakeRuntime struct {
 	statusCalls int
 	creates     []sandbox.RunRequest
 	createErr   error
+	statusErr   error
 	cancels     int
 }
 
@@ -45,6 +46,9 @@ func (f *fakeRuntime) Create(_ context.Context, req sandbox.RunRequest) (sandbox
 func (f *fakeRuntime) Status(context.Context, sandbox.RunRef) (sandbox.RunState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.statusErr != nil {
+		return "", f.statusErr
+	}
 	if len(f.states) == 0 {
 		return sandbox.RunRunning, nil
 	}
@@ -471,6 +475,36 @@ func TestRunWorkflowStartupBudgetExpires(t *testing.T) {
 	}
 	if strings.Contains(*view.Run.Error, "could not observe") {
 		t.Fatalf("run error = %q, want the startup outcome, not could not observe", *view.Run.Error)
+	}
+	assertHistory(t, view.StatusHistory, runs.StatusPending, runs.StatusFailed)
+	assertOneRevoke(t, env)
+}
+
+// An unpullable image is diagnosed by the adapter and is not retried: the run
+// fails with the reason instead of spending the readiness budget on a pull
+// that cannot succeed.
+func TestRunWorkflowUnpullableImageFailsFast(t *testing.T) {
+	image := "ghcr.io/acme/runner@sha256:" + strings.Repeat("a", 64)
+	env := newTestEnv(t, sandbox.RunPending)
+	env.runtime.statusErr = &sandbox.ImagePullError{Image: image, Reason: "ErrImagePull"}
+	in := testInput()
+	// A long budget proves the failure did not wait for it.
+	in.StartupTimeout = time.Hour
+	in.Timeout = time.Second
+
+	started := time.Now()
+	view, err := env.executeInput(t, in, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if view.Run.Error == nil || *view.Run.Error != "run pod cannot pull image "+image+": ErrImagePull" {
+		t.Fatalf("run error = %v, want the pull reason", view.Run.Error)
+	}
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Fatalf("failure took %s, want it to fail fast rather than retry", elapsed)
 	}
 	assertHistory(t, view.StatusHistory, runs.StatusPending, runs.StatusFailed)
 	assertOneRevoke(t, env)
