@@ -180,7 +180,27 @@ uses a remote MCP server needs that host added to `egressProxy.hosts`.
 
 The adapter injects `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` into every run
 pod. `NO_PROXY` keeps the gateway, the Collector and every `.svc` name on the
-direct path, so model and telemetry traffic never goes through the proxy.
+direct path, so model and telemetry traffic never goes through the proxy — for
+a client that honours it.
+
+Not every client does. busybox `wget` reads `HTTP_PROXY` and ignores
+`NO_PROXY`, and busybox is what the stub runner uses. A client like that must
+disable proxying for its own in-cluster calls: the stub passes wget's `-Y off`
+for the gateway request and for the OTLP export. This matters for any team
+image as much as for the stub, and the failure is easy to misread:
+
+- the model call fails with a 403 whose body names an in-cluster host, because
+  the proxy refuses everything outside `egressProxy.hosts`;
+- the OTLP export fails silently, so the run looks fine and its trace is simply
+  missing.
+
+The proxy deliberately does not allow-list cluster services, and widening it
+would let the proxy reach any service the run itself cannot. The fix belongs in
+the client: opt out of proxying for the gateway, the Collector and any other
+`.svc` address, and keep the proxy for external hosts. A coding harness that
+clones over HTTPS or fetches modules still goes through the proxy and its
+allow-list. `scripts/check_egress_policy.py` fails the chart check if the stub
+runner loses `-Y off` on either in-cluster call.
 
 The CNI installs a new pod's egress rules a moment after the pod starts. In
 that window a connection the policy admits can still be refused, and the
