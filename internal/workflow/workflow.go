@@ -67,6 +67,14 @@ type Input struct {
 	CreatedAt   time.Time         `json:"created_at"`
 	Namespace   string            `json:"namespace"`
 	Timeout     time.Duration     `json:"timeout"`
+	// ConfigVersion is the factory snapshot the create resolved.
+	ConfigVersion string `json:"config_version,omitempty"`
+	// ModelSource records whether the agent's default or the request chose
+	// the model.
+	ModelSource string `json:"model_source,omitempty"`
+	// Definition is the resolved agent pinned at create. It is copied into
+	// workflow state, so a later snapshot cannot change this run.
+	Definition runs.AgentConfig `json:"definition,omitempty"`
 	// StartupTimeout is how long the Sandbox may take to become ready. It is
 	// platform configuration, so it is not part of the run's public timeout.
 	StartupTimeout time.Duration `json:"startup_timeout"`
@@ -76,19 +84,22 @@ type Input struct {
 // request.
 func InputFromRequest(req runs.StartRequest) Input {
 	return Input{
-		RunID:       req.Run.ID,
-		WorkspaceID: req.Run.WorkspaceID,
-		ProjectID:   req.Run.ProjectID,
-		SpecID:      req.Run.SpecID,
-		Agent:       req.Run.Agent,
-		Model:       req.Run.Model,
-		KeyAlias:    req.Run.KeyAlias,
-		PodName:     req.Run.PodName,
-		BudgetUSD:   req.Run.BudgetUSD,
-		ExternalRef: req.Run.ExternalRef,
-		CreatedAt:   req.Run.CreatedAt,
-		Namespace:   req.Namespace,
-		Timeout:     req.Timeout,
+		RunID:         req.Run.ID,
+		WorkspaceID:   req.Run.WorkspaceID,
+		ProjectID:     req.Run.ProjectID,
+		SpecID:        req.Run.SpecID,
+		Agent:         req.Run.Agent,
+		Model:         req.Run.Model,
+		KeyAlias:      req.Run.KeyAlias,
+		PodName:       req.Run.PodName,
+		BudgetUSD:     req.Run.BudgetUSD,
+		ExternalRef:   req.Run.ExternalRef,
+		CreatedAt:     req.Run.CreatedAt,
+		Namespace:     req.Namespace,
+		Timeout:       req.Timeout,
+		ConfigVersion: req.Run.ConfigVersion,
+		ModelSource:   req.Run.ModelSource,
+		Definition:    req.Run.Definition,
 	}
 }
 
@@ -103,19 +114,22 @@ func (in Input) Lifetime() time.Duration {
 
 func (in Input) run() runs.Run {
 	return runs.Run{
-		ID:          in.RunID,
-		WorkspaceID: in.WorkspaceID,
-		ProjectID:   in.ProjectID,
-		SpecID:      in.SpecID,
-		Agent:       in.Agent,
-		Model:       in.Model,
-		Status:      runs.StatusPending,
-		KeyAlias:    in.KeyAlias,
-		PodName:     in.PodName,
-		BudgetUSD:   in.BudgetUSD,
-		ExternalRef: in.ExternalRef,
-		CreatedAt:   in.CreatedAt,
-		UpdatedAt:   in.CreatedAt,
+		ID:            in.RunID,
+		WorkspaceID:   in.WorkspaceID,
+		ProjectID:     in.ProjectID,
+		SpecID:        in.SpecID,
+		Agent:         in.Agent,
+		Model:         in.Model,
+		Status:        runs.StatusPending,
+		KeyAlias:      in.KeyAlias,
+		PodName:       in.PodName,
+		BudgetUSD:     in.BudgetUSD,
+		ExternalRef:   in.ExternalRef,
+		ConfigVersion: in.ConfigVersion,
+		ModelSource:   in.ModelSource,
+		Definition:    in.Definition,
+		CreatedAt:     in.CreatedAt,
+		UpdatedAt:     in.CreatedAt,
 	}
 }
 

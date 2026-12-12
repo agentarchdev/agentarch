@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/bolacha/agento/internal/factory"
 	"github.com/bolacha/agento/internal/litellm"
 	"github.com/bolacha/agento/internal/runs"
 )
@@ -36,7 +38,7 @@ type createRequest struct {
 	ProjectID      string            `json:"project_id"`
 	SpecID         string            `json:"spec_id"`
 	Agent          string            `json:"agent"`
-	Model          string            `json:"model"`
+	Model          *string           `json:"model"`
 	BudgetUSD      *float64          `json:"budget_usd"`
 	TimeoutSeconds *int              `json:"timeout_seconds"`
 	ExternalRef    *runs.ExternalRef `json:"external_ref"`
@@ -52,8 +54,8 @@ func (req createRequest) validate() error {
 		return errors.New("spec_id is required")
 	case req.Agent == "":
 		return errors.New("agent is required")
-	case req.Model == "":
-		return errors.New("model is required")
+	case req.Model != nil && strings.TrimSpace(*req.Model) == "":
+		return errors.New("model must not be empty when provided")
 	case req.BudgetUSD != nil && *req.BudgetUSD <= 0:
 		return errors.New("budget_usd must be greater than 0")
 	case req.TimeoutSeconds != nil && *req.TimeoutSeconds < 1:
@@ -67,6 +69,76 @@ func (req createRequest) validate() error {
 	default:
 		return nil
 	}
+}
+
+// resolvedAgent is what a create pinned: the agent definition, the model the
+// run will ask for, and the version that produced it.
+type resolvedAgent struct {
+	definition  runs.AgentConfig
+	model       string
+	modelSource string
+	version     string
+}
+
+// rejection marks a create the platform refuses before any work, with a
+// message that names what is wrong.
+type rejection struct{ problem string }
+
+func (r *rejection) Error() string { return r.problem }
+
+// resolveAgent reads the workspace's current snapshot and copies one agent out
+// of it. The read happens once, here: the workflow never consults the snapshot,
+// so a later change cannot alter an in-flight run.
+func (h *handlers) resolveAgent(ctx context.Context, req createRequest) (resolvedAgent, error) {
+	if h.deps.Factory == nil {
+		return resolvedAgent{}, errors.New("agent definitions are not configured")
+	}
+	snapshot, err := h.deps.Factory.Current(ctx, req.WorkspaceID)
+	if err != nil {
+		return resolvedAgent{}, err
+	}
+	agent, ok := snapshot.Agent(req.Agent)
+	if !ok {
+		return resolvedAgent{}, &rejection{problem: fmt.Sprintf(
+			"agent %q is not defined in factory snapshot %s (version %s)",
+			req.Agent, snapshot.Name, snapshot.Version,
+		)}
+	}
+
+	resolved := resolvedAgent{
+		definition: runs.AgentConfig{
+			Name:         agent.Name,
+			Runtime:      agent.Runtime,
+			Image:        agent.Image,
+			Model:        agent.Model,
+			Skills:       agent.Skills,
+			Instructions: agent.Instructions,
+			Env:          envFromFactory(agent.Env),
+		},
+		model:       agent.Model,
+		modelSource: "agent",
+		version:     snapshot.Version,
+	}
+	if req.Model != nil {
+		resolved.model = *req.Model
+		resolved.modelSource = "request"
+	}
+	return resolved, nil
+}
+
+func envFromFactory(entries []factory.EnvVar) []runs.EnvVar {
+	if len(entries) == 0 {
+		return nil
+	}
+	converted := make([]runs.EnvVar, 0, len(entries))
+	for _, entry := range entries {
+		converted = append(converted, runs.EnvVar{Name: entry.Name, Value: entry.Value})
+		if entry.SecretKeyRef != nil {
+			converted[len(converted)-1].SecretName = entry.SecretKeyRef.Name
+			converted[len(converted)-1].SecretKey = entry.SecretKeyRef.Key
+		}
+	}
+	return converted
 }
 
 // runCreated is Run plus the key that is returned exactly once.
@@ -115,6 +187,26 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The agent is resolved before a key is minted or a run is stored: a
+	// missing snapshot or an unknown agent rejects the create with the object
+	// and name in the problem, and no pod is ever created.
+	resolved, err := h.resolveAgent(r.Context(), req)
+	if err != nil {
+		var declined *rejection
+		switch {
+		case errors.As(err, &declined), errors.Is(err, factory.ErrNotConfigured):
+			writeProblem(w, r, http.StatusUnprocessableEntity, err.Error())
+		default:
+			outcome = "error"
+			if h.deps.Logger != nil {
+				h.deps.Logger.Error("resolve run agent failed",
+					"workspace_id", req.WorkspaceID, "agent", req.Agent, "error", err)
+			}
+			writeProblem(w, r, http.StatusInternalServerError, "could not resolve the agent definition")
+		}
+		return
+	}
+
 	id, err := newID()
 	if err != nil {
 		writeProblem(w, r, http.StatusInternalServerError, "could not allocate a run id")
@@ -128,10 +220,16 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		ProjectID:   req.ProjectID,
 		SpecID:      req.SpecID,
 		Agent:       req.Agent,
-		Model:       req.Model,
+		Model:       resolved.model,
 		Status:      runs.StatusPending,
 		KeyAlias:    "run-" + id,
 		ExternalRef: req.ExternalRef,
+		// The resolved snapshot and the model decision travel with the run,
+		// so a read shows which definition produced it and whether the
+		// request overrode the agent's default.
+		ConfigVersion: resolved.version,
+		ModelSource:   resolved.modelSource,
+		Definition:    resolved.definition,
 		// The adapter names the Sandbox and its pod run-<id>. Setting it here
 		// keeps the create response unchanged now that the workflow creates
 		// the Sandbox.

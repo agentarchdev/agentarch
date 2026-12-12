@@ -37,6 +37,10 @@ const (
 	envOTELResourceAttr = "OTEL_RESOURCE_ATTRIBUTES"
 	envOTLPEndpoint     = "OTEL_EXPORTER_OTLP_ENDPOINT"
 	envModel            = "AGENTO_MODEL"
+	envRuntime          = "AGENTO_RUNTIME"
+	envConfigVersion    = "AGENTO_CONFIG_VERSION"
+	envInstructions     = "AGENTO_INSTRUCTIONS"
+	envSkills           = "AGENTO_SKILLS"
 	// The shell runner has no OTel SDK, so the adapter renders the OTLP/JSON
 	// forms it needs. Both are JSON-encoded here: an identifier or model
 	// cannot break the payload the pod posts.
@@ -52,6 +56,27 @@ const (
 )
 
 var (
+	// reservedEnv names are injected by the adapter and may not be shadowed by
+	// a bundle's environment.
+	reservedEnv = map[string]bool{
+		envOpenAIBaseURL:    true,
+		envOpenAIAPIKey:     true,
+		envClaimsJWT:        true,
+		envOTELResourceAttr: true,
+		envOTLPEndpoint:     true,
+		envModel:            true,
+		envRuntime:          true,
+		envConfigVersion:    true,
+		envInstructions:     true,
+		envSkills:           true,
+		envOTELResource:     true,
+		envOTELSpanAttrs:    true,
+	}
+)
+
+var (
+	// sandboxGVR is the agents.x-k8s.io group; sandboxTemplateGVR is the
+	// extensions group. Both are named below with their real resource kind.
 	sandboxGVR = schema.GroupVersionResource{
 		Group: "agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxes",
 	}
@@ -303,47 +328,87 @@ func (a *Adapter) bestEffortDelete(ctx context.Context, secretName, sandboxName 
 	}
 }
 
-// runEnv is the per-run environment. Credentials are secretKeyRefs; only the
-// gateway URL, telemetry endpoint, and resource attributes are literals.
+// runEnv is the per-run environment. The bundle's platform-owned entries come
+// first; the adapter's own entries follow, so a bundle cannot shadow a
+// server-supplied value.
 func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string]any {
-	return []map[string]any{
-		{
+	env := bundleEnv(req.Env)
+	env = append(env,
+		map[string]any{
 			"name":  envOpenAIBaseURL,
 			"value": a.gatewayURL,
 		},
-		{
+		map[string]any{
 			"name": envOpenAIAPIKey,
 			"valueFrom": map[string]any{
 				"secretKeyRef": map[string]any{"name": secretName, "key": secretKeyOpenAI},
 			},
 		},
-		{
+		map[string]any{
 			"name": envClaimsJWT,
 			"valueFrom": map[string]any{
 				"secretKeyRef": map[string]any{"name": secretName, "key": secretKeyClaims},
 			},
 		},
-		{
+		map[string]any{
 			"name":  envOTELResourceAttr,
 			"value": otelResourceAttributes(req),
 		},
-		{
+		map[string]any{
 			"name":  envOTELResource,
 			"value": otelResourceJSON(req),
 		},
-		{
+		map[string]any{
 			"name":  envOTELSpanAttrs,
 			"value": otelSpanAttrsJSON(req),
 		},
-		{
+		map[string]any{
 			"name":  envModel,
 			"value": req.Model,
 		},
-		{
+		map[string]any{
 			"name":  envOTLPEndpoint,
 			"value": a.otlpEndpoint,
 		},
+	)
+	if req.Runtime != "" {
+		env = append(env, map[string]any{"name": envRuntime, "value": req.Runtime})
 	}
+	if req.ConfigVersion != "" {
+		env = append(env, map[string]any{"name": envConfigVersion, "value": req.ConfigVersion})
+	}
+	if req.Instructions != "" {
+		env = append(env, map[string]any{"name": envInstructions, "value": req.Instructions})
+	}
+	if len(req.Skills) > 0 {
+		env = append(env, map[string]any{"name": envSkills, "value": strings.Join(req.Skills, ",")})
+	}
+	return env
+}
+
+// bundleEnv converts a bundle's entries and drops any name the adapter owns.
+// A bundle is platform configuration, but the server's per-run values win.
+func bundleEnv(entries []sandbox.EnvVar) []map[string]any {
+	if len(entries) == 0 {
+		return nil
+	}
+	env := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Name == "" || reservedEnv[entry.Name] {
+			continue
+		}
+		if entry.SecretName != "" {
+			env = append(env, map[string]any{
+				"name": entry.Name,
+				"valueFrom": map[string]any{
+					"secretKeyRef": map[string]any{"name": entry.SecretName, "key": entry.SecretKey},
+				},
+			})
+			continue
+		}
+		env = append(env, map[string]any{"name": entry.Name, "value": entry.Value})
+	}
+	return env
 }
 
 // otelResourceAttributes joins the run identifiers in the
@@ -355,6 +420,7 @@ func otelResourceAttributes(req sandbox.RunRequest) string {
 		"app.project_id=" + url.QueryEscape(req.Attributes.ProjectID),
 		"app.spec_id=" + url.QueryEscape(req.Attributes.SpecID),
 		"gen_ai.agent.name=" + url.QueryEscape(req.Attributes.Agent),
+		"agento.config.version=" + url.QueryEscape(req.ConfigVersion),
 		"user_api_key_alias=" + url.QueryEscape(req.KeyAlias),
 	}
 	return strings.Join(pairs, ",")
@@ -385,6 +451,7 @@ func otelResourceJSON(req sandbox.RunRequest) string {
 		stringAttribute("app.project_id", req.Attributes.ProjectID),
 		stringAttribute("app.spec_id", req.Attributes.SpecID),
 		stringAttribute("gen_ai.agent.name", req.Attributes.Agent),
+		stringAttribute("agento.config.version", req.ConfigVersion),
 		stringAttribute("user_api_key_alias", req.KeyAlias),
 		stringAttribute("agento.run.id", req.RunID),
 	})

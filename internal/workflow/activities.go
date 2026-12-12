@@ -89,13 +89,19 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 	}
 	started := time.Now()
 	ref, err := a.Runtime.Create(ctx, sandbox.RunRequest{
-		RunID:      in.RunID,
-		Namespace:  namespace,
-		SecretName: "run-" + in.RunID,
-		Key:        key,
-		Claims:     token,
-		Model:      in.Model,
-		KeyAlias:   in.KeyAlias,
+		RunID:         in.RunID,
+		Namespace:     namespace,
+		SecretName:    "run-" + in.RunID,
+		Key:           key,
+		Claims:        token,
+		Model:         in.Model,
+		KeyAlias:      in.KeyAlias,
+		Runtime:       in.Definition.Runtime,
+		ConfigVersion: in.ConfigVersion,
+		Instructions:  in.Definition.Instructions,
+		Skills:        in.Definition.Skills,
+		Env:           envVars(in.Definition.Env),
+		Image:         in.Definition.Image,
 		Attributes: sandbox.Attributes{
 			WorkspaceID: in.WorkspaceID,
 			ProjectID:   in.ProjectID,
@@ -106,6 +112,23 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 	})
 	a.Metrics.SandboxCreate(time.Since(started))
 	return ref, err
+}
+
+// envVars converts the run's resolved environment to the adapter's shape.
+func envVars(env []runs.EnvVar) []sandbox.EnvVar {
+	if len(env) == 0 {
+		return nil
+	}
+	converted := make([]sandbox.EnvVar, 0, len(env))
+	for _, entry := range env {
+		converted = append(converted, sandbox.EnvVar{
+			Name:       entry.Name,
+			Value:      entry.Value,
+			SecretName: entry.SecretName,
+			SecretKey:  entry.SecretKey,
+		})
+	}
+	return converted
 }
 
 // WaitReady watches until the Sandbox is running or has already reached a

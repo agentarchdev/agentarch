@@ -37,6 +37,15 @@ type Attributes struct {
 	Agent       string
 }
 
+// EnvVar is one environment entry a runtime bundle contributes. Value and
+// SecretName/SecretKey are mutually exclusive.
+type EnvVar struct {
+	Name       string
+	Value      string
+	SecretName string
+	SecretKey  string
+}
+
 // RunRequest is everything a runtime adapter needs to create an agent pod.
 type RunRequest struct {
 	RunID     string
@@ -55,6 +64,18 @@ type RunRequest struct {
 	// KeyAlias is the run's virtual-key alias. It joins the pod's telemetry
 	// to the LiteLLM spans for the same request.
 	KeyAlias string
+	// Runtime is the bundle name the definition selected.
+	Runtime string
+	// ConfigVersion is the factory snapshot digest the run resolved.
+	ConfigVersion string
+	// Instructions is the agent's prompt, carried to the pod as an
+	// environment variable. Empty leaves the template's stub prompt.
+	Instructions string
+	// Skills are the skill names the agent selected. Empty leaves the
+	// template's stub behavior.
+	Skills []string
+	// Env is the platform-owned environment the bundle contributes.
+	Env []EnvVar
 	// Attributes become pod labels and OTEL_RESOURCE_ATTRIBUTES entries.
 	Attributes Attributes
 	// Timeout is the Sandbox's wall-clock lifetime, not the agent's execution

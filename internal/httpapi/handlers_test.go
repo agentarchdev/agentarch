@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/bolacha/agento/internal/auth"
+	"github.com/bolacha/agento/internal/factory"
 	"github.com/bolacha/agento/internal/httpapi"
 	"github.com/bolacha/agento/internal/litellm"
 	"github.com/bolacha/agento/internal/metrics"
@@ -151,6 +152,68 @@ type harness struct {
 	keys     *fakeKeys
 	workflow *fakeWorkflow
 	metrics  *metrics.Metrics
+	factory  *fakeFactory
+}
+
+// fakeFactory serves one snapshot. The zero value is not usable; newFakeFactory
+// supplies the acceptance definition the existing request bodies name.
+type fakeFactory struct {
+	mu       sync.Mutex
+	snapshot factory.Snapshot
+	err      error
+	calls    []string
+}
+
+func newFakeFactory() *fakeFactory {
+	return &fakeFactory{snapshot: factory.Snapshot{
+		Workspace: "ws-1",
+		Name:      "agento-factory-ws-1-abc123",
+		Version:   "abc123",
+		Settings:  factory.Settings{Runtime: "stub-shell", Model: "deepseek-chat"},
+		Agents: map[string]factory.SnapshotAgent{
+			"coder": {
+				Name:         "coder",
+				Runtime:      "stub-shell",
+				Model:        "deepseek-chat",
+				Skills:       []string{"go-testing"},
+				Instructions: "Reply with exactly: agento-run-ok",
+				Image:        "busybox:1.36",
+				Env:          []factory.EnvVar{{Name: "AGENTO_RUNNER", Value: "stub-shell"}},
+			},
+			// Used by the idempotency-conflict test: a different agent name
+			// with the same body shape must pass resolution and then conflict
+			// on the request hash.
+			"other": {
+				Name:         "other",
+				Runtime:      "stub-shell",
+				Model:        "deepseek-chat",
+				Instructions: "Reply with exactly: agento-run-ok",
+				Image:        "busybox:1.36",
+			},
+		},
+	}}
+}
+
+func (f *fakeFactory) Current(_ context.Context, workspace string) (factory.Snapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, workspace)
+	if f.err != nil {
+		return factory.Snapshot{}, f.err
+	}
+	return f.snapshot, nil
+}
+
+func (f *fakeFactory) resolveCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+func (f *fakeFactory) setError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
 }
 
 func newHarness(t *testing.T) *harness {
@@ -179,6 +242,7 @@ func newHarnessWithOptions(t *testing.T, keyTTL, startup time.Duration) *harness
 	keys := &fakeKeys{}
 	runWorkflow := &fakeWorkflow{}
 	metricSet := metrics.New()
+	factoryProvider := newFakeFactory()
 	handler := httpapi.New(httpapi.Deps{
 		Store:          store,
 		Projection:     store,
@@ -186,12 +250,14 @@ func newHarnessWithOptions(t *testing.T, keyTTL, startup time.Duration) *harness
 		KeyTTL:         keyTTL,
 		StartupTimeout: startup,
 		Workflow:       runWorkflow,
+		Factory:        factoryProvider,
 		UserAuth:       userAuth,
 		InternalAuth:   auth.NewInternal(internalToken),
 		Metrics:        metricSet,
 	})
 	return &harness{
-		handler: handler, store: store, keys: keys, workflow: runWorkflow, metrics: metricSet,
+		handler: handler, store: store, keys: keys, workflow: runWorkflow,
+		metrics: metricSet, factory: factoryProvider,
 	}
 }
 
@@ -466,6 +532,137 @@ func TestCreateRunResponse(t *testing.T) {
 	}
 	if _, ok := decode(t, read)["key"]; ok {
 		t.Fatal("GET exposed the virtual key")
+	}
+}
+
+const bodyWithoutModel = `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder"}`
+
+func TestCreateRunModelDefaultsToAgent(t *testing.T) {
+	h := newHarness(t)
+	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-default")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	body := decode(t, rec)
+	if body["model_source"] != "agent" {
+		t.Fatalf("model_source = %v, want agent", body["model_source"])
+	}
+	if body["config_version"] != "abc123" {
+		t.Fatalf("config_version = %v, want abc123", body["config_version"])
+	}
+
+	starts := h.workflow.started()
+	if len(starts) != 1 {
+		t.Fatalf("workflow starts = %d, want 1", len(starts))
+	}
+	run := starts[0].Run
+	if run.Model != "deepseek-chat" {
+		t.Fatalf("workflow model = %q, want the agent default", run.Model)
+	}
+	if run.Definition.Name != "coder" || run.Definition.Image != "busybox:1.36" ||
+		run.Definition.Instructions != "Reply with exactly: agento-run-ok" ||
+		len(run.Definition.Skills) != 1 || run.Definition.Skills[0] != "go-testing" ||
+		len(run.Definition.Env) != 1 {
+		t.Fatalf("workflow definition = %+v, want the resolved agent", run.Definition)
+	}
+
+	requests := h.keys.generateRequests()
+	if len(requests) != 1 || len(requests[0].Models) != 1 || requests[0].Models[0] != "deepseek-chat" {
+		t.Fatalf("key requests = %+v, want the agent's model scoped", requests)
+	}
+
+	read := h.do(t, "GET", "/v1/runs/"+body["id"].(string), userToken, "", "")
+	if read.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", read.Code)
+	}
+	echoed := decode(t, read)
+	if echoed["config_version"] != "abc123" || echoed["model_source"] != "agent" {
+		t.Fatalf("GET reader fields = %v/%v, want abc123/agent",
+			echoed["config_version"], echoed["model_source"])
+	}
+}
+
+func TestCreateRunModelOverrideIsRecorded(t *testing.T) {
+	h := newHarness(t)
+	body := `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder","model":"other-model"}`
+	rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-override")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	created := decode(t, rec)
+	if created["model_source"] != "request" {
+		t.Fatalf("model_source = %v, want request", created["model_source"])
+	}
+	starts := h.workflow.started()
+	if len(starts) != 1 || starts[0].Run.Model != "other-model" {
+		t.Fatalf("workflow run = %+v, want the request model", starts)
+	}
+	if starts[0].Run.Definition.Model != "deepseek-chat" {
+		t.Fatalf("definition model = %q, want the agent default kept", starts[0].Run.Definition.Model)
+	}
+	requests := h.keys.generateRequests()
+	if len(requests) != 1 || requests[0].Models[0] != "other-model" {
+		t.Fatalf("key requests = %+v, want the override scoped", requests)
+	}
+}
+
+func TestCreateRunUnknownAgentNamesIt(t *testing.T) {
+	h := newHarness(t)
+	body := strings.Replace(bodyWithoutModel, `"agent":"coder"`, `"agent":"missing"`, 1)
+	rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-missing-agent")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+	}
+	detail, _ := decode(t, rec)["detail"].(string)
+	for _, want := range []string{`agent "missing"`, "agento-factory-ws-1-abc123"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("detail = %q, want %q", detail, want)
+		}
+	}
+	if generated, _, _ := h.keys.stats(); generated != 0 {
+		t.Fatalf("keys minted = %d, want none before the agent resolves", generated)
+	}
+	if starts := h.workflow.started(); len(starts) != 0 {
+		t.Fatalf("workflow starts = %d, want none", len(starts))
+	}
+}
+
+func TestCreateRunMissingSnapshotIsRejected(t *testing.T) {
+	h := newHarness(t)
+	h.factory.setError(fmt.Errorf("%w: ConfigMap control-plane/agento-factory-ws-1 is missing",
+		factory.ErrNotConfigured))
+	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-no-snapshot")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+	}
+	detail, _ := decode(t, rec)["detail"].(string)
+	if !strings.Contains(detail, "agento-factory-ws-1") {
+		t.Fatalf("detail = %q, want the missing object named", detail)
+	}
+	if generated, _, _ := h.keys.stats(); generated != 0 {
+		t.Fatalf("keys minted = %d, want none", generated)
+	}
+}
+
+func TestCreateRunFactoryReadFailureIs500(t *testing.T) {
+	h := newHarness(t)
+	h.factory.setError(errors.New("api server unavailable"))
+	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-factory-500")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCreateRunEmptyModelIsRejected(t *testing.T) {
+	h := newHarness(t)
+	body := strings.Replace(bodyWithoutModel, `"agent":"coder"`, `"agent":"coder","model":""`, 1)
+	rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-empty-model")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+	}
+	detail, _ := decode(t, rec)["detail"].(string)
+	if !strings.Contains(detail, "model must not be empty") {
+		t.Fatalf("detail = %q, want the model field named", detail)
 	}
 }
 

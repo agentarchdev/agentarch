@@ -311,6 +311,13 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Run creation reads the workspace's current factory snapshot, and the
+	// optional sync loop writes new ones. Both use the same typed client.
+	factoryClient, err := buildKubeClient()
+	if err != nil {
+		return err
+	}
+	factoryReader := factory.Reader{Client: factoryClient, Namespace: namespace}
 	temporalHostPort, err := config.TemporalHostPort()
 	if err != nil {
 		return err
@@ -404,6 +411,7 @@ func run(logger *slog.Logger) error {
 		StartupTimeout:   startupTimeout,
 		Workflow:         runworkflow.NewStarter(temporalClient, taskQueue, startupTimeout),
 		SandboxNamespace: namespace,
+		Factory:          factoryReader,
 		UserAuth:         userAuth,
 		InternalAuth:     auth.NewInternal(internalToken),
 		Logger:           logger,
@@ -450,14 +458,10 @@ func run(logger *slog.Logger) error {
 	// installation that publishes snapshots with factoryctl leaves it off. A
 	// failed pass logs one line and leaves every pointer where it was.
 	if factorySource != "" {
-		typed, err := buildKubeClient()
-		if err != nil {
-			return err
-		}
 		watcher := factory.Watcher{
 			SourceDir:  factorySource,
 			Workspaces: factoryWorkspaces,
-			Syncer:     factory.Syncer{Client: typed, Namespace: namespace},
+			Syncer:     factory.Syncer{Client: factoryClient, Namespace: namespace},
 			Interval:   factorySyncInterval,
 			Logger:     logger,
 		}

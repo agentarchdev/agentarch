@@ -50,6 +50,10 @@ spec:
           #
           # The adapter injects the per-run values:
           #   AGENTO_MODEL            the model to request
+          #   AGENTO_RUNTIME          the runtime bundle name
+          #   AGENTO_CONFIG_VERSION   the factory snapshot digest
+          #   AGENTO_INSTRUCTIONS     the agent's prompt; empty keeps the stub
+          #   AGENTO_SKILLS           comma-separated skill names; empty is none
           #   AGENTO_OTEL_RESOURCE    OTLP/JSON resource attributes (array)
           #   AGENTO_OTEL_SPAN_ATTRS  OTLP/JSON span attributes (array contents)
           # Both attribute values are encoded by the adapter, so an identifier
@@ -67,7 +71,13 @@ spec:
               start_ns="$(( $(date +%s) * 1000000000 ))"
               echo "agento-run: trace ${trace_id} span ${span_id}"
               echo "agento-run: calling ${OPENAI_BASE_URL}/chat/completions"
-              payload='{"model":"'"${AGENTO_MODEL}"'","messages":[{"role":"user","content":"Reply with exactly: agento-run-ok"}],"max_tokens":8}'
+              # The agent's instructions are text, so escape them into the JSON
+              # request: backslashes, quotes, tabs, and line breaks. An empty
+              # value keeps the stub prompt this template shipped before
+              # definitions existed, so a run with no agent still works.
+              instructions="${AGENTO_INSTRUCTIONS:-Reply with exactly: agento-run-ok}"
+              escaped_instructions="$(printf '%s' "${instructions}" | awk 'BEGIN{ORS=""} {gsub(/\r/,""); gsub(/\\/,"\\\\"); gsub(/\t/,"\\t"); gsub(/"/,"\\\""); if (NR>1) printf "\\n"; printf "%s", $0}')"
+              payload='{"model":"'"${AGENTO_MODEL}"'","messages":[{"role":"user","content":"'"${escaped_instructions}"'"}],"max_tokens":8}'
               response="$(wget -q -O - \
                 --header="Authorization: Bearer ${OPENAI_API_KEY}" \
                 --header="Content-Type: application/json" \

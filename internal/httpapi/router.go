@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bolacha/agento/internal/auth"
+	"github.com/bolacha/agento/internal/factory"
 	"github.com/bolacha/agento/internal/litellm"
 	"github.com/bolacha/agento/internal/metrics"
 	"github.com/bolacha/agento/internal/runs"
@@ -35,6 +36,10 @@ type Deps struct {
 	// Workflow starts and cancels the run workflow. The workflow owns run
 	// creation, every status transition, and revocation.
 	Workflow runs.Workflow
+	// Factory resolves an agent from the workspace's current snapshot. A
+	// missing snapshot rejects the create before a key is minted or a pod
+	// exists.
+	Factory factory.Provider
 	// SandboxNamespace is where run Sandboxes live. Empty uses control-plane.
 	SandboxNamespace string
 	// UserAuth authenticates user-facing routes.

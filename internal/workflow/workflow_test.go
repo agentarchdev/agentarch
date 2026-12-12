@@ -204,6 +204,76 @@ func (e *testEnv) execute(t *testing.T, setup func(*testsuite.TestWorkflowEnviro
 	return e.executeInput(t, testInput(), setup)
 }
 
+func TestInputPinsResolvedAgent(t *testing.T) {
+	definition := runs.AgentConfig{
+		Name:         "coder",
+		Runtime:      "stub-shell",
+		Image:        "busybox:1.36",
+		Model:        "deepseek-chat",
+		Skills:       []string{"go-testing"},
+		Instructions: "Reply with exactly: agento-run-ok",
+		Env:          []runs.EnvVar{{Name: "AGENTO_RUNNER", Value: "stub-shell"}},
+	}
+	in := InputFromRequest(runs.StartRequest{
+		Run: runs.Run{
+			ID: testRunID, WorkspaceID: "ws-1", ProjectID: "proj-1", SpecID: "spec-1",
+			Agent: "coder", Model: "deepseek-chat", ConfigVersion: "abc123",
+			ModelSource: "agent", Definition: definition,
+		},
+		Namespace: "control-plane",
+		Timeout:   time.Minute,
+	})
+
+	if in.ConfigVersion != "abc123" || in.ModelSource != "agent" {
+		t.Fatalf("input version/source = %q/%q, want abc123/agent", in.ConfigVersion, in.ModelSource)
+	}
+	if in.Definition.Name != definition.Name || in.Definition.Image != definition.Image ||
+		in.Definition.Instructions != definition.Instructions ||
+		len(in.Definition.Skills) != 1 || len(in.Definition.Env) != 1 {
+		t.Fatalf("input definition = %+v, want the resolved agent carried whole", in.Definition)
+	}
+	view := in.run()
+	if view.ConfigVersion != "abc123" || view.ModelSource != "agent" ||
+		view.Definition.Name != "coder" || view.Definition.Instructions != definition.Instructions {
+		t.Fatalf("workflow state = %+v, want the pinned definition and version", view)
+	}
+}
+
+func TestCreateRunCarriesResolvedDefinition(t *testing.T) {
+	env := newTestEnv(t)
+	in := testInput()
+	in.ConfigVersion = "abc123"
+	in.Definition = runs.AgentConfig{
+		Name: "coder", Runtime: "stub-shell", Image: "ghcr.io/example/runner:1",
+		Model: "deepseek-chat", Skills: []string{"go-testing"},
+		Instructions: "Reply with exactly: agento-run-ok",
+		Env: []runs.EnvVar{
+			{Name: "AGENTO_RUNNER", Value: "stub-shell"},
+			{Name: "BUNDLE_SECRET", SecretName: "bundle-secret", SecretKey: "token"},
+		},
+	}
+
+	if _, err := env.activities.CreateRun(context.Background(), in); err != nil {
+		t.Fatalf("CreateRun() unexpected error: %v", err)
+	}
+	requests := env.runtime.createRequests()
+	if len(requests) != 1 {
+		t.Fatalf("create requests = %d, want 1", len(requests))
+	}
+	req := requests[0]
+	if req.Image != in.Definition.Image || req.Instructions != in.Definition.Instructions ||
+		req.ConfigVersion != in.ConfigVersion || req.Runtime != in.Definition.Runtime {
+		t.Fatalf("RunRequest = %+v, want the resolved definition carried", req)
+	}
+	if len(req.Skills) != 1 || req.Skills[0] != "go-testing" {
+		t.Fatalf("RunRequest.Skills = %v, want the agent's selection", req.Skills)
+	}
+	if len(req.Env) != 2 || req.Env[0].Name != "AGENTO_RUNNER" ||
+		req.Env[1].SecretName != "bundle-secret" || req.Env[1].SecretKey != "token" {
+		t.Fatalf("RunRequest.Env = %+v, want the bundle environment converted", req.Env)
+	}
+}
+
 // TestCreateRunLifetimeCoversStartup pins the activity's arithmetic: the
 // Sandbox's shutdownTime and the claims' expiry both get the startup budget
 // on top of the execution window. A fake runtime with no shutdown check would

@@ -257,6 +257,14 @@ func TestCreateWritesSecretAndSandbox(t *testing.T) {
 	if _, kept := env["TEMPLATE_MARKER"]; !kept {
 		t.Fatal("template env TEMPLATE_MARKER was dropped, want it preserved")
 	}
+	// An unresolved agent leaves the template's stub behavior: no instruction
+	// or skill env is injected, so the runner's shell default applies.
+	if _, ok := env[envInstructions]; ok {
+		t.Fatal("AGENTO_INSTRUCTIONS is set for an empty agent")
+	}
+	if _, ok := env[envSkills]; ok {
+		t.Fatal("AGENTO_SKILLS is set for an empty agent")
+	}
 
 	// The provider key must exist only in the Secret, never in the Sandbox
 	// spec or its env literals.
@@ -285,6 +293,49 @@ func TestCreateOverridesImage(t *testing.T) {
 	if image, _, _ := unstructured.NestedString(container, "image"); image != "busybox:custom" {
 		t.Fatalf("container.image = %q, want the request override", image)
 	}
+}
+
+func TestCreateInjectsResolvedAgent(t *testing.T) {
+	client := newFakeClient(t, templateObject())
+	adapter := newTestAdapter(t, client)
+	req := testRequest()
+	req.Image = "ghcr.io/example/runner:1"
+	req.Runtime = "stub-shell"
+	req.ConfigVersion = "abc123def456"
+	req.Instructions = "Reply with exactly: agento-run-ok"
+	req.Skills = []string{"go-testing", "review"}
+	req.Env = []sandbox.EnvVar{
+		{Name: "AGENTO_RUNNER", Value: "stub-shell"},
+		{Name: "BUNDLE_SECRET", SecretName: "bundle-secret", SecretKey: "token"},
+		// A bundle entry cannot shadow a server-supplied value.
+		{Name: "AGENTO_MODEL", Value: "should-not-win"},
+	}
+
+	if _, err := adapter.Create(context.Background(), req); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	containers, _, _ := unstructured.NestedSlice(
+		mustGetSandbox(t, client).Object, "spec", "podTemplate", "spec", "containers",
+	)
+	container := containers[0].(map[string]any)
+	if image, _, _ := unstructured.NestedString(container, "image"); image != req.Image {
+		t.Fatalf("container.image = %q, want the bundle image %q", image, req.Image)
+	}
+	env := envByName(t, container)
+	want := map[string]string{
+		"AGENTO_RUNNER":  "stub-shell",
+		envInstructions:  req.Instructions,
+		envSkills:        "go-testing,review",
+		envConfigVersion: req.ConfigVersion,
+		envRuntime:       req.Runtime,
+		"AGENTO_MODEL":   testModel,
+	}
+	for name, value := range want {
+		if got := env[name]["value"]; got != value {
+			t.Fatalf("%s = %v, want %q", name, got, value)
+		}
+	}
+	assertSecretRef(t, env, "BUNDLE_SECRET", "bundle-secret", "token")
 }
 
 func TestCreateWithoutTemplate(t *testing.T) {

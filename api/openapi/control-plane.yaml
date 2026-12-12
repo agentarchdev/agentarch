@@ -230,6 +230,22 @@ components:
           description: Human-readable failure reason for terminal failures.
         external_ref:
           $ref: '#/components/schemas/ExternalRef'
+        config_version:
+          type: string
+          readOnly: true
+          description: |
+            Digest of the factory snapshot the run resolved at create. The run
+            keeps this version for its whole life, so a later edit cannot
+            change it.
+        model_source:
+          type: string
+          readOnly: true
+          enum:
+            - agent
+            - request
+          description: |
+            Who chose the model: "agent" when the agent's default applied, or
+            "request" when RunCreate.model overrode it.
     ExternalRef:
       type: object
       description: |
@@ -274,7 +290,6 @@ components:
         - project_id
         - spec_id
         - agent
-        - model
       properties:
         workspace_id:
           type: string
@@ -291,6 +306,11 @@ components:
         model:
           type: string
           minLength: 1
+          description: |
+            Optional. Overrides the resolved agent's default model. When it is
+            absent the agent's model applies and the run records
+            model_source=agent; when it is present the run records
+            model_source=request.
         budget_usd:
           type: number
           format: double

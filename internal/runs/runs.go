@@ -54,6 +54,29 @@ type ExternalRef struct {
 	Item     string `json:"item"`
 }
 
+// EnvVar is one environment entry the resolved runtime bundle contributes.
+// Value and SecretName/SecretKey are mutually exclusive; the key's value never
+// enters the run record.
+type EnvVar struct {
+	Name       string `json:"name"`
+	Value      string `json:"value,omitempty"`
+	SecretName string `json:"secret_name,omitempty"`
+	SecretKey  string `json:"secret_key,omitempty"`
+}
+
+// AgentConfig is the agent definition resolved at create. A run copies it into
+// workflow state, so a definition edited after the create cannot change an
+// in-flight run.
+type AgentConfig struct {
+	Name         string   `json:"name"`
+	Runtime      string   `json:"runtime"`
+	Image        string   `json:"image,omitempty"`
+	Model        string   `json:"model"`
+	Skills       []string `json:"skills,omitempty"`
+	Instructions string   `json:"instructions,omitempty"`
+	Env          []EnvVar `json:"env,omitempty"`
+}
+
 // Run is one agent run.
 type Run struct {
 	ID          string       `json:"id"`
@@ -68,8 +91,16 @@ type Run struct {
 	BudgetUSD   float64      `json:"budget_usd,omitempty"`
 	ExternalRef *ExternalRef `json:"external_ref,omitempty"`
 	Error       *string      `json:"error,omitempty"`
-	CreatedAt   time.Time    `json:"created_at"`
-	UpdatedAt   time.Time    `json:"updated_at"`
+	// ConfigVersion is the factory snapshot digest the run resolved at create.
+	ConfigVersion string `json:"config_version,omitempty"`
+	// ModelSource is "agent" when the agent's default applied and "request"
+	// when the create named a model.
+	ModelSource string    `json:"model_source,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	// Definition is the resolved agent pinned into the run. It is never part
+	// of a read response; the workflow carries it to the pod.
+	Definition AgentConfig `json:"-"`
 }
 
 // Creation is the outcome of a create attempt.
