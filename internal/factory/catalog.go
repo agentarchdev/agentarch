@@ -51,6 +51,23 @@ func validateCatalog(file string, catalog Catalog) []error {
 				"model %q is not listed in %s.models", bundle.DefaultModel, field))
 		}
 
+		switch bundleKind(bundle) {
+		case KindShell:
+			if bundle.MaxExecutionSeconds != 0 {
+				errs = append(errs, fieldError(file, field+".max_execution_seconds",
+					"is only valid for a coding bundle"))
+			}
+			if bundle.Resources != nil {
+				errs = append(errs, fieldError(file, field+".resources",
+					"is only valid for a coding bundle"))
+			}
+		case KindCoding:
+			errs = append(errs, validateCodingBundle(file, field, bundle)...)
+		default:
+			errs = append(errs, fieldError(file, field+".kind",
+				"unknown kind %q: want %q or %q", bundle.Kind, KindShell, KindCoding))
+		}
+
 		seenSkills := make(map[string]bool, len(bundle.Skills))
 		for _, skill := range bundle.Skills {
 			if skill == "" {
@@ -106,6 +123,40 @@ func validateCatalog(file string, catalog Catalog) []error {
 		if model.Provider == "" {
 			errs = append(errs, fieldError(file, field+".provider", "is required"))
 		}
+	}
+	return errs
+}
+
+// validateCodingBundle checks the bounds a coding bundle must carry. The image
+// is already digest-pinned by the catalogue check above; this adds the cap and
+// the resource profile a harness needs.
+func validateCodingBundle(file, field string, bundle Bundle) []error {
+	var errs []error
+	if bundle.MaxExecutionSeconds <= 0 {
+		errs = append(errs, fieldError(file, field+".max_execution_seconds",
+			"is required for a coding bundle and must be positive"))
+	}
+	if bundle.Resources == nil {
+		errs = append(errs, fieldError(file, field+".resources",
+			"is required for a coding bundle"))
+		return errs
+	}
+	requests := bundle.Resources.Requests
+	if requests.CPU == "" {
+		errs = append(errs, fieldError(file, field+".resources.requests.cpu", "is required"))
+	}
+	if requests.Memory == "" {
+		errs = append(errs, fieldError(file, field+".resources.requests.memory", "is required"))
+	}
+	limits := bundle.Resources.Limits
+	if limits.CPU == "" {
+		errs = append(errs, fieldError(file, field+".resources.limits.cpu", "is required"))
+	}
+	if limits.Memory == "" {
+		errs = append(errs, fieldError(file, field+".resources.limits.memory", "is required"))
+	}
+	if limits.EphemeralStorage == "" {
+		errs = append(errs, fieldError(file, field+".resources.limits.ephemeral-storage", "is required"))
 	}
 	return errs
 }

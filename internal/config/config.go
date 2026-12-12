@@ -367,6 +367,37 @@ func MCPAllowedHosts() ([]string, error) {
 	return listSetting("MCP_ALLOWED_HOSTS")
 }
 
+// GitRepositories returns GIT_REPOSITORIES: the platform-owned
+// workspace-to-repository map a coding run clones, in the form
+// "workspace=owner/repo,workspace2=owner/repo2". It is platform configuration
+// so a team file cannot aim a run at another repository. Empty disables
+// coding runs; create refuses one with that workspace named.
+func GitRepositories() (map[string]string, error) {
+	raw := strings.TrimSpace(os.Getenv("GIT_REPOSITORIES"))
+	repositories := map[string]string{}
+	if raw == "" {
+		return repositories, nil
+	}
+	for _, part := range strings.Split(raw, ",") {
+		name, repository, found := strings.Cut(strings.TrimSpace(part), "=")
+		name = strings.TrimSpace(name)
+		repository = strings.TrimSpace(repository)
+		if !found || name == "" || repository == "" {
+			return nil, fmt.Errorf(
+				"invalid GIT_REPOSITORIES %q: entries must look like workspace=owner/repo", raw,
+			)
+		}
+		parts := strings.Split(repository, "/")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return nil, fmt.Errorf(
+				"invalid GIT_REPOSITORIES %q: repository %q is not owner/repo", raw, repository,
+			)
+		}
+		repositories[name] = repository
+	}
+	return repositories, nil
+}
+
 // PolicyMaxTimeoutSeconds returns POLICY_MAX_TIMEOUT_SECONDS, or the platform
 // default. A workspace policy above it is a publish error.
 func PolicyMaxTimeoutSeconds() (int, error) {

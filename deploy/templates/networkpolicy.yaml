@@ -1,0 +1,75 @@
+{{- /*
+Egress and ingress for one run pod.
+
+A coding run holds a repository write token and runs model-generated
+commands, so it must not reach arbitrary cluster or internet destinations.
+The policy admits DNS, the platform's own gateway and Collector, and HTTPS to
+public destinations that an egress proxy narrows to github.com,
+api.github.com, proxy.golang.org and sum.golang.org. A NetworkPolicy cannot
+match a hostname; the proxy is the host allow-list and this object is the
+network path to it.
+
+Off by default: a CNI that ignores NetworkPolicy would give a false sense of
+control. Enable it with networkPolicy.enabled for a coding workspace.
+*/ -}}
+{{- $np := .Values.networkPolicy | default dict }}
+{{- if $np.enabled }}
+{{- $namespace := .Values.global.namespace | default .Release.Namespace }}
+{{- $dnsNamespace := $np.dnsNamespace | default "kube-system" }}
+{{- $internalPorts := $np.internalPorts | default (list 4000 4317 4318) }}
+{{- $httpsPort := $np.httpsPort | default 443 }}
+{{- $except := $np.ipBlockExcept | default (list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16" "127.0.0.0/8" "100.64.0.0/10") }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-agent-run
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: agentarch-run
+    app.kubernetes.io/part-of: agentarch
+spec:
+  # The run pod is identified by the template's label, which the adapter keeps
+  # on every Sandbox it creates.
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentarch-run
+  policyTypes:
+    - Ingress
+    - Egress
+  # No inbound traffic: the pod is a client, and the control plane reads its
+  # log through the API server, not the network.
+  ingress: []
+  egress:
+    # DNS. Without this the pod cannot resolve the gateway or GitHub.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $dnsNamespace }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The model gateway and the OTLP Collector, in this platform's namespace.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $namespace }}
+      ports:
+        {{- range $internalPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    # Public HTTPS only. The proxy is the host allow-list; the private ranges
+    # stay unreachable so a link-local metadata address is never an option.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- range $except }}
+              - {{ . }}
+              {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $httpsPort }}
+{{- end }}

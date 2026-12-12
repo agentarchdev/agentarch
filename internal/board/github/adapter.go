@@ -56,6 +56,28 @@ type Adapter struct {
 }
 
 var _ board.Board = (*Adapter)(nil)
+var _ board.CardReader = (*Adapter)(nil)
+
+// ReadCard reads an item's title, body and URL. It is the input a coding run
+// implements; the call is a read, so an ambiguous response stays retryable.
+func (a *Adapter) ReadCard(ctx context.Context, ref board.ItemRef) (board.Card, error) {
+	var data itemData
+	if err := a.execute(ctx, projectCardQuery, itemVariables{Item: ref.Item}, &data, readRequest); err != nil {
+		return board.Card{}, err
+	}
+	item, err := a.checkedItem(data.Item, ref)
+	if err != nil {
+		return board.Card{}, err
+	}
+	if item.Content == nil {
+		return board.Card{}, fmt.Errorf("%w: item %q has no content", board.ErrItemAbsent, ref.Item)
+	}
+	return board.Card{
+		Title: strings.TrimSpace(item.Content.Title),
+		Body:  strings.TrimSpace(item.Content.Body),
+		URL:   strings.TrimSpace(item.Content.URL),
+	}, nil
+}
 
 // New returns an adapter. A nil client uses http.DefaultClient.
 func New(cfg Config, client doer) *Adapter {
@@ -389,6 +411,9 @@ type fieldValue struct {
 
 type content struct {
 	ID       string   `json:"id"`
+	Title    string   `json:"title"`
+	Body     string   `json:"body"`
+	URL      string   `json:"url"`
 	Comments comments `json:"comments"`
 }
 
@@ -468,6 +493,34 @@ const itemCommentsQuery = `query ItemComments($item: ID!) {
               body
             }
           }
+        }
+      }
+    }
+  }
+}`
+
+const projectCardQuery = `query ProjectItemCard($item: ID!) {
+  item: node(id: $item) {
+    ... on ProjectV2Item {
+      id
+      project {
+        id
+        number
+      }
+      content {
+        ... on Issue {
+          title
+          body
+          url
+        }
+        ... on PullRequest {
+          title
+          body
+          url
+        }
+        ... on DraftIssue {
+          title
+          body
         }
       }
     }

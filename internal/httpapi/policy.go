@@ -56,6 +56,7 @@ func computePolicy(
 	req createRequest,
 	fallbackTimeout time.Duration,
 	ceilings policyCeilings,
+	bundleCap int,
 ) (policyPlan, error) {
 	maxTimeout := ceilings.TimeoutSeconds
 	if maxTimeout <= 0 {
@@ -102,10 +103,33 @@ func computePolicy(
 	default:
 		plan.TimeoutSeconds = secondsCeil(24 * time.Hour)
 	}
+	// A coding workspace that declares no policy still needs a window inside
+	// the bundle's cap. The platform fallback is the key's lifetime, which is
+	// far longer than a coding run may last, so bound it here. A value the
+	// caller requested, or a team default, is still refused below rather than
+	// silently shortened.
+	if bundleCap > 0 && req.TimeoutSeconds == nil && teamDefaultTimeout == 0 &&
+		plan.TimeoutSeconds > bundleCap {
+		plan.TimeoutSeconds = bundleCap
+	}
 	// The max binds the effective value whatever produced it. Publish now
 	// requires a default beside a max, but an older or hand-written snapshot
 	// may not have one, and the platform fallback can exceed the team's own
 	// ceiling.
+	// A coding bundle's cap is the platform's bound on the run shape. It
+	// applies before the team maximum, so a request past both names the cap
+	// the operator can act on.
+	if bundleCap > 0 && plan.TimeoutSeconds > bundleCap {
+		return policyPlan{}, &policyRefusal{
+			field:     "timeout_seconds",
+			requested: strconv.Itoa(plan.TimeoutSeconds),
+			allowed:   strconv.Itoa(bundleCap),
+			problem: fmt.Sprintf(
+				"timeout_seconds %d exceeds the coding bundle cap %d",
+				plan.TimeoutSeconds, bundleCap,
+			),
+		}
+	}
 	if teamMaxTimeout > 0 && plan.TimeoutSeconds > teamMaxTimeout {
 		return policyPlan{}, &policyRefusal{
 			field:     "timeout_seconds",

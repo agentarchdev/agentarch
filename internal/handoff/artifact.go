@@ -1,9 +1,11 @@
 package handoff
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -24,6 +26,15 @@ const (
 	// completionPrefix is the line the runner writes before the raw model
 	// response. Keeping the marker lets the parser ignore ordinary log lines.
 	completionPrefix = "agentarch-run: completion "
+	// resultPrefix is the coding wrapper's one-line result. It replaces the
+	// shell stub's completion marker, which carries raw JSON.
+	resultPrefix = "agentarch-run: result "
+	// pullRequestPrefix is the line the coding wrapper prints after it opens
+	// the draft pull request. Branch and base commit follow on their own
+	// lines; both are optional.
+	pullRequestPrefix = "agentarch-run: pull-request "
+	branchPrefix      = "agentarch-run: branch "
+	baseCommitPrefix  = "agentarch-run: base-commit "
 	// artifactReadBound names the tail bound in the comment, so a reader
 	// knows the output exists but was too far back to read.
 	artifactReadBound = "1 MiB"
@@ -32,6 +43,17 @@ const (
 const truncationNote = "[output truncated at 4,000 characters]"
 
 var traceLine = regexp.MustCompile(`(?m)^agentarch-run: trace ([0-9a-fA-F]{32}) span [0-9a-fA-F]{16}\s*$`)
+var pullRequestNumber = regexp.MustCompile(`/pull/([0-9]+)`)
+
+// PullRequest is the pull request a coding run opened. Only URL is required;
+// the number is derived from it, and the branch and base commit are markers
+// the wrapper prints when it knows them.
+type PullRequest struct {
+	URL        string `json:"url"`
+	Number     int    `json:"number,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	BaseCommit string `json:"base_commit,omitempty"`
+}
 
 // Artifact is the run's own output for its card. Answer is empty when the log
 // could not supply one; Absent then says why, in words a card reader can act
@@ -42,6 +64,9 @@ type Artifact struct {
 	Truncated bool
 	TraceURL  string
 	Absent    string
+	// PullRequest is the draft pull request a coding run opened. It is nil
+	// for a shell run and for a coding run that produced none.
+	PullRequest *PullRequest
 }
 
 // BuildArtifact extracts the final answer and the trace id from one pod log.
@@ -62,11 +87,21 @@ func buildArtifact(head, tail string, tailTruncated bool, langfuseURL string) Ar
 	if url := traceURL(head, tail, langfuseURL); url != "" {
 		artifact.TraceURL = url
 	}
+	// The pull-request marker is the durable link back to GitHub. It can be
+	// present on a failed run whose checks went red, so it is read before any
+	// answer handling.
+	artifact.PullRequest = pullRequestFromLog(head, tail)
 	if strings.TrimSpace(tail) == "" {
 		artifact.Absent = "the run pod's log is empty"
 		return artifact
 	}
-	answer, found := completionContent(tail)
+	// A coding harness prints one result line; the shell stub prints a raw
+	// completion. The result marker wins so a log carrying both is read as
+	// the newer harness wrote it.
+	answer, found := resultContent(tail)
+	if !found {
+		answer, found = completionContent(tail)
+	}
 	if !found {
 		if tailTruncated {
 			artifact.Absent = fmt.Sprintf(
@@ -85,6 +120,94 @@ func buildArtifact(head, tail string, tailTruncated bool, langfuseURL string) Ar
 	}
 	artifact.Answer, artifact.Truncated = truncateAnswer(answer)
 	return artifact
+}
+
+// resultContent returns the last `agentarch-run: result` line, trimmed. The
+// wrapper writes the line itself, so it needs no JSON decoding.
+func resultContent(log string) (string, bool) {
+	var result string
+	found := false
+	for _, line := range strings.Split(log, "\n") {
+		rest, ok := strings.CutPrefix(line, resultPrefix)
+		if !ok {
+			continue
+		}
+		result = strings.TrimSpace(rest)
+		found = true
+	}
+	return result, found
+}
+
+// pullRequestFromLog reads the pull-request URL and its optional branch and
+// base-commit markers. A marker without a URL is ignored: a URL is what the
+// card and the run record need.
+func pullRequestFromLog(head, tail string) *PullRequest {
+	url := lastMarker(tail, pullRequestPrefix)
+	if url == "" {
+		url = lastMarker(head, pullRequestPrefix)
+	}
+	if url == "" {
+		return nil
+	}
+	pull := &PullRequest{
+		URL:        url,
+		Branch:     lastMarker(tail, branchPrefix),
+		BaseCommit: lastMarker(head, baseCommitPrefix),
+	}
+	if pull.BaseCommit == "" {
+		pull.BaseCommit = lastMarker(tail, baseCommitPrefix)
+	}
+	if match := pullRequestNumber.FindStringSubmatch(url); len(match) == 2 {
+		if number, err := strconv.Atoi(match[1]); err == nil {
+			pull.Number = number
+		}
+	}
+	return pull
+}
+
+// lastMarker returns the last non-empty value of a `prefix value` line.
+func lastMarker(log, prefix string) string {
+	value := ""
+	for _, line := range strings.Split(log, "\n") {
+		rest, ok := strings.CutPrefix(line, prefix)
+		if !ok {
+			continue
+		}
+		if trimmed := strings.TrimSpace(rest); trimmed != "" {
+			value = trimmed
+		}
+	}
+	return value
+}
+
+// ArtifactFromLogs reads a run pod's head and tail and builds its artifact.
+// It never fails: the same failures the handoff treats as a missing output
+// are recorded as a reason.
+func ArtifactFromLogs(ctx context.Context, logs Logs, runID string) Artifact {
+	if strings.TrimSpace(runID) == "" {
+		return Artifact{Absent: "the run has no id, so no pod log could be found"}
+	}
+	if logs == nil {
+		return Artifact{Absent: "the run pod's log reader is not configured"}
+	}
+	readCtx, cancel := context.WithTimeout(ctx, artifactTimeout)
+	defer cancel()
+
+	pod := "run-" + runID
+	tail, tailErr := logs.Tail(readCtx, pod, MaxArtifactLogBytes)
+	head, headErr := logs.Head(readCtx, pod, MaxArtifactTraceBytes)
+	if tailErr != nil {
+		missing := Artifact{Absent: "the run pod's log could not be read"}
+		if headErr == nil {
+			missing.TraceURL = traceURL(head.Text, "", "")
+		}
+		return missing
+	}
+	headLog := ""
+	if headErr == nil {
+		headLog = head.Text
+	}
+	return buildArtifact(headLog, tail.Text, tail.Truncated, "")
 }
 
 // traceURL builds the trace link from whichever read contains the trace line.

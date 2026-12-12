@@ -93,6 +93,30 @@ type EnvVar struct {
 	SecretKey  string `json:"secret_key,omitempty"`
 }
 
+// Resources is one agent container's resource profile. The bundle owns it;
+// the run carries the resolved copy so an edited catalogue cannot change an
+// in-flight pod.
+type Resources struct {
+	Requests ResourceList `json:"requests"`
+	Limits   ResourceList `json:"limits"`
+}
+
+// ResourceList is one half of a resource profile.
+type ResourceList struct {
+	CPU              string `json:"cpu"`
+	Memory           string `json:"memory"`
+	EphemeralStorage string `json:"ephemeral_storage,omitempty"`
+}
+
+// PullRequest is the pull request a coding run opened. It is read-only: the
+// wrapper prints it, the workflow records it, and no create input sets it.
+type PullRequest struct {
+	URL        string `json:"url"`
+	Number     int    `json:"number,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	BaseCommit string `json:"base_commit,omitempty"`
+}
+
 // AgentConfig is the agent definition resolved at create. A run copies it into
 // workflow state, so a definition edited after the create cannot change an
 // in-flight run.
@@ -102,12 +126,23 @@ type AgentConfig struct {
 	Image   string `json:"image,omitempty"`
 	// TeamImage marks an image runtime.yaml pinned. The adapter then runs the
 	// image's own entrypoint instead of the catalogue template's command.
-	TeamImage    bool     `json:"team_image,omitempty"`
-	Model        string   `json:"model"`
-	Skills       []string `json:"skills,omitempty"`
+	TeamImage bool     `json:"team_image,omitempty"`
+	Model     string   `json:"model"`
+	Skills    []string `json:"skills,omitempty"`
+	// Instructions is the trusted workspace prompt. Card text is separate and
+	// untrusted.
 	Instructions string   `json:"instructions,omitempty"`
 	Env          []EnvVar `json:"env,omitempty"`
+	// Kind is "shell" or "coding". The adapter selects the image entrypoint
+	// and the workspace volume from it, and create applies its cap.
+	Kind string `json:"kind,omitempty"`
+	// MaxExecutionSeconds is the platform-owned cap a coding bundle declares.
+	MaxExecutionSeconds int        `json:"max_execution_seconds,omitempty"`
+	Resources           *Resources `json:"resources,omitempty"`
 }
+
+// Coding reports whether the resolved agent runs a coding harness.
+func (a AgentConfig) Coding() bool { return a.Kind == "coding" }
 
 // Run is one agent run.
 type Run struct {
@@ -146,6 +181,9 @@ type Run struct {
 	// Definition is the resolved agent pinned into the run. It is never part
 	// of a read response; the workflow carries it to the pod.
 	Definition AgentConfig `json:"-"`
+	// PullRequest is the draft pull request a coding run opened. It is
+	// read-only and absent until the run's artifact is read.
+	PullRequest *PullRequest `json:"pull_request,omitempty"`
 }
 
 // Creation is the outcome of a create attempt.
@@ -182,6 +220,9 @@ type Store interface {
 	) (Creation, error)
 	// Get returns the stored run.
 	Get(ctx context.Context, id string) (Run, error)
+	// All returns every stored run, in no particular order. Create uses it to
+	// find an active coding run in the same workspace.
+	All(ctx context.Context) ([]Run, error)
 	// Update replaces the stored run.
 	Update(ctx context.Context, r Run) error
 	// Key returns the virtual key minted for id. It is used by revoke and by
@@ -233,6 +274,9 @@ type StartRequest struct {
 	// mcp.json into the run Secret, so no credential enters workflow input or
 	// the run record.
 	MCPServers map[string]mcpconfig.Server
+	// Repository is the owner/name a coding run clones. It is platform
+	// configuration; a team file cannot name one.
+	Repository string
 }
 
 // BoardConfig is a workspace's board mapping copied into a run at create.
@@ -404,6 +448,18 @@ func (s *MemoryStore) Get(_ context.Context, id string) (Run, error) {
 		return Run{}, ErrNotFound
 	}
 	return stored.run, nil
+}
+
+// All implements Store.
+func (s *MemoryStore) All(_ context.Context) ([]Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	all := make([]Run, 0, len(s.runs))
+	for _, stored := range s.runs {
+		all = append(all, stored.run)
+	}
+	return all, nil
 }
 
 // Update implements Store.

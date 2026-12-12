@@ -83,6 +83,30 @@ func New(endpoint string, client doer) *Source {
 	return &Source{endpoint: endpoint, client: client, now: time.Now, cache: map[string]cached{}}
 }
 
+// Scope narrows an installation token. Repositories names the one repository a
+// coding run may touch; Permissions is the subset of the App's grants it needs.
+type Scope struct {
+	Repositories []string          `json:"repositories"`
+	Permissions  map[string]string `json:"permissions"`
+}
+
+// ScopedToken mints an installation token narrowed to scope. It is not cached:
+// a coding run's credential is minted per run, lives for an hour, and must not
+// be recycled across runs. The caller owns the lifetime.
+func (s *Source) ScopedToken(ctx context.Context, creds Credentials, scope Scope) (string, time.Time, error) {
+	if creds.AppID == "" || creds.InstallationID == "" || creds.PrivateKey == "" {
+		return "", time.Time{}, fmt.Errorf("github app: app id, installation id, and private key are all required")
+	}
+	if len(scope.Repositories) == 0 {
+		return "", time.Time{}, errors.New("github app: a scoped token needs at least one repository")
+	}
+	body, err := json.Marshal(scope)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("github app: encode token scope: %w", err)
+	}
+	return s.mint(ctx, creds, s.now(), body)
+}
+
 // Token returns a usable credential for creds, minting one if the cache has
 // nothing valid. A static token short-circuits minting.
 func (s *Source) Token(ctx context.Context, creds Credentials) (string, error) {
@@ -101,7 +125,7 @@ func (s *Source) Token(ctx context.Context, creds Credentials) (string, error) {
 	}
 	s.mu.Unlock()
 
-	token, expires, err := s.mint(ctx, creds, now)
+	token, expires, err := s.mint(ctx, creds, now, []byte("{}"))
 	if err != nil {
 		return "", err
 	}
@@ -112,8 +136,8 @@ func (s *Source) Token(ctx context.Context, creds Credentials) (string, error) {
 	return token, nil
 }
 
-// mint signs a JWT and exchanges it for an installation token.
-func (s *Source) mint(ctx context.Context, creds Credentials, now time.Time) (string, time.Time, error) {
+// mint signs a JWT and exchanges it for an installation token with body.
+func (s *Source) mint(ctx context.Context, creds Credentials, now time.Time, body []byte) (string, time.Time, error) {
 	key, err := parsePrivateKey(creds.PrivateKey)
 	if err != nil {
 		return "", time.Time{}, err
@@ -128,7 +152,7 @@ func (s *Source) mint(ctx context.Context, creds Credentials, now time.Time) (st
 	}
 
 	url := fmt.Sprintf("%s/app/installations/%s/access_tokens", s.endpoint, creds.InstallationID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader([]byte("{}")))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("github app: build token request: %w", err)
 	}

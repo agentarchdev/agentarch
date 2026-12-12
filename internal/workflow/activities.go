@@ -31,6 +31,15 @@ type Activities struct {
 	// Handoff lands a finished run on its board card. Nil leaves board
 	// handoffs off, which is what a deployment without a board runs.
 	Handoff HandoffRunner
+	// Cards reads a coding run's card after approval. Nil fails a coding run
+	// before its pod.
+	Cards CardReader
+	// GitTokens mints a coding run's repository credential. Nil fails a
+	// coding run before its pod.
+	GitTokens GitTokens
+	// Logs reads the run pod's log for the result and pull-request markers.
+	// Nil records no artifact and still completes the run.
+	Logs handoff.Logs
 	// Namespace is where the run Sandboxes live.
 	Namespace string
 	// PollInterval is how often the watch activities read Sandbox state.
@@ -87,6 +96,25 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 	if namespace == "" {
 		namespace = a.Namespace
 	}
+	// A coding run needs the repository credential only after approval, so
+	// it is minted here rather than at create: an unapproved run never holds
+	// one. The token goes into the run Secret, not workflow history.
+	gitToken := ""
+	if in.Definition.Coding() {
+		if a.GitTokens == nil {
+			return sandbox.RunRef{}, temporal.NewNonRetryableApplicationError(
+				"git access is not configured for coding runs", "GitTokenUnavailable", nil,
+			)
+		}
+		token, err := a.GitTokens.Token(ctx, in.WorkspaceID, in.Repository)
+		if err != nil {
+			return sandbox.RunRef{}, temporal.NewNonRetryableApplicationError(
+				fmt.Sprintf("mint git token for workspace %q: %v", in.WorkspaceID, err),
+				"GitTokenUnavailable", err,
+			)
+		}
+		gitToken = token
+	}
 	started := time.Now()
 	ref, err := a.Runtime.Create(ctx, sandbox.RunRequest{
 		RunID:           in.RunID,
@@ -103,6 +131,13 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		Env:             envVars(in.Definition.Env),
 		Image:           in.Definition.Image,
 		TeamImage:       in.Definition.TeamImage,
+		Kind:            in.Definition.Kind,
+		Resources:       sandboxResources(in.Definition.Resources),
+		GitToken:        gitToken,
+		Task:            in.CardBody,
+		CardTitle:       in.CardTitle,
+		CardURL:         in.CardURL,
+		Repository:      in.Repository,
 		SkillsConfigMap: in.SkillsConfigMap,
 		MCPServers:      in.MCPServers,
 		Attributes: sandbox.Attributes{
@@ -313,6 +348,68 @@ func (a *Activities) HandoffBoard(ctx context.Context, req HandoffRequest) (Hand
 		a.Metrics.BoardHandoff("unchanged")
 	}
 	return result, nil
+}
+
+// sandboxResources converts the run's resolved profile to the adapter's shape.
+func sandboxResources(resources *runs.Resources) *sandbox.Resources {
+	if resources == nil {
+		return nil
+	}
+	return &sandbox.Resources{
+		Requests: sandbox.ResourceList{
+			CPU:              resources.Requests.CPU,
+			Memory:           resources.Requests.Memory,
+			EphemeralStorage: resources.Requests.EphemeralStorage,
+		},
+		Limits: sandbox.ResourceList{
+			CPU:              resources.Limits.CPU,
+			Memory:           resources.Limits.Memory,
+			EphemeralStorage: resources.Limits.EphemeralStorage,
+		},
+	}
+}
+
+// ReadCard reads the card a coding run implements. It runs after approval and
+// before the Sandbox, so a card the board credential cannot read fails the run
+// with no pod and no spend.
+func (a *Activities) ReadCard(ctx context.Context, req CardRequest) (Card, error) {
+	if a.Cards == nil {
+		return Card{}, temporal.NewNonRetryableApplicationError(
+			"the board card reader is not configured", "CardReaderUnavailable", nil,
+		)
+	}
+	card, err := a.Cards.Read(ctx, req)
+	if err != nil {
+		return Card{}, temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("read card %s: %v", req.Item, err), "CardReadFailed", err,
+		)
+	}
+	if card.Title == "" && card.Body == "" {
+		return Card{}, temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("card %s has no body or title to implement", req.Item), "CardEmpty", nil,
+		)
+	}
+	if len(card.Body) > MaxCardBytes {
+		return Card{}, temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("card %s body is %d bytes, at most %d", req.Item, len(card.Body), MaxCardBytes),
+			"CardTooLarge", nil,
+		)
+	}
+	return card, nil
+}
+
+// MaxCardBytes bounds the card body the platform copies into a run. It matches
+// the instructions cap: a truncated task would hide part of the request.
+const MaxCardBytes = 64 * 1024
+
+// ReadArtifact reads the wrapper's result and pull-request markers from the
+// run pod's log. It is best effort: a missing pod log leaves the run's status
+// and its card comment unchanged.
+func (a *Activities) ReadArtifact(ctx context.Context, runID string) (handoff.Artifact, error) {
+	if a.Logs == nil {
+		return handoff.Artifact{Absent: "the run pod's log reader is not configured"}, nil
+	}
+	return handoff.ArtifactFromLogs(ctx, a.Logs, runID), nil
 }
 
 func (a *Activities) key(ctx context.Context, runID string) (string, error) {

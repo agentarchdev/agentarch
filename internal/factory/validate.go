@@ -107,15 +107,27 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 	}
 
 	return Agent{
-		Name:         raw.Agent,
-		Runtime:      runtime,
-		Image:        image,
-		TeamImage:    teamImage,
-		Model:        model,
-		Skills:       raw.Skills,
-		Instructions: raw.Instructions,
-		Bundle:       bundle,
+		Name:                raw.Agent,
+		Runtime:             runtime,
+		Image:               image,
+		TeamImage:           teamImage,
+		Model:               model,
+		Skills:              raw.Skills,
+		Instructions:        raw.Instructions,
+		Kind:                bundleKind(bundle),
+		MaxExecutionSeconds: bundle.MaxExecutionSeconds,
+		Resources:           bundle.Resources,
+		Bundle:              bundle,
 	}, errs
+}
+
+// bundleKind normalises a bundle's kind. An empty kind is the shell runner,
+// so every catalogue written before kinds existed keeps its behaviour.
+func bundleKind(bundle Bundle) string {
+	if bundle.Kind == "" {
+		return KindShell
+	}
+	return bundle.Kind
 }
 
 // validateSettings checks the team defaults as references, not as used values:

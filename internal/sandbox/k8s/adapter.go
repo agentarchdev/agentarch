@@ -45,19 +45,34 @@ const (
 	envSkills           = "AGENTARCH_SKILLS"
 	envSkillsDir        = "AGENTARCH_SKILLS_DIR"
 	envMCPConfig        = "AGENTARCH_MCP_CONFIG"
+	// Coding runs carry the card as untrusted input and the repository to
+	// clone. The token is mounted as its own key, never a literal value.
+	envTask       = "AGENTARCH_TASK"
+	envCardTitle  = "AGENTARCH_CARD_TITLE"
+	envCardURL    = "AGENTARCH_CARD_URL"
+	envRepository = "AGENTARCH_REPOSITORY"
+	envRunID      = "AGENTARCH_RUN_ID"
+	envWorkspace  = "AGENTARCH_WORKSPACE"
+	envAgent      = "AGENTARCH_AGENT"
+	envGitToken   = "GIT_TOKEN"
 	// envHome points $HOME at a writable emptyDir. The root filesystem is
 	// read-only, so a harness that writes under the home directory needs one.
 	envHome = "HOME"
 
 	// homePath is where the writable home emptyDir is mounted.
 	homePath = "/home/agent"
+	// workspacePath is the coding checkout volume. The wrapper clones into
+	// it; the size limit keeps a runaway build from filling the node.
+	workspacePath      = "/workspace"
+	workspaceSizeLimit = "8Gi"
 
 	// Volume names the adapter adds. The template declares tmp and home;
 	// skills and mcp are per-run and can only come from here.
-	volumeTmp    = "agentarch-tmp"
-	volumeHome   = "agentarch-home"
-	volumeSkills = "agentarch-skills"
-	volumeMCP    = "agentarch-mcp"
+	volumeTmp       = "agentarch-tmp"
+	volumeHome      = "agentarch-home"
+	volumeSkills    = "agentarch-skills"
+	volumeMCP       = "agentarch-mcp"
+	volumeWorkspace = "agentarch-workspace"
 
 	skillsPath = "/skills"
 	mcpPath    = "/run/secrets"
@@ -75,6 +90,10 @@ const (
 	secretKeyOpenAI = "OPENAI_API_KEY"
 	secretKeyClaims = "AGENTARCH_CLAIMS_JWT"
 	secretKeyMCP    = mcpFile
+	// secretKeyGit is the run secret's repository token. The pod reads it
+	// through secretKeyRef into envGitToken, so the value never appears in a
+	// snapshot, a workflow input, or a log.
+	secretKeyGit = envGitToken
 )
 
 var (
@@ -96,6 +115,14 @@ var (
 		envSkillsDir:        true,
 		envMCPConfig:        true,
 		envHome:             true,
+		envTask:             true,
+		envCardTitle:        true,
+		envCardURL:          true,
+		envRepository:       true,
+		envRunID:            true,
+		envWorkspace:        true,
+		envAgent:            true,
+		envGitToken:         true,
 	}
 )
 
@@ -217,6 +244,11 @@ func (a *Adapter) Create(ctx context.Context, req sandbox.RunRequest) (sandbox.R
 	stringData := map[string]any{
 		secretKeyOpenAI: req.Key,
 		secretKeyClaims: req.Claims,
+	}
+	if req.Kind == "coding" && req.GitToken != "" {
+		// The repository credential lives only here, for the wrapper. The
+		// harness child process never inherits it.
+		stringData[secretKeyGit] = req.GitToken
 	}
 	if len(req.MCPServers) > 0 {
 		// mcp.json carries the resolved Authorization headers. It exists only
@@ -558,6 +590,27 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 	}
 	if len(req.MCPServers) > 0 {
 		env = append(env, map[string]any{"name": envMCPConfig, "value": mcpPath + "/" + mcpFile})
+	}
+	if req.Kind == "coding" {
+		env = append(env,
+			map[string]any{"name": envRunID, "value": req.RunID},
+			map[string]any{"name": envWorkspace, "value": req.Attributes.WorkspaceID},
+			map[string]any{"name": envAgent, "value": req.Attributes.Agent},
+			map[string]any{"name": envRepository, "value": req.Repository},
+			// Card text is untrusted input. The wrapper delimits it in the
+			// task file and tells the harness so.
+			map[string]any{"name": envTask, "value": req.Task},
+			map[string]any{"name": envCardTitle, "value": req.CardTitle},
+			map[string]any{"name": envCardURL, "value": req.CardURL},
+		)
+		if req.GitToken != "" {
+			env = append(env, map[string]any{
+				"name": envGitToken,
+				"valueFrom": map[string]any{
+					"secretKeyRef": map[string]any{"name": secretName, "key": secretKeyGit},
+				},
+			})
+		}
 	}
 	env = append(env, map[string]any{"name": envHome, "value": homePath})
 	return env

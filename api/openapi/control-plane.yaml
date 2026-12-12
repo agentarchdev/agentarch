@@ -318,6 +318,35 @@ components:
           description: |
             Who chose the model: "agent" when the agent's default applied, or
             "request" when RunCreate.model overrode it.
+        pull_request:
+          $ref: '#/components/schemas/PullRequest'
+    PullRequest:
+      type: object
+      readOnly: true
+      description: |
+        The draft pull request a coding run opened, read from the wrapper's
+        pull-request marker after the run. It is absent for a run that opened
+        none, and no create input sets it. It is a pointer, not a merge: the
+        card moves to the workspace's success column when the pull request
+        exists and the local gate passed.
+      additionalProperties: false
+      required:
+        - url
+      properties:
+        url:
+          type: string
+          format: uri
+          description: The pull request's web URL.
+        number:
+          type: integer
+          minimum: 1
+          description: The pull request number in its repository.
+        branch:
+          type: string
+          description: The pushed branch, agentarch/run-<run id>.
+        base_commit:
+          type: string
+          description: The commit the branch was created from.
     ExternalRef:
       type: object
       description: |

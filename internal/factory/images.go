@@ -28,11 +28,20 @@ func validateRuntimeImages(file string, images map[string]string, catalog Catalo
 	var errs []error
 	for _, name := range names {
 		field := "images." + name
-		if _, ok := catalog.Bundles[name]; !ok {
+		bundle, known := catalog.Bundles[name]
+		if !known {
 			errs = append(errs, fieldError(file, field,
 				"unknown runtime bundle %q: bundles are defined in catalog.yaml", name))
 		}
 		errs = append(errs, validateTeamImage(file, field, images[name], allowed)...)
+		// A coding image is the platform's harness, not a team's runner. A
+		// team pin may repeat the catalogue digest, but a different digest
+		// would make the snapshot's kind and image disagree.
+		if known && bundleKind(bundle) == KindCoding && images[name] != "" && images[name] != bundle.Image {
+			errs = append(errs, fieldError(file, field,
+				"digest %q does not match the catalogue's %q for coding bundle %q",
+				images[name], bundle.Image, name))
+		}
 	}
 	return errs
 }
