@@ -195,6 +195,10 @@ widen these rules. `make egress-policy` checks the rendered shape, and
 `make check-egress-live` checks the installed objects, including that the
 controller's policy is gone.
 
+## Egress enforcement status
+
+The run pod reaches the internet only through the in-cluster egress proxy.
+
 ## What has been proven, and what remains
 
 One live run has exercised the path end to end:
