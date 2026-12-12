@@ -157,6 +157,45 @@ and nothing holds a claim with an expiry. FR-4 asserts atomic single-owner
 checkouts (`product_requirements_document_prd.md:21`) but no lease exists in the
 contract, the workflow, or the store.
 
+## Creating a board view
+
+`factoryctl board-view` creates or updates one saved view on a GitHub Projects
+v2 project, so a new workspace gets its board layout without opening the GitHub
+UI. It is the only board write the command performs.
+
+```sh
+factoryctl board-view --project 1 --name "Agento status view" \
+  --layout board --filter "label:demo"
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--project` | GitHub project number, required |
+| `--name` | View name, required; also the idempotency key |
+| `--layout` | `board`, `table`, or `roadmap`; default `board` |
+| `--filter` | Optional GitHub project filter for the view |
+| `--token-env` | Environment variable holding the token; default `GITHUB_TOKEN` |
+| `--dry-run` | Print the GraphQL operations without calling GitHub |
+
+The command looks up the project's views and updates the view whose name
+matches, or creates one when no view has that name. Running it twice therefore
+leaves one view, not two. It prints the view id and number.
+
+It never creates fields, options, or columns. A board's columns are the
+project's existing `Status` single-select options; the platform does not create
+them, and neither does this command. GitHub's `CreateProjectV2ViewInput` has no
+`groupBy` input, so a board view groups by `Status` by default, which is what
+makes the view show the configured success and failure columns. The command
+also does not touch the handoff path: moving cards and posting comments stays
+with the run workflow.
+
+The project is resolved through `viewer`, so it must belong to the token's own
+user; organization-owned projects need an owner argument that this command does
+not take yet. The token needs the `project` scope. A missing project, a token
+without project write permission, and a GraphQL error each print the named
+error and exit non-zero. `--dry-run` sends nothing and prints the lookup plus
+the create and update mutations the real run would choose between.
+
 ## Research questions for the `/rpi` pass
 
 These are the questions a research phase must answer before a design is chosen.

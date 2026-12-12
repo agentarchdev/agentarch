@@ -77,6 +77,88 @@ func TestRunValidateNamesFileAndField(t *testing.T) {
 	}
 }
 
+func TestRunBoardViewDryRunPrintsTheOperations(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"board-view",
+		"--project", "1",
+		"--name", "Agento status view",
+		"--layout", "board",
+		"--filter", "label:demo",
+		"--dry-run",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run(board-view --dry-run) = %d, want 0; stderr %s", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"no GitHub request sent",
+		`project #1 and a view named "Agento status view"`,
+		"lookup query:",
+		"createProjectV2View",
+		"updateProjectV2View",
+		`filter "label:demo"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout = %q, want %q", out, want)
+		}
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want no error", stderr.String())
+	}
+}
+
+func TestRunBoardViewRequiresProjectNameAndLayout(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "no project",
+			args: []string{"board-view", "--name", "View", "--dry-run"},
+			want: "--project is required",
+		},
+		{
+			name: "no name",
+			args: []string{"board-view", "--project", "1", "--dry-run"},
+			want: "--name is required",
+		},
+		{
+			name: "unknown layout",
+			args: []string{"board-view", "--project", "1", "--name", "View", "--layout", "timeline", "--dry-run"},
+			want: "unknown view layout",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run(test.args, &stdout, &stderr); code != 2 {
+				t.Fatalf("run(%v) = %d, want 2; stderr %s", test.args, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), test.want) {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), test.want)
+			}
+		})
+	}
+}
+
+func TestRunBoardViewNamesTheEmptyTokenEnvironment(t *testing.T) {
+	t.Setenv("AGENTO_TEST_EMPTY_TOKEN", "")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"board-view",
+		"--project", "1",
+		"--name", "View",
+		"--token-env", "AGENTO_TEST_EMPTY_TOKEN",
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("run(board-view) = %d, want 1; stderr %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `token environment variable "AGENTO_TEST_EMPTY_TOKEN" is empty`) {
+		t.Fatalf("stderr = %q, want the environment variable named", stderr.String())
+	}
+}
+
 func TestRunSyncWithoutWorkspacesPublishesNothing(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"sync", "--source", validTree(t), "--dry-run"}, &stdout, &stderr)

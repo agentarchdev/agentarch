@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	boardgithub "github.com/bolacha/agento/internal/board/github"
 	"github.com/bolacha/agento/internal/factory"
 )
 
@@ -34,6 +35,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runValidate(args[1:], stdout, stderr)
 	case "sync":
 		return runSync(args[1:], stdout, stderr)
+	case "board-view":
+		return runBoardView(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -134,6 +137,87 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runBoardView(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("board-view", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	project := flags.Int("project", 0, "GitHub project number")
+	name := flags.String("name", "", "view name to create or update")
+	layoutName := flags.String("layout", "board", "view layout: board, table, or roadmap")
+	filter := flags.String("filter", "", "GitHub project filter for the view")
+	tokenEnv := flags.String("token-env", "GITHUB_TOKEN", "environment variable holding a project-scoped token")
+	dryRun := flags.Bool("dry-run", false, "print the GraphQL operations without calling GitHub")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+
+	if *project <= 0 {
+		fmt.Fprintln(stderr, "factoryctl board-view: --project is required")
+		return 2
+	}
+	if strings.TrimSpace(*name) == "" {
+		fmt.Fprintln(stderr, "factoryctl board-view: --name is required")
+		return 2
+	}
+	layout, err := boardgithub.ParseViewLayout(*layoutName)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryctl board-view: %v\n", err)
+		return 2
+	}
+	if *tokenEnv == "" {
+		fmt.Fprintln(stderr, "factoryctl board-view: --token-env is required")
+		return 2
+	}
+
+	spec := boardgithub.ViewSpec{
+		ProjectNumber: *project,
+		Name:          *name,
+		Layout:        layout,
+		Filter:        *filter,
+	}
+	if *dryRun {
+		plan, err := boardgithub.PlanView(spec)
+		if err != nil {
+			fmt.Fprintf(stderr, "factoryctl board-view: %v\n", err)
+			return 2
+		}
+		fmt.Fprintf(stdout,
+			"dry-run: no GitHub request sent; would look up project #%d and a view named %q\n",
+			spec.ProjectNumber, spec.Name)
+		fmt.Fprintf(stdout, "dry-run: layout %s, filter %q\n", spec.Layout, spec.Filter)
+		fmt.Fprintln(stdout, "dry-run: lookup query:")
+		fmt.Fprintln(stdout, plan.Lookup)
+		fmt.Fprintln(stdout, "dry-run: if no view has that name, create mutation:")
+		fmt.Fprintln(stdout, plan.Create)
+		if spec.Filter != "" {
+			fmt.Fprintln(stdout, "dry-run: then set the filter with this mutation:")
+			fmt.Fprintln(stdout, plan.Update)
+		}
+		fmt.Fprintln(stdout, "dry-run: if a view has that name, update mutation:")
+		fmt.Fprintln(stdout, plan.Update)
+		return 0
+	}
+
+	token := os.Getenv(*tokenEnv)
+	if token == "" {
+		fmt.Fprintf(stderr, "factoryctl board-view: token environment variable %q is empty\n", *tokenEnv)
+		return 1
+	}
+	// The token is read from the environment and handed to the adapter; it is
+	// never printed, including in errors.
+	adapter := boardgithub.New(boardgithub.Config{Token: token}, nil)
+	view, err := adapter.UpsertView(context.Background(), spec)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryctl board-view: %v\n", err)
+		return 1
+	}
+	action := "updated"
+	if view.Created {
+		action = "created"
+	}
+	fmt.Fprintf(stdout, "view %s (#%d) %s\n", view.ID, view.Number, action)
+	return 0
+}
+
 func splitList(raw string) []string {
 	parts := strings.Split(raw, ",")
 	names := make([]string, 0, len(parts))
@@ -179,4 +263,5 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "commands:")
 	fmt.Fprintln(w, "  validate   validate a factory source tree")
 	fmt.Fprintln(w, "  sync       publish a validated tree as versioned snapshots and pointers")
+	fmt.Fprintln(w, "  board-view create or update a GitHub project view")
 }
