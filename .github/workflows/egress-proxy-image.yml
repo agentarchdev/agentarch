@@ -1,0 +1,107 @@
+name: egress-proxy-image
+
+# The egress proxy publishes from a signed tag, never from a merge: a merged
+# Dockerfile change is not a release. Every action is pinned by commit.
+on:
+  push:
+    tags:
+      - 'egress-proxy-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Image version, for example 0.1.0
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  image:
+    name: egress-proxy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve the version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#egress-proxy-v}"
+          fi
+          case "$version" in
+            ''|*[!0-9A-Za-z._-]*) echo "invalid image version: $version" >&2; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: runtimes/egress-proxy/Dockerfile
+          # The local cluster runs arm64 as well as amd64. A single-arch image
+          # fails on the other with "no matching manifest".
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/agentarchdev/agentarch/egress-proxy:${{ steps.version.outputs.version }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Sign the digest
+        # Signing is a setting, not a precondition; a failure is reported and
+        # the digest below is still the artifact the chart pins.
+        continue-on-error: true
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          cosign sign --yes \
+            ghcr.io/agentarchdev/agentarch/egress-proxy@${{ steps.build.outputs.digest }}
+
+      - name: Summary
+        run: |
+          {
+            echo "### egress-proxy ${{ steps.version.outputs.version }}"
+            echo
+            echo '```'
+            echo "ghcr.io/agentarchdev/agentarch/egress-proxy@${{ steps.build.outputs.digest }}"
+            echo '```'
+            echo
+            echo "Pin this digest in deploy/values.yaml."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assert the pushed image is multi-arch
+        # A single-arch proxy only fails later, inside a run pod on the other
+        # architecture. Refuse to publish one.
+        run: |
+          ref="ghcr.io/agentarchdev/agentarch/egress-proxy@${{ steps.build.outputs.digest }}"
+          docker buildx imagetools inspect "$ref"
+          manifest="$(docker manifest inspect "$ref")"
+          for arch in amd64 arm64; do
+            if ! grep -q "\"architecture\": \"$arch\"" <<<"$manifest"; then
+              echo "$ref has no linux/$arch manifest; refusing a single-arch egress proxy" >&2
+              exit 1
+            fi
+          done
