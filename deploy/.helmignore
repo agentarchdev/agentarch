@@ -1,0 +1,7 @@
+# Patterns to ignore when packaging the platform chart.
+#
+# The observability stack is a separate Helm release with its own chart
+# directory. Without this entry, packaging `deploy` walks into it and embeds
+# its vendored charts and dashboards in every platform release Secret, which
+# blows past the 1 MiB Secret limit.
+observability/

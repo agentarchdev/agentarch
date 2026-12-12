@@ -257,19 +257,28 @@ alloy:
   controller:
     type: deployment
     replicas: 1
-  # The config is templates/alloy-config.yaml so it is a readable file in the
-  # repo, not a block inside a values file.
-  configMap:
-    create: false
-    name: alloy-config
-    key: config.alloy
-  resources:
-    requests:
-      cpu: 30m
-      memory: 64Mi
-    limits:
-      cpu: 200m
-      memory: 192Mi
+  # The chart keeps its own settings under a second `alloy` key: the outer one
+  # is Helm's subchart values, the inner one is Alloy's configuration. Config
+  # path, stability level and resources only take effect when nested there;
+  # placed one level up they are silently ignored and Alloy runs the chart's
+  # default config at generally-available, with no resources set.
+  alloy:
+    # The config is templates/alloy-config.yaml so it is a readable file in the
+    # repo, not a block inside a values file.
+    configMap:
+      create: false
+      name: alloy-config
+      key: config.alloy
+    resources:
+      requests:
+        cpu: 30m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 192Mi
+    # loki.source.kubernetes is public preview in this Alloy release; the
+    # default stability level only enables generally available components.
+    stabilityLevel: public-preview
   configReloader:
     resources:
       requests:
@@ -283,12 +292,23 @@ alloy:
   # configmaps and secrets for remote.kubernetes.*) are replaced with the
   # smallest set that does the job. A test asserts the rendered ClusterRole
   # has no secrets rule.
+  #
+  # Alloy's Kubernetes discovery opens informers for the other pod-adjacent
+  # kinds as well, and fails the whole discovery without them: the services,
+  # endpoints, endpointslices and ingresses rules below are what stopped the
+  # first install from finding any pod to tail.
   rbac:
     create: true
     rules:
       - apiGroups: [""]
         resources: ["pods", "pods/log", "namespaces"]
         verbs: ["get", "list", "watch"]
-  # loki.source.kubernetes is public preview in this Alloy release; the
-  # default stability level only enables generally available components.
-  stabilityLevel: public-preview
+      - apiGroups: [""]
+        resources: ["services", "endpoints"]
+        verbs: ["get", "list", "watch"]
+      - apiGroups: ["discovery.k8s.io"]
+        resources: ["endpointslices"]
+        verbs: ["get", "list", "watch"]
+      - apiGroups: ["networking.k8s.io"]
+        resources: ["ingresses"]
+        verbs: ["get", "list", "watch"]
