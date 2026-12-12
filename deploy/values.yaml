@@ -8,6 +8,15 @@ global:
   telemetry:
     allowUnscrubbed: false
     otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
+  # The run pod's only internet path. The adapter injects this URL as
+  # HTTP_PROXY/HTTPS_PROXY, and NO_PROXY keeps the gateway, the Collector and
+  # other cluster Services off the proxy. The control-plane subchart reads
+  # these through `global`. An empty url disables injection; the umbrella
+  # template fails a render when that disagrees with egressProxy.enabled.
+  egressProxy:
+    url: http://agentarch-egress-proxy.control-plane.svc:8080
+    noProxy: >-
+      localhost,127.0.0.1,::1,.svc,.cluster.local,agentgateway.agentgateway-system.svc,agentarch-otel-collector.control-plane.svc
 
 runtime:
   # sandbox | kagent. kagent requires Kubernetes 1.37+ (ADR-008).
@@ -132,6 +141,13 @@ agent-sandbox:
 sandbox:
   enabled: true
   templateName: agent-run
+  # The controller must not add its own policy: when Managed it creates
+  # `agent-run-network-policy`, which admits every public address on every
+  # port. A NetworkPolicy is additive, so that policy would widen whatever
+  # this chart installs. Unmanaged makes the platform's policy the only one
+  # that selects a run pod. The controller deletes the policy it owns when a
+  # template switches to Unmanaged.
+  networkPolicyManagement: Unmanaged
   image:
     repository: busybox
     # Phase 1 already pulled 1.36 onto the local node, so runs start warm.
@@ -141,21 +157,80 @@ sandbox:
   # observe Ready and to exercise cancel.
   runSeconds: 20
 
+# The egress boundary for a run pod. A coding run holds a repository write
+# token and runs model-generated commands, so it must not reach arbitrary
+# cluster or internet destinations.
+#
+# A NetworkPolicy cannot match a hostname. This proxy is the host allow-list:
+# the run policy admits DNS, the model gateway, the Collector and the proxy,
+# and nothing else; the proxy forwards only the hosts below. It is on by
+# default because the promise is a platform control, not an option. Disabling
+# it (together with global.egressProxy.url) leaves runs with no internet path
+# except the gateway and breaks the coding harness.
+egressProxy:
+  enabled: true
+  image:
+    repository: ghcr.io/agentarchdev/agentarch/egress-proxy
+    # Multi-arch index published by .github/workflows/egress-proxy-image.yml.
+    # Never a tag: a tag would let the allow-list enforcement move under a
+    # fixed chart version.
+    digest: sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d
+    pullPolicy: IfNotPresent
+  # Two replicas keep a rolling update from cutting an in-flight run's only
+  # internet path.
+  replicas: 2
+  service:
+    port: 8080
+  # The closed set of internet hosts a run may reach. Exact hostnames only:
+  # evilgithub.com, github.com.evil.net and sub.github.com do not match. The
+  # gateway and the Collector are reached directly (NO_PROXY) and are not
+  # here. proxy.golang.org and sum.golang.org keep the harness's documented
+  # path for a change that adds a Go dependency.
+  hosts:
+    - github.com
+    - api.github.com
+    - codeload.github.com
+    - objects.githubusercontent.com
+    - proxy.golang.org
+    - sum.golang.org
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 200m
+      memory: 64Mi
+
 # Egress and ingress for one run pod. A coding run holds a repository write
-# token, so its network path is narrowed to DNS, the platform gateway and
-# Collector, and public HTTPS through an egress proxy. Off by default: enabling
-# it on a CNI that ignores NetworkPolicy would be a false control.
+# token and runs model-generated commands, so it must not reach arbitrary
+# cluster or internet destinations.
+#
+# The policy admits DNS, the platform's model gateway, the OTLP Collector and
+# the egress proxy. Public addresses are unreachable from the run pod; the
+# proxy is the only process that reaches the internet, which is what lets it
+# enforce the host list. Off by default would be a false control on a CNI that
+# ignores NetworkPolicy; on by default makes the promise the installed state.
 networkPolicy:
-  enabled: false
+  enabled: true
   dnsNamespace: kube-system
-  # LiteLLM (4000), the Collector's OTLP gRPC and HTTP ports.
-  internalPorts:
-    - 4000
+  # The Gateway data-plane Service lives in its own namespace. The adapter's
+  # GATEWAY_URL uses this namespace and port.
+  gatewayNamespace: agentgateway-system
+  gatewayPort: 80
+  # The Collector's OTLP gRPC and HTTP ports, in this platform's namespace.
+  collectorPorts:
     - 4317
     - 4318
-  httpsPort: 443
-  # Never reachable, even on 443: private networks and the link-local metadata
-  # address.
+  # The proxy Service port. The run reaches the proxy pods directly; the
+  # proxy's own policy is in egress-proxy.yaml.
+  proxyPort: 8080
+  # Public ports the proxy may open. HTTPS carries GitHub and the module
+  # proxy; plain HTTP exists so the proxy's forward path is complete.
+  proxyPublicPorts:
+    - 80
+    - 443
+  # Never reachable by the proxy, even on an allowed port: private networks,
+  # the link-local metadata address, loopback and carrier NAT.
   ipBlockExcept:
     - 10.0.0.0/8
     - 172.16.0.0/12
@@ -163,6 +238,7 @@ networkPolicy:
     - 169.254.0.0/16
     - 127.0.0.0/8
     - 100.64.0.0/10
+
 
 # ==============================================================================
 # Phase 6: the telemetry path. Every dependency below starts disabled so a

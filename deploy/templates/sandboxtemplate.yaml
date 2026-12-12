@@ -6,6 +6,10 @@ spec.podTemplate into every Sandbox it creates, then adds the per-run Secret
 env, the telemetry attributes, and the shutdown time. Keep this template free
 of credentials and of any per-run value; only the adapter may inject those.
 
+The template is Unmanaged for NetworkPolicy: the chart's own policy is the
+only one that selects a run pod, so the controller cannot add a permissive
+default beside it.
+
 Phase 6 (agentgateway and the OTel Collector) must not edit this file. Phase 7
 changed the runner to make one instrumented call; the adapter still owns every
 per-run value it injects, including OTEL_EXPORTER_OTLP_ENDPOINT.
@@ -22,6 +26,12 @@ metadata:
     app.kubernetes.io/name: agentarch-run
     app.kubernetes.io/part-of: agentarch
 spec:
+  # The platform owns the run pod's NetworkPolicy. The controller's Managed
+  # mode would create `agent-run-network-policy`, which admits every public
+  # address on every port; NetworkPolicy is additive, so that object would
+  # widen the platform's policy no matter how narrow it is. Unmanaged makes the
+  # chart's policy the only selector for a run pod.
+  networkPolicyManagement: {{ $sandbox.networkPolicyManagement | default "Unmanaged" }}
   podTemplate:
     metadata:
       labels:

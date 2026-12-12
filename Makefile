@@ -90,12 +90,16 @@ helm-template: helm-deps
 		--set control-plane.factory.git.repositories.acceptance=agentarchdev/agentarch \
 		| grep -q 'GIT_REPOSITORIES: "acceptance=agentarchdev/agentarch"'
 
-# The run pod's egress policy is a platform control, so it is checked against
-# the rendered chart rather than trusted to review. Off by default; this target
-# renders it on and asserts the allow-list shape.
+# The run pod's egress boundary is a platform control, so it is checked against
+# the rendered chart rather than trusted to review. The policy and proxy are on
+# by default; assert the default render, because that is what an install gets.
+# `check-egress-live` is the cluster-only companion (the live effective state).
 egress-policy: helm-deps
-	helm template agentarch deploy --set networkPolicy.enabled=true \
+	helm template agentarch deploy \
 		| python3 scripts/check_egress_policy.py
+
+check-egress-live:
+	python3 scripts/check_egress_policy.py --live
 
 # Explicit, cluster-only step: Gateway API has no chart to depend on.
 gateway-api-crds:

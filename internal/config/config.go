@@ -33,6 +33,14 @@ const (
 	DefaultAgentOTLPEndpoint = "http://agentarch-otel-collector.control-plane.svc:4318"
 	DefaultClaimsIssuer      = "agentarch-control-plane"
 	DefaultClaimsAudience    = "agentarch-agent"
+	// DefaultEgressProxyURL is the in-cluster CONNECT proxy the run pod uses
+	// for every internet request. The run NetworkPolicy admits this Service
+	// and no public address.
+	DefaultEgressProxyURL = "http://agentarch-egress-proxy.control-plane.svc:8080"
+	// DefaultEgressNoProxy keeps the model gateway, the Collector and cluster
+	// Services off the proxy. `.svc` and `.cluster.local` cover every in-cluster
+	// name; the two explicit names document the endpoints the adapter injects.
+	DefaultEgressNoProxy = "localhost,127.0.0.1,::1,.svc,.cluster.local,agentgateway.agentgateway-system.svc,agentarch-otel-collector.control-plane.svc"
 )
 
 // Defaults for the run workflow.
@@ -254,6 +262,41 @@ func GatewayURL() (string, error) {
 // endpoint injected into the agent pod's environment.
 func AgentOTLPEndpoint() (string, error) {
 	return httpURL("AGENT_OTEL_EXPORTER_OTLP_ENDPOINT", DefaultAgentOTLPEndpoint)
+}
+
+// EgressProxyURL returns EGRESS_PROXY_URL, the CONNECT proxy the run pod uses
+// for its internet path. Unset uses the platform default; explicitly empty
+// disables injection for a deployment that does not install the proxy.
+func EgressProxyURL() (string, error) {
+	raw, set := os.LookupEnv("EGRESS_PROXY_URL")
+	if !set {
+		return DefaultEgressProxyURL, nil
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("invalid EGRESS_PROXY_URL %q: must be an absolute http or https URL", raw)
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
+// EgressNoProxy returns EGRESS_NO_PROXY, the destinations that bypass the
+// egress proxy. An unset or empty value uses the platform defaults, which keep
+// the gateway, the Collector and in-cluster Services off the proxy.
+func EgressNoProxy() string {
+	raw, set := os.LookupEnv("EGRESS_NO_PROXY")
+	if !set {
+		return DefaultEgressNoProxy
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return DefaultEgressNoProxy
+	}
+	return raw
 }
 
 // TemporalHostPort returns TEMPORAL_HOSTPORT, the Temporal frontend address.

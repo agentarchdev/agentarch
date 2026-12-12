@@ -52,7 +52,8 @@ is missing from the index or has no `SKILL.md`.
 | --- | --- | --- |
 | Coding bundle | `factory/catalog.yaml` | `kind: coding`, digest-pinned image, `deepseek-flash`, `max_execution_seconds`, `resources` |
 | Workspace repository | `GIT_REPOSITORIES` (`control-plane.factory.git.repositories` in `deploy/values.yaml`) | `ws-name=owner/repo` |
-| Network policy | `deploy/values.yaml` → `networkPolicy.enabled` | `true` to deny inbound and bound egress |
+| Network policy | `deploy/values.yaml` → `networkPolicy.enabled` | `true` (default): deny inbound and admit only DNS, the gateway, the Collector and the egress proxy |
+| Egress allow-list | `deploy/values.yaml` → `egressProxy.hosts` | exact hostnames; GitHub and the Go module proxy by default |
 | Success column | the workspace's `factory.yaml` | `Review` |
 | Bounds | the workspace's `factory.yaml` | `timeout.default_seconds: 1800`, `max_seconds: 2400`; `budget_usd.default: 5`, `max: 20` |
 
@@ -149,20 +150,44 @@ keep an old value. Tokens already minted stay valid for at most one hour and
 cannot be revoked individually; revoking the installation or rotating keys is
 the control that matters.
 
-## Network policy
+## Network policy and the egress proxy
 
-With `networkPolicy.enabled=true` the chart renders one policy for run pods:
+A NetworkPolicy can name a CIDR but not a hostname, so two objects enforce the
+promise together.
 
-- no inbound traffic;
-- DNS to any resolver on port 53;
-- the in-cluster gateway (4000) and Collector (4317/4318);
-- HTTPS (443) to public addresses only, excluding RFC 1918, link-local,
-  loopback, and CGNAT ranges.
+With `networkPolicy.enabled=true` (the default) the chart renders one policy
+for run pods with exactly four egress rules:
 
-The model traffic goes to the gateway and the LiteLLM endpoint, and the
-checkout goes to GitHub over 443. Enabling the policy is a prerequisite for a
-coding run, not a tuning step: without it a pod can reach anything the node
-can. `make egress-policy` renders the chart and checks the policy in CI.
+- DNS in `kube-system`;
+- the model gateway in `agentgateway-system` on port 80;
+- the OTLP Collector in the platform namespace on 4317/4318;
+- the egress proxy pods in the platform namespace on 8080.
+
+No rule admits a public address, so even `github.com` is unreachable directly.
+The proxy has its own policy: it accepts connections only from run pods and may
+reach the internet on 80 and 443, excluding RFC 1918, link-local, loopback and
+CGNAT ranges.
+
+The proxy (`cmd/egress-proxy`, image
+`ghcr.io/agentarchdev/agentarch/egress-proxy`, digest-pinned in
+`deploy/values.yaml`) is the host allow-list. It forwards HTTP CONNECT without
+terminating TLS, matches the requested host exactly, and refuses anything else
+with a 403 naming the host. The default list is `github.com`,
+`api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`,
+`proxy.golang.org` and `sum.golang.org`; the last two keep the harness's
+documented `go mod` path for a change that adds a dependency. A workspace that
+uses a remote MCP server needs that host added to `egressProxy.hosts`.
+
+The adapter injects `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` into every run
+pod. `NO_PROXY` keeps the gateway, the Collector and every `.svc` name on the
+direct path, so model and telemetry traffic never goes through the proxy.
+
+The SandboxTemplate is `networkPolicyManagement: Unmanaged`. The controller's
+`Managed` mode would create `agent-run-network-policy`, which admits every
+public address on every port; NetworkPolicy is additive, so that object would
+widen these rules. `make egress-policy` checks the rendered shape, and
+`make check-egress-live` checks the installed objects, including that the
+controller's policy is gone.
 
 ## What has been proven, and what remains
 

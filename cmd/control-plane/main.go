@@ -103,6 +103,10 @@ func buildRuntime(logger *slog.Logger) (sandbox.AgentRun, error) {
 	if err != nil {
 		return nil, err
 	}
+	egressProxyURL, err := config.EgressProxyURL()
+	if err != nil {
+		return nil, err
+	}
 	kubeConfig, err := kubeConfig()
 	if err != nil {
 		return nil, err
@@ -112,17 +116,20 @@ func buildRuntime(logger *slog.Logger) (sandbox.AgentRun, error) {
 		return nil, fmt.Errorf("build Kubernetes client: %w", err)
 	}
 	adapter, err := k8s.New(k8s.Config{
-		Client:       client,
-		Namespace:    namespace,
-		TemplateName: templateName,
-		GatewayURL:   gatewayURL,
-		OTLPEndpoint: otlpEndpoint,
+		Client:         client,
+		Namespace:      namespace,
+		TemplateName:   templateName,
+		GatewayURL:     gatewayURL,
+		OTLPEndpoint:   otlpEndpoint,
+		EgressProxyURL: egressProxyURL,
+		EgressNoProxy:  config.EgressNoProxy(),
 	})
 	if err != nil {
 		return nil, err
 	}
 	logger.Info("using the agent-sandbox runtime adapter",
-		"namespace", namespace, "template", templateName)
+		"namespace", namespace, "template", templateName,
+		"egress_proxy", egressProxyURL != "")
 	return adapter, nil
 }
 

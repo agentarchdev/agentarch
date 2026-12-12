@@ -986,3 +986,77 @@ func runPodObject(image, reason string) *unstructured.Unstructured {
 // schemaGVR keeps the list-kind map readable without another import in the
 // test body.
 type schemaGVR = schema.GroupVersionResource
+
+func TestRunEnvInjectsEgressProxy(t *testing.T) {
+	const proxyURL = "http://agentarch-egress-proxy.control-plane.svc:8080"
+	const noProxy = "localhost,.svc,gateway.internal"
+	adapter, err := New(Config{
+		Client:         newFakeClient(t, templateObject()),
+		Namespace:      testNamespace,
+		TemplateName:   testTemplate,
+		GatewayURL:     testGatewayURL,
+		OTLPEndpoint:   testOTLPEndpoint,
+		EgressProxyURL: proxyURL,
+		EgressNoProxy:  noProxy,
+		Now:            func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("New() unexpected error: %v", err)
+	}
+
+	env := envMap(adapter.runEnv("run-"+testRunID, testRequest()))
+	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
+		if got := env[name]; got != proxyURL {
+			t.Errorf("%s = %q, want %q", name, got, proxyURL)
+		}
+	}
+	for _, name := range []string{"NO_PROXY", "no_proxy"} {
+		if got := env[name]; got != noProxy {
+			t.Errorf("%s = %q, want %q", name, got, noProxy)
+		}
+	}
+}
+
+func TestRunEnvOmitsEgressProxyWhenDisabled(t *testing.T) {
+	adapter := newTestAdapter(t, newFakeClient(t, templateObject()))
+	env := envMap(adapter.runEnv("run-"+testRunID, testRequest()))
+	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
+		if _, found := env[name]; found {
+			t.Errorf("%s is set with no proxy configured", name)
+		}
+	}
+}
+
+func TestRunEnvUsesDefaultNoProxy(t *testing.T) {
+	const proxyURL = "http://agentarch-egress-proxy.control-plane.svc:8080"
+	adapter, err := New(Config{
+		Client:         newFakeClient(t, templateObject()),
+		Namespace:      testNamespace,
+		TemplateName:   testTemplate,
+		GatewayURL:     testGatewayURL,
+		OTLPEndpoint:   testOTLPEndpoint,
+		EgressProxyURL: proxyURL,
+		Now:            func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("New() unexpected error: %v", err)
+	}
+	env := envMap(adapter.runEnv("run-"+testRunID, testRequest()))
+	if got := env["NO_PROXY"]; got != defaultNoProxy {
+		t.Fatalf("NO_PROXY = %q, want %q", got, defaultNoProxy)
+	}
+}
+
+// envMap flattens a pod env list into name -> literal value. Secret-backed
+// entries have no value and are skipped.
+func envMap(entries []map[string]any) map[string]string {
+	out := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		name, _ := entry["name"].(string)
+		value, _ := entry["value"].(string)
+		if name != "" && entry["value"] != nil {
+			out[name] = value
+		}
+	}
+	return out
+}

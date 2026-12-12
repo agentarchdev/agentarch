@@ -3,22 +3,31 @@ Egress and ingress for one run pod.
 
 A coding run holds a repository write token and runs model-generated
 commands, so it must not reach arbitrary cluster or internet destinations.
-The policy admits DNS, the platform's own gateway and Collector, and HTTPS to
-public destinations that an egress proxy narrows to github.com,
-api.github.com, proxy.golang.org and sum.golang.org. A NetworkPolicy cannot
-match a hostname; the proxy is the host allow-list and this object is the
-network path to it.
+This policy admits exactly four destinations and no public address:
 
-Off by default: a CNI that ignores NetworkPolicy would give a false sense of
-control. Enable it with networkPolicy.enabled for a coding workspace.
+  - DNS in kube-system
+  - the model gateway in its namespace
+  - the OTLP Collector in this platform's namespace
+  - the egress proxy pods in this namespace
+
+A NetworkPolicy cannot match a hostname, so the proxy is the host allow-list
+and this object is the only network path to it. The proxy's own policy, which
+does reach the internet, lives in egress-proxy.yaml. The sandbox template sets
+networkPolicyManagement=Unmanaged so the controller does not add its own
+permissive policy beside this one (NetworkPolicy is additive).
+
+On by default: the platform promise is the installed state. A CNI that ignores
+NetworkPolicy makes this control ineffective, not harmful; the check script
+asserts the rendered shape either way.
 */ -}}
 {{- $np := .Values.networkPolicy | default dict }}
 {{- if $np.enabled }}
 {{- $namespace := .Values.global.namespace | default .Release.Namespace }}
 {{- $dnsNamespace := $np.dnsNamespace | default "kube-system" }}
-{{- $internalPorts := $np.internalPorts | default (list 4000 4317 4318) }}
-{{- $httpsPort := $np.httpsPort | default 443 }}
-{{- $except := $np.ipBlockExcept | default (list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16" "127.0.0.0/8" "100.64.0.0/10") }}
+{{- $gatewayNamespace := $np.gatewayNamespace | default "agentgateway-system" }}
+{{- $gatewayPort := $np.gatewayPort | default 80 }}
+{{- $collectorPorts := $np.collectorPorts | default (list 4317 4318) }}
+{{- $proxyPort := $np.proxyPort | default 8080 }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -40,7 +49,7 @@ spec:
   # log through the API server, not the network.
   ingress: []
   egress:
-    # DNS. Without this the pod cannot resolve the gateway or GitHub.
+    # DNS. Without this the pod cannot resolve the gateway or the proxy.
     - to:
         - namespaceSelector:
             matchLabels:
@@ -50,26 +59,32 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # The model gateway and the OTLP Collector, in this platform's namespace.
+    # The model gateway. The adapter's GATEWAY_URL names this namespace and
+    # port; agentgateway routes to LiteLLM.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gatewayNamespace }}
+      ports:
+        - protocol: TCP
+          port: {{ $gatewayPort }}
+    # The OTLP Collector, in this platform's namespace.
     - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ $namespace }}
       ports:
-        {{- range $internalPorts }}
+        {{- range $collectorPorts }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}
-    # Public HTTPS only. The proxy is the host allow-list; the private ranges
-    # stay unreachable so a link-local metadata address is never an option.
+    # The only internet path: the proxy pods. No rule here admits a public
+    # address, so a direct HTTPS connection fails even to github.com.
     - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              {{- range $except }}
-              - {{ . }}
-              {{- end }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentarch-egress-proxy
       ports:
         - protocol: TCP
-          port: {{ $httpsPort }}
+          port: {{ $proxyPort }}
 {{- end }}

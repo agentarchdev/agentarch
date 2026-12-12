@@ -1,0 +1,192 @@
+{{- /*
+The egress proxy: the only internet path a run pod has.
+
+The run NetworkPolicy (networkpolicy.yaml) admits the proxy and nothing else
+public. This Deployment forwards only the hosts in its mounted allow-list and
+refuses every other host with a 403 that names it. The proxy is a byte tunnel
+for CONNECT, so it never sees a token or a request body in the clear.
+
+Its own policy is the one object that reaches the internet; it excludes every
+private range and the link-local metadata address. The run pods cannot use that
+path except through the proxy's host check.
+*/ -}}
+{{- $proxy := .Values.egressProxy | default dict }}
+{{- $global := .Values.global | default dict }}
+{{- $globalProxy := $global.egressProxy | default dict }}
+{{- $enabled := $proxy.enabled | default false }}
+{{- $url := $globalProxy.url | default "" }}
+{{- if ne $enabled (not (empty $url)) }}
+{{- fail "egressProxy.enabled and global.egressProxy.url disagree: enable the proxy when run pods receive its URL, and set an empty url when it is disabled" }}
+{{- end }}
+{{- if $enabled }}
+{{- if not $proxy.hosts }}
+{{- fail "egressProxy.hosts must name at least one host when the proxy is enabled" }}
+{{- end }}
+{{- range $proxy.hosts }}
+{{- if or (contains "*" .) (contains "/" .) (contains ":" .) (contains " " .) }}
+{{- fail (printf "egressProxy.hosts entry %q is not a bare hostname" .) }}
+{{- end }}
+{{- end }}
+{{- $image := $proxy.image | default dict }}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" (toString $image.digest)) }}
+{{- fail "egressProxy.image.digest must be a pinned sha256 digest" }}
+{{- end }}
+{{- $namespace := $global.namespace | default .Release.Namespace }}
+{{- $port := $proxy.service.port | default 8080 }}
+{{- $np := .Values.networkPolicy | default dict }}
+{{- $dnsNamespace := $np.dnsNamespace | default "kube-system" }}
+{{- $publicPorts := $np.proxyPublicPorts | default (list 80 443) }}
+{{- $except := $np.ipBlockExcept | default (list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16" "127.0.0.0/8" "100.64.0.0/10") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-egress-proxy
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/part-of: agentarch
+data:
+  hosts.txt: |
+    # The closed set of hosts a run may reach. One bare hostname per line; the
+    # proxy refuses everything else. Rendered from egressProxy.hosts.
+    {{- range $proxy.hosts }}
+    {{ . }}
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-egress-proxy
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/part-of: agentarch
+spec:
+  replicas: {{ $proxy.replicas | default 2 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentarch-egress-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentarch-egress-proxy
+        app.kubernetes.io/part-of: agentarch
+      annotations:
+        # Roll the pods when the allow-list changes.
+        checksum/hosts: {{ join "," $proxy.hosts | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          image: "{{ $image.repository }}@{{ $image.digest }}"
+          imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
+          env:
+            - name: EGRESS_PROXY_LISTEN
+              value: ":{{ $port }}"
+            - name: EGRESS_PROXY_HOSTS_FILE
+              value: /etc/egress-proxy/hosts.txt
+          ports:
+            - name: proxy
+              containerPort: {{ $port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: proxy
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: proxy
+            periodSeconds: 20
+          volumeMounts:
+            - name: hosts
+              mountPath: /etc/egress-proxy
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml ($proxy.resources | default dict) | nindent 12 }}
+      volumes:
+        - name: hosts
+          configMap:
+            name: {{ .Release.Name }}-egress-proxy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-egress-proxy
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/part-of: agentarch
+spec:
+  selector:
+    app.kubernetes.io/name: agentarch-egress-proxy
+  ports:
+    - name: proxy
+      port: {{ $port }}
+      targetPort: proxy
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-egress-proxy
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/part-of: agentarch
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentarch-egress-proxy
+  policyTypes:
+    - Ingress
+    - Egress
+  # Only a run pod may use the proxy. Nothing else in the cluster can borrow
+  # its internet path.
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentarch-run
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+  egress:
+    # Resolve the requested host before connecting to it.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $dnsNamespace }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The internet. Private ranges and the metadata address stay unreachable so
+    # an allow-listed name that resolves to one cannot become a cluster hop.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- range $except }}
+              - {{ . }}
+              {{- end }}
+      ports:
+        {{- range $publicPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}

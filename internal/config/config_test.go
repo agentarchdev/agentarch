@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -648,5 +649,59 @@ func TestPolicyCeilings(t *testing.T) {
 	t.Setenv("POLICY_MAX_BUDGET_USD", "-1")
 	if _, err := PolicyMaxBudgetUSD(); err == nil {
 		t.Fatal("PolicyMaxBudgetUSD() with a negative value: want an error")
+	}
+}
+
+func TestEgressProxyURL(t *testing.T) {
+	t.Run("unset uses the platform default", func(t *testing.T) {
+		t.Setenv("EGRESS_PROXY_URL", "")
+		// t.Setenv marks the variable as set, so clear it for this case.
+		os.Unsetenv("EGRESS_PROXY_URL")
+		got, err := EgressProxyURL()
+		if err != nil {
+			t.Fatalf("EgressProxyURL: %v", err)
+		}
+		if got != DefaultEgressProxyURL {
+			t.Fatalf("EgressProxyURL = %q, want %q", got, DefaultEgressProxyURL)
+		}
+	})
+	t.Run("explicit empty disables injection", func(t *testing.T) {
+		t.Setenv("EGRESS_PROXY_URL", "")
+		got, err := EgressProxyURL()
+		if err != nil {
+			t.Fatalf("EgressProxyURL: %v", err)
+		}
+		if got != "" {
+			t.Fatalf("EgressProxyURL = %q, want empty", got)
+		}
+	})
+	t.Run("override is trimmed", func(t *testing.T) {
+		t.Setenv("EGRESS_PROXY_URL", "http://proxy.example:3128/")
+		got, err := EgressProxyURL()
+		if err != nil {
+			t.Fatalf("EgressProxyURL: %v", err)
+		}
+		if got != "http://proxy.example:3128" {
+			t.Fatalf("EgressProxyURL = %q, want the URL without a trailing slash", got)
+		}
+	})
+	for _, raw := range []string{"proxy.example:3128", "ftp://proxy.example", "http://"} {
+		t.Run("invalid "+raw, func(t *testing.T) {
+			t.Setenv("EGRESS_PROXY_URL", raw)
+			if _, err := EgressProxyURL(); err == nil {
+				t.Fatalf("EgressProxyURL with %q: want error, got nil", raw)
+			}
+		})
+	}
+}
+
+func TestEgressNoProxy(t *testing.T) {
+	t.Setenv("EGRESS_NO_PROXY", "")
+	if got := EgressNoProxy(); got != DefaultEgressNoProxy {
+		t.Fatalf("EgressNoProxy with empty env = %q, want the default", got)
+	}
+	t.Setenv("EGRESS_NO_PROXY", "gateway.internal,.svc")
+	if got := EgressNoProxy(); got != "gateway.internal,.svc" {
+		t.Fatalf("EgressNoProxy = %q, want the configured value", got)
 	}
 }

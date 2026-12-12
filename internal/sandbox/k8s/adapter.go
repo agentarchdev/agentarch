@@ -59,6 +59,16 @@ const (
 	// read-only, so a harness that writes under the home directory needs one.
 	envHome = "HOME"
 
+	// The proxy environment. Both cases are set because curl and git read the
+	// lower-case form while Go reads the upper first. NO_PROXY keeps the
+	// gateway and the Collector on the direct path the run policy admits.
+	envHTTPProxy  = "HTTP_PROXY"
+	envHTTPSProxy = "HTTPS_PROXY"
+	envNoProxy    = "NO_PROXY"
+	// defaultNoProxy covers every in-cluster Service name, plus the two
+	// endpoints the adapter injects. config.DefaultEgressNoProxy mirrors it.
+	defaultNoProxy = "localhost,127.0.0.1,::1,.svc,.cluster.local,agentgateway.agentgateway-system.svc,agentarch-otel-collector.control-plane.svc"
+
 	// homePath is where the writable home emptyDir is mounted.
 	homePath = "/home/agent"
 	// workspacePath is the coding checkout volume. The wrapper clones into
@@ -123,6 +133,12 @@ var (
 		envWorkspace:        true,
 		envAgent:            true,
 		envGitToken:         true,
+		envHTTPProxy:        true,
+		envHTTPSProxy:       true,
+		envNoProxy:          true,
+		"http_proxy":        true,
+		"https_proxy":       true,
+		"no_proxy":          true,
 	}
 )
 
@@ -155,18 +171,26 @@ type Config struct {
 	GatewayURL string
 	// OTLPEndpoint is the Collector endpoint the pod exports spans to.
 	OTLPEndpoint string
+	// EgressProxyURL is the CONNECT proxy the pod uses for its internet path.
+	// Empty leaves the proxy variables out (a deployment without the proxy).
+	EgressProxyURL string
+	// EgressNoProxy lists destinations that bypass the proxy. Empty uses the
+	// platform default when EgressProxyURL is set.
+	EgressNoProxy string
 	// Now is injectable for deterministic shutdownTime tests.
 	Now func() time.Time
 }
 
 // Adapter implements sandbox.AgentRun over agent-sandbox.
 type Adapter struct {
-	client       dynamic.Interface
-	namespace    string
-	templateName string
-	gatewayURL   string
-	otlpEndpoint string
-	now          func() time.Time
+	client        dynamic.Interface
+	namespace     string
+	templateName  string
+	gatewayURL    string
+	otlpEndpoint  string
+	egressProxy   string
+	egressNoProxy string
+	now           func() time.Time
 }
 
 var _ sandbox.AgentRun = (*Adapter)(nil)
@@ -190,12 +214,14 @@ func New(cfg Config) (*Adapter, error) {
 		now = time.Now
 	}
 	return &Adapter{
-		client:       cfg.Client,
-		namespace:    cfg.Namespace,
-		templateName: cfg.TemplateName,
-		gatewayURL:   cfg.GatewayURL,
-		otlpEndpoint: cfg.OTLPEndpoint,
-		now:          now,
+		client:        cfg.Client,
+		namespace:     cfg.Namespace,
+		templateName:  cfg.TemplateName,
+		gatewayURL:    cfg.GatewayURL,
+		otlpEndpoint:  cfg.OTLPEndpoint,
+		egressProxy:   cfg.EgressProxyURL,
+		egressNoProxy: cfg.EgressNoProxy,
+		now:           now,
 	}, nil
 }
 
@@ -610,6 +636,21 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 					"secretKeyRef": map[string]any{"name": secretName, "key": secretKeyGit},
 				},
 			})
+		}
+	}
+	// The run pod has no public route: the NetworkPolicy admits the proxy and
+	// nothing else, so every internet client must use it. The proxy enforces
+	// the host list and never terminates TLS.
+	if a.egressProxy != "" {
+		for _, name := range []string{envHTTPProxy, "http_proxy", envHTTPSProxy, "https_proxy"} {
+			env = append(env, map[string]any{"name": name, "value": a.egressProxy})
+		}
+		noProxy := a.egressNoProxy
+		if noProxy == "" {
+			noProxy = defaultNoProxy
+		}
+		for _, name := range []string{envNoProxy, "no_proxy"} {
+			env = append(env, map[string]any{"name": name, "value": noProxy})
 		}
 	}
 	env = append(env, map[string]any{"name": envHome, "value": homePath})
