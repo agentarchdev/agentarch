@@ -81,7 +81,11 @@ spec:
               # definitions existed, so a run with no agent still works.
               instructions="${AGENTARCH_INSTRUCTIONS:-Reply with exactly: agentarch-run-ok}"
               escaped_instructions="$(printf '%s' "${instructions}" | awk 'BEGIN{ORS=""} {gsub(/\r/,""); gsub(/\\/,"\\\\"); gsub(/\t/,"\\t"); gsub(/"/,"\\\""); if (NR>1) printf "\\n"; printf "%s", $0}')"
-              payload='{"model":"'"${AGENTARCH_MODEL}"'","messages":[{"role":"user","content":"'"${escaped_instructions}"'"}],"max_tokens":8}'
+              # deepseek-flash enables thinking by default, and the completion
+              # parser here reads content, not reasoning_content. Disable
+              # thinking and allow enough tokens for a short reply; the legacy
+              # chat alias accepts the same field.
+              payload='{"model":"'"${AGENTARCH_MODEL}"'","messages":[{"role":"user","content":"'"${escaped_instructions}"'"}],"max_tokens":64,"thinking":{"type":"disabled"}}'
               response="$(wget -q -O - \
                 --header="Authorization: Bearer ${OPENAI_API_KEY}" \
                 --header="Content-Type: application/json" \
