@@ -62,8 +62,8 @@ uses, so review and publish agree.
 | Flag | Meaning | When omitted |
 | --- | --- | --- |
 | `--source` | Path to the tree inside the container. | `factory`, relative to `/`; always pass it. |
-| `--policy-max-timeout-seconds` | Ceiling on a workspace's `policy.timeout.max_seconds`. An integer. | The loader default, 86400. |
-| `--policy-max-budget-usd` | Ceiling on a workspace's `policy.budget_usd.max`. A number. | The loader default, 50. |
+| `--policy-max-timeout-seconds` | Ceiling on a workspace's `policy.timeout.max_seconds`. An integer. | `POLICY_MAX_TIMEOUT_SECONDS` in the image (unset), then the loader default, 86400. |
+| `--policy-max-budget-usd` | Ceiling on a workspace's `policy.budget_usd.max`. A number. | `POLICY_MAX_BUDGET_USD` in the image (unset), then the loader default, 50. |
 | `--allowed-registries` | Comma-separated registries a `runtime.yaml` image may come from. `docker.io` is the registry for a reference with no host. | `ALLOWED_IMAGE_REGISTRIES` in the image (unset), which is an empty list: no team image is allowed. |
 | `--mcp-hosts` | Comma-separated MCP endpoint hosts an `mcp.yaml` may name. | `MCP_ALLOWED_HOSTS` in the image (unset), which is an empty list: no host is allowed. |
 
@@ -87,8 +87,11 @@ docker run --rm --network none \
 ```
 
 When an input is empty, the reusable workflow below omits the flag, which
-keeps the loader default. The image does not read a configuration file; the
-flags are the only way to set a limit at run time.
+keeps the loader default. The image reads no configuration file. A flag sets
+the limit for that run; the process environment can supply the same defaults
+without a flag (`POLICY_MAX_TIMEOUT_SECONDS`, `POLICY_MAX_BUDGET_USD`,
+`ALLOWED_IMAGE_REGISTRIES`, `MCP_ALLOWED_HOSTS`), and a flag overrides the
+environment.
 
 ## Preview a publish without a cluster
 
@@ -104,8 +107,8 @@ docker run --rm --network none \
 
 `--workspaces` is the platform's publication allow-list. With no list the
 command publishes nothing; name the workspaces the platform should publish. A
-mounted tree has no `.git`, so the dry run reports that snapshots record no
-commit; the real publish runs from a checkout and does record one.
+tree mounted without `.git` reports that snapshots record no commit; mount a
+full clone and the dry run records its origin and commit.
 
 ## Pin the image by digest
 
