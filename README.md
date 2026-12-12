@@ -59,8 +59,10 @@ design documents at the root; it is not what `deploy/` installs.
 - One loader validates the tree in CI, in `make factory-validate`, and in the
   platform. It rejects unknown keys, unresolved references, and oversized
   instructions, naming the file and the field and returning every finding.
-- `factoryctl sync` (and the control plane's watcher) publishes each workspace
-  as an immutable, digest-versioned ConfigMap plus a pointer. A merged change
+- `factoryctl sync` (and the control plane's watcher) publishes each
+  allow-listed workspace as an immutable, digest-versioned ConfigMap plus a
+  pointer. The platform owns that list; an empty list publishes nothing, so a
+  team's merged folder is not live until the platform adds it. A merged change
   reaches the next run with no restart.
 - A create resolves its agent from the workspace's current snapshot before it
   mints a key or creates a pod, records `config_version`, and defaults an
@@ -250,9 +252,11 @@ The acceptance needs the k3s cluster and takes several minutes; it is not a
 cluster-free unit test. It runs `make telemetry-prereqs` and
 `make telemetry-install` again (both are idempotent), waits for the workloads,
 port-forwards LiteLLM, Temporal, and Langfuse, builds the host control plane,
-and drives seven checks: create and replay, the Sandbox and pod environment, a
-real model call through the gateway, the status timeline, key revocation, the
-Langfuse trace and redaction, and the board handoff. The handoff checks use
+and drives eleven checks: create and replay; the Sandbox and pod environment; a
+real model call through the gateway; the status timeline; key revocation; the
+Langfuse trace and redaction; the board handoff; definition validation and
+publication; the agent-default model path; the explicit-model path; and a
+definition change that versions the next run. The handoff checks use
 `cmd/board-stub`, not live GitHub. The transcript is written to
 `ledger/evidence/acceptance-<timestamp>.md`; `KEEP_RESOURCES=1` keeps the run's
 Sandbox and Secret for debugging.

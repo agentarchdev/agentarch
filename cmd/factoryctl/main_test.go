@@ -128,4 +128,32 @@ func TestRunSyncDryRun(t *testing.T) {
 			t.Fatalf("stdout = %q, want %q", out, want)
 		}
 	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want no notice for a matched allow-list", stderr.String())
+	}
+}
+
+func TestRunSyncNoticesAnAllowListedWorkspaceWithoutAFolder(t *testing.T) {
+	root := validTree(t)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"sync", "--source", root, "--workspaces", "ws,typo", "--dry-run"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run(sync --dry-run) = %d, want 0; stderr %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "would write configmap/agento-factory-ws ") {
+		t.Fatalf("stdout = %q, want the matched workspace published", stdout.String())
+	}
+	notice := stderr.String()
+	for _, want := range []string{
+		`allow-listed workspace "typo" has no folder under`,
+		root,
+		"nothing will be published for it",
+	} {
+		if !strings.Contains(notice, want) {
+			t.Fatalf("stderr = %q, want %q", notice, want)
+		}
+	}
+	if strings.Contains(stdout.String(), "agento-factory-typo") {
+		t.Fatalf("stdout = %q, want nothing for the missing workspace", stdout.String())
+	}
 }

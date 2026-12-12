@@ -224,6 +224,16 @@ so the platform adds it to `control-plane.factory.workspaces` (a values change)
 after the folder lands. A change to `factory/catalog.yaml` also needs platform
 review, because it alters every workspace's allowed images and models.
 
+## Permissions
+
+The control plane's service account holds namespace-wide ConfigMap write verbs
+because a snapshot's name embeds the digest the sync just computed, so it
+cannot be listed in `resourceNames` before it exists. This is accepted for the
+single sync service account. The residual is that least privilege is not
+enforced per object name: `update`, `patch`, and `delete` are allowed on every
+ConfigMap in the namespace, not only `agento-factory-*`, and the sync's own
+code is the boundary that limits which objects it writes.
+
 ## Local loop
 
 ```sh

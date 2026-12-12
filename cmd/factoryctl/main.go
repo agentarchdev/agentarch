@@ -91,6 +91,21 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	// An allow-listed name with no folder publishes nothing, which is the
+	// intended deny-by-default. Say so instead of passing silently: a typo in
+	// the platform's list otherwise looks like a healthy no-op.
+	present := make(map[string]bool, len(tree.Workspaces))
+	for _, workspace := range tree.Workspaces {
+		present[workspace.Name] = true
+	}
+	for _, name := range workspaceList {
+		if !present[name] {
+			fmt.Fprintf(stderr,
+				"factoryctl: allow-listed workspace %q has no folder under %s; nothing will be published for it\n",
+				name, *source)
+		}
+	}
+
 	syncer := factory.Syncer{Namespace: *namespace, Keep: *keep}
 	if !*dryRun {
 		client, err := kubeClient()

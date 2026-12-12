@@ -309,10 +309,14 @@ The eleven checks, in order:
 | 5 | The key is gone and a second revoke returns 204 | first and second revoke `204`; `/key/info` `status=deleted`; `/v1/models` `401` |
 | 6 | The run's own trace is sliceable by five dimensions; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, LiteLLM spans in the same trace, and the Langfuse v2 five-dimension match; then a synthetic fake-key span read back with `[REDACTED]` |
 | 7 | Eight handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no ConfigMap: error names `ConfigMap control-plane/agento-board-ws-unconfigured`; no Secret: error names `Secret control-plane/agento-board-ws-nosecret`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
-| 8 | A bad definition names its file and field; an unlisted folder stays unpublished; an undefined agent is rejected before a Sandbox | validator and sync exit 1 naming `unknown_field`; the pointer digest is unchanged; the unlisted workspace has no pointer; create returns `422` naming the agent, the snapshot, and its version, and the Sandbox count does not change |
+| 8 | A bad definition names its file and field; an undefined agent is rejected before a Sandbox | validator and sync exit 1 naming `unknown_field`; the pointer digest is unchanged; create returns `422` naming the agent, the snapshot, and its version, and the Sandbox count does not change |
 | 9 | A run without `model` uses the agent's default and records `model_source=agent` | `config_version` equals the pointer digest; the pod carries `AGENTO_MODEL=deepseek-chat`, `AGENTO_CONFIG_VERSION`, `AGENTO_INSTRUCTIONS`, and `AGENTO_SKILLS`; the read echoes `model_source=agent` |
 | 10 | An explicit model records `model_source=request` | create and read `model_source=request`; the pod's `AGENTO_MODEL` is the requested model |
 | 11 | A definition change versions the next run while the first run stays pinned | the pointer moves after the source edit; the second run's `config_version` and instructions are the new ones; the first run still reads its original version; the control plane was not restarted |
+
+The preflight, before the numbered checks, also waits for the six listed
+workspace pointers and asserts that a valid but unlisted folder (`ws-unlisted`)
+never gets one. That assertion is not one of the eleven checks.
 
 Check 7 runs the handoff against `cmd/board-stub`, a host process built from
 this tree that answers the same GraphQL shapes the adapter sends to GitHub. It
