@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability observability-down
+.PHONY: build test vet lint openapi helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -142,6 +142,8 @@ observability-verify: observability-deps
 	helm template $(OBSERVABILITY_RELEASE) deploy/observability \
 		-n $(OBSERVABILITY_NAMESPACE) \
 		-f deploy/observability/values-local.yaml > /tmp/agento-observability-rendered.yaml
+	@bash scripts/observability/check-rbac.sh /tmp/agento-observability-rendered.yaml
+	@bash scripts/observability/check-redaction.sh /tmp/agento-observability-rendered.yaml
 	@for f in deploy/observability/dashboards/*.json; do \
 		python3 -m json.tool "$$f" > /dev/null || exit 1; \
 	done
@@ -155,6 +157,12 @@ observability-verify: observability-deps
 		count=$$(grep -c 'grafana_dashboard: "1"' "$$rendered"); \
 		files=$$(ls deploy/observability/dashboards/*.json | wc -l | tr -d ' '); \
 		test "$$count" -eq "$$files" || { echo "expected $$files labelled dashboard ConfigMaps, got $$count"; exit 1; }
+
+# Live log pipeline check: writes a fixture key to a pod's stdout and asserts
+# Loki stores it redacted and keeps the rest of the line. Needs the release
+# installed; it does not touch the control plane.
+observability-log-check:
+	bash scripts/observability/check-loki-redaction.sh
 
 observability:
 	bash scripts/observability/bootstrap-grafana-secret.sh $(OBSERVABILITY_NAMESPACE)
