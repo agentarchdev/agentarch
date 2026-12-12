@@ -303,6 +303,12 @@ func (a *Adapter) execute(ctx context.Context, query string, variables any, out 
 	switch {
 	case resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout:
 		return ambiguous("HTTP %d", resp.StatusCode)
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+		resp.StatusCode == http.StatusNotFound:
+		// The token cannot see the project, or the credential is not valid.
+		// Neither is transient, and the handoff turns this into a sentence
+		// naming the Secret and the project.
+		return fmt.Errorf("%w: HTTP %d: %s", board.ErrAccessDenied, resp.StatusCode, snippet(payload))
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return fmt.Errorf("github: HTTP %d: %s", resp.StatusCode, snippet(payload))
 	}

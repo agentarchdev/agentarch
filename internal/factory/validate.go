@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -26,7 +27,7 @@ func validateName(file, field, name string) error {
 // resolveAgent applies the workspace defaults and the bundle, then checks every
 // reference. A workspace default is a fallback, not a constraint: an agent may
 // name anything the catalogue allows.
-func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog) (Agent, []error) {
+func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog, workspace string, runtimeImages map[string]string, workspaceSkills map[string]Skill) (Agent, []error) {
 	var errs []error
 
 	if err := validateName(file, "agent", raw.Agent); err != nil {
@@ -45,6 +46,10 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 	if runtime != "" && !bundleFound {
 		errs = append(errs, fieldError(file, "runtime",
 			"unknown runtime bundle %q: bundles are defined in catalog.yaml", runtime))
+	}
+	image := bundle.Image
+	if override, ok := runtimeImages[runtime]; ok {
+		image = override
 	}
 
 	model := raw.Model
@@ -72,14 +77,21 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 	}
 
 	if bundleFound {
+		workspaceDir := filepath.Dir(filepath.Dir(file))
 		for _, skill := range raw.Skills {
 			if skill == "" {
 				errs = append(errs, fieldError(file, "skills", "skill names must not be empty"))
 				continue
 			}
-			if !contains(bundle.Skills, skill) {
+			inBundle := contains(bundle.Skills, skill)
+			_, inWorkspace := workspaceSkills[skill]
+			switch {
+			case inBundle && inWorkspace:
+				errs = append(errs, fieldError(filepath.Join(workspaceDir, "skills", skill), "",
+					"skill %q is also provided by runtime bundle %q; rename one", skill, runtime))
+			case !inBundle && !inWorkspace:
 				errs = append(errs, fieldError(file, "skills",
-					"unknown skill %q for runtime bundle %q", skill, runtime))
+					"unknown skill %q for runtime bundle %q and workspace %q", skill, runtime, workspace))
 			}
 		}
 	}
@@ -95,6 +107,7 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 	return Agent{
 		Name:         raw.Agent,
 		Runtime:      runtime,
+		Image:        image,
 		Model:        model,
 		Skills:       raw.Skills,
 		Instructions: raw.Instructions,
@@ -104,8 +117,9 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 
 // validateSettings checks the team defaults as references, not as used values:
 // an unused default still has to name something the platform knows, so a team
-// learns about a typo before the first agent inherits it.
-func validateSettings(file string, settings Settings, catalog Catalog) []error {
+// learns about a typo before the first agent inherits it. The board and policy
+// blocks are checked with their own rules.
+func validateSettings(file string, settings Settings, catalog Catalog, opts LoadOptions) []error {
 	var errs []error
 	if settings.Runtime != "" {
 		if _, ok := catalog.Bundles[settings.Runtime]; !ok {
@@ -119,6 +133,8 @@ func validateSettings(file string, settings Settings, catalog Catalog) []error {
 				"unknown model %q: models are defined in catalog.yaml", settings.Model))
 		}
 	}
+	errs = append(errs, validateBoard(file, settings.Board)...)
+	errs = append(errs, validatePolicy(file, settings.Policy, opts.maxTimeoutSeconds(), opts.maxBudgetUSD())...)
 	return errs
 }
 

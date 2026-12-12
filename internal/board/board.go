@@ -55,4 +55,8 @@ var (
 	// ErrItemAbsent reports an item the board does not hold, or one that
 	// belongs to a different board than the reference names.
 	ErrItemAbsent = errors.New("board: item not found")
+	// ErrAccessDenied reports a credential the tracker refused. It is not
+	// transient: the token's scope has to change, so a retry would spend the
+	// handoff's attempts without changing the answer.
+	ErrAccessDenied = errors.New("board: access denied")
 )

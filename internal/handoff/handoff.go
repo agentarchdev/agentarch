@@ -13,7 +13,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bolacha/agento/internal/board"
@@ -30,9 +32,25 @@ const ProviderGitHub = "github"
 // error, so a run records the observation instead of retrying for minutes.
 var ErrPermanent = errors.New("handoff: permanent failure")
 
+// Mapping is a workspace's board mapping pinned at create. A run carries it so
+// a merge during the run cannot land the card on another project or column.
+type Mapping struct {
+	ProjectNumber string
+	SuccessColumn string
+	FailureColumn string
+}
+
+// Column returns the column a run in status should land in.
+func (m Mapping) Column(status string) string {
+	if status == "succeeded" {
+		return m.SuccessColumn
+	}
+	return m.FailureColumn
+}
+
 // Request is one handoff.
 type Request struct {
-	// WorkspaceID selects the Secret and ConfigMap.
+	// WorkspaceID selects the Secret and, in fallback mode, the ConfigMap.
 	WorkspaceID string
 	// Provider names the tracker. Only github is supported in this slice.
 	Provider string
@@ -44,6 +62,10 @@ type Request struct {
 	RunID string
 	// BudgetUSD is what the run was allowed to spend.
 	BudgetUSD float64
+	// Mapping is the mapping pinned into the run at create. Nil means the run
+	// predates pinning, and the handoff falls back to the workspace's
+	// ConfigMap for one release.
+	Mapping *Mapping
 	// Artifact is the run's own output for the comment. Handoff fills it from
 	// the pod log; a zero value records that no output was attached.
 	Artifact Artifact
@@ -67,15 +89,29 @@ type Tokens interface {
 // Service performs handoffs. Its fields are interfaces so the workflow tests
 // can replace every dependency.
 type Service struct {
-	Configs  boardconfig.Provider
-	Tokens   Tokens
-	NewBoard func(ws boardconfig.Workspace, token string) board.Board
+	// Configs is the deprecated per-workspace ConfigMap reader. It is used
+	// only for a run with no pinned mapping, for one release.
+	Configs boardconfig.Provider
+	// Secrets reads the workspace's board Secret. A pinned mapping needs only
+	// this, so the ConfigMap can disappear after the migration.
+	Secrets boardconfig.CredentialProvider
+	Tokens  Tokens
+	// Namespace holds the board Secret. It is used only to name the object in
+	// an error a person has to act on.
+	Namespace string
+	NewBoard  func(ws boardconfig.Workspace, token string) board.Board
 	// Logs reads the run pod's log for the card artifact. Nil, an empty log,
 	// or a read failure records the absence and still posts the comment.
 	Logs Logs
 	// LangfuseURL is the web base for a run's trace link. Empty omits the
 	// link rather than guessing an address.
 	LangfuseURL string
+	// Logger records the one-time fallback warning. Nil discards it.
+	Logger *slog.Logger
+
+	// deprecated remembers which workspaces have already logged the fallback,
+	// so the line appears once per workspace rather than once per run.
+	deprecated sync.Map
 }
 
 // Handoff resolves the workspace, moves the card, and comments on it.
@@ -90,29 +126,22 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	if req.Provider != ProviderGitHub {
 		return Outcome{}, permanentf("provider %q is not supported", req.Provider)
 	}
-	if s.Configs == nil || s.Tokens == nil || s.NewBoard == nil {
+	if s.Tokens == nil || s.NewBoard == nil {
 		return Outcome{}, permanentf("service is not configured")
 	}
 
-	ws, err := s.Configs.Resolve(ctx, req.WorkspaceID)
+	mapping, creds, err := s.resolve(ctx, req)
 	if err != nil {
-		resolved := fmt.Errorf("resolve workspace %q: %w", req.WorkspaceID, err)
-		// Nobody can retry an object into existence; the owner has to create
-		// the Secret or ConfigMap the error names. Any other read failure is
-		// worth another attempt.
-		if errors.Is(err, boardconfig.ErrNotConfigured) {
-			return Outcome{}, permanent(resolved)
-		}
-		return Outcome{}, resolved
+		return Outcome{}, err
 	}
-	if ws.ProjectNumber != req.Ref.Board {
+	if mapping.ProjectNumber != req.Ref.Board {
 		return Outcome{}, permanentf(
 			"card %s belongs to project %s, but workspace %q is configured for project %s",
-			req.Ref.Item, req.Ref.Board, req.WorkspaceID, ws.ProjectNumber,
+			req.Ref.Item, req.Ref.Board, req.WorkspaceID, mapping.ProjectNumber,
 		)
 	}
 
-	column := ws.Column(req.Status)
+	column := mapping.Column(req.Status)
 	if strings.TrimSpace(column) == "" {
 		return Outcome{}, permanentf("workspace %q has no column for status %q", req.WorkspaceID, req.Status)
 	}
@@ -126,18 +155,26 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	// installation as readily as it rejects a key, and the bound on attempts
 	// still ends the handoff.
 	token, err := s.Tokens.Token(ctx, githubapp.Credentials{
-		AppID:          ws.AppID,
-		InstallationID: ws.InstallationID,
-		PrivateKey:     ws.PrivateKey,
-		Token:          ws.Token,
+		AppID:          creds.AppID,
+		InstallationID: creds.InstallationID,
+		PrivateKey:     creds.PrivateKey,
+		Token:          creds.Token,
 	})
 	if err != nil {
 		return Outcome{}, fmt.Errorf("credential for workspace %q: %w", req.WorkspaceID, err)
 	}
 
-	adapter := s.NewBoard(ws, token)
+	adapter := s.NewBoard(boardconfig.Workspace{Credentials: creds}, token)
 	item, err := adapter.Read(ctx, req.Ref)
 	if err != nil {
+		// A card the token cannot see is a scoping fact, not a transient
+		// failure: the run's error says which Secret and project to check.
+		if errors.Is(err, board.ErrItemAbsent) || errors.Is(err, board.ErrAccessDenied) {
+			return Outcome{}, permanentf(
+				"cannot read card %s with board Secret %s: the token cannot see project %s: %v",
+				req.Ref.Item, s.secretName(req.WorkspaceID), mapping.ProjectNumber, err,
+			)
+		}
 		return Outcome{}, classify(fmt.Errorf("read card %s: %w", req.Ref.Item, err))
 	}
 
@@ -153,6 +190,81 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	}
 	outcome.Commented = true
 	return outcome, nil
+}
+
+// resolve returns the board mapping and credential for one handoff.
+//
+// A run created after the board settings landed carries its mapping, so only
+// the Secret is read: a merge that changed the mapping cannot move this card.
+// A run created before pinning falls back to the workspace's ConfigMap for one
+// release, with a warning once per workspace.
+func (s *Service) resolve(ctx context.Context, req Request) (Mapping, boardconfig.Credentials, error) {
+	if req.Mapping != nil {
+		mapping := *req.Mapping
+		if s.Secrets == nil {
+			return Mapping{}, boardconfig.Credentials{}, permanentf("board credentials are not configured")
+		}
+		creds, err := s.Secrets.Credentials(ctx, req.WorkspaceID)
+		if err != nil {
+			// Name the Secret and the project, not just the Kubernetes read
+			// error: the person fixing it needs to know which credential and
+			// which project to check.
+			resolved := fmt.Errorf(
+				"resolve workspace %q: board Secret %s for project %s could not be read: %w",
+				req.WorkspaceID, s.secretName(req.WorkspaceID), mapping.ProjectNumber, err,
+			)
+			// A missing object is the owner's to create; any other read
+			// failure is worth another attempt.
+			if errors.Is(err, boardconfig.ErrNotConfigured) {
+				return Mapping{}, boardconfig.Credentials{}, permanent(resolved)
+			}
+			return Mapping{}, boardconfig.Credentials{}, resolved
+		}
+		return mapping, creds, nil
+	}
+
+	if s.Configs == nil {
+		return Mapping{}, boardconfig.Credentials{}, permanentf(
+			"workspace %q has no pinned board mapping and no ConfigMap reader is configured", req.WorkspaceID)
+	}
+	ws, err := s.Configs.Resolve(ctx, req.WorkspaceID)
+	if err != nil {
+		resolved := fmt.Errorf("resolve workspace %q: %w", req.WorkspaceID, err)
+		if errors.Is(err, boardconfig.ErrNotConfigured) {
+			return Mapping{}, boardconfig.Credentials{}, permanent(resolved)
+		}
+		return Mapping{}, boardconfig.Credentials{}, resolved
+	}
+	s.logFallback(req.WorkspaceID)
+	return Mapping{
+		ProjectNumber: ws.ProjectNumber,
+		SuccessColumn: ws.SuccessColumn,
+		FailureColumn: ws.FailureColumn,
+	}, ws.Credentials, nil
+}
+
+// secretName names the board Secret in an error, including its namespace when
+// the service knows it.
+func (s *Service) secretName(workspaceID string) string {
+	name := boardconfig.Prefix + workspaceID
+	if s.Namespace == "" {
+		return name
+	}
+	return s.Namespace + "/" + name
+}
+
+// logFallback records the one-release deprecation once per workspace.
+func (s *Service) logFallback(workspaceID string) {
+	if _, loaded := s.deprecated.LoadOrStore(workspaceID, struct{}{}); loaded {
+		return
+	}
+	if s.Logger != nil {
+		s.Logger.Warn("board mapping is not pinned on the run; using the deprecated ConfigMap",
+			"workspace_id", workspaceID,
+			"configmap", boardconfig.Prefix+workspaceID,
+			"remedy", "add board: to factory.yaml so new runs pin their mapping",
+		)
+	}
 }
 
 // classify marks an error permanent when another attempt cannot change it.

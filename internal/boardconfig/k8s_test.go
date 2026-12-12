@@ -138,6 +138,34 @@ func TestResolveRejectsAnEmptyWorkspace(t *testing.T) {
 	}
 }
 
+// A pinned board mapping needs only the Secret: the deprecated ConfigMap can
+// be absent and the credential still resolves.
+func TestCredentialsNeedsNoConfigMap(t *testing.T) {
+	_, secret := workspaceObjects("ws-1", map[string][]byte{KeyToken: []byte("ghp_local")})
+	client := fake.NewSimpleClientset(secret)
+
+	creds, err := (K8s{Client: client, Namespace: testNamespace}).Credentials(context.Background(), "ws-1")
+	if err != nil {
+		t.Fatalf("credentials: %v", err)
+	}
+	if creds.Token != "ghp_local" {
+		t.Fatalf("token = %q, want the static token", creds.Token)
+	}
+}
+
+func TestCredentialsMissingSecretIsNotConfigured(t *testing.T) {
+	cm, _ := workspaceObjects("ws-1", nil)
+	client := fake.NewSimpleClientset(cm)
+
+	_, err := (K8s{Client: client, Namespace: testNamespace}).Credentials(context.Background(), "ws-1")
+	if !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("error = %v, want ErrNotConfigured", err)
+	}
+	if !strings.Contains(err.Error(), "Secret control-plane/agento-board-ws-1") {
+		t.Fatalf("error = %v, want the Secret named", err)
+	}
+}
+
 func TestColumnFollowsTheRunStatus(t *testing.T) {
 	cfg := Config{SuccessColumn: "Review", FailureColumn: "Blocked"}
 	cases := map[string]string{

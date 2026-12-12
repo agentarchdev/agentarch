@@ -27,6 +27,10 @@ type SnapshotAgent struct {
 //
 // Provenance is recorded as ConfigMap annotations and is deliberately not part
 // of the digest: the same content from another commit stays the same version.
+//
+// Skill content lives in its own immutable ConfigMap, named by SkillsConfigMap.
+// SkillFiles is the content to publish; it is deliberately not part of the
+// snapshot ConfigMap, so a reader cannot confuse the metadata with the files.
 type Snapshot struct {
 	Workspace  string
 	Name       string
@@ -34,6 +38,18 @@ type Snapshot struct {
 	Settings   Settings
 	Agents     map[string]SnapshotAgent
 	Provenance Provenance
+	// MCPServers are the workspace's declared MCP endpoints, as mcp.yaml
+	// declared them. They carry slot names, never Secret names.
+	MCPServers map[string]MCPServer
+	// SkillDigests maps each workspace skill to its content digest, so an
+	// edit is a new version even though the content lives elsewhere.
+	SkillDigests map[string]string
+	// SkillsConfigMap names the immutable ConfigMap holding skill content. It
+	// is empty when the workspace has no skill content.
+	SkillsConfigMap string
+	// SkillFiles is the skill content the publisher writes. A snapshot read
+	// back from the cluster has none.
+	SkillFiles map[string]map[string][]byte
 }
 
 // Agent returns one resolved agent by name.
@@ -48,6 +64,11 @@ type snapshotPayload struct {
 	Workspace string          `json:"workspace"`
 	Settings  Settings        `json:"settings"`
 	Agents    []SnapshotAgent `json:"agents"`
+	// Skills is nil when a workspace has no skill content, so an untouched
+	// tree keeps the digest it had before skill content existed.
+	Skills map[string]string `json:"skills,omitempty"`
+	// MCPServers is nil for the same reason.
+	MCPServers map[string]MCPServer `json:"mcp_servers,omitempty"`
 }
 
 // BuildSnapshot resolves one workspace into a deterministic, versioned
@@ -61,16 +82,19 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 			Model:        agent.Model,
 			Skills:       agent.Skills,
 			Instructions: agent.Instructions,
-			Image:        agent.Bundle.Image,
+			Image:        agent.Image,
 			Env:          agent.Bundle.Env,
 		})
 	}
 	sort.Slice(agents, func(i, j int) bool { return agents[i].Name < agents[j].Name })
 
+	skillDigests := skillDigests(workspace.Skills)
 	encoded, err := json.Marshal(snapshotPayload{
-		Workspace: workspace.Name,
-		Settings:  workspace.Settings,
-		Agents:    agents,
+		Workspace:  workspace.Name,
+		Settings:   workspace.Settings,
+		Agents:     agents,
+		Skills:     skillDigests,
+		MCPServers: workspace.MCPServers,
 	})
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("canonicalise workspace %q: %w", workspace.Name, err)
@@ -79,14 +103,23 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 	version := hex.EncodeToString(sum[:])
 
 	snapshot := Snapshot{
-		Workspace: workspace.Name,
-		Name:      PointerName(workspace.Name) + "-" + version[:12],
-		Version:   version,
-		Settings:  workspace.Settings,
-		Agents:    make(map[string]SnapshotAgent, len(agents)),
+		Workspace:  workspace.Name,
+		Name:       PointerName(workspace.Name) + "-" + version[:12],
+		Version:    version,
+		Settings:   workspace.Settings,
+		Agents:     make(map[string]SnapshotAgent, len(agents)),
+		MCPServers: workspace.MCPServers,
 	}
 	for _, agent := range agents {
 		snapshot.Agents[agent.Name] = agent
+	}
+	if len(skillDigests) > 0 {
+		snapshot.SkillDigests = skillDigests
+		snapshot.SkillsConfigMap = SkillsConfigMapName(workspace.Name, version)
+		snapshot.SkillFiles = make(map[string]map[string][]byte, len(workspace.Skills))
+		for name, skill := range workspace.Skills {
+			snapshot.SkillFiles[name] = skill.Files
+		}
 	}
 	return snapshot, nil
 }
@@ -109,5 +142,29 @@ func (s Snapshot) data() (map[string]string, error) {
 		}
 		data[AgentKeyPrefix+name] = string(encoded)
 	}
+	if len(s.SkillDigests) > 0 || s.SkillsConfigMap != "" {
+		skills, err := json.Marshal(skillData{
+			ConfigMap: s.SkillsConfigMap,
+			Digests:   s.SkillDigests,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("encode workspace %q skills: %w", s.Workspace, err)
+		}
+		data[DataSkills] = string(skills)
+	}
+	if len(s.MCPServers) > 0 {
+		servers, err := json.Marshal(s.MCPServers)
+		if err != nil {
+			return nil, fmt.Errorf("encode workspace %q MCP servers: %w", s.Workspace, err)
+		}
+		data[DataMCP] = string(servers)
+	}
 	return data, nil
+}
+
+// skillData is the snapshot key naming the skills ConfigMap and the content
+// digests a reader needs without loading the files.
+type skillData struct {
+	ConfigMap string            `json:"configmap"`
+	Digests   map[string]string `json:"digests,omitempty"`
 }

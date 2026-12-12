@@ -64,9 +64,13 @@ type Input struct {
 	PodName     string            `json:"pod_name"`
 	BudgetUSD   float64           `json:"budget_usd"`
 	ExternalRef *runs.ExternalRef `json:"external_ref,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	Namespace   string            `json:"namespace"`
-	Timeout     time.Duration     `json:"timeout"`
+	// Board is the workspace's board mapping pinned at create. The handoff
+	// reads it from workflow history, so a merge during the run cannot change
+	// where the card lands.
+	Board     *runs.BoardConfig `json:"board,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
+	Namespace string            `json:"namespace"`
+	Timeout   time.Duration     `json:"timeout"`
 	// ConfigVersion is the factory snapshot the create resolved.
 	ConfigVersion string `json:"config_version,omitempty"`
 	// ModelSource records whether the agent's default or the request chose
@@ -94,6 +98,7 @@ func InputFromRequest(req runs.StartRequest) Input {
 		PodName:       req.Run.PodName,
 		BudgetUSD:     req.Run.BudgetUSD,
 		ExternalRef:   req.Run.ExternalRef,
+		Board:         req.Board,
 		CreatedAt:     req.Run.CreatedAt,
 		Namespace:     req.Namespace,
 		Timeout:       req.Timeout,

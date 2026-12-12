@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,12 +22,19 @@ const (
 	ObjectPrefix   = "agento-factory-"
 	LabelKind      = "agento/factory"
 	LabelWorkspace = "agento/factory.workspace"
+	LabelVersion   = "agento/factory.version"
 
 	KindPointer  = "pointer"
 	KindSnapshot = "snapshot"
+	KindSkills   = "skills"
 
 	DataVersion = "version"
 	DataFactory = "factory"
+	// DataSkills names the skills ConfigMap and its content digests on the
+	// snapshot, and the current ConfigMap on the pointer.
+	DataSkills = "skills"
+	// DataMCP carries the workspace's MCP servers on the snapshot.
+	DataMCP = "mcp"
 
 	// AgentKeyPrefix prefixes one ConfigMap data key per agent. Kubernetes
 	// forbids "/" in a ConfigMap key, so the key is agent.<name> rather than
@@ -42,6 +50,17 @@ const (
 // snapshot.
 func PointerName(workspace string) string {
 	return ObjectPrefix + workspace
+}
+
+// SkillsConfigMapName is the immutable ConfigMap holding one version's skill
+// content. The name is derived from the workspace and the short digest, so a
+// run that pinned the version always reads the same files.
+func SkillsConfigMapName(workspace, version string) string {
+	short := version
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	return ObjectPrefix + "skills-" + workspace + "-" + short
 }
 
 // Reader resolves a workspace's current snapshot from immutable ConfigMaps.
@@ -151,6 +170,21 @@ func (r Reader) Current(ctx context.Context, workspace string) (Snapshot, error)
 		return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s holds no agents",
 			ErrNotConfigured, r.Namespace, current)
 	}
+	if raw, ok := object.Data[DataSkills]; ok && strings.TrimSpace(raw) != "" {
+		var skills skillData
+		if err := json.Unmarshal([]byte(raw), &skills); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
+				ErrNotConfigured, r.Namespace, current, DataSkills, err)
+		}
+		snapshot.SkillsConfigMap = skills.ConfigMap
+		snapshot.SkillDigests = skills.Digests
+	}
+	if raw, ok := object.Data[DataMCP]; ok && strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &snapshot.MCPServers); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
+				ErrNotConfigured, r.Namespace, current, DataMCP, err)
+		}
+	}
 	return snapshot, nil
 }
 
@@ -224,6 +258,9 @@ func (s Syncer) Sync(ctx context.Context, tree Tree, dryRun bool) (SyncResult, e
 			if err := s.writeSnapshot(ctx, snapshot); err != nil {
 				return result, err
 			}
+			if err := s.writeSkills(ctx, snapshot); err != nil {
+				return result, err
+			}
 			if err := s.movePointer(ctx, snapshot); err != nil {
 				return result, err
 			}
@@ -233,8 +270,13 @@ func (s Syncer) Sync(ctx context.Context, tree Tree, dryRun bool) (SyncResult, e
 		}
 		result.Written = append(result.Written,
 			PlannedObject{Name: snapshot.Name, Version: snapshot.Version},
-			PlannedObject{Name: PointerName(snapshot.Workspace), Version: snapshot.Version},
 		)
+		if snapshot.SkillsConfigMap != "" {
+			result.Written = append(result.Written,
+				PlannedObject{Name: snapshot.SkillsConfigMap, Version: snapshot.Version})
+		}
+		result.Written = append(result.Written,
+			PlannedObject{Name: PointerName(snapshot.Workspace), Version: snapshot.Version})
 	}
 	return result, nil
 }
@@ -259,6 +301,17 @@ func (s Syncer) current(ctx context.Context, snapshot Snapshot) (bool, error) {
 			return false, nil
 		}
 		return false, fmt.Errorf("factory sync: read snapshot %s/%s: %w", s.Namespace, snapshot.Name, err)
+	}
+	// The skills ConfigMap is immutable and named by the same digest, so a
+	// missing one means the version is incomplete and must be rewritten.
+	if snapshot.SkillsConfigMap != "" {
+		if _, err := configMaps.Get(ctx, snapshot.SkillsConfigMap, metav1.GetOptions{}); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("factory sync: read skills %s/%s: %w",
+				s.Namespace, snapshot.SkillsConfigMap, err)
+		}
 	}
 	return true, nil
 }
@@ -289,6 +342,7 @@ func (s Syncer) writeSnapshot(ctx context.Context, snapshot Snapshot) error {
 			Labels: map[string]string{
 				LabelKind:      KindSnapshot,
 				LabelWorkspace: snapshot.Workspace,
+				LabelVersion:   snapshot.Version,
 			},
 			Annotations: snapshot.Provenance.annotations(),
 		},
@@ -299,6 +353,107 @@ func (s Syncer) writeSnapshot(ctx context.Context, snapshot Snapshot) error {
 		return fmt.Errorf("factory sync: create snapshot %s/%s: %w", s.Namespace, snapshot.Name, err)
 	}
 	return nil
+}
+
+// skillsIndex is the manifest a later mount reads: it maps each skill and file
+// to the ConfigMap key holding its content. Kubernetes forbids "/" in a key,
+// so nested paths need this indirection; a projected volume builds the
+// directories from it.
+type skillsIndex struct {
+	Skills map[string]skillsIndexEntry `json:"skills"`
+}
+
+type skillsIndexEntry struct {
+	Digest string            `json:"digest"`
+	Files  map[string]string `json:"files"`
+}
+
+// writeSkills publishes one version's skill content as an immutable ConfigMap
+// beside its snapshot. It is written before the pointer moves, so the pointer
+// never names a missing object.
+func (s Syncer) writeSkills(ctx context.Context, snapshot Snapshot) error {
+	if snapshot.SkillsConfigMap == "" {
+		return nil
+	}
+	configMaps := s.Client.CoreV1().ConfigMaps(s.Namespace)
+	existing, err := configMaps.Get(ctx, snapshot.SkillsConfigMap, metav1.GetOptions{})
+	if err == nil {
+		if existing.Labels[LabelVersion] != snapshot.Version {
+			return fmt.Errorf("factory sync: ConfigMap %s/%s exists with a different version %q",
+				s.Namespace, snapshot.SkillsConfigMap, existing.Labels[LabelVersion])
+		}
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("factory sync: read skills %s/%s: %w", s.Namespace, snapshot.SkillsConfigMap, err)
+	}
+
+	data, err := skillsConfigMapData(snapshot.SkillFiles, snapshot.SkillDigests)
+	if err != nil {
+		return err
+	}
+	immutable := true
+	object := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      snapshot.SkillsConfigMap,
+			Namespace: s.Namespace,
+			Labels: map[string]string{
+				LabelKind:      KindSkills,
+				LabelWorkspace: snapshot.Workspace,
+				LabelVersion:   snapshot.Version,
+			},
+			Annotations: snapshot.Provenance.annotations(),
+		},
+		Immutable: &immutable,
+		Data:      data,
+	}
+	if _, err := configMaps.Create(ctx, object, metav1.CreateOptions{}); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return nil
+		}
+		return fmt.Errorf("factory sync: create skills %s/%s: %w",
+			s.Namespace, snapshot.SkillsConfigMap, err)
+	}
+	return nil
+}
+
+// skillsConfigMapData lays the content out as one key per file plus an index.
+// Keys are assigned in sorted (skill, path) order, so the same version always
+// produces the same object.
+func skillsConfigMapData(files map[string]map[string][]byte, digests map[string]string) (map[string]string, error) {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	data := make(map[string]string)
+	index := skillsIndex{Skills: make(map[string]skillsIndexEntry, len(files))}
+	key := 0
+	for _, name := range names {
+		paths := make([]string, 0, len(files[name]))
+		for path := range files[name] {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		entry := skillsIndexEntry{
+			Digest: digests[name],
+			Files:  make(map[string]string, len(paths)),
+		}
+		for _, path := range paths {
+			contentKey := "f" + strconv.Itoa(key)
+			key++
+			data[contentKey] = string(files[name][path])
+			entry.Files[path] = contentKey
+		}
+		index.Skills[name] = entry
+	}
+	encoded, err := json.Marshal(index)
+	if err != nil {
+		return nil, fmt.Errorf("encode skills index: %w", err)
+	}
+	data["index.json"] = string(encoded)
+	return data, nil
 }
 
 func (s Syncer) movePointer(ctx context.Context, snapshot Snapshot) error {
@@ -317,6 +472,7 @@ func (s Syncer) movePointer(ctx context.Context, snapshot Snapshot) error {
 		Data: map[string]string{
 			"current":   snapshot.Name,
 			DataVersion: snapshot.Version,
+			DataSkills:  snapshot.SkillsConfigMap,
 		},
 	}
 	_, err := configMaps.Create(ctx, object, metav1.CreateOptions{})
@@ -347,7 +503,11 @@ func (s Syncer) annotate(ctx context.Context, snapshot Snapshot) error {
 		return nil
 	}
 	configMaps := s.Client.CoreV1().ConfigMaps(s.Namespace)
-	for _, name := range []string{snapshot.Name, PointerName(snapshot.Workspace)} {
+	names := []string{snapshot.Name, PointerName(snapshot.Workspace)}
+	if snapshot.SkillsConfigMap != "" {
+		names = append(names, snapshot.SkillsConfigMap)
+	}
+	for _, name := range names {
 		object, err := configMaps.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			continue
@@ -372,46 +532,68 @@ func (s Syncer) annotate(ctx context.Context, snapshot Snapshot) error {
 	return nil
 }
 
-// retain keeps the newest Keep snapshots and never deletes the current one.
+// retain keeps the newest Keep snapshot versions and never deletes the current
+// one. A version's skills ConfigMap is retained and pruned with its snapshot,
+// and the one the pointer names is never deleted.
 func (s Syncer) retain(ctx context.Context, snapshot Snapshot) error {
 	keep := s.Keep
 	if keep <= 0 {
 		keep = DefaultKeep
 	}
-	list, err := s.Client.CoreV1().ConfigMaps(s.Namespace).List(ctx, metav1.ListOptions{})
+	list, err := s.Client.CoreV1().ConfigMaps(s.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: LabelWorkspace + "=" + snapshot.Workspace,
+	})
 	if err != nil {
 		return fmt.Errorf("factory sync: list snapshots for %s: %w", snapshot.Workspace, err)
 	}
-	var remaining []corev1.ConfigMap
+
+	var snapshots, skills []corev1.ConfigMap
 	for _, object := range list.Items {
-		if object.Labels[LabelKind] != KindSnapshot || object.Labels[LabelWorkspace] != snapshot.Workspace {
+		if object.Labels[LabelWorkspace] != snapshot.Workspace {
 			continue
 		}
-		remaining = append(remaining, object)
+		switch object.Labels[LabelKind] {
+		case KindSnapshot:
+			snapshots = append(snapshots, object)
+		case KindSkills:
+			skills = append(skills, object)
+		}
 	}
-	sort.Slice(remaining, func(i, j int) bool {
-		left, right := remaining[i].CreationTimestamp, remaining[j].CreationTimestamp
+	sort.Slice(snapshots, func(i, j int) bool {
+		left, right := snapshots[i].CreationTimestamp, snapshots[j].CreationTimestamp
 		if left.Equal(&right) {
-			return remaining[i].Name < remaining[j].Name
+			return snapshots[i].Name < snapshots[j].Name
 		}
 		return left.Before(&right)
 	})
-	for len(remaining) > keep {
-		index := -1
-		for i, object := range remaining {
-			if object.Name != snapshot.Name {
-				index = i
-				break
-			}
+
+	// The newest versions plus the current one survive. A version is its full
+	// digest, which the snapshot carries as data and the skills ConfigMap as a
+	// label.
+	retained := make(map[string]bool, keep+1)
+	retained[snapshot.Version] = true
+	for i := len(snapshots) - 1; i >= 0 && len(retained) < keep; i-- {
+		retained[snapshots[i].Data[DataVersion]] = true
+	}
+
+	configMaps := s.Client.CoreV1().ConfigMaps(s.Namespace)
+	for _, object := range snapshots {
+		version := object.Data[DataVersion]
+		if retained[version] || object.Name == snapshot.Name {
+			continue
 		}
-		if index < 0 {
-			break
+		if err := configMaps.Delete(ctx, object.Name, metav1.DeleteOptions{}); err != nil {
+			return fmt.Errorf("factory sync: delete old snapshot %s/%s: %w", s.Namespace, object.Name, err)
 		}
-		victim := remaining[index]
-		if err := s.Client.CoreV1().ConfigMaps(s.Namespace).Delete(ctx, victim.Name, metav1.DeleteOptions{}); err != nil {
-			return fmt.Errorf("factory sync: delete old snapshot %s/%s: %w", s.Namespace, victim.Name, err)
+	}
+	for _, object := range skills {
+		version := object.Labels[LabelVersion]
+		if retained[version] || object.Name == snapshot.SkillsConfigMap {
+			continue
 		}
-		remaining = append(remaining[:index], remaining[index+1:]...)
+		if err := configMaps.Delete(ctx, object.Name, metav1.DeleteOptions{}); err != nil {
+			return fmt.Errorf("factory sync: delete old skills %s/%s: %w", s.Namespace, object.Name, err)
+		}
 	}
 	return nil
 }

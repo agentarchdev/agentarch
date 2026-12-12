@@ -185,11 +185,15 @@ func buildHandoff(logger *slog.Logger, namespace string) (runworkflow.HandoffRun
 	}
 
 	graphqlURL := apiURL + "/graphql"
+	boardSecrets := boardconfig.K8s{Client: typed, Namespace: namespace}
 	runner := &handoff.Service{
-		Configs:     boardconfig.K8s{Client: typed, Namespace: namespace},
+		Configs:     boardSecrets,
+		Secrets:     boardSecrets,
 		Tokens:      githubapp.New(apiURL, nil),
+		Namespace:   namespace,
 		Logs:        handoff.PodLogs{Client: typed, Namespace: namespace},
 		LangfuseURL: langfuseURL,
+		Logger:      logger,
 		NewBoard: func(_ boardconfig.Workspace, token string) board.Board {
 			return boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil)
 		},
@@ -352,6 +356,22 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	factoryRegistries, err := config.AllowedImageRegistries()
+	if err != nil {
+		return err
+	}
+	factoryMCPHosts, err := config.MCPAllowedHosts()
+	if err != nil {
+		return err
+	}
+	factoryPolicyTimeout, err := config.PolicyMaxTimeoutSeconds()
+	if err != nil {
+		return err
+	}
+	factoryPolicyBudget, err := config.PolicyMaxBudgetUSD()
+	if err != nil {
+		return err
+	}
 
 	temporalClient, err := client.NewLazyClient(client.Options{
 		HostPort:  temporalHostPort,
@@ -465,11 +485,15 @@ func run(logger *slog.Logger) error {
 	// failed pass logs one line and leaves every pointer where it was.
 	if factorySource != "" {
 		watcher := factory.Watcher{
-			SourceDir:  factorySource,
-			Workspaces: factoryWorkspaces,
-			Syncer:     factory.Syncer{Client: factoryClient, Namespace: namespace},
-			Interval:   factorySyncInterval,
-			Logger:     logger,
+			SourceDir:               factorySource,
+			Workspaces:              factoryWorkspaces,
+			AllowedRegistries:       factoryRegistries,
+			MCPHosts:                factoryMCPHosts,
+			PolicyMaxTimeoutSeconds: factoryPolicyTimeout,
+			PolicyMaxBudgetUSD:      factoryPolicyBudget,
+			Syncer:                  factory.Syncer{Client: factoryClient, Namespace: namespace},
+			Interval:                factorySyncInterval,
+			Logger:                  logger,
 		}
 		go watcher.Run(ctx)
 		logger.Info("factory sync enabled",

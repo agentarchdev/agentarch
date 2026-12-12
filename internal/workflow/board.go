@@ -29,6 +29,11 @@ type HandoffRequest struct {
 	Status      string  `json:"status"`
 	RunID       string  `json:"run_id"`
 	BudgetUSD   float64 `json:"budget_usd"`
+	// ProjectNumber, SuccessColumn and FailureColumn are the mapping pinned at
+	// create. Empty ProjectNumber selects the one-release ConfigMap fallback.
+	ProjectNumber string `json:"project_number,omitempty"`
+	SuccessColumn string `json:"success_column,omitempty"`
+	FailureColumn string `json:"failure_column,omitempty"`
 }
 
 // HandoffOutcome is what the activity reports back, for the workflow log and
@@ -53,12 +58,17 @@ func handoffRequest(in Input, status runs.Status) HandoffRequest {
 		req.Board = in.ExternalRef.Board
 		req.Item = in.ExternalRef.Item
 	}
+	if in.Board != nil {
+		req.ProjectNumber = in.Board.ProjectNumber
+		req.SuccessColumn = in.Board.SuccessColumn
+		req.FailureColumn = in.Board.FailureColumn
+	}
 	return req
 }
 
 // toHandoff translates the activity input into the handoff package's request.
 func (r HandoffRequest) toHandoff() handoff.Request {
-	return handoff.Request{
+	req := handoff.Request{
 		WorkspaceID: r.WorkspaceID,
 		Provider:    r.Provider,
 		Ref:         board.ItemRef{Board: r.Board, Item: r.Item},
@@ -66,6 +76,16 @@ func (r HandoffRequest) toHandoff() handoff.Request {
 		RunID:       r.RunID,
 		BudgetUSD:   r.BudgetUSD,
 	}
+	// A run created before board settings were pinned has an empty project
+	// number and uses the deprecated ConfigMap fallback.
+	if r.ProjectNumber != "" {
+		req.Mapping = &handoff.Mapping{
+			ProjectNumber: r.ProjectNumber,
+			SuccessColumn: r.SuccessColumn,
+			FailureColumn: r.FailureColumn,
+		}
+	}
+	return req
 }
 
 // appendError adds an observation to a run's error without discarding an

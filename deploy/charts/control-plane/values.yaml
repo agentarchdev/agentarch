@@ -86,6 +86,18 @@ factory:
   # names it here. A folder outside the list is skipped, so a definition can
   # land before the platform enables it.
   workspaces: []
+  # Platform-owned allow-list for the registries a runtime.yaml image may come
+  # from. Empty leaves registries unrestricted; team images are still pinned by
+  # digest.
+  allowedImageRegistries: []
+  # Platform-owned allow-list for mcp.yaml endpoint hosts. Empty approves no
+  # host: a workspace that declares an MCP server fails validation until its
+  # host is named here.
+  mcpAllowedHosts: []
+  # Absolute ceilings on a workspace's policy. A team cap above either is a
+  # publish error.
+  policyMaxTimeoutSeconds: 86400
+  policyMaxBudgetUSD: 50
   gitSync:
     enabled: false
     image: registry.k8s.io/git-sync/git-sync:v4.4.0

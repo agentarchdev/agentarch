@@ -72,12 +72,27 @@ func (req createRequest) validate() error {
 }
 
 // resolvedAgent is what a create pinned: the agent definition, the model the
-// run will ask for, and the version that produced it.
+// run will ask for, the board mapping, and the version that produced it.
 type resolvedAgent struct {
 	definition  runs.AgentConfig
 	model       string
 	modelSource string
 	version     string
+	board       *factory.BoardSettings
+}
+
+// boardConfig copies the workspace's board mapping into the run's start
+// request. Nil when the workspace declares no board.
+func (r resolvedAgent) boardConfig() *runs.BoardConfig {
+	if r.board == nil {
+		return nil
+	}
+	return &runs.BoardConfig{
+		Provider:      r.board.Provider,
+		ProjectNumber: r.board.ProjectNumber,
+		SuccessColumn: r.board.SuccessColumn,
+		FailureColumn: r.board.FailureColumn,
+	}
 }
 
 // rejection marks a create the platform refuses before any work, with a
@@ -118,6 +133,7 @@ func (h *handlers) resolveAgent(ctx context.Context, req createRequest) (resolve
 		model:       agent.Model,
 		modelSource: "agent",
 		version:     snapshot.Version,
+		board:       snapshot.Settings.Board,
 	}
 	if req.Model != nil {
 		resolved.model = *req.Model
@@ -237,6 +253,28 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A run's card must belong to the project the workspace is configured for.
+	// Checking here, before a key is minted and before any pod exists, turns a
+	// handoff-time surprise into a create-time refusal. The workspace's
+	// mapping is pinned into the start request so a merge during the run
+	// cannot change it.
+	if req.ExternalRef != nil {
+		switch {
+		case resolved.board == nil:
+			writeProblem(w, r, http.StatusUnprocessableEntity, fmt.Sprintf(
+				"workspace %q has no board configuration; add board: to factory.yaml or omit external_ref",
+				req.WorkspaceID,
+			))
+			return
+		case resolved.board.ProjectNumber != req.ExternalRef.Board:
+			writeProblem(w, r, http.StatusUnprocessableEntity, fmt.Sprintf(
+				"card %s belongs to project %s, but workspace %q is configured for project %s",
+				req.ExternalRef.Item, req.ExternalRef.Board, req.WorkspaceID, resolved.board.ProjectNumber,
+			))
+			return
+		}
+	}
+
 	id, err := newID()
 	if err != nil {
 		writeProblem(w, r, http.StatusInternalServerError, "could not allocate a run id")
@@ -330,6 +368,7 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 			Run:       creation.Run,
 			Namespace: namespace,
 			Timeout:   timeout,
+			Board:     resolved.boardConfig(),
 		}); err != nil {
 			// No workflow will own this key, so revoke it now. Only drop the
 			// record once the key is gone: an unrecovered key must stay

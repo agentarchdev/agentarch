@@ -23,6 +23,13 @@ type Watcher struct {
 	// nothing: a workspace folder a team merged is not live until the platform
 	// names it here.
 	Workspaces []string
+	// AllowedRegistries, MCPHosts, PolicyMaxTimeoutSeconds and
+	// PolicyMaxBudgetUSD are the platform's limits on the tree it publishes.
+	// They are loader options so the same findings fail review and publish.
+	AllowedRegistries       []string
+	MCPHosts                []string
+	PolicyMaxTimeoutSeconds int
+	PolicyMaxBudgetUSD      float64
 	// Syncer writes the snapshots.
 	Syncer Syncer
 	// Interval is the reload period. Zero uses DefaultSyncInterval.
@@ -86,7 +93,13 @@ func (w Watcher) SyncOnce(ctx context.Context) (SyncResult, error) {
 	if len(w.Workspaces) == 0 {
 		return SyncResult{}, nil
 	}
-	tree, err := Load(w.SourceDir, LoadOptions{Workspaces: w.Workspaces})
+	tree, err := Load(w.SourceDir, LoadOptions{
+		Workspaces:              w.Workspaces,
+		AllowedRegistries:       w.AllowedRegistries,
+		MCPHosts:                w.MCPHosts,
+		PolicyMaxTimeoutSeconds: w.PolicyMaxTimeoutSeconds,
+		PolicyMaxBudgetUSD:      w.PolicyMaxBudgetUSD,
+	})
 	if err != nil {
 		return SyncResult{}, err
 	}

@@ -1,0 +1,219 @@
+package factory
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func workspaceFiles(extra map[string]string) map[string]string {
+	files := baseFiles()
+	for name, content := range extra {
+		files[name] = content
+	}
+	return files
+}
+
+// boardError loads a tree with the supplied factory.yaml and returns the
+// finding whose field matches.
+func boardError(t *testing.T, settings string) (*FieldError, string) {
+	t.Helper()
+	root := writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": settings}))
+	_, err := Load(root, LoadOptions{})
+	if err == nil {
+		t.Fatal("Load() succeeded, want an error")
+	}
+	findings := flattenErrors(t, err)
+	for _, finding := range findings {
+		var fieldErr *FieldError
+		if errors.As(finding, &fieldErr) {
+			return fieldErr, err.Error()
+		}
+	}
+	t.Fatalf("no FieldError in %v", err)
+	return nil, ""
+}
+
+func TestLoadBoardSettings(t *testing.T) {
+	const valid = `runtime: stub-shell
+model: deepseek-chat
+board:
+  provider: github
+  project_number: "7"
+  success_column: Review
+  failure_column: Blocked
+`
+	root := writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": valid}))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	board := tree.Workspaces[0].Settings.Board
+	if board == nil {
+		t.Fatal("board settings were not loaded")
+	}
+	if board.Provider != "github" || board.ProjectNumber != "7" ||
+		board.SuccessColumn != "Review" || board.FailureColumn != "Blocked" {
+		t.Fatalf("board = %+v, want the declared block", board)
+	}
+}
+
+func TestLoadBoardSettingsRejectsAnUnknownKey(t *testing.T) {
+	board, message := boardError(t, `runtime: stub-shell
+model: deepseek-chat
+board:
+  provider: github
+  project_number: "7"
+  sucess_column: Review
+  failure_column: Blocked
+`)
+	if board.Field != "board.sucess_column" {
+		t.Fatalf("field = %q, want board.sucess_column", board.Field)
+	}
+	if board.Problem != "field sucess_column not found in type factory.boardSettings" {
+		t.Fatalf("problem = %q, want yaml's type message", board.Problem)
+	}
+	if !strings.Contains(message, `field "board.sucess_column"`) {
+		t.Fatalf("message = %q, want the full field path", message)
+	}
+}
+
+func TestLoadBoardSettingsRejectsAnUnquotedProjectNumber(t *testing.T) {
+	board, message := boardError(t, `runtime: stub-shell
+model: deepseek-chat
+board:
+  provider: github
+  project_number: 7
+  success_column: Review
+  failure_column: Blocked
+`)
+	if board.Field != "board.project_number" {
+		t.Fatalf("field = %q, want board.project_number", board.Field)
+	}
+	if !strings.Contains(board.Problem, "quote") {
+		t.Fatalf("problem = %q, want a message telling the team to quote it", board.Problem)
+	}
+	if !strings.Contains(message, `"7"`) {
+		t.Fatalf("message = %q, want the quoted example", message)
+	}
+}
+
+func TestLoadBoardSettingsValidation(t *testing.T) {
+	const prefix = "runtime: stub-shell\nmodel: deepseek-chat\nboard:\n"
+	tests := []struct {
+		name      string
+		block     string
+		wantField string
+		wantText  string
+	}{
+		{
+			name: "wrong provider",
+			block: `  provider: linear
+  project_number: "7"
+  success_column: Review
+  failure_column: Blocked
+`,
+			wantField: "board.provider",
+			wantText:  `must be "github", got "linear"`,
+		},
+		{
+			name: "equal columns",
+			block: `  provider: github
+  project_number: "7"
+  success_column: Review
+  failure_column: Review
+`,
+			wantField: "board.failure_column",
+			wantText:  `must differ from success_column "Review"`,
+		},
+		{
+			name: "missing provider",
+			block: `  project_number: "7"
+  success_column: Review
+  failure_column: Blocked
+`,
+			wantField: "board.provider",
+			wantText:  "is required",
+		},
+		{
+			name: "missing project number",
+			block: `  provider: github
+  success_column: Review
+  failure_column: Blocked
+`,
+			wantField: "board.project_number",
+			wantText:  "is required",
+		},
+		{
+			name: "missing success column",
+			block: `  provider: github
+  project_number: "7"
+  failure_column: Blocked
+`,
+			wantField: "board.success_column",
+			wantText:  "is required",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			board, _ := boardError(t, prefix+tt.block)
+			if board.Field != tt.wantField {
+				t.Fatalf("field = %q, want %q", board.Field, tt.wantField)
+			}
+			if !strings.Contains(board.Problem, tt.wantText) {
+				t.Fatalf("problem = %q, want %q", board.Problem, tt.wantText)
+			}
+		})
+	}
+}
+
+// A board change versions the workspace: a column edit is a new snapshot.
+func TestBoardChangeMovesTheDigest(t *testing.T) {
+	settings := func(column string) string {
+		return "runtime: stub-shell\nmodel: deepseek-chat\nboard:\n" +
+			"  provider: github\n  project_number: \"7\"\n" +
+			"  success_column: " + column + "\n  failure_column: Blocked\n"
+	}
+	digest := func(settings string) string {
+		root := writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": settings}))
+		tree, err := Load(root, LoadOptions{})
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		snapshot, err := BuildSnapshot(tree.Workspaces[0])
+		if err != nil {
+			t.Fatalf("BuildSnapshot() unexpected error: %v", err)
+		}
+		return snapshot.Version
+	}
+	if digest(settings("Review")) == digest(settings("Done")) {
+		t.Fatal("changing a board column did not change the digest")
+	}
+}
+
+// The workspace the platform ships must keep its current digest. This is the
+// untouched-tree guarantee: every new field is optional and omitted from the
+// payload when absent.
+func TestUntouchedAcceptanceWorkspaceKeepsItsDigest(t *testing.T) {
+	tree, err := Load("../../factory", LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load(../../factory) unexpected error: %v", err)
+	}
+	var workspace Workspace
+	for _, candidate := range tree.Workspaces {
+		if candidate.Name == "ws-acceptance" {
+			workspace = candidate
+		}
+	}
+	if workspace.Name != "ws-acceptance" {
+		t.Fatal("the shipped tree has no ws-acceptance workspace")
+	}
+	snapshot, err := BuildSnapshot(workspace)
+	if err != nil {
+		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
+	}
+	const want = "aa3abd94d56b7c727bcaab2eb7c68b0a20244dc3f34af451fd9102ffc2bf6131"
+	if snapshot.Version != want {
+		t.Fatalf("ws-acceptance digest = %s, want %s (the untouched tree must not move)", snapshot.Version, want)
+	}
+}

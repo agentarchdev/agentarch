@@ -1,10 +1,12 @@
 package handoff
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -22,6 +24,21 @@ type fakeProvider struct {
 func (f *fakeProvider) Resolve(_ context.Context, workspaceID string) (boardconfig.Workspace, error) {
 	f.got = workspaceID
 	return f.ws, f.err
+}
+
+// fakeCredentials reads only the Secret half, which is all a run with a pinned
+// mapping needs.
+type fakeCredentials struct {
+	creds boardconfig.Credentials
+	err   error
+	got   string
+	calls int
+}
+
+func (f *fakeCredentials) Credentials(_ context.Context, workspaceID string) (boardconfig.Credentials, error) {
+	f.calls++
+	f.got = workspaceID
+	return f.creds, f.err
 }
 
 type fakeTokens struct {
@@ -100,6 +117,158 @@ func workspace() boardconfig.Workspace {
 			FailureColumn: "Blocked",
 		},
 		Credentials: boardconfig.Credentials{Token: "static"},
+	}
+}
+
+// pinnedRequest is a run created after board settings were pinned.
+func pinnedRequest() Request {
+	req := request()
+	req.Mapping = &Mapping{ProjectNumber: "7", SuccessColumn: "Review", FailureColumn: "Blocked"}
+	return req
+}
+
+// A pinned mapping is used as-is: the ConfigMap is not consulted, so a merge
+// that changed it cannot move this card elsewhere.
+func TestHandoffUsesThePinnedMapping(t *testing.T) {
+	provider := &fakeProvider{ws: boardconfig.Workspace{
+		Config: boardconfig.Config{ProjectNumber: "8", SuccessColumn: "Done", FailureColumn: "Stuck"},
+	}}
+	secrets := &fakeCredentials{creds: boardconfig.Credentials{Token: "secret"}}
+	b := &fakeBoard{item: board.Item{Column: "In Progress"}}
+	svc := &Service{
+		Configs: provider,
+		Secrets: secrets,
+		Tokens:  &fakeTokens{token: "tok"},
+		NewBoard: func(boardconfig.Workspace, string) board.Board {
+			return b
+		},
+	}
+
+	outcome, err := svc.Handoff(context.Background(), pinnedRequest())
+	if err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	if outcome.Column != "Review" || len(b.moves) != 1 || b.moves[0] != "Review" {
+		t.Fatalf("outcome = %+v moves = %v, want the pinned Review column", outcome, b.moves)
+	}
+	if provider.got != "" {
+		t.Fatalf("resolved the deprecated ConfigMap for %q, want the pinned mapping", provider.got)
+	}
+	if secrets.got != "ws-1" {
+		t.Fatalf("read Secret for %q, want ws-1", secrets.got)
+	}
+}
+
+// A run with no pinned mapping uses the ConfigMap for one release and warns
+// once per workspace, not once per run.
+func TestHandoffFallsBackAndWarnsOnce(t *testing.T) {
+	provider := &fakeProvider{ws: workspace()}
+	var logs bytes.Buffer
+	svc := &Service{
+		Configs:  provider,
+		Tokens:   &fakeTokens{token: "tok"},
+		NewBoard: func(boardconfig.Workspace, string) board.Board { return &fakeBoard{} },
+		Logger:   slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+
+	for i := 0; i < 2; i++ {
+		if _, err := svc.Handoff(context.Background(), request()); err != nil {
+			t.Fatalf("handoff %d: %v", i, err)
+		}
+	}
+	if got := strings.Count(logs.String(), "deprecated ConfigMap"); got != 1 {
+		t.Fatalf("deprecation lines = %d, want one per workspace; log:\n%s", got, logs.String())
+	}
+	if !strings.Contains(logs.String(), "ws-1") {
+		t.Fatalf("log does not name the workspace:\n%s", logs.String())
+	}
+}
+
+// A missing board Secret names the Secret and the project number instead of a
+// bare Kubernetes read error.
+func TestHandoffMissingSecretNamesTheSecretAndProject(t *testing.T) {
+	secrets := &fakeCredentials{err: fmt.Errorf(
+		"%w: Secret control-plane/agento-board-ws-1: not found", boardconfig.ErrNotConfigured)}
+	svc := &Service{
+		Secrets:   secrets,
+		Tokens:    &fakeTokens{token: "tok"},
+		Namespace: "control-plane",
+		NewBoard:  func(boardconfig.Workspace, string) board.Board { return &fakeBoard{} },
+	}
+
+	_, err := svc.Handoff(context.Background(), pinnedRequest())
+	if err == nil {
+		t.Fatal("handoff succeeded, want an error")
+	}
+	for _, want := range []string{
+		`resolve workspace "ws-1"`,
+		"board Secret control-plane/agento-board-ws-1",
+		"project 7",
+		"could not be read",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want %q", err, want)
+		}
+	}
+	if !errors.Is(err, ErrPermanent) {
+		t.Fatalf("error = %v, want a permanent classification", err)
+	}
+}
+
+// A Secret read that failed for another reason keeps the sentence and stays
+// retryable.
+func TestHandoffSecretReadFailureStaysRetryable(t *testing.T) {
+	secrets := &fakeCredentials{err: errors.New("the server is currently unable to handle the request")}
+	svc := &Service{
+		Secrets:   secrets,
+		Tokens:    &fakeTokens{token: "tok"},
+		Namespace: "control-plane",
+		NewBoard:  func(boardconfig.Workspace, string) board.Board { return &fakeBoard{} },
+	}
+
+	_, err := svc.Handoff(context.Background(), pinnedRequest())
+	if err == nil {
+		t.Fatal("handoff succeeded, want an error")
+	}
+	if errors.Is(err, ErrPermanent) {
+		t.Fatalf("error = %v, want a retryable classification", err)
+	}
+	if !strings.Contains(err.Error(), "board Secret control-plane/agento-board-ws-1") {
+		t.Fatalf("error = %q, want the Secret named", err)
+	}
+}
+
+// A card the token cannot see is the first signal that the App installation is
+// scoped to another project; the run's error says which Secret and project to
+// check.
+func TestHandoffCannotSeeProjectNamesTheSecretAndProject(t *testing.T) {
+	for _, sentinel := range []error{board.ErrItemAbsent, board.ErrAccessDenied} {
+		t.Run(sentinel.Error(), func(t *testing.T) {
+			b := &fakeBoard{readErr: fmt.Errorf("read: %w", sentinel)}
+			svc := &Service{
+				Secrets:   &fakeCredentials{creds: boardconfig.Credentials{Token: "secret"}},
+				Tokens:    &fakeTokens{token: "tok"},
+				Namespace: "control-plane",
+				NewBoard:  func(boardconfig.Workspace, string) board.Board { return b },
+			}
+
+			_, err := svc.Handoff(context.Background(), pinnedRequest())
+			if err == nil {
+				t.Fatal("handoff succeeded, want an error")
+			}
+			for _, want := range []string{
+				"cannot read card PVTI_1",
+				"board Secret control-plane/agento-board-ws-1",
+				"the token cannot see project 7",
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error = %q, want %q", err, want)
+				}
+			}
+			if !errors.Is(err, ErrPermanent) {
+				t.Fatalf("error = %v, want a permanent classification", err)
+			}
+		})
 	}
 }
 

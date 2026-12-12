@@ -24,7 +24,10 @@ type K8s struct {
 	Namespace string
 }
 
-var _ Provider = K8s{}
+var (
+	_ Provider           = K8s{}
+	_ CredentialProvider = K8s{}
+)
 
 // Resolve reads both objects and validates every required key.
 func (k K8s) Resolve(ctx context.Context, workspaceID string) (Workspace, error) {
@@ -39,10 +42,6 @@ func (k K8s) Resolve(ctx context.Context, workspaceID string) (Workspace, error)
 	cm, err := k.Client.CoreV1().ConfigMaps(k.Namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return Workspace{}, objectError("ConfigMap", k.Namespace, name, err)
-	}
-	secret, err := k.Client.CoreV1().Secrets(k.Namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return Workspace{}, objectError("Secret", k.Namespace, name, err)
 	}
 
 	ws := Workspace{Name: name}
@@ -61,7 +60,34 @@ func (k K8s) Resolve(ctx context.Context, workspaceID string) (Workspace, error)
 		}
 	}
 
-	ws.Token = string(secret.Data[KeyToken])
+	creds, err := k.Credentials(ctx, workspaceID)
+	if err != nil {
+		return Workspace{}, err
+	}
+	ws.Credentials = creds
+	return ws, nil
+}
+
+// Credentials reads only the workspace's board Secret.
+//
+// A board mapping pinned into a run does not need the deprecated ConfigMap,
+// so the handoff resolves the credential on its own. The error keeps the same
+// classification as Resolve's: a missing Secret is the owner's to fix, while a
+// read that failed for another reason is worth another attempt.
+func (k K8s) Credentials(ctx context.Context, workspaceID string) (Credentials, error) {
+	if strings.TrimSpace(workspaceID) == "" {
+		return Credentials{}, fmt.Errorf("board config: workspace id is empty")
+	}
+	if k.Client == nil {
+		return Credentials{}, fmt.Errorf("board config: no Kubernetes client configured")
+	}
+	name := Prefix + workspaceID
+	secret, err := k.Client.CoreV1().Secrets(k.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return Credentials{}, objectError("Secret", k.Namespace, name, err)
+	}
+
+	ws := Credentials{Token: string(secret.Data[KeyToken])}
 	if ws.Token != "" {
 		// A static token replaces the App fields, so a migration to a real
 		// installation does not need both.
@@ -70,7 +96,7 @@ func (k K8s) Resolve(ctx context.Context, workspaceID string) (Workspace, error)
 	for _, key := range SecretKeys {
 		value := secret.Data[key]
 		if len(value) == 0 {
-			return Workspace{}, missing(name, "Secret", key)
+			return Credentials{}, missing(name, "Secret", key)
 		}
 		switch key {
 		case KeyAppID:

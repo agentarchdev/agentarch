@@ -169,7 +169,16 @@ func newFakeFactory() *fakeFactory {
 		Workspace: "ws-1",
 		Name:      "agento-factory-ws-1-abc123",
 		Version:   "abc123",
-		Settings:  factory.Settings{Runtime: "stub-shell", Model: "deepseek-chat"},
+		Settings: factory.Settings{
+			Runtime: "stub-shell",
+			Model:   "deepseek-chat",
+			Board: &factory.BoardSettings{
+				Provider:      "github",
+				ProjectNumber: "7",
+				SuccessColumn: "Review",
+				FailureColumn: "Blocked",
+			},
+		},
 		Agents: map[string]factory.SnapshotAgent{
 			"coder": {
 				Name:         "coder",
@@ -222,6 +231,14 @@ func (f *fakeFactory) removeAgent(name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.snapshot.Agents, name)
+}
+
+// setBoard simulates a team editing factory.yaml: the next snapshot carries a
+// different mapping, while a run already created keeps the one it pinned.
+func (f *fakeFactory) setBoard(board *factory.BoardSettings) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapshot.Settings.Board = board
 }
 
 func newHarness(t *testing.T) *harness {
@@ -710,6 +727,79 @@ func TestCreateRunExternalRef(t *testing.T) {
 	}
 	if echoed["provider"] != "github" || echoed["board"] != "7" || echoed["item"] != "PVTI_1" {
 		t.Fatalf("GET external_ref = %v, want the submitted reference", echoed)
+	}
+}
+
+// A card from another project is refused at create, before a key is minted:
+// the workspace's board mapping is the boundary, not the handoff's.
+func TestCreateRunRejectsACardFromAnotherProject(t *testing.T) {
+	h := newHarness(t)
+	body := validBody[:len(validBody)-1] + `,"external_ref":{"provider":"github","board":"9","item":"PVTI_1"}}`
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-ref")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+	}
+	want := `card PVTI_1 belongs to project 9, but workspace "ws-1" is configured for project 7`
+	if got := decode(t, rec)["detail"]; got != want {
+		t.Fatalf("problem detail = %v, want %q", got, want)
+	}
+	if generated, _, _ := h.keys.stats(); generated != 0 {
+		t.Fatalf("keys minted = %d, want 0", generated)
+	}
+	if starts := h.workflow.started(); len(starts) != 0 {
+		t.Fatalf("workflow starts = %d, want 0", len(starts))
+	}
+}
+
+// A workspace with no board block refuses a run that names a card: there is no
+// project to check the reference against.
+func TestCreateRunRejectsExternalRefWithoutABoard(t *testing.T) {
+	h := newHarness(t)
+	h.factory.setBoard(nil)
+	body := validBody[:len(validBody)-1] + `,"external_ref":{"provider":"github","board":"7","item":"PVTI_1"}}`
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-ref")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422; body %s", rec.Code, rec.Body.String())
+	}
+	want := `workspace "ws-1" has no board configuration; add board: to factory.yaml or omit external_ref`
+	if got := decode(t, rec)["detail"]; got != want {
+		t.Fatalf("problem detail = %v, want %q", got, want)
+	}
+	if generated, _, _ := h.keys.stats(); generated != 0 {
+		t.Fatalf("keys minted = %d, want 0", generated)
+	}
+}
+
+// The mapping is pinned into the start request. A team changing factory.yaml
+// after the create cannot change where this run's card lands.
+func TestCreateRunPinsTheBoardMapping(t *testing.T) {
+	h := newHarness(t)
+	body := validBody[:len(validBody)-1] + `,"external_ref":{"provider":"github","board":"7","item":"PVTI_1"}}`
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, body, "idem-ref")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	h.factory.setBoard(&factory.BoardSettings{
+		Provider:      "github",
+		ProjectNumber: "8",
+		SuccessColumn: "Done",
+		FailureColumn: "Stuck",
+	})
+
+	starts := h.workflow.started()
+	if len(starts) != 1 {
+		t.Fatalf("workflow starts = %d, want 1", len(starts))
+	}
+	board := starts[0].Board
+	if board == nil {
+		t.Fatal("start request carries no board mapping")
+	}
+	want := runs.BoardConfig{Provider: "github", ProjectNumber: "7", SuccessColumn: "Review", FailureColumn: "Blocked"}
+	if *board != want {
+		t.Fatalf("pinned board = %+v, want %+v (a later merge must not change it)", *board, want)
 	}
 }
 

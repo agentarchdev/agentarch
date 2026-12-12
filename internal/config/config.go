@@ -346,6 +346,80 @@ func FactoryWorkspaces() ([]string, error) {
 	return workspaces, nil
 }
 
+// Defaults for the platform ceilings on a workspace's run policy. They match
+// the factory loader's own defaults, which apply when no option is passed.
+const (
+	DefaultPolicyMaxTimeoutSeconds = 86400
+	DefaultPolicyMaxBudgetUSD      = 50.0
+)
+
+// AllowedImageRegistries returns ALLOWED_IMAGE_REGISTRIES: the comma-separated
+// registries a team-pinned runtime image may come from. Empty means the
+// platform has not narrowed registries; the digest rule still applies.
+func AllowedImageRegistries() ([]string, error) {
+	return listSetting("ALLOWED_IMAGE_REGISTRIES")
+}
+
+// MCPAllowedHosts returns MCP_ALLOWED_HOSTS: the comma-separated hosts an
+// mcp.yaml endpoint may name. Empty approves no host, so a declared server
+// fails until the platform lists its host.
+func MCPAllowedHosts() ([]string, error) {
+	return listSetting("MCP_ALLOWED_HOSTS")
+}
+
+// PolicyMaxTimeoutSeconds returns POLICY_MAX_TIMEOUT_SECONDS, or the platform
+// default. A workspace policy above it is a publish error.
+func PolicyMaxTimeoutSeconds() (int, error) {
+	raw := strings.TrimSpace(os.Getenv("POLICY_MAX_TIMEOUT_SECONDS"))
+	if raw == "" {
+		return DefaultPolicyMaxTimeoutSeconds, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf(
+			"invalid POLICY_MAX_TIMEOUT_SECONDS %q: must be a positive integer", raw,
+		)
+	}
+	return value, nil
+}
+
+// PolicyMaxBudgetUSD returns POLICY_MAX_BUDGET_USD, or the platform default. A
+// workspace policy above it is a publish error.
+func PolicyMaxBudgetUSD() (float64, error) {
+	raw := strings.TrimSpace(os.Getenv("POLICY_MAX_BUDGET_USD"))
+	if raw == "" {
+		return DefaultPolicyMaxBudgetUSD, nil
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf(
+			"invalid POLICY_MAX_BUDGET_USD %q: must be a positive amount such as 50", raw,
+		)
+	}
+	return value, nil
+}
+
+func listSetting(name string) ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		// Non-nil so a caller can tell "configured empty" from "unset".
+		return []string{}, nil
+	}
+	parts := strings.Split(raw, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		value := strings.TrimSpace(part)
+		if value == "" {
+			return nil, fmt.Errorf("invalid %s %q: contains an empty entry", name, raw)
+		}
+		if strings.ContainsAny(value, " \t\r\n") {
+			return nil, fmt.Errorf("invalid %s %q: entry %q contains whitespace", name, raw, value)
+		}
+		values = append(values, value)
+	}
+	return values, nil
+}
+
 // ClaimsIssuer returns AGENTO_CLAIMS_ISSUER, or the platform default.
 func ClaimsIssuer() (string, error) {
 	return nonEmptyDefault("AGENTO_CLAIMS_ISSUER", DefaultClaimsIssuer)

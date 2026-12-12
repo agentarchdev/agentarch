@@ -1,0 +1,138 @@
+package factory
+
+import (
+	"strconv"
+)
+
+// Platform ceilings on a workspace's policy. A team cap above these is a
+// publish error, so a configuration pull request cannot grant itself an
+// unbounded run. The operator may lower them; these are the defaults.
+const (
+	DefaultPolicyMaxTimeoutSeconds = 86400
+	DefaultPolicyMaxBudgetUSD      = 50.0
+)
+
+// Policy is one workspace's run policy: timeout, budget, and the approval
+// gate. Each block is optional, and a missing block means today's behaviour.
+type Policy struct {
+	Timeout   *TimeoutPolicy  `yaml:"timeout" json:"timeout,omitempty"`
+	BudgetUSD *BudgetPolicy   `yaml:"budget_usd" json:"budget_usd,omitempty"`
+	Approval  *ApprovalPolicy `yaml:"approval" json:"approval,omitempty"`
+}
+
+// TimeoutPolicy bounds a run's execution window. A default must not exceed the
+// max, and the max must not exceed the platform ceiling.
+type TimeoutPolicy struct {
+	DefaultSeconds *int `yaml:"default_seconds" json:"default_seconds,omitempty"`
+	MaxSeconds     *int `yaml:"max_seconds" json:"max_seconds,omitempty"`
+}
+
+// BudgetPolicy bounds a run's spend. The same default/max rule applies, and a
+// supplied value above the max is refused rather than clamped.
+type BudgetPolicy struct {
+	Default *float64 `yaml:"default" json:"default,omitempty"`
+	Max     *float64 `yaml:"max" json:"max,omitempty"`
+}
+
+// ApprovalPolicy turns on the approval gate. When required is true the
+// approval window must be set: the key's lifetime includes it, and no default
+// window is invented here.
+type ApprovalPolicy struct {
+	Required       *bool `yaml:"required" json:"required,omitempty"`
+	TimeoutSeconds *int  `yaml:"timeout_seconds" json:"timeout_seconds,omitempty"`
+}
+
+// validatePolicy checks the workspace's policy against itself and against the
+// platform ceilings. maxTimeout and maxBudget are the effective platform
+// limits: the caller passes the configured values, or the defaults when it has
+// none.
+func validatePolicy(file string, policy *Policy, maxTimeout int, maxBudget float64) []error {
+	if policy == nil {
+		return nil
+	}
+	var errs []error
+	if policy.Timeout != nil {
+		errs = append(errs, validateTimeoutPolicy(file, policy.Timeout, maxTimeout)...)
+	}
+	if policy.BudgetUSD != nil {
+		errs = append(errs, validateBudgetPolicy(file, policy.BudgetUSD, maxBudget)...)
+	}
+	if policy.Approval != nil {
+		errs = append(errs, validateApprovalPolicy(file, policy.Approval)...)
+	}
+	return errs
+}
+
+func validateTimeoutPolicy(file string, timeout *TimeoutPolicy, ceiling int) []error {
+	const field = "policy.timeout"
+	var errs []error
+	if timeout.DefaultSeconds != nil && *timeout.DefaultSeconds <= 0 {
+		errs = append(errs, fieldError(file, field+".default_seconds",
+			"must be greater than 0, got %d", *timeout.DefaultSeconds))
+	}
+	if timeout.MaxSeconds != nil && *timeout.MaxSeconds <= 0 {
+		errs = append(errs, fieldError(file, field+".max_seconds",
+			"must be greater than 0, got %d", *timeout.MaxSeconds))
+	}
+	if timeout.DefaultSeconds != nil && timeout.MaxSeconds != nil &&
+		*timeout.DefaultSeconds > *timeout.MaxSeconds {
+		errs = append(errs, fieldError(file, field+".default_seconds",
+			"must not exceed max_seconds %d", *timeout.MaxSeconds))
+	}
+	switch {
+	case timeout.MaxSeconds != nil && *timeout.MaxSeconds > ceiling:
+		errs = append(errs, fieldError(file, field+".max_seconds",
+			"%d exceeds the platform ceiling %d", *timeout.MaxSeconds, ceiling))
+	case timeout.MaxSeconds == nil && timeout.DefaultSeconds != nil && *timeout.DefaultSeconds > ceiling:
+		errs = append(errs, fieldError(file, field+".default_seconds",
+			"%d exceeds the platform ceiling %d", *timeout.DefaultSeconds, ceiling))
+	}
+	return errs
+}
+
+func validateBudgetPolicy(file string, budget *BudgetPolicy, ceiling float64) []error {
+	const field = "policy.budget_usd"
+	var errs []error
+	if budget.Default != nil && *budget.Default <= 0 {
+		errs = append(errs, fieldError(file, field+".default",
+			"must be greater than 0, got %s", formatUSD(*budget.Default)))
+	}
+	if budget.Max != nil && *budget.Max <= 0 {
+		errs = append(errs, fieldError(file, field+".max",
+			"must be greater than 0, got %s", formatUSD(*budget.Max)))
+	}
+	if budget.Default != nil && budget.Max != nil && *budget.Default > *budget.Max {
+		errs = append(errs, fieldError(file, field+".default",
+			"must not exceed max %s", formatUSD(*budget.Max)))
+	}
+	switch {
+	case budget.Max != nil && *budget.Max > ceiling:
+		errs = append(errs, fieldError(file, field+".max",
+			"%s exceeds the platform ceiling %s", formatUSD(*budget.Max), formatUSD(ceiling)))
+	case budget.Max == nil && budget.Default != nil && *budget.Default > ceiling:
+		errs = append(errs, fieldError(file, field+".default",
+			"%s exceeds the platform ceiling %s", formatUSD(*budget.Default), formatUSD(ceiling)))
+	}
+	return errs
+}
+
+func validateApprovalPolicy(file string, approval *ApprovalPolicy) []error {
+	const field = "policy.approval"
+	var errs []error
+	required := approval.Required != nil && *approval.Required
+	if required && approval.TimeoutSeconds == nil {
+		errs = append(errs, fieldError(file, field+".timeout_seconds",
+			"is required when approval.required is true"))
+	}
+	if approval.TimeoutSeconds != nil && *approval.TimeoutSeconds <= 0 {
+		errs = append(errs, fieldError(file, field+".timeout_seconds",
+			"must be greater than 0, got %d", *approval.TimeoutSeconds))
+	}
+	return errs
+}
+
+// formatUSD renders a budget without trailing zeros, so an integer ceiling
+// reads "50" rather than "50.000000".
+func formatUSD(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64)
+}

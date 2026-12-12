@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"k8s.io/client-go/kubernetes"
@@ -51,12 +52,12 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("validate", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	source := flags.String("source", "factory", "factory source tree to validate")
-	catalog := flags.String("catalog", "", "catalogue path (default: <source>/catalog.yaml)")
+	load := addLoadFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
 
-	tree, err := factory.Load(*source, factory.LoadOptions{CatalogPath: *catalog})
+	tree, err := factory.Load(*source, load.options(nil))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -70,7 +71,7 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("sync", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	source := flags.String("source", "factory", "factory source tree to publish")
-	catalog := flags.String("catalog", "", "catalogue path (default: <source>/catalog.yaml)")
+	load := addLoadFlags(flags)
 	namespace := flags.String("namespace", "control-plane", "namespace holding the snapshot ConfigMaps")
 	workspaces := flags.String("workspaces", "", "comma-separated workspace allow-list (default: all)")
 	keep := flags.Int("keep", factory.DefaultKeep, "snapshot versions to retain per workspace")
@@ -85,10 +86,7 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	tree, err := factory.Load(*source, factory.LoadOptions{
-		CatalogPath: *catalog,
-		Workspaces:  workspaceList,
-	})
+	tree, err := factory.Load(*source, load.options(workspaceList))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -235,6 +233,60 @@ func splitList(raw string) []string {
 		}
 	}
 	return names
+}
+
+// loadFlags holds the platform limits a load applies. They are flags so the
+// same findings fail CI and publish; the environment supplies the defaults the
+// control plane reads.
+type loadFlags struct {
+	catalog       *string
+	registries    *string
+	mcpHosts      *string
+	policyTimeout *int
+	policyBudget  *float64
+}
+
+func addLoadFlags(flags *flag.FlagSet) *loadFlags {
+	return &loadFlags{
+		catalog: flags.String("catalog", "", "catalogue path (default: <source>/catalog.yaml)"),
+		registries: flags.String("allowed-registries", os.Getenv("ALLOWED_IMAGE_REGISTRIES"),
+			"comma-separated registry allow-list for runtime.yaml images (default: $ALLOWED_IMAGE_REGISTRIES)"),
+		mcpHosts: flags.String("mcp-hosts", os.Getenv("MCP_ALLOWED_HOSTS"),
+			"comma-separated MCP endpoint host allow-list (default: $MCP_ALLOWED_HOSTS)"),
+		policyTimeout: flags.Int("policy-max-timeout-seconds",
+			envInt("POLICY_MAX_TIMEOUT_SECONDS", factory.DefaultPolicyMaxTimeoutSeconds),
+			"platform ceiling on a workspace's timeout policy"),
+		policyBudget: flags.Float64("policy-max-budget-usd",
+			envFloat("POLICY_MAX_BUDGET_USD", factory.DefaultPolicyMaxBudgetUSD),
+			"platform ceiling on a workspace's budget policy"),
+	}
+}
+
+func (l loadFlags) options(workspaces []string) factory.LoadOptions {
+	return factory.LoadOptions{
+		CatalogPath:             *l.catalog,
+		Workspaces:              workspaces,
+		AllowedRegistries:       splitList(*l.registries),
+		MCPHosts:                splitList(*l.mcpHosts),
+		PolicyMaxTimeoutSeconds: *l.policyTimeout,
+		PolicyMaxBudgetUSD:      *l.policyBudget,
+	}
+}
+
+func envInt(name string, def int) int {
+	value, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name)))
+	if err != nil || value <= 0 {
+		return def
+	}
+	return value
+}
+
+func envFloat(name string, def float64) float64 {
+	value, err := strconv.ParseFloat(strings.TrimSpace(os.Getenv(name)), 64)
+	if err != nil || value <= 0 {
+		return def
+	}
+	return value
 }
 
 // kubeClient prefers in-cluster credentials and falls back to the standard

@@ -600,3 +600,19 @@ func TestUnauthorizedIsNotUnconfirmed(t *testing.T) {
 		t.Fatalf("Read() error = %v, want a definite error for 401", err)
 	}
 }
+
+// A refused credential is a scoping fact, not a transient failure: the handoff
+// turns the sentinel into a sentence naming the Secret and the project.
+func TestForbiddenIsAccessDenied(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			_, srv := newFakeServer(t, responseSpec{status: status, body: `{"message":"not visible"}`})
+			adapter := New(Config{Endpoint: srv.URL}, srv.Client())
+
+			_, err := adapter.Read(context.Background(), testRef)
+			if !errors.Is(err, board.ErrAccessDenied) {
+				t.Fatalf("Read() error = %v, want board.ErrAccessDenied", err)
+			}
+		})
+	}
+}

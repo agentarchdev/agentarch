@@ -84,6 +84,52 @@ func withHandoff(env *testEnv, err error) *fakeHandoff {
 	return fake
 }
 
+// The board mapping is pinned into the workflow input at create, so the
+// handoff reads it from history rather than a snapshot that may have changed.
+func TestHandoffCarriesThePinnedBoardMapping(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunSucceeded)
+	fake := withHandoff(env, nil)
+
+	in := testInputWithRef()
+	in.Board = &runs.BoardConfig{
+		Provider:      "github",
+		ProjectNumber: "7",
+		SuccessColumn: "Review",
+		FailureColumn: "Blocked",
+	}
+	if _, err := env.executeWith(t, in, nil); err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	calls := fake.requests()
+	if len(calls) != 1 {
+		t.Fatalf("handoff calls = %d, want 1", len(calls))
+	}
+	if calls[0].Mapping == nil {
+		t.Fatal("handoff request has no pinned mapping")
+	}
+	want := handoff.Mapping{ProjectNumber: "7", SuccessColumn: "Review", FailureColumn: "Blocked"}
+	if *calls[0].Mapping != want {
+		t.Fatalf("mapping = %+v, want %+v", *calls[0].Mapping, want)
+	}
+}
+
+// A run without a pinned mapping uses the deprecated ConfigMap fallback.
+func TestHandoffWithoutAPinnedMappingFallsBack(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunSucceeded)
+	fake := withHandoff(env, nil)
+
+	if _, err := env.executeWith(t, testInputWithRef(), nil); err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	calls := fake.requests()
+	if len(calls) != 1 {
+		t.Fatalf("handoff calls = %d, want 1", len(calls))
+	}
+	if calls[0].Mapping != nil {
+		t.Fatalf("mapping = %+v, want nil so the handoff falls back", calls[0].Mapping)
+	}
+}
+
 func TestHandoffRunsAfterRevokeForSuccess(t *testing.T) {
 	env := newTestEnv(t, sandbox.RunSucceeded)
 	fake := withHandoff(env, nil)

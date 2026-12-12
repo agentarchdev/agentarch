@@ -592,3 +592,61 @@ func TestFactoryWorkspaces(t *testing.T) {
 		})
 	}
 }
+
+func TestAllowedImageRegistriesAndMCPHosts(t *testing.T) {
+	t.Setenv("ALLOWED_IMAGE_REGISTRIES", " ghcr.io , quay.io ")
+	registries, err := AllowedImageRegistries()
+	if err != nil {
+		t.Fatalf("AllowedImageRegistries() unexpected error: %v", err)
+	}
+	if len(registries) != 2 || registries[0] != "ghcr.io" || registries[1] != "quay.io" {
+		t.Fatalf("AllowedImageRegistries() = %v, want the trimmed list", registries)
+	}
+
+	t.Setenv("MCP_ALLOWED_HOSTS", "")
+	hosts, err := MCPAllowedHosts()
+	if err != nil {
+		t.Fatalf("MCPAllowedHosts() unexpected error: %v", err)
+	}
+	if hosts == nil || len(hosts) != 0 {
+		t.Fatalf("MCPAllowedHosts() = %v, want an explicit empty list", hosts)
+	}
+
+	t.Setenv("MCP_ALLOWED_HOSTS", "mcp.acme.internal,,other")
+	if _, err := MCPAllowedHosts(); err == nil {
+		t.Fatal("MCPAllowedHosts() with an empty entry: want an error")
+	}
+}
+
+func TestPolicyCeilings(t *testing.T) {
+	t.Setenv("POLICY_MAX_TIMEOUT_SECONDS", "")
+	t.Setenv("POLICY_MAX_BUDGET_USD", "")
+	timeout, err := PolicyMaxTimeoutSeconds()
+	if err != nil || timeout != DefaultPolicyMaxTimeoutSeconds {
+		t.Fatalf("PolicyMaxTimeoutSeconds() = %d, %v; want the default", timeout, err)
+	}
+	budget, err := PolicyMaxBudgetUSD()
+	if err != nil || budget != DefaultPolicyMaxBudgetUSD {
+		t.Fatalf("PolicyMaxBudgetUSD() = %v, %v; want the default", budget, err)
+	}
+
+	t.Setenv("POLICY_MAX_TIMEOUT_SECONDS", "600")
+	t.Setenv("POLICY_MAX_BUDGET_USD", "2.5")
+	timeout, err = PolicyMaxTimeoutSeconds()
+	if err != nil || timeout != 600 {
+		t.Fatalf("PolicyMaxTimeoutSeconds() = %d, %v; want 600", timeout, err)
+	}
+	budget, err = PolicyMaxBudgetUSD()
+	if err != nil || budget != 2.5 {
+		t.Fatalf("PolicyMaxBudgetUSD() = %v, %v; want 2.5", budget, err)
+	}
+
+	t.Setenv("POLICY_MAX_TIMEOUT_SECONDS", "not-a-number")
+	if _, err := PolicyMaxTimeoutSeconds(); err == nil {
+		t.Fatal("PolicyMaxTimeoutSeconds() with a bad value: want an error")
+	}
+	t.Setenv("POLICY_MAX_BUDGET_USD", "-1")
+	if _, err := PolicyMaxBudgetUSD(); err == nil {
+		t.Fatal("PolicyMaxBudgetUSD() with a negative value: want an error")
+	}
+}

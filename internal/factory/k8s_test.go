@@ -49,6 +49,156 @@ func snapshotObjects(t *testing.T, client *fake.Clientset) []corev1.ConfigMap {
 	return snapshots
 }
 
+func skillsObjects(t *testing.T, client *fake.Clientset) []corev1.ConfigMap {
+	t.Helper()
+	list, err := client.CoreV1().ConfigMaps(testNamespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("List() unexpected error: %v", err)
+	}
+	var skills []corev1.ConfigMap
+	for _, object := range list.Items {
+		if object.Labels[LabelKind] == KindSkills {
+			skills = append(skills, object)
+		}
+	}
+	return skills
+}
+
+// skillsTree is one workspace whose agent uses a workspace-provided skill, so
+// every sync also writes the skills ConfigMap.
+func skillsTree(t *testing.T, content string) Tree {
+	t.Helper()
+	root := writeTree(t, workspaceFiles(map[string]string{
+		"ws/agents/coder.yaml":             agentWithSkills("go-testing-ws"),
+		"ws/skills/go-testing-ws/SKILL.md": content,
+	}))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	return tree
+}
+
+func TestSyncWritesSkillsConfigMapAndPointerNamesIt(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	tree := skillsTree(t, "Run the workspace's tests.\n")
+	syncer := Syncer{Client: client, Namespace: testNamespace}
+
+	result, err := syncer.Sync(context.Background(), tree, false)
+	if err != nil {
+		t.Fatalf("Sync() unexpected error: %v", err)
+	}
+	if len(result.Written) != 3 {
+		t.Fatalf("result = %+v, want a snapshot, a skills ConfigMap and a pointer", result)
+	}
+
+	snapshot, err := BuildSnapshot(tree.Workspaces[0])
+	if err != nil {
+		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
+	}
+	if snapshot.SkillsConfigMap == "" {
+		t.Fatal("snapshot has no skills ConfigMap name")
+	}
+	skills, err := client.CoreV1().ConfigMaps(testNamespace).Get(
+		context.Background(), snapshot.SkillsConfigMap, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get(skills) unexpected error: %v", err)
+	}
+	if skills.Immutable == nil || !*skills.Immutable {
+		t.Fatal("skills ConfigMap is not immutable")
+	}
+	if skills.Labels[LabelVersion] != snapshot.Version {
+		t.Fatalf("skills version label = %q, want %q", skills.Labels[LabelVersion], snapshot.Version)
+	}
+	if _, ok := skills.Data["index.json"]; !ok {
+		t.Fatalf("skills data = %v, want an index.json manifest", skills.Data)
+	}
+	if !strings.Contains(skills.Data["index.json"], `"SKILL.md":"f0"`) {
+		t.Fatalf("index.json = %q, want the file mapped to a key", skills.Data["index.json"])
+	}
+	if skills.Data["f0"] != "Run the workspace's tests.\n" {
+		t.Fatalf("file content = %q, want the skill text", skills.Data["f0"])
+	}
+
+	pointer, err := client.CoreV1().ConfigMaps(testNamespace).Get(
+		context.Background(), PointerName("ws"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get(pointer) unexpected error: %v", err)
+	}
+	if pointer.Data[DataSkills] != snapshot.SkillsConfigMap {
+		t.Fatalf("pointer skills = %q, want %q", pointer.Data[DataSkills], snapshot.SkillsConfigMap)
+	}
+
+	reader := Reader{Client: client, Namespace: testNamespace}
+	current, err := reader.Current(context.Background(), "ws")
+	if err != nil {
+		t.Fatalf("Current() unexpected error: %v", err)
+	}
+	if current.SkillsConfigMap != snapshot.SkillsConfigMap {
+		t.Fatalf("read skills ConfigMap = %q, want %q", current.SkillsConfigMap, snapshot.SkillsConfigMap)
+	}
+	if current.SkillDigests["go-testing-ws"] != snapshot.SkillDigests["go-testing-ws"] {
+		t.Fatalf("read skill digests = %v, want %v", current.SkillDigests, snapshot.SkillDigests)
+	}
+}
+
+func TestRetentionKeepsSkillsWithTheirSnapshot(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	syncer := Syncer{Client: client, Namespace: testNamespace, Keep: 1}
+	first := skillsTree(t, "first version\n")
+	if _, err := syncer.Sync(context.Background(), first, false); err != nil {
+		t.Fatalf("first Sync() unexpected error: %v", err)
+	}
+	second := skillsTree(t, "second version\n")
+	if _, err := syncer.Sync(context.Background(), second, false); err != nil {
+		t.Fatalf("second Sync() unexpected error: %v", err)
+	}
+
+	snapshots := snapshotObjects(t, client)
+	if len(snapshots) != 1 {
+		t.Fatalf("snapshots = %d, want 1", len(snapshots))
+	}
+	skills := skillsObjects(t, client)
+	if len(skills) != 1 {
+		t.Fatalf("skills ConfigMaps = %d, want 1 retained with its snapshot", len(skills))
+	}
+	current, _ := BuildSnapshot(second.Workspaces[0])
+	if snapshots[0].Name != current.Name {
+		t.Fatalf("retained snapshot = %q, want the current %q", snapshots[0].Name, current.Name)
+	}
+	if skills[0].Name != current.SkillsConfigMap {
+		t.Fatalf("retained skills = %q, want the current %q", skills[0].Name, current.SkillsConfigMap)
+	}
+}
+
+// A version whose skills ConfigMap disappeared is incomplete: the next sync
+// rewrites it rather than trusting the pointer.
+func TestSyncRestoresAMissingSkillsConfigMap(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	tree := skillsTree(t, "content\n")
+	syncer := Syncer{Client: client, Namespace: testNamespace}
+	if _, err := syncer.Sync(context.Background(), tree, false); err != nil {
+		t.Fatalf("first Sync() unexpected error: %v", err)
+	}
+	snapshot, _ := BuildSnapshot(tree.Workspaces[0])
+	if err := client.CoreV1().ConfigMaps(testNamespace).Delete(
+		context.Background(), snapshot.SkillsConfigMap, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("Delete() unexpected error: %v", err)
+	}
+
+	result, err := syncer.Sync(context.Background(), tree, false)
+	if err != nil {
+		t.Fatalf("second Sync() unexpected error: %v", err)
+	}
+	if len(result.Written) == 0 {
+		t.Fatal("second Sync() wrote nothing, want the skills ConfigMap restored")
+	}
+	if _, err := client.CoreV1().ConfigMaps(testNamespace).Get(
+		context.Background(), snapshot.SkillsConfigMap, metav1.GetOptions{}); err != nil {
+		t.Fatalf("skills ConfigMap was not restored: %v", err)
+	}
+}
+
 func TestSyncWritesSnapshotAndPointer(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	tree := loadedTree(t)

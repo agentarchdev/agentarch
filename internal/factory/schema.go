@@ -70,12 +70,30 @@ type SecretKeyRef struct {
 	Key  string `yaml:"key" json:"key"`
 }
 
-// Settings is one workspace's factory.yaml: the defaults an agent inherits.
+// Settings is one workspace's factory.yaml: the defaults an agent inherits,
+// plus the workspace's board mapping and run policy when it declares them.
 type Settings struct {
 	// Runtime is the bundle an agent uses when it names none.
 	Runtime string `yaml:"runtime" json:"runtime,omitempty"`
 	// Model is the model an agent uses when it names none.
 	Model string `yaml:"model" json:"model,omitempty"`
+	// Board is the workspace's project mapping. The credential stays in the
+	// platform-owned Secret agento-board-<workspace>; the tree never names a
+	// Secret. Nil keeps today's behaviour: a run with an external reference is
+	// refused at create.
+	Board *BoardSettings `yaml:"board" json:"board,omitempty"`
+	// Policy bounds and gates the workspace's runs. Nil keeps today's
+	// behaviour; the platform's ceilings still apply.
+	Policy *Policy `yaml:"policy" json:"policy,omitempty"`
+}
+
+// BoardSettings is the project and column mapping a workspace declares. It is
+// one shape: an unknown key is rejected at decode.
+type BoardSettings struct {
+	Provider      string `json:"provider"`
+	ProjectNumber string `json:"project_number"`
+	SuccessColumn string `json:"success_column"`
+	FailureColumn string `json:"failure_column"`
 }
 
 // agentFile is the strict on-disk shape of one agent definition. It is
@@ -93,6 +111,7 @@ type agentFile struct {
 type Agent struct {
 	Name         string
 	Runtime      string
+	Image        string
 	Model        string
 	Skills       []string
 	Instructions string
@@ -105,6 +124,13 @@ type Workspace struct {
 	Name     string
 	Settings Settings
 	Agents   []Agent
+	// RuntimeImages maps a bundle to the image the team pinned for it in
+	// runtime.yaml. A bundle without an entry uses the catalogue's image.
+	RuntimeImages map[string]string
+	// MCPServers are the workspace's declared MCP endpoints from mcp.yaml.
+	MCPServers map[string]MCPServer
+	// Skills are the workspace's skill directories, keyed by skill name.
+	Skills map[string]Skill
 }
 
 // Tree is a fully validated source tree.

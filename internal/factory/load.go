@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	yaml "go.yaml.in/yaml/v3"
@@ -26,6 +27,36 @@ type LoadOptions struct {
 	// empty list publishes nothing. A folder outside the list is skipped, so a
 	// workspace's definitions can land before the platform enables it.
 	Workspaces []string
+	// AllowedRegistries is the platform's registry allow-list for team images
+	// in runtime.yaml. Empty leaves the list unconfigured: the digest rule
+	// still applies, but no registry is refused.
+	AllowedRegistries []string
+	// MCPHosts is the platform's allow-list for mcp.yaml endpoints. Empty
+	// approves no host, so a workspace that declares a server must have the
+	// platform name its host.
+	MCPHosts []string
+	// PolicyMaxTimeoutSeconds is the platform ceiling on a workspace's
+	// timeout policy. Zero uses DefaultPolicyMaxTimeoutSeconds.
+	PolicyMaxTimeoutSeconds int
+	// PolicyMaxBudgetUSD is the platform ceiling on a workspace's budget
+	// policy. Zero uses DefaultPolicyMaxBudgetUSD.
+	PolicyMaxBudgetUSD float64
+}
+
+// maxTimeoutSeconds is the effective platform timeout ceiling.
+func (o LoadOptions) maxTimeoutSeconds() int {
+	if o.PolicyMaxTimeoutSeconds <= 0 {
+		return DefaultPolicyMaxTimeoutSeconds
+	}
+	return o.PolicyMaxTimeoutSeconds
+}
+
+// maxBudgetUSD is the effective platform budget ceiling.
+func (o LoadOptions) maxBudgetUSD() float64 {
+	if o.PolicyMaxBudgetUSD <= 0 {
+		return DefaultPolicyMaxBudgetUSD
+	}
+	return o.PolicyMaxBudgetUSD
 }
 
 // Load validates a source tree and assembles it. It returns every finding it
@@ -78,7 +109,7 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 		if filtered && !allowed[entry.Name()] {
 			continue
 		}
-		workspace, workspaceErrs := loadWorkspace(filepath.Join(source, entry.Name()), entry.Name(), catalog)
+		workspace, workspaceErrs := loadWorkspace(filepath.Join(source, entry.Name()), entry.Name(), catalog, opts)
 		errs = append(errs, workspaceErrs...)
 		if len(workspaceErrs) == 0 {
 			workspaces = append(workspaces, workspace)
@@ -95,12 +126,13 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 	return Tree{Catalog: catalog, Workspaces: workspaces, Provenance: readProvenance(source)}, nil
 }
 
-func loadWorkspace(dir, name string, catalog Catalog) (Workspace, []error) {
+func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspace, []error) {
 	workspace := Workspace{Name: name}
 	var errs []error
 	if err := validateName(filepath.Join(dir, "factory.yaml"), "workspace", name); err != nil {
 		errs = append(errs, err)
 	}
+	errs = append(errs, checkWorkspaceEntries(dir)...)
 
 	settingsPath := filepath.Join(dir, "factory.yaml")
 	var settings Settings
@@ -108,8 +140,30 @@ func loadWorkspace(dir, name string, catalog Catalog) (Workspace, []error) {
 		errs = append(errs, err)
 	} else {
 		workspace.Settings = settings
-		errs = append(errs, validateSettings(settingsPath, settings, catalog)...)
+		errs = append(errs, validateSettings(settingsPath, settings, catalog, opts)...)
 	}
+
+	loadOptionalFile(filepath.Join(dir, "runtime.yaml"), &errs, func(path string) []error {
+		var raw runtimeFile
+		if err := decodeYAML(path, &raw); err != nil {
+			return []error{err}
+		}
+		workspace.RuntimeImages = raw.Images
+		return validateRuntimeImages(path, raw.Images, catalog, opts.AllowedRegistries)
+	})
+
+	loadOptionalFile(filepath.Join(dir, "mcp.yaml"), &errs, func(path string) []error {
+		var raw mcpFile
+		if err := decodeYAML(path, &raw); err != nil {
+			return []error{err}
+		}
+		workspace.MCPServers = raw.Servers
+		return validateMCPServers(path, raw.Servers, opts.MCPHosts)
+	})
+
+	var skillErrs []error
+	workspace.Skills, skillErrs = loadSkills(dir, name)
+	errs = append(errs, skillErrs...)
 
 	agentsDir := filepath.Join(dir, "agents")
 	entries, err := os.ReadDir(agentsDir)
@@ -123,10 +177,14 @@ func loadWorkspace(dir, name string, catalog Catalog) (Workspace, []error) {
 	files := 0
 	for _, entry := range entries {
 		if entry.IsDir() {
+			errs = append(errs, fieldError(filepath.Join(agentsDir, entry.Name()), "",
+				"must be a YAML file, found a directory"))
 			continue
 		}
 		extension := strings.ToLower(filepath.Ext(entry.Name()))
 		if extension != ".yaml" && extension != ".yml" {
+			errs = append(errs, fieldError(filepath.Join(agentsDir, entry.Name()), "",
+				"must be a YAML file (.yaml or .yml)"))
 			continue
 		}
 		files++
@@ -136,7 +194,7 @@ func loadWorkspace(dir, name string, catalog Catalog) (Workspace, []error) {
 			errs = append(errs, err)
 			continue
 		}
-		agent, agentErrs := resolveAgent(path, raw, settings, catalog)
+		agent, agentErrs := resolveAgent(path, raw, settings, catalog, name, workspace.RuntimeImages, workspace.Skills)
 		if first, ok := seen[raw.Agent]; ok && raw.Agent != "" {
 			errs = append(errs, fieldError(path, "agent",
 				"agent %q is also defined in %s", raw.Agent, first))
@@ -159,6 +217,45 @@ func loadWorkspace(dir, name string, catalog Catalog) (Workspace, []error) {
 	return workspace, errs
 }
 
+// checkWorkspaceEntries enforces the workspace shape: factory.yaml,
+// runtime.yaml, mcp.yaml, agents/<agent>.yaml and skills/** are the only files
+// a workspace may hold. A typo'd file name used to be ignored silently; now it
+// fails review.
+func checkWorkspaceEntries(dir string) []error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return []error{fieldError(dir, "", "%v", err)}
+	}
+	var errs []error
+	for _, entry := range entries {
+		allowed := false
+		switch entry.Name() {
+		case "factory.yaml", "runtime.yaml", "mcp.yaml":
+			allowed = !entry.IsDir()
+		case "agents", "skills":
+			allowed = entry.IsDir()
+		}
+		if allowed {
+			continue
+		}
+		errs = append(errs, fieldError(filepath.Join(dir, entry.Name()), "",
+			"is not a workspace file; a workspace holds factory.yaml, runtime.yaml, mcp.yaml, agents/ and skills/"))
+	}
+	return errs
+}
+
+// loadOptionalFile decodes a file when it exists. Its decode and validation
+// findings go through the same collector as the required files.
+func loadOptionalFile(path string, errs *[]error, load func(string) []error) {
+	if _, err := os.Stat(path); err != nil {
+		if !os.IsNotExist(err) {
+			*errs = append(*errs, fieldError(path, "", "%v", err))
+		}
+		return
+	}
+	*errs = append(*errs, load(path)...)
+}
+
 // decodeYAML decodes exactly one YAML document and rejects keys the struct does
 // not declare. Unknown keys are errors, never ignored, because a typo in a
 // team's file must not silently do nothing.
@@ -173,33 +270,103 @@ func decodeYAML(path string, into any) error {
 		if errors.Is(err, io.EOF) {
 			return fieldError(path, "", "is empty")
 		}
-		return decodeError(path, err)
+		return decodeError(path, raw, err)
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err == nil {
 		return fieldError(path, "", "must contain exactly one YAML document")
 	} else if !errors.Is(err, io.EOF) {
-		return decodeError(path, err)
+		return decodeError(path, raw, err)
 	}
 	return nil
 }
 
-var unknownFieldPattern = regexp.MustCompile(`field ([^ ]+) not found`)
+var (
+	unknownFieldPattern  = regexp.MustCompile(`field ([^ ]+) not found`)
+	typeErrorLinePattern = regexp.MustCompile(`^line (\d+):`)
+)
+
+// nodeProblem is a decode finding raised while inspecting a YAML node. The
+// board block uses it so an unknown key can say "field sucess_column not found
+// in type factory.boardSettings" exactly, while the loader adds the file and
+// the nested path around it.
+type nodeProblem struct {
+	line    int
+	problem string
+}
+
+func (e *nodeProblem) Error() string { return e.problem }
 
 // decodeError turns yaml's per-line errors into one FieldError per finding, so
 // the unknown key a team typed is named without the Go type name around it.
-func decodeError(path string, err error) error {
+// The YAML tree supplies the full path (board.failure_column rather than
+// failure_column), which yaml's type name alone does not.
+func decodeError(path string, raw []byte, err error) error {
+	var problem *nodeProblem
+	if errors.As(err, &problem) {
+		return fieldError(path, yamlPathAtLine(raw, problem.line), "%s", problem.problem)
+	}
 	var typeErr *yaml.TypeError
 	if errors.As(err, &typeErr) && len(typeErr.Errors) > 0 {
+		paths := yamlPaths(raw)
 		var errs []error
 		for _, line := range typeErr.Errors {
 			field := ""
-			if match := unknownFieldPattern.FindStringSubmatch(line); match != nil {
-				field = match[1]
+			if match := typeErrorLinePattern.FindStringSubmatch(line); match != nil {
+				lineNumber, convErr := strconv.Atoi(match[1])
+				if convErr == nil {
+					field = paths[lineNumber]
+				}
+			}
+			if field == "" {
+				if match := unknownFieldPattern.FindStringSubmatch(line); match != nil {
+					field = match[1]
+				}
 			}
 			errs = append(errs, fieldError(path, field, "%s", line))
 		}
 		return joinErrors(errs)
 	}
 	return fieldError(path, "", "%v", err)
+}
+
+// yamlPaths maps each mapping key's line to its dotted path. A flow mapping on
+// one line keeps the first path, which is enough for the unknown-key finding.
+func yamlPaths(raw []byte) map[int]string {
+	var document yaml.Node
+	if err := yaml.Unmarshal(raw, &document); err != nil {
+		return nil
+	}
+	paths := make(map[int]string)
+	collectYAMLPaths(&document, "", paths)
+	return paths
+}
+
+func yamlPathAtLine(raw []byte, line int) string {
+	return yamlPaths(raw)[line]
+}
+
+func collectYAMLPaths(node *yaml.Node, parent string, paths map[int]string) {
+	switch node.Kind {
+	case yaml.DocumentNode:
+		for _, child := range node.Content {
+			collectYAMLPaths(child, parent, paths)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key, value := node.Content[i], node.Content[i+1]
+			path := key.Value
+			if parent != "" {
+				path = parent + "." + key.Value
+			}
+			if _, exists := paths[key.Line]; !exists {
+				paths[key.Line] = path
+			}
+			collectYAMLPaths(value, path, paths)
+		}
+	case yaml.SequenceNode:
+		for i, child := range node.Content {
+			collectYAMLPaths(child, fmt.Sprintf("%s[%d]", parent, i), paths)
+		}
+	}
 }

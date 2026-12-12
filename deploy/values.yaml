@@ -73,6 +73,13 @@ control-plane:
     # one workspace, so the default publishes exactly it.
     workspaces:
       - ws-acceptance
+    # Platform-owned allow-lists and ceilings. Empty registries leave
+    # registries unrestricted (team images are digest-pinned); empty MCP hosts
+    # approve no host.
+    allowedImageRegistries: []
+    mcpAllowedHosts: []
+    policyMaxTimeoutSeconds: 86400
+    policyMaxBudgetUSD: 50
     gitSync:
       enabled: false
       repository: ""

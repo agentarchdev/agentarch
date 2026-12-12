@@ -90,6 +90,13 @@ type Provider interface {
 	Resolve(ctx context.Context, workspaceID string) (Workspace, error)
 }
 
+// CredentialProvider resolves only the Secret half of a workspace's board
+// connection. A run whose board mapping was pinned at create needs no
+// ConfigMap, so the handoff uses this instead of Resolve.
+type CredentialProvider interface {
+	Credentials(ctx context.Context, workspaceID string) (Credentials, error)
+}
+
 // SecretKeys and ConfigMapKeys are the key sets a workspace must provide,
 // unless the Secret carries Token instead of the App fields.
 var (

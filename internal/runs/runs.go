@@ -169,6 +169,30 @@ type StartRequest struct {
 	Namespace string
 	// Timeout bounds the pod and the claims token.
 	Timeout time.Duration
+	// Board is the workspace's board mapping pinned at create, or nil when
+	// the workspace declares none. The workflow carries it, so a merge during
+	// the run cannot change where the card lands.
+	Board *BoardConfig
+}
+
+// BoardConfig is a workspace's board mapping copied into a run at create.
+//
+// It is not part of the public run record: the run's external reference names
+// the card, and the mapping is platform configuration. It travels through
+// workflow input instead of a fresh read at handoff.
+type BoardConfig struct {
+	Provider      string `json:"provider"`
+	ProjectNumber string `json:"project_number"`
+	SuccessColumn string `json:"success_column"`
+	FailureColumn string `json:"failure_column"`
+}
+
+// Column returns the column a run in status lands in for this mapping.
+func (b BoardConfig) Column(status string) string {
+	if status == "succeeded" {
+		return b.SuccessColumn
+	}
+	return b.FailureColumn
 }
 
 // Workflow starts and cancels run workflows. The Temporal implementation
