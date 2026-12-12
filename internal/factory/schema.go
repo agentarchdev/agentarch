@@ -179,6 +179,9 @@ type Workspace struct {
 	MCPServers map[string]MCPServer
 	// Skills are the workspace's skill directories, keyed by skill name.
 	Skills map[string]Skill
+	// Squad is the workspace's stage and roster policy from squad.yaml. Nil
+	// keeps today's behavior: no column action, so no card starts work.
+	Squad *Squad
 }
 
 // Tree is a fully validated source tree.

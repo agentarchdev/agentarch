@@ -37,6 +37,9 @@ const (
 	DataSkills = "skills"
 	// DataMCP carries the workspace's MCP servers on the snapshot.
 	DataMCP = "mcp"
+	// DataSquad carries the workspace's stage and roster policy on the
+	// snapshot. A snapshot written before squads existed has no such key.
+	DataSquad = "squad"
 
 	// AgentKeyPrefix prefixes one ConfigMap data key per agent. Kubernetes
 	// forbids "/" in a ConfigMap key, so the key is agent.<name> rather than
@@ -197,6 +200,16 @@ func (r Reader) Current(ctx context.Context, workspace string) (Snapshot, error)
 			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
 				ErrNotConfigured, r.Namespace, current, DataMCP, err)
 		}
+	}
+	// A snapshot written before squads existed carries no squad key, which
+	// reads as a workspace with no column action.
+	if raw, ok := object.Data[DataSquad]; ok && strings.TrimSpace(raw) != "" {
+		var squad Squad
+		if err := json.Unmarshal([]byte(raw), &squad); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
+				ErrNotConfigured, r.Namespace, current, DataSquad, err)
+		}
+		snapshot.Squad = &squad
 	}
 	if err := r.preflight(ctx, snapshot); err != nil {
 		return Snapshot{}, err
