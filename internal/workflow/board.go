@@ -34,6 +34,11 @@ type HandoffRequest struct {
 	ProjectNumber string `json:"project_number,omitempty"`
 	SuccessColumn string `json:"success_column,omitempty"`
 	FailureColumn string `json:"failure_column,omitempty"`
+	// PullRequest is the draft pull request a coding run opened. It was read
+	// from the wrapper's marker before the handoff.
+	PullRequest *handoff.PullRequest `json:"pull_request,omitempty"`
+	// Coding marks a run that implements a card and may open a pull request.
+	Coding bool `json:"coding,omitempty"`
 }
 
 // HandoffOutcome is what the activity reports back, for the workflow log and
@@ -44,14 +49,24 @@ type HandoffOutcome struct {
 	Commented bool   `json:"commented"`
 }
 
-// handoffRequest builds the activity input from the workflow input and the
-// status the run ended in.
-func handoffRequest(in Input, status runs.Status) HandoffRequest {
+// handoffRequest builds the activity input from the workflow input and the run
+// the workflow ended with. The pull request is copied from the run record, so
+// the comment and the API read agree.
+func handoffRequest(in Input, run runs.Run) HandoffRequest {
 	req := HandoffRequest{
 		WorkspaceID: in.WorkspaceID,
-		Status:      string(status),
+		Status:      string(run.Status),
 		RunID:       in.RunID,
 		BudgetUSD:   in.BudgetUSD,
+		Coding:      in.Definition.Coding(),
+	}
+	if run.PullRequest != nil {
+		req.PullRequest = &handoff.PullRequest{
+			URL:        run.PullRequest.URL,
+			Number:     run.PullRequest.Number,
+			Branch:     run.PullRequest.Branch,
+			BaseCommit: run.PullRequest.BaseCommit,
+		}
 	}
 	if in.ExternalRef != nil {
 		req.Provider = in.ExternalRef.Provider
@@ -75,6 +90,8 @@ func (r HandoffRequest) toHandoff() handoff.Request {
 		Status:      r.Status,
 		RunID:       r.RunID,
 		BudgetUSD:   r.BudgetUSD,
+		Coding:      r.Coding,
+		PullRequest: r.PullRequest,
 	}
 	// A run created before board settings were pinned has an empty project
 	// number and uses the deprecated ConfigMap fallback.

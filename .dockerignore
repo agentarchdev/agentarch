@@ -1,12 +1,13 @@
-# Keep the build context to the Go sources the binary needs. The Dockerfile
-# never reads the rendered charts, the test fixtures under deploy/, or the
-# checkout metadata, and excluding them keeps a local build fast.
+# Shared by two images: the factoryctl validator at the repository root and
+# the coding harness under runtimes/coding. Both build from the root context,
+# so this file excludes only what neither needs. The coding image bakes
+# deploy/charts and deploy/templates, so deploy is deliberately kept.
 .git
 .github
 .factory
 .agents
 ledger
-deploy
+**/node_modules
 docs
 dev
 scripts

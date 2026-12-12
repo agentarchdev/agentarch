@@ -1,0 +1,125 @@
+# The coding harness image
+
+`ghcr.io/agentarchdev/agentarch/coding-harness` is the runtime a `coding` bundle
+names. It contains `opencode` (MIT, pinned `v2.5.1`) and the toolchain the
+platform repository's gate needs, and its `ENTRYPOINT` is
+`/usr/local/bin/agentarch-harness`, the wrapper built from `entrypoint/`.
+
+The image is public. It contains no credential; the run's LiteLLM key and its
+GitHub App installation token arrive in the pod's per-run Secret.
+
+## What the wrapper reads
+
+The platform adapter injects these into the pod (see
+`internal/sandbox/k8s/adapter.go`). A missing required value fails with the
+variable named, before any clone.
+
+| Variable | Meaning | Required |
+| --- | --- | --- |
+| `AGENTARCH_RUN_ID` | The run's UUID; names the branch `agentarch/run-<id>` | yes |
+| `AGENTARCH_WORKSPACE` | Workspace id, for the pull request body | yes |
+| `AGENTARCH_AGENT` | Agent name, for the pull request body | yes |
+| `AGENTARCH_REPOSITORY` | `owner/name`, platform configuration | yes |
+| `AGENTARCH_CARD_TITLE` | Card title, untrusted input | one of title/body |
+| `AGENTARCH_TASK` | Card body, untrusted input | one of title/body |
+| `AGENTARCH_CARD_URL` | Card URL, linked from the pull request | no |
+| `AGENTARCH_INSTRUCTIONS` | The agent's trusted workspace prompt | no |
+| `AGENTARCH_SKILLS_DIR` | `/skills` when skill content is mounted | no |
+| `AGENTARCH_SKILLS` | Comma-separated skill names the agent selected | no |
+| `AGENTARCH_MCP_CONFIG` | `/run/secrets/mcp.json` when MCP servers are declared | no |
+| `AGENTARCH_MODEL` | The one model the run key is scoped to | yes |
+| `OPENAI_BASE_URL` | The platform's LiteLLM gateway | yes |
+| `OPENAI_API_KEY` | The run's virtual key | yes |
+| `GIT_TOKEN` | The run's narrowed GitHub App installation token | yes |
+| `AGENTARCH_CONFIG_VERSION` | Snapshot digest, linked from the pull request | no |
+| `HOME` | A writable `emptyDir`, `/home/agent` | yes |
+
+## What it does
+
+1. Writes a credential helper that reads `GIT_TOKEN` at call time and a git
+   identity (`AgentArch <agentarch-runner@users.noreply.github.com>`). The
+   token is never written into `.git/config`.
+2. Clones `https://github.com/<repository>.git` at depth 50 into
+   `/workspace/repo` and records the base commit.
+3. Creates the one branch it may push, `agentarch/run-<id>`, and a pre-push
+   hook that rejects `main` and tags.
+4. Materializes the selected skills. The mounted volume is not a directory per
+   skill: it holds `index.json` and content-addressed blobs. For each name in
+   `AGENTARCH_SKILLS` the wrapper reads the index, writes that skill's files to
+   `/workspace/skills/<name>/`, and fails the run when a selected skill is
+   missing from the index or has no `SKILL.md`. An unselected skill is never
+   exposed.
+5. Renders `$HOME/.config/opencode/opencode.json`: a `litellm` provider on the
+   platform gateway with `OPENAI_API_KEY`, the model named explicitly (so a
+   single-model key needs no discovery), `skills: ["/workspace/skills"]` when
+   skills were materialized, the platform `mcpServers` document translated to
+   remote MCP servers, and edit/shell permissions inside the pod.
+6. Writes `/workspace/task.md`: the workspace instructions, the run's rules
+   (branch, never push, never open the pull request, never touch
+   `.github/workflows`), then the card in a delimited untrusted section.
+7. Runs `opencode --standalone run --model litellm/<model> ...` with a scrubbed
+   environment: `GIT_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` and
+   `AGENTARCH_CLAIMS_JWT` are removed. The harness can use git locally; it
+   cannot authenticate a push.
+8. Copies the baked chart archives into `deploy/charts/` and runs the gate:
+   `go build ./...` and `make verify`.
+9. Refuses a change under `.github/workflows/` (the token has no `workflows`
+   permission) and a diff matching a credential shape.
+10. Commits anything left uncommitted, pushes `HEAD:refs/heads/agentarch/run-<id>`,
+    and opens a **draft** pull request against `main` through the REST API. An
+    open pull request for the branch is reused, not duplicated.
+11. Prints the markers the platform parses:
+
+```text
+agentarch-run: result <one line>
+agentarch-run: pull-request https://github.com/owner/repo/pull/123
+agentarch-run: branch agentarch/run-<id>
+agentarch-run: base-commit <sha>
+```
+
+Exit `0` means the branch was pushed and the pull request exists. A gate
+failure, no change, a workflow-file change, or a credential in the diff exits
+non-zero, and no pull request is opened.
+
+## The toolchain
+
+The image pins what the platform's CI pins: Go `1.27.5`, Helm `3.22.0`,
+Python 3.12 with PyYAML, `git`, `make`, `jq`, and `opencode` `v2.5.1`
+(linux-x64, verified against the release's `SHA256SUMS`). The base is
+`debian:bookworm-slim` by digest.
+
+**The chart dependencies are baked in.** `helm dependency build` runs at image
+build time and the resulting `deploy/charts/*.tgz` files live in
+`/opt/agentarch/charts`. The wrapper copies them into the checkout before
+`make verify`, because the repository does not commit them and the pod's egress
+policy does not admit Helm repositories. A change that edits `Chart.lock`
+needs a rebuilt image; the pull request still gets full CI either way.
+
+The Go module cache for the committed `go.sum` is baked at
+`/opt/agentarch/gomodcache`. A change that adds a dependency downloads it
+through `proxy.golang.org`, which the egress policy admits.
+
+## Build and publish
+
+```sh
+docker build -f runtimes/coding/Dockerfile -t coding-harness .
+```
+
+Publishing is `.github/workflows/runtime-image.yml`, triggered by a
+`runtime-v*` tag (never a merge). It pushes
+`ghcr.io/agentarchdev/agentarch/coding-harness:<version>`, prints the digest,
+and signs it with cosign keyless when the workflow's OIDC identity can. The
+catalogues name the image by **digest**, never by tag.
+
+## Limits
+
+- `opencode`'s non-interactive permission behavior and its OTel export are
+  verified in this image only by the image build and the wrapper tests, not by
+  a run yet. The first end-to-end run is the real proof; a failure here is a
+  harness-config finding, not a platform-contract change.
+- The wrapper and the harness run as the same uid, so the harness can read the
+  wrapper's `/proc/<pid>/environ`. The egress policy and the one-hour,
+  one-repository token bound that; a git sidecar with a different uid is the
+  hardening step if it matters.
+- The pod has no Helm repository access by design. A chart-dependency change
+  needs a new image.

@@ -361,15 +361,37 @@ def check(doc) -> list[str]:
     # 9. The approval gate is in the contract, and the read-only policy and
     # audit fields never become create inputs.
     run_create_properties, _ = _collect(schemas.get("RunCreate", {}), doc)
-    for name in ("config_source", "approved_by"):
+    for name in ("config_source", "approved_by", "pull_request"):
         property_ = run_properties.get(name)
         if property_ is None:
             errors.append(f"Run does not define {name}")
             continue
-        if property_.get("readOnly") is not True:
+        if property_.get("readOnly") is not True and property_.get("$ref") is None:
             errors.append(f"Run.{name} must be readOnly")
         if name in run_create_properties:
             errors.append(f"RunCreate must not accept {name}")
+
+    # 10. The pull request is a read-only pointer with a URL, and the schema
+    # it references is closed.
+    pull_request = run_properties.get("pull_request", {})
+    if pull_request.get("$ref") != "#/components/schemas/PullRequest":
+        errors.append(
+            "Run.pull_request must reference #/components/schemas/PullRequest"
+        )
+    pull_schema = schemas.get("PullRequest")
+    if pull_schema is None:
+        errors.append("components.schemas must define PullRequest")
+    else:
+        if pull_schema.get("readOnly") is not True:
+            errors.append("PullRequest must be readOnly")
+        if pull_schema.get("additionalProperties") is not False:
+            errors.append("PullRequest must be closed (additionalProperties: false)")
+        pull_properties, pull_required = _collect(pull_schema, doc)
+        for member in ("url", "number", "branch", "base_commit"):
+            if member not in pull_properties:
+                errors.append(f"PullRequest does not define {member}")
+        if "url" not in pull_required:
+            errors.append("PullRequest must require url")
 
     sources = run_properties.get("config_source", {}).get("properties", {})
     for member in ("repository", "commit"):
@@ -422,7 +444,7 @@ def main() -> int:
             print(f"  - {error}", file=sys.stderr)
         return 1
 
-    print("check_openapi: ok (9 invariant groups)")
+    print("check_openapi: ok (10 invariant groups)")
     return 0
 
 

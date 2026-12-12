@@ -86,6 +86,16 @@ helm-lint: helm-deps
 
 helm-template: helm-deps
 	helm template agentarch deploy > /dev/null
+	@helm template agentarch deploy \
+		--set control-plane.factory.git.repositories.acceptance=agentarchdev/agentarch \
+		| grep -q 'GIT_REPOSITORIES: "acceptance=agentarchdev/agentarch"'
+
+# The run pod's egress policy is a platform control, so it is checked against
+# the rendered chart rather than trusted to review. Off by default; this target
+# renders it on and asserts the allow-list shape.
+egress-policy: helm-deps
+	helm template agentarch deploy --set networkPolicy.enabled=true \
+		| python3 scripts/check_egress_policy.py
 
 # Explicit, cluster-only step: Gateway API has no chart to depend on.
 gateway-api-crds:
@@ -138,7 +148,7 @@ telemetry-install: telemetry-prereqs
 acceptance:
 	bash scripts/acceptance/run-slice.sh
 
-verify: lint test openapi factory-validate helm-lint helm-template
+verify: lint test openapi factory-validate helm-lint helm-template egress-policy
 
 # ==============================================================================
 # Observability is optional and local. `make verify` never resolves or lints

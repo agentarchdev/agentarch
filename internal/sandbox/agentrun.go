@@ -74,7 +74,25 @@ type RunRequest struct {
 	Image string
 	// TeamImage is true when runtime.yaml pinned Image. The adapter then
 	// omits the template's command and args so the image's entrypoint runs.
-	TeamImage  bool
+	TeamImage bool
+	// Kind is "shell" or "coding". A coding run uses the image's ENTRYPOINT,
+	// mounts a workspace volume, and applies Resources.
+	Kind string
+	// Resources overrides the template container's resource profile. Nil
+	// keeps the template's.
+	Resources *Resources
+	// GitToken is the repository credential for a coding run. The adapter
+	// writes it to the run Secret under its own key; it never becomes a
+	// literal environment value.
+	GitToken string
+	// Task is the untrusted card body. CardTitle and CardURL are the rest of
+	// the card input; all three are pinned into the pod environment.
+	Task      string
+	CardTitle string
+	CardURL   string
+	// Repository is the owner/name the wrapper clones. It is platform
+	// configuration, not a team value.
+	Repository string
 	SecretName string
 	// Key is the run-scoped virtual key. The adapter writes it to the run's
 	// Secret and never logs it.
@@ -119,6 +137,20 @@ type RunRequest struct {
 type RunRef struct {
 	Namespace string
 	Name      string
+}
+
+// Resources is one container's resource profile. Every field is a Kubernetes
+// quantity string; an empty field is omitted.
+type Resources struct {
+	Requests ResourceList
+	Limits   ResourceList
+}
+
+// ResourceList is one half of a resource profile.
+type ResourceList struct {
+	CPU              string
+	Memory           string
+	EphemeralStorage string
 }
 
 // RunState is the runtime phase of an agent pod. It is narrower than the

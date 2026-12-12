@@ -32,9 +32,20 @@ type Catalog struct {
 	Models  map[string]Model  `yaml:"models"`
 }
 
+// Bundle kinds. A shell bundle runs the pod template's command; a coding
+// bundle runs the image's ENTRYPOINT and carries the extra bounds a harness
+// that edits a checkout needs.
+const (
+	KindShell  = "shell"
+	KindCoding = "coding"
+)
+
 // Bundle is one pinned runtime a team may select. The platform owns its image,
 // tools, environment, and the model allowance; a team only names it.
 type Bundle struct {
+	// Kind selects the run shape. An empty kind is KindShell, so every
+	// catalogue written before kinds existed keeps its behaviour.
+	Kind string `yaml:"kind" json:"kind,omitempty"`
 	// Image is the agent container image, pinned by digest. The catalogue is
 	// platform-owned, so it is not checked against the team registry
 	// allow-list, but a moving tag would make the snapshot's digest lie about
@@ -50,6 +61,27 @@ type Bundle struct {
 	// Env entries are injected into the agent container. They are
 	// platform-owned: a team never writes one.
 	Env []EnvVar `yaml:"env"`
+	// MaxExecutionSeconds caps a coding run's execution window below the
+	// workspace policy's own maximum. It is platform-owned: a team can lower
+	// its timeout but not raise it past this.
+	MaxExecutionSeconds int `yaml:"max_execution_seconds" json:"max_execution_seconds,omitempty"`
+	// Resources is the container profile a coding bundle needs. The shell
+	// template's 100m/64Mi cannot run a build or a harness.
+	Resources *Resources `yaml:"resources" json:"resources,omitempty"`
+}
+
+// Resources is one bundle's container resource profile. Every field is a
+// Kubernetes quantity string, validated by the API server rather than here.
+type Resources struct {
+	Requests ResourceList `yaml:"requests" json:"requests"`
+	Limits   ResourceList `yaml:"limits" json:"limits"`
+}
+
+// ResourceList is one half of a resource profile.
+type ResourceList struct {
+	CPU              string `yaml:"cpu" json:"cpu"`
+	Memory           string `yaml:"memory" json:"memory"`
+	EphemeralStorage string `yaml:"ephemeral-storage" json:"ephemeral_storage,omitempty"`
 }
 
 // Model is one model the platform allows. The credential and the LiteLLM
@@ -117,13 +149,23 @@ type Agent struct {
 	Image   string
 	// TeamImage is true when runtime.yaml pinned Image for the bundle. The run
 	// then uses the image's own entrypoint instead of the catalogue runner.
-	TeamImage    bool
-	Model        string
-	Skills       []string
+	TeamImage bool
+	Model     string
+	Skills    []string
+	// Instructions is the trusted workspace prompt.
 	Instructions string
+	// Kind is the bundle's kind, resolved to KindShell when it declared none.
+	Kind string
+	// MaxExecutionSeconds is the coding bundle's platform-owned execution cap.
+	MaxExecutionSeconds int
+	// Resources is the coding bundle's container profile.
+	Resources *Resources
 	// Bundle is the runtime bundle the agent references.
 	Bundle Bundle
 }
+
+// Coding reports whether the resolved agent runs a coding harness.
+func (a Agent) Coding() bool { return a.Kind == KindCoding }
 
 // Workspace is one validated workspace folder.
 type Workspace struct {

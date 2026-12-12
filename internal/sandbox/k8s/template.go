@@ -84,10 +84,17 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 			return fmt.Errorf("override template image: %w", err)
 		}
 	}
-	if req.TeamImage {
-		// The image is the harness; the template's shell stub would replace it.
+	if req.TeamImage || req.Kind == "coding" {
+		// The image is the harness; the template's shell stub would replace
+		// it. A coding bundle is platform-owned and always runs its
+		// ENTRYPOINT, whether or not runtime.yaml pinned the image.
 		delete(container, "command")
 		delete(container, "args")
+	}
+	if req.Resources != nil {
+		if err := applyResources(container, req.Resources); err != nil {
+			return err
+		}
 	}
 
 	existing, found, err := unstructured.NestedSlice(container, "env")
@@ -102,6 +109,11 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 	mounts := []volumeMount{
 		{name: volumeTmp, path: "/tmp"},
 		{name: volumeHome, path: homePath},
+	}
+	if req.Kind == "coding" {
+		// The checkout and the harness's build tree live here. A size limit
+		// turns a runaway build into pod eviction instead of a full node.
+		mounts = append(mounts, volumeMount{name: volumeWorkspace, path: workspacePath})
 	}
 	if req.SkillsConfigMap != "" {
 		mounts = append(mounts, volumeMount{name: volumeSkills, path: skillsPath, readOnly: true})
@@ -120,6 +132,14 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 	volumes := []volume{
 		{name: volumeTmp, source: map[string]any{"emptyDir": map[string]any{}}},
 		{name: volumeHome, source: map[string]any{"emptyDir": map[string]any{}}},
+	}
+	if req.Kind == "coding" {
+		volumes = append(volumes, volume{
+			name: volumeWorkspace,
+			source: map[string]any{"emptyDir": map[string]any{
+				"sizeLimit": workspaceSizeLimit,
+			}},
+		})
 	}
 	if req.SkillsConfigMap != "" {
 		volumes = append(volumes, volume{
@@ -231,6 +251,37 @@ func ensureVolumes(podTemplate map[string]any, wanted []volume) error {
 		return fmt.Errorf("write podTemplate volumes: %w", err)
 	}
 	return nil
+}
+
+// applyResources replaces the template's 100m/64Mi profile for a bundle that
+// declares its own. A coding harness runs builds and a test suite, which the
+// shell stub's limits cannot hold.
+func applyResources(container map[string]any, wanted *sandbox.Resources) error {
+	resources := map[string]any{}
+	requests := resourceQuantities(wanted.Requests)
+	if len(requests) > 0 {
+		resources["requests"] = requests
+	}
+	limits := resourceQuantities(wanted.Limits)
+	if len(limits) > 0 {
+		resources["limits"] = limits
+	}
+	container["resources"] = resources
+	return nil
+}
+
+func resourceQuantities(list sandbox.ResourceList) map[string]any {
+	quantities := map[string]any{}
+	if list.CPU != "" {
+		quantities["cpu"] = list.CPU
+	}
+	if list.Memory != "" {
+		quantities["memory"] = list.Memory
+	}
+	if list.EphemeralStorage != "" {
+		quantities["ephemeral-storage"] = list.EphemeralStorage
+	}
+	return quantities
 }
 
 // mergeEnv appends runEnv after the template's env, replacing entries the

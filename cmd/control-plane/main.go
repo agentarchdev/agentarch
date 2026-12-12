@@ -32,6 +32,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/claims"
 	"github.com/agentarchdev/agentarch/internal/config"
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/gitcred"
 	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/litellm"
@@ -153,7 +154,7 @@ func buildKubeClient() (kubeclient.Interface, error) {
 // buildHandoff returns the board handoff runner, or nil when the deployment
 // has no board. It fails closed on an unsupported provider: a stack that names
 // one should not silently land no cards.
-func buildHandoff(logger *slog.Logger, namespace string) (runworkflow.HandoffRunner, error) {
+func buildHandoff(logger *slog.Logger, namespace string) (*handoff.Service, error) {
 	provider, err := config.BoardProvider()
 	if err != nil {
 		return nil, err
@@ -197,9 +198,57 @@ func buildHandoff(logger *slog.Logger, namespace string) (runworkflow.HandoffRun
 		NewBoard: func(_ boardconfig.Workspace, token string) board.Board {
 			return boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil)
 		},
+		NewCardReader: func(token string) board.CardReader {
+			return boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil)
+		},
 	}
 	logger.Info("board handoff enabled", "provider", provider, "api", apiURL, "namespace", namespace)
 	return runner, nil
+}
+
+// cardRunner adapts the handoff service's card read to the workflow's
+// serializable request and result.
+type cardRunner struct{ service *handoff.Service }
+
+func (c cardRunner) Read(ctx context.Context, req runworkflow.CardRequest) (runworkflow.Card, error) {
+	card, err := c.service.ReadCard(ctx, handoff.CardRequest{
+		WorkspaceID: req.WorkspaceID,
+		Provider:    req.Provider,
+		Board:       req.Board,
+		Item:        req.Item,
+	})
+	if err != nil {
+		return runworkflow.Card{}, err
+	}
+	return runworkflow.Card{Title: card.Title, Body: card.Body, URL: card.URL}, nil
+}
+
+// buildGitTokens returns the coding runs' repository credential minter. It is
+// independent of the board App: the coding App writes one repository, while
+// the board App reads project items.
+func buildGitTokens(logger *slog.Logger, namespace string, repositories map[string]string) (runworkflow.GitTokens, error) {
+	if len(repositories) == 0 {
+		// A deployment with no coding workspace needs no credential. The
+		// minter is still returned so a coding create fails with the
+		// repository message, not a nil dereference.
+		logger.Info("no coding repositories configured; coding runs are refused at create")
+	}
+	apiURL, err := config.BoardAPIURL()
+	if err != nil {
+		return nil, err
+	}
+	if apiURL == "" {
+		apiURL = "https://api.github.com"
+	}
+	typed, err := buildKubeClient()
+	if err != nil {
+		return nil, err
+	}
+	return &gitcred.Minter{
+		Credentials:  gitcred.K8s{Client: typed, Namespace: namespace},
+		Tokens:       githubapp.New(apiURL, nil),
+		Repositories: repositories,
+	}, nil
 }
 
 // buildClaimsSigner loads the ES256 key from AGENTARCH_CLAIMS_PRIVATE_KEY or its
@@ -372,6 +421,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	repositories, err := config.GitRepositories()
+	if err != nil {
+		return err
+	}
 
 	temporalClient, err := client.NewLazyClient(client.Options{
 		HostPort:  temporalHostPort,
@@ -390,12 +443,26 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	gitTokens, err := buildGitTokens(logger, namespace, repositories)
+	if err != nil {
+		return err
+	}
+	var cards runworkflow.CardReader
+	var runner runworkflow.HandoffRunner
+	var logs handoff.Logs = handoff.PodLogs{Client: factoryClient, Namespace: namespace}
+	if handoffRunner != nil {
+		runner = handoffRunner
+		cards = cardRunner{service: handoffRunner}
+	}
 	activities := &runworkflow.Activities{
 		Runtime:     runtime,
 		Keys:        keys,
 		Store:       store,
 		Claims:      signer,
-		Handoff:     handoffRunner,
+		Handoff:     runner,
+		Cards:       cards,
+		GitTokens:   gitTokens,
+		Logs:        logs,
 		Namespace:   namespace,
 		SpendSettle: time.Second,
 		Metrics:     metricSet,
@@ -440,6 +507,7 @@ func run(logger *slog.Logger) error {
 		Workflow:                runworkflow.NewStarter(temporalClient, taskQueue, startupTimeout),
 		SandboxNamespace:        namespace,
 		Factory:                 factoryReader,
+		Repositories:            repositories,
 		UserAuth:                userAuth,
 		InternalAuth:            auth.NewInternal(internalToken),
 		Logger:                  logger,

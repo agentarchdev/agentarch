@@ -1,0 +1,155 @@
+# Coding harness
+
+A coding run takes one board card, edits a checkout of one repository, and
+opens a **draft** pull request. The card lands in the workspace's success
+column and its comment links the pull request; `GET /v1/runs/{id}` returns the
+same URL in `pull_request`.
+
+This document is for the operator. It covers the platform configuration, the
+GitHub App credential, the network policy, and the honest limits of what has
+been proven. The image's own contract is in
+[`runtimes/coding/README.md`](../runtimes/coding/README.md).
+
+## What runs
+
+A coding run is a shell run with three additions:
+
+- **A bundle kind.** `factory/catalog.yaml` may declare a bundle with
+  `kind: coding`. That bundle must carry `max_execution_seconds` and a
+  `resources` profile; a shell bundle may not. The image is digest-pinned like
+  every other catalogue image, and the adapter runs its ENTRYPOINT instead of
+  the template's stub command.
+- **A repository and a token.** The control plane mints a GitHub App
+  installation token for the run, narrowed to the one repository and the
+  permissions a branch and a draft pull request need. The token is written to
+  the run Secret as `GIT_TOKEN` and reaches only the wrapper.
+- **A card.** After approval and before the pod exists, the workflow reads the
+  card's title, body, and URL with the workspace's board credential. The body
+  becomes untrusted task text in `task.md`; an unreadable or empty card fails
+  the run with no pod and no spend.
+
+The wrapper clones the repository, materializes the skills the agent selected,
+runs the model through the run's LiteLLM key and the workspace's skills and MCP
+servers, runs `go build ./...` and `make verify`, refuses to touch
+`.github/workflows`, refuses a diff that looks like a credential, pushes
+`agentarch/run-<id>`, and opens a draft pull request.
+
+The skills volume is a manifest (`index.json`) plus content-addressed blobs, not
+a directory per skill. The wrapper reads the index, writes only the selected
+skills to `/workspace/skills/<name>/`, and fails the run when a selected skill
+is missing from the index or has no `SKILL.md`.
+
+## Platform configuration
+
+| Setting | Where | Value |
+| --- | --- | --- |
+| Coding bundle | `factory/catalog.yaml` | `kind: coding`, digest-pinned image, `deepseek-flash`, `max_execution_seconds`, `resources` |
+| Workspace repository | `GIT_REPOSITORIES` (`control-plane.factory.git.repositories` in `deploy/values.yaml`) | `ws-name=owner/repo` |
+| Network policy | `deploy/values.yaml` → `networkPolicy.enabled` | `true` to deny inbound and bound egress |
+| Success column | the workspace's `factory.yaml` | `Review` |
+| Bounds | the workspace's `factory.yaml` | `timeout.default_seconds: 1800`, `max_seconds: 2400`; `budget_usd.default: 5`, `max: 20` |
+
+The repository map is platform configuration, not a team setting: a team file
+cannot name a repository to clone. A coding workspace with no entry is refused
+at create with a message naming the missing mapping, before a key is minted.
+
+One coding run per workspace is allowed at a time. A second create is refused
+with `429 Too Many Requests` and the active run id; there is no queue. Finish
+or cancel the active run first.
+
+## The GitHub App
+
+The run credential is a GitHub App installation token. Creating the App is the
+repository owner's action; the platform never creates one, never stores a
+personal access token, and never asks for a private key in chat or in a file
+outside the Secret.
+
+### Create the App
+
+1. Open **Settings → Developer settings → GitHub Apps → New GitHub App** for
+   the account that owns `agentarchdev/agentarch`.
+2. Name it, for example, `agentarch-coding`. Set the homepage URL to the
+   platform's URL; the webhook is not used, so leave **Active** unchecked.
+3. Grant exactly these repository permissions and no others:
+
+   | Permission | Level | Why |
+   | --- | --- | --- |
+   | Contents | Read and write | push the run branch |
+   | Pull requests | Read and write | open the draft pull request |
+   | Checks | Read | read check results |
+   | Metadata | Read | mandatory for every App |
+
+   Grant no Actions, Workflows, Secrets, Administration, or organization
+   permission. A token without `workflows` cannot push a change under
+   `.github/workflows`; the wrapper also refuses such a diff before it stages
+   anything.
+4. Choose **Only select repositories** and select `agentarchdev/agentarch`.
+   Do not install it on the configuration repository or on all repositories.
+5. Note the **App ID**. Generate a private key and download the `.pem` once.
+6. Install the App on the selected repository, then note the installation id
+   from the installation URL (`/settings/installations/<id>`).
+
+### Write the Secret
+
+The control plane reads one Secret per workspace, named
+`agentarch-git-<workspace>`, in its own namespace. The keys are `app_id`,
+`installation_id`, and `private_key`.
+
+```sh
+kubectl -n agentarch create secret generic agentarch-git-agentarch \
+  --from-literal=app_id=123456 \
+  --from-literal=installation_id=12345678 \
+  --from-file=private_key=agentarch-coding.private-key.pem
+```
+
+Then delete the `.pem` from wherever it was downloaded. The private key stays
+in the Secret and in the control plane's memory while it signs one
+installation-token request; it never enters workflow history, the run record,
+or the harness environment.
+
+The board credential is separate. The board App reads project items and the
+coding App writes one repository; if the same App were used for both, a coding
+run could read every board the board App can see.
+
+### Rotation
+
+1. Generate a new private key for the App.
+2. Update the Secret's `private_key` key (or replace the Secret with the same
+   name and all three keys).
+3. Revoke the old key in the App's settings once no run is active.
+
+Rotating the App ID or installation id follows the same pattern: update the
+Secret, then restart the control plane so a reader that cached nothing does not
+keep an old value. Tokens already minted stay valid for at most one hour and
+cannot be revoked individually; revoking the installation or rotating keys is
+the control that matters.
+
+## Network policy
+
+With `networkPolicy.enabled=true` the chart renders one policy for run pods:
+
+- no inbound traffic;
+- DNS to any resolver on port 53;
+- the in-cluster gateway (4000) and Collector (4317/4318);
+- HTTPS (443) to public addresses only, excluding RFC 1918, link-local,
+  loopback, and CGNAT ranges.
+
+The model traffic goes to the gateway and the LiteLLM endpoint, and the
+checkout goes to GitHub over 443. Enabling the policy is a prerequisite for a
+coding run, not a tuning step: without it a pod can reach anything the node
+can. `make egress-policy` renders the chart and checks the policy in CI.
+
+## What is not proven yet
+
+- The first real run against a live App has not happened. The token minting,
+  the clone, the push, and the draft pull request are exercised against a fake
+  GitHub and a local bare repository in unit tests, not against GitHub itself.
+- `opencode`'s non-interactive permission behavior, model discovery with a
+  single-model key, and OTel export are unverified until that run.
+- The run token has `contents: write`, so it can technically target `main`.
+  The controls are the repository ruleset, the wrapper's
+  `HEAD:refs/heads/agentarch/run-<id>` refspec, and the wrapper's pre-push
+  guard. Do not weaken the ruleset on the assumption that the token cannot
+  push `main`.
+- Cosign signing is optional in the image workflow. Digest pinning is the
+  supply-chain control; a signature, when present, is an extra.

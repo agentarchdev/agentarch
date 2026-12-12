@@ -19,8 +19,16 @@ type SnapshotAgent struct {
 	Image        string   `json:"image"`
 	// TeamImage marks an image the team pinned in runtime.yaml. The adapter
 	// omits the template command for one, so the image's entrypoint runs.
-	TeamImage bool     `json:"team_image,omitempty"`
-	Env       []EnvVar `json:"env,omitempty"`
+	TeamImage bool `json:"team_image,omitempty"`
+	// Kind is the bundle's kind. It is part of the digest: switching a
+	// workspace from a shell to a coding bundle is a new configuration
+	// version, not the same version with different runtime behavior.
+	Kind string `json:"kind,omitempty"`
+	// MaxExecutionSeconds and Resources are the coding bundle's platform-owned
+	// bounds, copied into the run at create.
+	MaxExecutionSeconds int        `json:"max_execution_seconds,omitempty"`
+	Resources           *Resources `json:"resources,omitempty"`
+	Env                 []EnvVar   `json:"env,omitempty"`
 }
 
 // Snapshot is one immutable configuration version of one workspace.
@@ -61,6 +69,10 @@ func (s Snapshot) Agent(name string) (SnapshotAgent, bool) {
 	return agent, ok
 }
 
+// Coding reports whether the agent runs a coding harness. A snapshot written
+// before kinds existed has an empty kind and is a shell run.
+func (a SnapshotAgent) Coding() bool { return a.Kind == KindCoding }
+
 // payload is the canonical form the digest covers. Agents are sorted, so file
 // order and map iteration cannot change a version.
 type snapshotPayload struct {
@@ -80,14 +92,17 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 	agents := make([]SnapshotAgent, 0, len(workspace.Agents))
 	for _, agent := range workspace.Agents {
 		agents = append(agents, SnapshotAgent{
-			Name:         agent.Name,
-			Runtime:      agent.Runtime,
-			Model:        agent.Model,
-			Skills:       agent.Skills,
-			Instructions: agent.Instructions,
-			Image:        agent.Image,
-			TeamImage:    agent.TeamImage,
-			Env:          agent.Bundle.Env,
+			Name:                agent.Name,
+			Runtime:             agent.Runtime,
+			Model:               agent.Model,
+			Skills:              agent.Skills,
+			Instructions:        agent.Instructions,
+			Image:               agent.Image,
+			TeamImage:           agent.TeamImage,
+			Kind:                snapshotKind(agent.Kind),
+			MaxExecutionSeconds: agent.MaxExecutionSeconds,
+			Resources:           agent.Resources,
+			Env:                 agent.Bundle.Env,
 		})
 	}
 	sort.Slice(agents, func(i, j int) bool { return agents[i].Name < agents[j].Name })
@@ -126,6 +141,15 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		}
 	}
 	return snapshot, nil
+}
+
+// snapshotKind omits the shell kind so a workspace that never adopted a
+// coding bundle keeps the digest it had before kinds existed.
+func snapshotKind(kind string) string {
+	if kind == KindShell {
+		return ""
+	}
+	return kind
 }
 
 // data renders the ConfigMap entries for reading back at create time. Each

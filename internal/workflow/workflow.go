@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	sdkworkflow "go.temporal.io/sdk/workflow"
 
+	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -100,6 +101,15 @@ type Input struct {
 	// StartupTimeout is how long the Sandbox may take to become ready. It is
 	// platform configuration, so it is not part of the run's public timeout.
 	StartupTimeout time.Duration `json:"startup_timeout"`
+	// Repository is the owner/name a coding run clones. It is platform
+	// configuration pinned at create, so a team file cannot aim a run at
+	// another repository.
+	Repository string `json:"repository,omitempty"`
+	// CardTitle, CardBody and CardURL are the card read after approval. The
+	// body is untrusted run input; it is never part of the public run read.
+	CardTitle string `json:"card_title,omitempty"`
+	CardBody  string `json:"card_body,omitempty"`
+	CardURL   string `json:"card_url,omitempty"`
 }
 
 // InputFromRequest builds the workflow input from the control plane's start
@@ -129,6 +139,7 @@ func InputFromRequest(req runs.StartRequest) Input {
 		Definition:      req.Run.Definition,
 		SkillsConfigMap: req.SkillsConfigMap,
 		MCPServers:      req.MCPServers,
+		Repository:      req.Repository,
 	}
 }
 
@@ -278,7 +289,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			})
 			var outcome HandoffOutcome
 			handoffErr := sdkworkflow.ExecuteActivity(
-				handoffCtx, (*Activities).HandoffBoard, handoffRequest(in, view.Run.Status),
+				handoffCtx, (*Activities).HandoffBoard, handoffRequest(in, view.Run),
 			).Get(handoffCtx, &outcome)
 			if handoffErr != nil {
 				view.Run.Error = appendError(view.Run.Error,
@@ -323,6 +334,44 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		}
 	}
 
+	// A coding run implements a card, so the card is run input. Reading it
+	// after approval means an unapproved run costs nothing, and reading it
+	// before the Sandbox means a card the board credential cannot see fails
+	// the run with no pod.
+	if in.Definition.Coding() {
+		if in.ExternalRef == nil {
+			setStatus(runs.StatusFailed)
+			view.Run.Error = errorPtr("a coding run needs a card; external_ref is required")
+			return view, nil
+		}
+		cardCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
+			StartToCloseTimeout: time.Minute,
+			RetryPolicy: &temporal.RetryPolicy{
+				InitialInterval:    time.Second,
+				BackoffCoefficient: 2,
+				MaximumInterval:    10 * time.Second,
+				MaximumAttempts:    3,
+			},
+		})
+		var card Card
+		cardErr := sdkworkflow.ExecuteActivity(cardCtx, (*Activities).ReadCard, CardRequest{
+			WorkspaceID: in.WorkspaceID,
+			Provider:    in.ExternalRef.Provider,
+			Board:       in.ExternalRef.Board,
+			Item:        in.ExternalRef.Item,
+		}).Get(cardCtx, &card)
+		if cardErr != nil {
+			if temporal.IsCanceledError(ctx.Err()) {
+				return view, nil
+			}
+			setStatus(runs.StatusFailed)
+			view.Run.Error = errorPtr(cardFailure(cardErr))
+			sdkworkflow.GetLogger(ctx).Error("read run card", "error", cardErr)
+			return view, nil
+		}
+		in.CardTitle, in.CardBody, in.CardURL = card.Title, card.Body, card.URL
+	}
+
 	createCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
 		StartToCloseTimeout: CreateRunTimeout,
 		// The adapter's Create is not idempotent at the API-server level.
@@ -336,7 +385,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		}
 		setStatus(runs.StatusFailed)
 		recordStartup(ctx, "create_failed")
-		view.Run.Error = errorPtr("could not create the agent sandbox")
+		view.Run.Error = errorPtr(createFailure(createErr))
 		sdkworkflow.GetLogger(ctx).Error("create run sandbox", "error", createErr)
 		return view, nil
 	}
@@ -424,7 +473,58 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		view.Run.Error = errorPtr("agent sandbox ended in an unknown state")
 	}
 
+	// The wrapper's markers are the only source of the pull request and the
+	// result. Reading them here, before the deferred handoff, means the run
+	// record and the card comment carry the same link. A failed run that
+	// still opened a pull request keeps it: the PR is the evidence.
+	if in.Definition.Coding() {
+		artifactCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
+			StartToCloseTimeout: 30 * time.Second,
+			RetryPolicy: &temporal.RetryPolicy{
+				InitialInterval:    time.Second,
+				BackoffCoefficient: 2,
+				MaximumInterval:    10 * time.Second,
+				MaximumAttempts:    3,
+			},
+		})
+		var artifact handoff.Artifact
+		if artifactErr := sdkworkflow.ExecuteActivity(
+			artifactCtx, (*Activities).ReadArtifact, in.RunID,
+		).Get(artifactCtx, &artifact); artifactErr != nil {
+			sdkworkflow.GetLogger(ctx).Warn("read run artifact", "error", artifactErr)
+		} else if artifact.PullRequest != nil {
+			view.Run.PullRequest = &runs.PullRequest{
+				URL:        artifact.PullRequest.URL,
+				Number:     artifact.PullRequest.Number,
+				Branch:     artifact.PullRequest.Branch,
+				BaseCommit: artifact.PullRequest.BaseCommit,
+			}
+		}
+	}
+
 	return view, nil
+}
+
+// cardFailure turns a card-read activity error into the run's message. A
+// non-retryable failure already names the card and the reason; Temporal's
+// wrapper text is noise to the person reading the run.
+func cardFailure(err error) string {
+	var applicationErr *temporal.ApplicationError
+	if errors.As(err, &applicationErr) {
+		return applicationErr.Message()
+	}
+	return err.Error()
+}
+
+// createFailure turns a sandbox-create error into the run's message. Every
+// failure stays generic except a missing repository credential: that one is
+// an operator action, and the run has to name the Secret to create.
+func createFailure(err error) string {
+	var applicationErr *temporal.ApplicationError
+	if errors.As(err, &applicationErr) && applicationErr.Type() == "GitTokenUnavailable" {
+		return applicationErr.Message()
+	}
+	return "could not create the agent sandbox"
 }
 
 func classifyBudget(ctx sdkworkflow.Context, runID string, budgetUSD float64) bool {

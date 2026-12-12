@@ -89,6 +89,13 @@ type resolvedAgent struct {
 	// mcpServers are the workspace's declared endpoints. Only the slot names
 	// travel; the adapter resolves them to Secrets and renders mcp.json.
 	mcpServers map[string]mcpconfig.Server
+	// kind, maxExecutionSeconds and resources are the resolved bundle's
+	// platform-owned run shape.
+	kind                string
+	maxExecutionSeconds int
+	resources           *runs.Resources
+	// repository is the platform-owned clone target for a coding run.
+	repository string
 }
 
 // boardConfig copies the workspace's board mapping into the run's start
@@ -132,29 +139,68 @@ func (h *handlers) resolveAgent(ctx context.Context, req createRequest) (resolve
 
 	resolved := resolvedAgent{
 		definition: runs.AgentConfig{
-			Name:         agent.Name,
-			Runtime:      agent.Runtime,
-			Image:        agent.Image,
-			Model:        agent.Model,
-			Skills:       agent.Skills,
-			Instructions: agent.Instructions,
-			TeamImage:    agent.TeamImage,
-			Env:          envFromFactory(agent.Env),
+			Name:                agent.Name,
+			Runtime:             agent.Runtime,
+			Image:               agent.Image,
+			Model:               agent.Model,
+			Skills:              agent.Skills,
+			Instructions:        agent.Instructions,
+			TeamImage:           agent.TeamImage,
+			Env:                 envFromFactory(agent.Env),
+			Kind:                agent.Kind,
+			MaxExecutionSeconds: agent.MaxExecutionSeconds,
+			Resources:           resourcesFromFactory(agent.Resources),
 		},
-		model:           agent.Model,
-		modelSource:     "agent",
-		version:         snapshot.Version,
-		board:           snapshot.Settings.Board,
-		policy:          snapshot.Settings.Policy,
-		provenance:      snapshot.Provenance,
-		skillsConfigMap: snapshot.SkillsConfigMap,
-		mcpServers:      snapshot.MCPServers,
+		model:               agent.Model,
+		modelSource:         "agent",
+		version:             snapshot.Version,
+		board:               snapshot.Settings.Board,
+		policy:              snapshot.Settings.Policy,
+		provenance:          snapshot.Provenance,
+		skillsConfigMap:     snapshot.SkillsConfigMap,
+		mcpServers:          snapshot.MCPServers,
+		kind:                agent.Kind,
+		maxExecutionSeconds: agent.MaxExecutionSeconds,
+		resources:           resourcesFromFactory(agent.Resources),
+	}
+	if agent.Coding() {
+		// The repository is platform configuration. A coding workspace with
+		// no entry is refused before a key is minted: a run that cannot
+		// clone has nothing to do.
+		repository := strings.TrimSpace(h.deps.Repositories[req.WorkspaceID])
+		if repository == "" {
+			return resolvedAgent{}, &rejection{problem: fmt.Sprintf(
+				"workspace %q runs a coding bundle but has no repository configured; add it to the control plane's repository map",
+				req.WorkspaceID,
+			)}
+		}
+		resolved.repository = repository
 	}
 	if req.Model != nil {
 		resolved.model = *req.Model
 		resolved.modelSource = "request"
 	}
 	return resolved, nil
+}
+
+// resourcesFromFactory copies a bundle's resource profile into the run's
+// shape. Nil stays nil so the template's profile applies.
+func resourcesFromFactory(resources *factory.Resources) *runs.Resources {
+	if resources == nil {
+		return nil
+	}
+	return &runs.Resources{
+		Requests: runs.ResourceList{
+			CPU:              resources.Requests.CPU,
+			Memory:           resources.Requests.Memory,
+			EphemeralStorage: resources.Requests.EphemeralStorage,
+		},
+		Limits: runs.ResourceList{
+			CPU:              resources.Limits.CPU,
+			Memory:           resources.Limits.Memory,
+			EphemeralStorage: resources.Limits.EphemeralStorage,
+		},
+	}
 }
 
 func envFromFactory(entries []factory.EnvVar) []runs.EnvVar {
@@ -280,6 +326,7 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 			TimeoutSeconds: h.deps.PolicyMaxTimeoutSeconds,
 			BudgetUSD:      h.deps.PolicyMaxBudgetUSD,
 		},
+		resolved.maxExecutionSeconds,
 	)
 	if err != nil {
 		var refused *policyRefusal
@@ -322,6 +369,30 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, r, http.StatusUnprocessableEntity, fmt.Sprintf(
 				"card %s belongs to project %s, but workspace %q is configured for project %s",
 				req.ExternalRef.Item, req.ExternalRef.Board, req.WorkspaceID, resolved.board.ProjectNumber,
+			))
+			return
+		}
+	}
+
+	// One coding run per workspace. Two runs on one repository race on
+	// branches and pull requests, double the spend, and both need review.
+	// There is no queue, so a second create is refused with the active run.
+	if resolved.kind == factory.KindCoding {
+		activeID, activeErr := h.activeCodingRun(r.Context(), req.WorkspaceID)
+		if activeErr != nil {
+			outcome = "error"
+			if h.deps.Logger != nil {
+				h.deps.Logger.Error("read active coding run failed",
+					"workspace_id", req.WorkspaceID, "error", activeErr)
+			}
+			writeProblem(w, r, http.StatusInternalServerError, "could not check for an active coding run")
+			return
+		}
+		if activeID != "" {
+			outcome = "coding_busy"
+			writeProblem(w, r, http.StatusTooManyRequests, fmt.Sprintf(
+				"workspace %q already has an active coding run run-%s; wait for it or cancel it",
+				req.WorkspaceID, activeID,
 			))
 			return
 		}
@@ -422,6 +493,7 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 			Board:           resolved.boardConfig(),
 			SkillsConfigMap: resolved.skillsConfigMap,
 			MCPServers:      resolved.mcpServers,
+			Repository:      resolved.repository,
 		}); err != nil {
 			// No workflow will own this key, so revoke it now. Only drop the
 			// record once the key is gone: an unrecovered key must stay
@@ -619,6 +691,40 @@ func (h *handlers) revokeRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// activeCodingRun returns the id of a coding run in workspace that has not
+// reached a terminal state. The store holds the record written at create; the
+// projection holds the workflow's current status. A run the projection no
+// longer knows is treated as gone, so a control-plane restart does not wedge
+// the workspace forever.
+func (h *handlers) activeCodingRun(ctx context.Context, workspace string) (string, error) {
+	all, err := h.deps.Store.All(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, stored := range all {
+		if stored.WorkspaceID != workspace || !stored.Definition.Coding() {
+			continue
+		}
+		status := stored.Status
+		if h.deps.Projection != nil {
+			current, readErr := h.deps.Projection.Get(ctx, stored.ID)
+			switch {
+			case readErr == nil:
+				status = current.Status
+			case errors.Is(readErr, runs.ErrNotFound):
+				// The workflow record is gone; nothing is running.
+				continue
+			default:
+				return "", readErr
+			}
+		}
+		if !status.Terminal() {
+			return stored.ID, nil
+		}
+	}
+	return "", nil
 }
 
 func hashRequest(body []byte) string {

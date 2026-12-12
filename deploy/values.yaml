@@ -73,6 +73,12 @@ control-plane:
     # one workspace, so the default publishes exactly it.
     workspaces:
       - ws-acceptance
+    # Platform-owned workspace-to-repository map for coding runs. A coding
+    # workspace with no entry is refused at create, so a team file can never
+    # aim a run at another repository. Empty keeps coding bundles refused.
+    git:
+      repositories: {}
+      # acceptance: agentarchdev/agentarch
     # Platform-owned allow-lists and ceilings. Both fail closed: an empty
     # registry list refuses every runtime.yaml image, and an empty MCP host
     # list approves no host.
@@ -134,6 +140,29 @@ sandbox:
   # Seconds the pod sleeps after printing its start line. Long enough to
   # observe Ready and to exercise cancel.
   runSeconds: 20
+
+# Egress and ingress for one run pod. A coding run holds a repository write
+# token, so its network path is narrowed to DNS, the platform gateway and
+# Collector, and public HTTPS through an egress proxy. Off by default: enabling
+# it on a CNI that ignores NetworkPolicy would be a false control.
+networkPolicy:
+  enabled: false
+  dnsNamespace: kube-system
+  # LiteLLM (4000), the Collector's OTLP gRPC and HTTP ports.
+  internalPorts:
+    - 4000
+    - 4317
+    - 4318
+  httpsPort: 443
+  # Never reachable, even on 443: private networks and the link-local metadata
+  # address.
+  ipBlockExcept:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 169.254.0.0/16
+    - 127.0.0.0/8
+    - 100.64.0.0/10
 
 # ==============================================================================
 # Phase 6: the telemetry path. Every dependency below starts disabled so a

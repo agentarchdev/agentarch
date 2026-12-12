@@ -69,6 +69,12 @@ type Request struct {
 	// Artifact is the run's own output for the comment. Handoff fills it from
 	// the pod log; a zero value records that no output was attached.
 	Artifact Artifact
+	// Coding marks a run that implements a card and may open a pull request.
+	// It changes the "no pull request" sentence, not the move or the marker.
+	Coding bool
+	// PullRequest is the draft pull request the run opened, when one exists.
+	// It is read back from the wrapper's marker by the workflow.
+	PullRequest *PullRequest
 }
 
 // Outcome records what the handoff did, for the workflow log and for tests.
@@ -100,6 +106,9 @@ type Service struct {
 	// an error a person has to act on.
 	Namespace string
 	NewBoard  func(ws boardconfig.Workspace, token string) board.Board
+	// NewCardReader reads a card's title and body for a coding run. Nil
+	// rejects a coding run before its pod.
+	NewCardReader func(token string) board.CardReader
 	// Logs reads the run pod's log for the card artifact. Nil, an empty log,
 	// or a read failure records the absence and still posts the comment.
 	Logs Logs
@@ -150,6 +159,11 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	// its move or its existing comment facts. Reading it here, before any
 	// board mutation, keeps the move-then-comment order unchanged.
 	req.Artifact = s.readArtifact(ctx, req.RunID)
+	if req.PullRequest == nil {
+		// The workflow records the marker in Run.PullRequest; a caller that
+		// did not pass it still gets the line from the same log read.
+		req.PullRequest = req.Artifact.PullRequest
+	}
 
 	// Credential minting stays retryable: GitHub answers 5xx for a busy
 	// installation as readily as it rejects a key, and the bound on attempts
@@ -356,6 +370,9 @@ func Body(req Request) string {
 	if req.BudgetUSD > 0 {
 		fmt.Fprintf(&b, "- Budget: $%.4f\n", req.BudgetUSD)
 	}
+	if req.PullRequest != nil && req.PullRequest.URL != "" {
+		fmt.Fprintf(&b, "- Pull request: <%s>\n", req.PullRequest.URL)
+	}
 	if req.Artifact.Answer != "" {
 		b.WriteString("\n")
 		b.WriteString(artifactBlock(req.Artifact))
@@ -364,6 +381,9 @@ func Body(req Request) string {
 	reason := req.Artifact.Absent
 	if reason == "" {
 		reason = "the run's output was not captured"
+	}
+	if req.Coding && req.PullRequest == nil {
+		reason = "the run produced no pull request"
 	}
 	fmt.Fprintf(&b, "- Output: not attached (%s)\n", reason)
 	if req.Artifact.TraceURL != "" {
