@@ -1,0 +1,18 @@
+# Platform-owned catalogue. A team file may name what appears here and nothing
+# else: images, credentials, and model allowance stay with the platform.
+bundles:
+  stub-shell:
+    # The acceptance runner. A real bundle pins a versioned runner image and
+    # the tools it ships; the shell runner only proves the runtime path.
+    image: busybox:1.36
+    default_model: deepseek-chat
+    models:
+      - deepseek-chat
+    skills:
+      - go-testing
+    env:
+      - name: AGENTO_RUNNER
+        value: stub-shell
+models:
+  deepseek-chat:
+    provider: deepseek

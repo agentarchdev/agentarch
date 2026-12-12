@@ -1,0 +1,132 @@
+package factory
+
+import (
+	"regexp"
+	"strings"
+)
+
+var namePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`)
+
+// validateName keeps a workspace or agent name inside the object and label
+// grammar Kubernetes accepts, and inside the length a ConfigMap key allows.
+func validateName(file, field, name string) error {
+	if name == "" {
+		return fieldError(file, field, "is required")
+	}
+	if len(name) > MaxNameLength {
+		return fieldError(file, field, "must be at most %d characters, got %d", MaxNameLength, len(name))
+	}
+	if !namePattern.MatchString(name) {
+		return fieldError(file, field,
+			"must match %s: lowercase letters, digits, dot, underscore or dash", namePattern.String())
+	}
+	return nil
+}
+
+// resolveAgent applies the workspace defaults and the bundle, then checks every
+// reference. A workspace default is a fallback, not a constraint: an agent may
+// name anything the catalogue allows.
+func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog) (Agent, []error) {
+	var errs []error
+
+	if err := validateName(file, "agent", raw.Agent); err != nil {
+		errs = append(errs, err)
+	}
+
+	runtime := raw.Runtime
+	if runtime == "" {
+		runtime = settings.Runtime
+	}
+	if runtime == "" {
+		errs = append(errs, fieldError(file, "runtime",
+			"is required: set it on the agent or in factory.yaml"))
+	}
+	bundle, bundleFound := catalog.Bundles[runtime]
+	if runtime != "" && !bundleFound {
+		errs = append(errs, fieldError(file, "runtime",
+			"unknown runtime bundle %q: bundles are defined in catalog.yaml", runtime))
+	}
+
+	model := raw.Model
+	modelSource := "agent"
+	if model == "" {
+		model = settings.Model
+		modelSource = "factory.yaml"
+	}
+	if model == "" {
+		model = bundle.DefaultModel
+		modelSource = "the bundle's default_model"
+	}
+	switch {
+	case model == "":
+		errs = append(errs, fieldError(file, "model",
+			"is required: name one here, in factory.yaml, or on the bundle"))
+	default:
+		if _, ok := catalog.Models[model]; !ok {
+			errs = append(errs, fieldError(file, "model",
+				"unknown model %q (from %s): models are defined in catalog.yaml", model, modelSource))
+		} else if bundleFound && !contains(bundle.Models, model) {
+			errs = append(errs, fieldError(file, "model",
+				"model %q is not allowed by runtime bundle %q", model, runtime))
+		}
+	}
+
+	if bundleFound {
+		for _, skill := range raw.Skills {
+			if skill == "" {
+				errs = append(errs, fieldError(file, "skills", "skill names must not be empty"))
+				continue
+			}
+			if !contains(bundle.Skills, skill) {
+				errs = append(errs, fieldError(file, "skills",
+					"unknown skill %q for runtime bundle %q", skill, runtime))
+			}
+		}
+	}
+
+	switch {
+	case strings.TrimSpace(raw.Instructions) == "":
+		errs = append(errs, fieldError(file, "instructions", "is required"))
+	case len(raw.Instructions) > MaxInstructionsBytes:
+		errs = append(errs, fieldError(file, "instructions",
+			"must be at most %d bytes, got %d", MaxInstructionsBytes, len(raw.Instructions)))
+	}
+
+	return Agent{
+		Name:         raw.Agent,
+		Runtime:      runtime,
+		Model:        model,
+		Skills:       raw.Skills,
+		Instructions: raw.Instructions,
+		Bundle:       bundle,
+	}, errs
+}
+
+// validateSettings checks the team defaults as references, not as used values:
+// an unused default still has to name something the platform knows, so a team
+// learns about a typo before the first agent inherits it.
+func validateSettings(file string, settings Settings, catalog Catalog) []error {
+	var errs []error
+	if settings.Runtime != "" {
+		if _, ok := catalog.Bundles[settings.Runtime]; !ok {
+			errs = append(errs, fieldError(file, "runtime",
+				"unknown runtime bundle %q: bundles are defined in catalog.yaml", settings.Runtime))
+		}
+	}
+	if settings.Model != "" {
+		if _, ok := catalog.Models[settings.Model]; !ok {
+			errs = append(errs, fieldError(file, "model",
+				"unknown model %q: models are defined in catalog.yaml", settings.Model))
+		}
+	}
+	return errs
+}
+
+func contains(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}

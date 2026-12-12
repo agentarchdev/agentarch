@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down
+.PHONY: build test vet lint openapi factory-validate helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -29,6 +29,11 @@ lint:
 openapi:
 	python3 -c "import yaml; yaml.safe_load(open('api/openapi/control-plane.yaml'))"
 	python3 scripts/check_openapi.py
+
+# The same loader CI and the platform run. It names the file and the field of
+# every finding; a team fixes one pull request rather than one run at a time.
+factory-validate:
+	go run ./cmd/factoryctl validate --source factory
 
 # Resolve the remote charts (agentgateway, litellm, temporal, langfuse, the
 # Collector) into deploy/charts/. Chart.lock pins them, so build is
@@ -111,7 +116,7 @@ telemetry-install: telemetry-prereqs
 acceptance:
 	bash scripts/acceptance/run-slice.sh
 
-verify: lint test openapi helm-lint helm-template
+verify: lint test openapi factory-validate helm-lint helm-template
 
 # ==============================================================================
 # Observability is optional and local. `make verify` never resolves or lints

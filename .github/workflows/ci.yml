@@ -22,6 +22,9 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./...
+      # The same loader the platform runs. A team sees an invalid definition on
+      # its pull request, before it can become a snapshot.
+      - run: go run ./cmd/factoryctl validate --source factory
 
   chart:
     name: chart

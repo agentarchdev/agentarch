@@ -1,0 +1,7 @@
+agent: agent-acceptance
+runtime: stub-shell
+model: deepseek-chat
+skills:
+  - go-testing
+instructions: |
+  Reply with exactly: agento-run-ok

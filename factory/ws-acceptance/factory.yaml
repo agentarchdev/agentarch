@@ -1,0 +1,3 @@
+# Workspace defaults. An agent file overrides either value.
+runtime: stub-shell
+model: deepseek-chat
