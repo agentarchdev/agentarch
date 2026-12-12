@@ -150,8 +150,8 @@ func TestHookAcceptsASignedEvent(t *testing.T) {
 		t.Fatalf("signalled %d cards, want one", starter.count())
 	}
 	input := starter.inputs[0]
-	if input.Card.Workspace != "ws-a" || input.Card.Project != "7" || input.Card.Item != "I_1" {
-		t.Fatalf("card = %+v, want ws-a project 7 item I_1", input.Card)
+	if input.Card.Workspace != "ws-a" || input.Card.Project != "7" || input.Card.Item != "PVTI_1" {
+		t.Fatalf("card = %+v, want ws-a project 7 item PVTI_1", input.Card)
 	}
 	if input.PolicyVersion != "v-1" || input.Squad.Leader != "lead" {
 		t.Fatalf("policy = %+v, want the routed snapshot", input)

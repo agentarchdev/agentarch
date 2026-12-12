@@ -121,9 +121,12 @@ func (GitHub) Decode(deliveryID string, body []byte, now time.Time) (Result, err
 	if project == "" {
 		return Result{}, errors.New("webhook: project_number is required")
 	}
-	item := strings.TrimSpace(payload.ProjectsV2Item.Content.NodeID)
+	// The project item is the board's own id, and it is the id a later read or
+	// move addresses. content.node_id is the issue or pull request behind the
+	// card, which is a different node, so it is only the fallback.
+	item := strings.TrimSpace(payload.ProjectsV2Item.NodeID)
 	if item == "" {
-		item = strings.TrimSpace(payload.ProjectsV2Item.NodeID)
+		item = strings.TrimSpace(payload.ProjectsV2Item.Content.NodeID)
 	}
 	if item == "" {
 		return Result{}, errors.New("webhook: projects_v2_item has no item id")

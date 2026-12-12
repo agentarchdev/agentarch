@@ -74,6 +74,11 @@ func TestGitHubDecodeReadsAColumnChange(t *testing.T) {
 	if result.Provider != ProviderGitHub || result.Project != "7" {
 		t.Fatalf("result = %+v, want github project 7", result)
 	}
+	// The project item, not the issue behind it: a later board read or move
+	// addresses the item node.
+	if result.Item != "PVTI_1" {
+		t.Fatalf("item = %q, want the project item PVTI_1", result.Item)
+	}
 	event := result.Event
 	if event.DeliveryID != "delivery-1" || event.Kind != "column_changed" {
 		t.Fatalf("event = %+v, want a column change for delivery-1", event)
@@ -98,6 +103,17 @@ func TestGitHubDecodeAcceptsAStringColumn(t *testing.T) {
 	}
 	if result.Event.To != "development" {
 		t.Fatalf("to = %q, want development", result.Event.To)
+	}
+}
+
+func TestGitHubDecodeFallsBackToTheContentNode(t *testing.T) {
+	body := strings.Replace(editedPayload, `"node_id": "PVTI_1",`, "", 1)
+	result, err := GitHub{}.Decode("d", []byte(body), time.Now())
+	if err != nil {
+		t.Fatalf("Decode() unexpected error: %v", err)
+	}
+	if result.Item != "I_1" {
+		t.Fatalf("item = %q, want the content node I_1", result.Item)
 	}
 }
 
