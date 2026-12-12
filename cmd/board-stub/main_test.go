@@ -12,7 +12,7 @@ import (
 
 func newTestHandler(t *testing.T) (http.Handler, *state) {
 	t.Helper()
-	st := newState(7)
+	st := newState(7, "")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return newHandler(logger, st), st
 }

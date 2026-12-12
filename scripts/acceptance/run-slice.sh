@@ -106,7 +106,11 @@ LITELLM_MASTER_KEY=""
 # The board stub's fixed shape: one card, project 7, four Status options. The
 # workspace ConfigMap that bootstrap-secrets.sh writes names the same values.
 BOARD_PROJECT="7"
-BOARD_ITEM="PVTI_stub"
+# The card is fresh per run. Its id is part of the card's claim id, and one
+# stage of one claim starts one run for its lifetime, so a reused id lets a
+# rerun inherit the previous run's card and start nothing. The stub is told
+# which item id to answer, because the adapter checks the id it reads back.
+BOARD_ITEM="PVTI_stub_${ACCEPT_STAMP}"
 BOARD_SUCCESS_COLUMN="Review"
 BOARD_FAILURE_COLUMN="Blocked"
 # The column check 12 moves the card into, and the squad stage that starts a
@@ -337,7 +341,7 @@ start_board_stub() {
   fi
   BOARD_STUB_PORT=$(free_port)
   BOARD_STUB_URL="http://127.0.0.1:$BOARD_STUB_PORT"
-  PORT="$BOARD_STUB_PORT" PROJECT_NUMBER="$BOARD_PROJECT" "$bin" \
+  PORT="$BOARD_STUB_PORT" PROJECT_NUMBER="$BOARD_PROJECT" ITEM_NODE_ID="$BOARD_ITEM" "$bin" \
     >"$ACCEPT_TMP/board-stub.log" 2>&1 &
   BOARD_STUB_PID=$!
   if wait_for_http "$BOARD_STUB_URL/healthz" 20; then
@@ -1807,6 +1811,19 @@ check_board_delivery() {
   # state this check created.
   "$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode terminate \
     -workflow-id "$card_key" >"$ACCEPT_TMP/card-terminate.log" 2>&1 || true
+  # Termination is asynchronous. A delivery that arrives before it lands is
+  # handled by the execution being retired, which already ran that stage: the
+  # card keeps its previous run, records nothing and starts nothing, and the
+  # check then reads a claim that never saw its delivery. Wait until the claim
+  # is gone before posting; terminate on a claim that is already gone is how the
+  # probe says so.
+  for _ in $(seq 1 30); do
+    if "$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode terminate \
+      -workflow-id "$card_key" -timeout 5s 2>/dev/null | grep -q '^no claim'; then
+      break
+    fi
+    sleep 1
+  done
   kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1 || true
   curl -sS -X POST "$BOARD_STUB_URL/_reset" >/dev/null 2>&1 || true
   assert_eq "$(board_field '.column')" "Todo" "stub card reset to Todo"
