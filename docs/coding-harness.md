@@ -28,6 +28,13 @@ A coding run is a shell run with three additions:
   becomes untrusted task text in `task.md`; an unreadable or empty card fails
   the run with no pod and no spend.
 
+The card must be a real issue. A GitHub Projects draft issue has a title and a
+body but no issue behind it, so the handoff cannot comment on it: the run does
+its work and cannot land it, and the refusal comes only after the budget is
+spent. Create the card as an issue in the repository and add it to the
+project; [board-integration.md](board-integration.md#draft-issues-cannot-be-commented-on)
+covers the failure and the workaround.
+
 The wrapper clones the repository, materializes the skills the agent selected,
 runs the model through the run's LiteLLM key and the workspace's skills and MCP
 servers, runs `go build ./...` and `make verify`, refuses to touch

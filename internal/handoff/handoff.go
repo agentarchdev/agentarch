@@ -193,6 +193,17 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	}
 
 	outcome := Outcome{Column: column}
+	// A project draft issue has no issue behind it, and the comment API takes
+	// only an issue or a pull request. Refusing here, before the move, leaves
+	// the card where the board has it; failing at the comment would move the
+	// card and then explain nothing.
+	if item.Draft {
+		return Outcome{}, permanentf(
+			"card %s is a project draft issue, which has no issue to comment on; "+
+				"create the card as an issue in a repository and add it to the project",
+			req.Ref.Item,
+		)
+	}
 	if item.Column != column {
 		if err := adapter.Move(ctx, req.Ref, column); err != nil {
 			return outcome, classify(fmt.Errorf("move card %s to %q: %w", req.Ref.Item, column, err))

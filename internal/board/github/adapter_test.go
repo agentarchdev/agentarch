@@ -25,6 +25,10 @@ const (
 
 	projectItemNull = `{"data":{"item":null}}`
 
+	// A draft issue is a card that lives only on the project: the content
+	// node has a type but no issue id and no comments connection.
+	projectItemDraft = `{"data":{"item":{"id":"PVTI_1","project":{"id":"PVT_1","number":7,"field":{"id":"F_status","name":"Status","options":[{"id":"opt_todo","name":"Todo"},{"id":"opt_review","name":"Review"}]}},"fieldValueByName":{"name":"Todo","optionId":"opt_todo"},"content":{"__typename":"ProjectV2DraftIssue"}}}}`
+
 	updateFieldOK = `{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_1"}}}}`
 
 	commentsNone = `{"data":{"item":{"id":"PVTI_1","project":{"id":"PVT_1","number":7},"content":{"id":"I_1","comments":{"nodes":[]}}}}}`
@@ -65,6 +69,7 @@ const (
         }
       }
       content {
+        __typename
         ... on Issue {
           comments(first: 1) {
             totalCount
@@ -250,6 +255,30 @@ func TestRead(t *testing.T) {
 	if got := header.Get("Authorization"); got != "Bearer token-1" {
 		t.Fatalf("Authorization = %q, want the configured token", got)
 	}
+}
+
+// A draft issue has no issue behind it, so Read reports it: the handoff uses
+// that to refuse before moving a card it could never comment on.
+func TestReadReportsADraftIssue(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: projectItemDraft})
+	adapter := newAdapter(t, fake, srv)
+
+	item, err := adapter.Read(context.Background(), testRef)
+	if err != nil {
+		t.Fatalf("Read() unexpected error: %v", err)
+	}
+	if !item.Draft {
+		t.Fatal("Read() Draft = false, want true for a project draft issue")
+	}
+	if item.HasComment {
+		t.Fatal("Read() HasComment = true, want false for a draft issue")
+	}
+
+	requests := fake.captured()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(requests))
+	}
+	requireCall(t, requests[0], wantProjectItemQuery, itemVariablesFor("PVTI_1"))
 }
 
 func TestMoveResolvesTheOptionAndConfirmsReadBack(t *testing.T) {

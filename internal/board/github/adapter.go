@@ -101,6 +101,7 @@ func (a *Adapter) Read(ctx context.Context, ref board.ItemRef) (board.Item, erro
 		Ref:        ref,
 		Column:     fieldValueName(item),
 		HasComment: item.Content != nil && item.Content.Comments.TotalCount > 0,
+		Draft:      item.Content != nil && item.Content.TypeName == draftIssueTypename,
 	}, nil
 }
 
@@ -410,6 +411,7 @@ type fieldValue struct {
 }
 
 type content struct {
+	TypeName string   `json:"__typename"`
 	ID       string   `json:"id"`
 	Title    string   `json:"title"`
 	Body     string   `json:"body"`
@@ -426,6 +428,11 @@ type comment struct {
 	ID   string `json:"id"`
 	Body string `json:"body"`
 }
+
+// draftIssueTypename is the GraphQL type of a card that lives only on the
+// project. It has no issue or pull request behind it, and addComment takes
+// only those, so a handoff refuses it before mutating the card.
+const draftIssueTypename = "ProjectV2DraftIssue"
 
 const projectItemQuery = `query ProjectItem($item: ID!) {
   item: node(id: $item) {
@@ -452,6 +459,7 @@ const projectItemQuery = `query ProjectItem($item: ID!) {
         }
       }
       content {
+        __typename
         ... on Issue {
           comments(first: 1) {
             totalCount
