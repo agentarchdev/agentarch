@@ -163,3 +163,61 @@ func TestCreateCodingRunAllowsASecondRunAfterTheFirstFinishes(t *testing.T) {
 		t.Fatalf("second status = %d, want 201; body %s", second.Code, second.Body.String())
 	}
 }
+
+// A run that has not opened a pull request omits the field.
+func TestRunWithoutAPullRequestOmitsTheField(t *testing.T) {
+	h := newCodingHarness(t, map[string]string{"ws-1": "agentarchdev/agentarch"})
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-no-pull")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	created := decode(t, rec)
+	if _, ok := created["pull_request"]; ok {
+		t.Fatalf("create pull_request = %v, want it omitted", created["pull_request"])
+	}
+
+	read := h.do(t, "GET", "/v1/runs/"+created["id"].(string), userToken, "", "")
+	if read.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", read.Code)
+	}
+	if _, ok := decode(t, read)["pull_request"]; ok {
+		t.Fatal("GET invented a pull_request")
+	}
+}
+
+// A run that opened a pull request echoes its URL and number.
+func TestRunWithAPullRequestEchoesItsURLAndNumber(t *testing.T) {
+	h := newCodingHarness(t, map[string]string{"ws-1": "agentarchdev/agentarch"})
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-pull")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	id := decode(t, rec)["id"].(string)
+
+	run, err := h.store.Get(t.Context(), id)
+	if err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+	const url = "https://github.com/agentarchdev/agentarch/pull/42"
+	run.PullRequest = &runs.PullRequest{URL: url, Number: 42}
+	if err := h.store.Update(t.Context(), run); err != nil {
+		t.Fatalf("update run: %v", err)
+	}
+
+	read := h.do(t, "GET", "/v1/runs/"+id, userToken, "", "")
+	if read.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", read.Code)
+	}
+	pull, ok := decode(t, read)["pull_request"].(map[string]any)
+	if !ok {
+		t.Fatalf("GET pull_request = %v, want an object", pull)
+	}
+	if pull["url"] != url {
+		t.Fatalf("pull_request.url = %v, want %s", pull["url"], url)
+	}
+	if number, _ := pull["number"].(float64); number != 42 {
+		t.Fatalf("pull_request.number = %v, want 42", pull["number"])
+	}
+}
