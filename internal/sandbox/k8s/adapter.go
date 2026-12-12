@@ -69,6 +69,15 @@ const (
 	// endpoints the adapter injects. config.DefaultEgressNoProxy mirrors it.
 	defaultNoProxy = "localhost,127.0.0.1,::1,.svc,.cluster.local,agentgateway.agentgateway-system.svc,agentarch-otel-collector.control-plane.svc"
 
+	// egressSettleInitName is an init container that holds the agent until the
+	// CNI has installed the pod's egress rules. k3s's kube-router programs a
+	// new pod's policy asynchronously: a connection in the first second or so
+	// is refused even though the policy admits the destination. The coding
+	// harness clones immediately, so its first network call would fail.
+	egressSettleInitName = "agentarch-egress-settle"
+	egressSettleImage    = "busybox:1.36"
+	egressSettleSeconds  = "3"
+
 	// homePath is where the writable home emptyDir is mounted.
 	homePath = "/home/agent"
 	// workspacePath is the coding checkout volume. The wrapper clones into

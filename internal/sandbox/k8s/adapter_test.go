@@ -1060,3 +1060,60 @@ func envMap(entries []map[string]any) map[string]string {
 	}
 	return out
 }
+
+func TestCreateAddsEgressSettleInitContainer(t *testing.T) {
+	client := newFakeClient(t, templateObject())
+	adapter := newTestAdapter(t, client)
+	ctx := context.Background()
+	if _, err := adapter.Create(ctx, testRequest()); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+
+	created, err := client.Resource(sandboxGVR).Namespace(testNamespace).
+		Get(ctx, "run-"+testRunID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get Sandbox: %v", err)
+	}
+	initContainers, found, err := unstructured.NestedSlice(created.Object, "spec", "podTemplate", "spec", "initContainers")
+	if err != nil || !found {
+		t.Fatalf("initContainers missing (found=%v err=%v)", found, err)
+	}
+	if len(initContainers) != 1 {
+		t.Fatalf("initContainers = %d, want 1", len(initContainers))
+	}
+	container, ok := initContainers[0].(map[string]any)
+	if !ok {
+		t.Fatalf("initContainers[0] is not an object: %T", initContainers[0])
+	}
+	if name, _, _ := unstructured.NestedString(container, "name"); name != egressSettleInitName {
+		t.Errorf("init container name = %q, want %q", name, egressSettleInitName)
+	}
+	if image, _, _ := unstructured.NestedString(container, "image"); image != egressSettleImage {
+		t.Errorf("init container image = %q, want %q", image, egressSettleImage)
+	}
+	command, _, _ := unstructured.NestedStringSlice(container, "command")
+	if len(command) != 2 || command[0] != "sleep" || command[1] != egressSettleSeconds {
+		t.Errorf("init container command = %v, want [sleep %s]", command, egressSettleSeconds)
+	}
+}
+
+func TestEnsureEgressSettleInitIsIdempotent(t *testing.T) {
+	podTemplate := map[string]any{
+		"spec": map[string]any{
+			"initContainers": []any{
+				map[string]any{"name": egressSettleInitName, "image": "custom"},
+			},
+		},
+	}
+	if err := ensureEgressSettleInit(podTemplate); err != nil {
+		t.Fatalf("ensureEgressSettleInit: %v", err)
+	}
+	initContainers, _, _ := unstructured.NestedSlice(podTemplate, "spec", "initContainers")
+	if len(initContainers) != 1 {
+		t.Fatalf("initContainers = %d, want the existing one left alone", len(initContainers))
+	}
+	container := initContainers[0].(map[string]any)
+	if image, _, _ := unstructured.NestedString(container, "image"); image != "custom" {
+		t.Fatalf("init container image = %q, want the existing custom image", image)
+	}
+}
