@@ -27,6 +27,8 @@
 #  10. an explicit model records model_source=request
 #  11. a definition changed between two runs produces a new config_version
 #      while the first run keeps the version it started with, with no restart
+#  12. a signed board delivery claims one card and starts exactly one run,
+#      a replayed delivery starts nothing, and an unsigned one is refused
 #
 # Checks 8-11 drive a host-side factory source directory that the control
 # plane's own sync loop reads, so the change reaches a run the way a merged
@@ -52,6 +54,12 @@ RUN_TIMEOUT_SECONDS="${RUN_TIMEOUT_SECONDS:-120}"
 # RUN_TIMEOUT_SECONDS from create.
 STARTUP_TIMEOUT_SECONDS="${STARTUP_TIMEOUT_SECONDS:-360}"
 BUDGET_USD="${BUDGET_USD:-0.10}"
+# The Temporal task queue this acceptance's control plane serves. A developer
+# machine may already run another control plane on the default queue, and two
+# workers that know different workflow types on one queue make a run's progress
+# depend on which worker polls first. Setting TASK_QUEUE keeps this run's work
+# to this process.
+TASK_QUEUE="${TASK_QUEUE:-agentarch-runs}"
 # A model absent from dev/litellm-config.yaml's model_list. LiteLLM rejects the
 # request before calling an upstream, so the runner exits 1 deterministically
 # instead of timing out. Check 7 uses it to drive a real failed run.
@@ -101,6 +109,13 @@ BOARD_PROJECT="7"
 BOARD_ITEM="PVTI_stub"
 BOARD_SUCCESS_COLUMN="Review"
 BOARD_FAILURE_COLUMN="Blocked"
+# The column check 12 moves the card into, and the squad stage that starts a
+# run from it. It is a Status option the stub defines.
+BOARD_STAGE_COLUMN="In Progress"
+# The HMAC secret the acceptance's own control plane is started with. The
+# delivery payloads below are signed with it; GitHub signs its deliveries the
+# same way with the deployment's secret.
+WEBHOOK_SECRET="${WEBHOOK_SECRET:-acceptance-webhook-secret}"
 # The test-only workspace snapshots the checks need. ws-acceptance already
 # exists in the repository tree; these cover check 7's board failures and the
 # team-config checks. They are deleted on exit so a rerun starts clean.
@@ -128,6 +143,9 @@ cleanup() {
       kubectl -n control-plane delete secret "$extra" --ignore-not-found >/dev/null 2>&1
       kubectl -n control-plane delete configmap "$extra" --ignore-not-found >/dev/null 2>&1
     done
+    # The card workflow's durable delivery records. They are this acceptance's
+    # own state: a rerun must start from a card that has not been claimed.
+    kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1
   fi
   # Stop the control plane before deleting the test-only factory snapshots:
   # its sync loop would republish a snapshot it still sees in the source
@@ -162,7 +180,7 @@ finish() {
     fi
     exit 1
   fi
-  record "**RESULT: PASS** — all eleven checks passed."
+  record "**RESULT: PASS** — all twelve checks passed."
   record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
   exit 0
 }
@@ -352,6 +370,27 @@ board:
   project_number: "$BOARD_PROJECT"
   success_column: $BOARD_SUCCESS_COLUMN
   failure_column: $BOARD_FAILURE_COLUMN
+EOF
+  fi
+  # Check 12 needs a squad: a move into the stage column starts the workspace's
+  # own agent, and the success column is configured so the run's own handoff
+  # lands on a column the policy knows. The repository tree carries no
+  # squad.yaml for this workspace, because an example workspace should not
+  # claim a board's columns; the acceptance generates the one it drives.
+  if [ ! -f "$root/ws-acceptance/squad.yaml" ]; then
+    cat >"$root/ws-acceptance/squad.yaml" <<EOF
+leader: $AGENT
+members:
+  - role: writer
+    agent: $AGENT
+stages:
+  - column: $BOARD_STAGE_COLUMN
+    action: agent
+    role: writer
+    priority: 20
+  - column: $BOARD_SUCCESS_COLUMN
+    action: none
+    priority: 40
 EOF
   fi
   for ws in ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn ws-unlisted; do
@@ -604,7 +643,7 @@ preflight() {
     printf 'LITELLM_URL=%s\n' "$LITELLM_URL"
     printf 'TEMPORAL_HOSTPORT=%s\n' "$TEMPORAL_HOSTPORT"
     printf 'TEMPORAL_NAMESPACE=%s\n' default
-    printf 'TEMPORAL_TASK_QUEUE=%s\n' agentarch-runs
+    printf 'TEMPORAL_TASK_QUEUE=%s\n' "$TASK_QUEUE"
     printf 'WORKFLOW_WORKER=%s\n' true
     printf 'RUN_KEY_TTL=%s\n' 24h
     printf 'RUN_STARTUP_TIMEOUT=%ss\n' "$STARTUP_TIMEOUT_SECONDS"
@@ -626,6 +665,9 @@ preflight() {
     # control plane reaches it on loopback; nothing here needs a credential.
     printf 'BOARD_PROVIDER=%s\n' github
     printf 'BOARD_API_URL=%s\n' "$BOARD_STUB_URL"
+    # The board's webhook secret. Without it the control plane answers 503 on
+    # /v1/hooks/github and check 12 could not be driven.
+    printf 'GITHUB_WEBHOOK_SECRET=%s\n' "$WEBHOOK_SECRET"
   } >"$env_file"
   ( set -a; . "$env_file"; set +a; rm -f "$env_file"; exec "$cp_bin" ) >"$ACCEPT_TMP/control-plane.log" 2>&1 &
   CP_PID=$!
@@ -1723,6 +1765,160 @@ PY
   cancel_and_await "$second_id"
 }
 
+# sign_webhook_body prints the X-Hub-Signature-256 value for a payload file.
+sign_webhook_body() {
+  local payload="$1" digest
+  digest=$(openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" "$payload" | awk '{print $NF}')
+  printf 'sha256=%s' "$digest"
+}
+
+# post_board_delivery posts one payload and prints the HTTP status. Signature
+# and delivery id are optional so the same helper can drive the unsigned case.
+post_board_delivery() {
+  local payload="$1" signature="$2" delivery="$3" out="$4"
+  local args=(-sS -o "$out" -w '%{http_code}' -X POST "$API/v1/hooks/github"
+    -H 'Content-Type: application/json' -H "X-GitHub-Delivery: $delivery"
+    -H 'X-GitHub-Event: projects_v2_item')
+  if [ -n "$signature" ]; then
+    args+=(-H "X-Hub-Signature-256: $signature")
+  fi
+  curl "${args[@]}" --data-binary "@$payload" || true
+}
+
+# card_workflow_id is the deterministic claim the platform derives from a card.
+card_workflow_id() {
+  printf 'card-%s-%s-%s' "$WORKSPACE_ID" "$BOARD_PROJECT" "$BOARD_ITEM"
+}
+
+check_board_delivery() {
+  section "Check 12 — a signed board delivery claims one card and starts exactly one run"
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
+  ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
+  local probe="$ACCEPT_TMP/temporal-probe" card_key payload code signature run_id
+  local deadline state signed_id unsigned_id unknown_id
+  card_key=$(card_workflow_id)
+  payload="$ACCEPT_TMP/webhook-payload.json"
+  signed_id="delivery-$ACCEPT_STAMP-$(openssl rand -hex 4)"
+  unsigned_id="delivery-$ACCEPT_STAMP-$(openssl rand -hex 4)"
+  unknown_id="delivery-$ACCEPT_STAMP-$(openssl rand -hex 4)"
+
+  # A rerun finds the previous claim and its records. Ending the claim and
+  # clearing the deliveries is what makes this check re-runnable; both are the
+  # state this check created.
+  "$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode terminate \
+    -workflow-id "$card_key" >"$ACCEPT_TMP/card-terminate.log" 2>&1 || true
+  kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1 || true
+  curl -sS -X POST "$BOARD_STUB_URL/_reset" >/dev/null 2>&1 || true
+  assert_eq "$(board_field '.column')" "Todo" "stub card reset to Todo"
+
+  python3 - "$BOARD_PROJECT" "$BOARD_ITEM" "$BOARD_STAGE_COLUMN" >"$payload" <<'PY'
+import json, sys
+project, item, column = sys.argv[1:4]
+print(json.dumps({
+    "action": "edited",
+    "project_number": project,
+    "projects_v2_item": {
+        "node_id": item,
+        "content": {"node_id": "I_" + item.removeprefix("PVTI_")},
+    },
+    "changes": {"field_value": {"field_name": "Status", "from": "Todo", "to": column}},
+    "sender": {"login": "acceptance"},
+}, separators=(",", ":")))
+PY
+  note "payload: $(head -c 300 "$payload")"
+  signature=$(sign_webhook_body "$payload")
+
+  # An unsigned body is not a board event. Nothing is recorded and no card is
+  # woken, so a caller cannot skip the signature by omitting the header.
+  code=$(post_board_delivery "$payload" "" "$unsigned_id" "$ACCEPT_TMP/hook-unsigned.json")
+  assert_eq "$code" 401 "unsigned delivery HTTP"
+
+  # A delivery for a board no workspace owns is acknowledged and dropped: the
+  # answer must not tell a caller which boards this platform runs.
+  python3 - "$BOARD_PROJECT" "$BOARD_ITEM" "$BOARD_STAGE_COLUMN" >"$ACCEPT_TMP/webhook-unknown.json" <<'PY'
+import json, sys
+project, item, column = sys.argv[1:4]
+print(json.dumps({
+    "action": "edited",
+    "project_number": str(int(project) + 92),
+    "projects_v2_item": {"node_id": item, "content": {"node_id": "I_unknown"}},
+    "changes": {"field_value": {"field_name": "Status", "from": "Todo", "to": column}},
+    "sender": {"login": "acceptance"},
+}, separators=(",", ":")))
+PY
+  code=$(post_board_delivery "$ACCEPT_TMP/webhook-unknown.json" \
+    "$(sign_webhook_body "$ACCEPT_TMP/webhook-unknown.json")" "$unknown_id" "$ACCEPT_TMP/hook-unknown.json")
+  assert_eq "$code" 202 "a delivery for an unrouted board HTTP"
+
+  # The real delivery. The route authenticates, resolves the project to
+  # ws-acceptance, and signals the claim before it answers.
+  code=$(post_board_delivery "$payload" "$signature" "$signed_id" "$ACCEPT_TMP/hook-accepted.json")
+  assert_eq "$code" 202 "signed delivery HTTP"
+
+  # The claim is a workflow with a deterministic id, so its state is the
+  # authoritative answer to "what did this delivery do".
+  deadline=$(( $(date +%s) + 60 ))
+  run_id=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if state=$("$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode card \
+      -workflow-id "$card_key" -timeout 5s 2>"$ACCEPT_TMP/card-query.log"); then
+      run_id=$(printf '%s' "$state" | jq -r --arg c "$BOARD_STAGE_COLUMN" '.runs[$c] // empty')
+      if [ -n "$run_id" ]; then break; fi
+    fi
+    sleep 1
+  done
+  if [ -z "$run_id" ]; then
+    fail "claim $card_key never started a run in column $BOARD_STAGE_COLUMN"
+    detail "$(head -c 300 "$ACCEPT_TMP/card-query.log" 2>/dev/null || true)"
+    return 1
+  fi
+  pass "claim $card_key started run $run_id from column $BOARD_STAGE_COLUMN"
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $run_id"
+  note "card state: $(printf '%s' "$state" | jq -c '{stage, claim_id, options, runs}')"
+  assert_eq "$(printf '%s' "$state" | jq -r '.stage // empty')" "$BOARD_STAGE_COLUMN" "card stage"
+  assert_eq "$(printf '%s' "$state" | jq -r '.claim_id // empty')" "$card_key" "card claim id"
+
+  # The option ids were resolved from the board on this event, not guessed from
+  # the payload's column name.
+  assert_eq "$(printf '%s' "$state" | jq -r --arg c "$BOARD_STAGE_COLUMN" '.options[$c] // empty')" \
+    "OPT_progress" "pinned option id for $BOARD_STAGE_COLUMN"
+  assert_eq "$(printf '%s' "$state" | jq -r --arg c "$BOARD_SUCCESS_COLUMN" '.options[$c] // empty')" \
+    "OPT_review" "pinned option id for $BOARD_SUCCESS_COLUMN"
+
+  # The run records why it exists.
+  code=$(curl -sS -o "$ACCEPT_TMP/card-run.json" -w '%{http_code}' \
+    "$API/v1/runs/$run_id" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET the card-started run HTTP"
+  assert_eq "$(jq -r '.stage // empty' "$ACCEPT_TMP/card-run.json")" "$BOARD_STAGE_COLUMN" "run records its stage"
+  assert_eq "$(jq -r '.claim_id // empty' "$ACCEPT_TMP/card-run.json")" "$card_key" "run records its claim"
+
+  await_run "$run_id" || return 1
+  assert_eq "$LAST_STATUS" succeeded "card-started run status"
+  # The run's own handoff lands the card on the workspace's success column,
+  # which the squad also configures, so the end state is a configured column.
+  await_card "$BOARD_SUCCESS_COLUMN" 1 || fail "card never reached $BOARD_SUCCESS_COLUMN with one comment"
+  assert_eq "$CARD_COLUMN" "$BOARD_SUCCESS_COLUMN" "card column after the run"
+  assert_eq "$CARD_COMMENTS" 1 "card comment count after the run"
+  note "card comment: $(card_comment | cut -c1-200)"
+
+  # The delivery was recorded durably: that record is what answers a
+  # redelivery before any signal is sent.
+  local records
+  records=$(kubectl -n control-plane get configmap -l agentarch/delivery=webhook -o json 2>/dev/null | jq '.items | length')
+  assert_eq "${records:-0}" 1 "durable delivery records"
+
+  # The same delivery again. It is acknowledged and starts nothing: the claim
+  # still names one run, and it is the run it already started.
+  code=$(post_board_delivery "$payload" "$signature" "$signed_id" "$ACCEPT_TMP/hook-replay.json")
+  assert_eq "$code" 202 "replayed delivery HTTP"
+  sleep 3
+  state=$("$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode card \
+    -workflow-id "$card_key" -timeout 15s) || fail "claim state unreadable after the replay"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 1 "one run per claim after a replay"
+  assert_eq "$(printf '%s' "$state" | jq -r --arg c "$BOARD_STAGE_COLUMN" '.runs[$c]')" "$run_id" \
+    "the replay started nothing"
+}
+
 {
   printf '# Run API acceptance — %s\n\n' "$ACCEPT_STAMP"
   printf -- '- Host: `%s`\n' "$(hostname)"
@@ -1732,6 +1928,7 @@ PY
   printf -- '- Run: workspace `%s`, project `%s`, spec `%s`, agent `%s`, model `%s`, budget `%s`, timeout `%ss`\n' \
     "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS"
   printf -- '- Control plane: host process on `:%s`; LiteLLM/Temporal/Langfuse through port-forwards.\n' "$CP_PORT"
+  printf -- '- Temporal task queue `%s`.\n' "$TASK_QUEUE"
   printf -- '- Board: host stub for project `%s`, card `%s`; workspace objects `agentarch-board-%s`.\n' \
     "$BOARD_PROJECT" "$BOARD_ITEM" "$WORKSPACE_ID"
   printf '\n'
@@ -1751,4 +1948,5 @@ check_factory_validation || true
 check_default_model || true
 check_model_override || true
 check_config_version_rollout || true
+check_board_delivery || true
 finish

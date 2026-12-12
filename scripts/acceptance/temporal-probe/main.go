@@ -3,10 +3,15 @@
 // exist: the frontend must reach history to answer NotFound. While the
 // frontend's history membership is still forming it answers Unavailable or
 // hangs, so the probe retries until the deadline.
+//
+// Two more modes let acceptance inspect a card without a Temporal CLI: -mode
+// card prints one card workflow's state as JSON, and -mode terminate ends a
+// claim so the check that starts it can start it again.
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +26,9 @@ func main() {
 	hostport := flag.String("hostport", "127.0.0.1:7233", "Temporal frontend host:port")
 	namespace := flag.String("namespace", "default", "Temporal namespace")
 	timeout := flag.Duration("timeout", time.Minute, "how long to wait for the path")
+	mode := flag.String("mode", "ready", "ready, card, or terminate")
+	workflowID := flag.String("workflow-id", "", "workflow id for card and terminate")
+	queryType := flag.String("query-type", "card", "card workflow query name")
 	flag.Parse()
 
 	c, err := client.NewLazyClient(client.Options{HostPort: *hostport, Namespace: *namespace})
@@ -30,8 +38,23 @@ func main() {
 	}
 	defer c.Close()
 
+	switch *mode {
+	case "ready":
+		probeReady(c, *timeout)
+	case "card":
+		printCard(c, *workflowID, *queryType, *timeout)
+	case "terminate":
+		terminate(c, *workflowID)
+	default:
+		fmt.Fprintf(os.Stderr, "temporal probe: unknown mode %q\n", *mode)
+		os.Exit(1)
+	}
+}
+
+// probeReady waits until the frontend can reach history.
+func probeReady(c client.Client, timeout time.Duration) {
 	start := time.Now()
-	deadline := start.Add(*timeout)
+	deadline := start.Add(timeout)
 	var last error
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -56,4 +79,63 @@ func main() {
 		}
 		time.Sleep(time.Second)
 	}
+}
+
+// printCard writes one card's state as JSON, retrying while the card or the
+// path is not there yet.
+func printCard(c client.Client, workflowID, queryType string, timeout time.Duration) {
+	if workflowID == "" {
+		fmt.Fprintln(os.Stderr, "temporal probe: -workflow-id is required for -mode card")
+		os.Exit(2)
+	}
+	deadline := time.Now().Add(timeout)
+	var last error
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		value, err := c.QueryWorkflow(ctx, workflowID, "", queryType)
+		cancel()
+		if err == nil {
+			var state map[string]any
+			if err := value.Get(&state); err != nil {
+				fmt.Fprintf(os.Stderr, "temporal probe: decode card state: %v\n", err)
+				os.Exit(1)
+			}
+			encoded, err := json.Marshal(state)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "temporal probe: encode card state: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Printf("%s\n", encoded)
+			return
+		}
+		last = err
+		if time.Now().After(deadline) {
+			fmt.Fprintf(os.Stderr, "temporal probe: card %q not readable: %v\n", workflowID, last)
+			os.Exit(1)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// terminate ends a card's claim and ignores one that never ran, so an
+// acceptance rerun starts from a clean card.
+func terminate(c client.Client, workflowID string) {
+	if workflowID == "" {
+		fmt.Fprintln(os.Stderr, "temporal probe: -workflow-id is required for -mode terminate")
+		os.Exit(2)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	err := c.TerminateWorkflow(ctx, workflowID, "", "acceptance reset")
+	if err == nil {
+		fmt.Printf("terminated %s\n", workflowID)
+		return
+	}
+	var notFound *serviceerror.NotFound
+	if errors.As(err, &notFound) {
+		fmt.Printf("no claim for %s\n", workflowID)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "temporal probe: terminate %q: %v\n", workflowID, err)
+	os.Exit(1)
 }
