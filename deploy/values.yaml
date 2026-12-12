@@ -68,7 +68,11 @@ control-plane:
   factory:
     sourceDir: ""
     syncInterval: 30s
-    workspaces: []
+    # Platform-owned: only these workspaces are published. A team's merged
+    # folder is not live until the platform adds it here. The repository ships
+    # one workspace, so the default publishes exactly it.
+    workspaces:
+      - ws-acceptance
     gitSync:
       enabled: false
       repository: ""

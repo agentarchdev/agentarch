@@ -306,14 +306,17 @@ func FactorySyncInterval() (time.Duration, error) {
 	return interval, nil
 }
 
-// FactoryWorkspaces returns FACTORY_WORKSPACES as an allow-list. Empty means
-// every workspace folder in the source tree. A workspace absent from a
-// non-empty list is skipped, not fatal, so a folder can land before the
-// platform switches runs to it.
+// FactoryWorkspaces returns FACTORY_WORKSPACES as the platform's publication
+// allow-list. Empty means none: a workspace folder a team merged is not
+// published, and its agents cannot run, until the platform names it here. A
+// folder outside the list is skipped, not fatal, so a definition can land
+// before the platform enables it.
 func FactoryWorkspaces() ([]string, error) {
 	raw := strings.TrimSpace(os.Getenv("FACTORY_WORKSPACES"))
 	if raw == "" {
-		return nil, nil
+		// Non-nil so the caller can tell "publish none" from the factory
+		// loader's "validate every folder" zero value.
+		return []string{}, nil
 	}
 	parts := strings.Split(raw, ",")
 	workspaces := make([]string, 0, len(parts))

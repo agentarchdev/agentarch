@@ -65,6 +65,11 @@ rules:
   # immutable snapshot per version plus a pointer per workspace
   # (agento-factory-<workspace>), and run creation reads them. No write access
   # to a team's board mapping: the platform never provisions that.
+  #
+  # The write verbs are namespace-wide because a snapshot's name embeds the
+  # content digest, which is unknown until the sync computes it; resourceNames
+  # cannot scope objects that do not exist yet. Creation is bounded by the
+  # sync's own code: it only writes agento-factory-* objects and prunes those.
   - apiGroups:
       - ""
     resources:

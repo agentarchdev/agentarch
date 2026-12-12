@@ -42,6 +42,12 @@ control-plane:
     tag: "0.1.0"
     pullPolicy: Never
   replicaCount: 1
+  # The local path runs the control plane on the host, so this subchart stays
+  # off; the list records the workspace this profile publishes through
+  # `make factory-sync` and the acceptance's host process.
+  factory:
+    workspaces:
+      - ws-acceptance
   resources:
     requests:
       cpu: 100m

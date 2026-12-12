@@ -19,7 +19,9 @@ type Watcher struct {
 	// SourceDir is the directory to load. Empty disables the watcher; the
 	// caller decides that.
 	SourceDir string
-	// Workspaces is the allow-list. Empty means every folder.
+	// Workspaces is the platform's publication allow-list. Empty publishes
+	// nothing: a workspace folder a team merged is not live until the platform
+	// names it here.
 	Workspaces []string
 	// Syncer writes the snapshots.
 	Syncer Syncer
@@ -69,8 +71,12 @@ func (w Watcher) syncAndLog(ctx context.Context) {
 }
 
 // SyncOnce validates the source tree and publishes it. Validation happens
-// before any write, so an invalid tree changes nothing.
+// before any write, so an invalid tree changes nothing. An empty allow-list
+// publishes nothing, including nothing for folders a team has merged.
 func (w Watcher) SyncOnce(ctx context.Context) (SyncResult, error) {
+	if len(w.Workspaces) == 0 {
+		return SyncResult{}, nil
+	}
 	tree, err := Load(w.SourceDir, LoadOptions{Workspaces: w.Workspaces})
 	if err != nil {
 		return SyncResult{}, err

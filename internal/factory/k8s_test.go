@@ -162,7 +162,7 @@ func TestWatcherInvalidTreeLeavesPointerUntouched(t *testing.T) {
 	if err := os.WriteFile(broken, []byte(validAgent+"extra: true\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile(%s): %v", broken, err)
 	}
-	watcher := Watcher{SourceDir: root, Syncer: syncer}
+	watcher := Watcher{SourceDir: root, Syncer: syncer, Workspaces: []string{"ws"}}
 	if _, err := watcher.SyncOnce(context.Background()); err == nil {
 		t.Fatal("SyncOnce() succeeded on an invalid tree")
 	}
@@ -172,6 +172,28 @@ func TestWatcherInvalidTreeLeavesPointerUntouched(t *testing.T) {
 	}
 	if got := len(snapshotObjects(t, client)); got != snapshotsBefore {
 		t.Fatalf("snapshots = %d after an invalid tree, want %d", got, snapshotsBefore)
+	}
+}
+
+func TestWatcherEmptyAllowListPublishesNothing(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	syncer := Syncer{Client: client, Namespace: testNamespace}
+	root := writeTree(t, baseFiles())
+
+	watcher := Watcher{SourceDir: root, Syncer: syncer}
+	result, err := watcher.SyncOnce(context.Background())
+	if err != nil {
+		t.Fatalf("SyncOnce() unexpected error: %v", err)
+	}
+	if len(result.Written) != 0 || len(result.Unchanged) != 0 {
+		t.Fatalf("SyncOnce() with no allow-list wrote %+v, want nothing", result)
+	}
+	list, err := client.CoreV1().ConfigMaps(testNamespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("List() unexpected error: %v", err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("published %d ConfigMaps without an allow-list, want 0", len(list.Items))
 	}
 }
 

@@ -116,6 +116,13 @@ type Creation struct {
 
 // Store keeps run records and the idempotency outcomes that make retries safe.
 type Store interface {
+	// Replay returns the stored creation when idempotencyKey already holds an
+	// identical requestHash, without minting or storing anything. A different
+	// hash returns ErrIdempotencyConflict. A record left behind by a discarded
+	// run is removed and reported as no outcome. The create handler calls this
+	// before it reads the current factory snapshot, so a replay answers with
+	// the stored body even after the agent it named was removed or renamed.
+	Replay(ctx context.Context, idempotencyKey, requestHash string) (Creation, bool, error)
 	// Create makes the idempotency decision and stores a new run.
 	//
 	// When idempotencyKey holds an identical requestHash, Create returns the
@@ -226,6 +233,40 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
+// Replay implements Store. It holds the lock so it sees one consistent
+// idempotency decision with Create.
+func (s *MemoryStore) Replay(ctx context.Context, idempotencyKey, requestHash string) (Creation, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Creation{}, false, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.replayLocked(idempotencyKey, requestHash)
+}
+
+// replayLocked is the idempotency decision Create and Replay share. It removes
+// an idempotency record whose run was discarded, so a retry can start fresh.
+func (s *MemoryStore) replayLocked(idempotencyKey, requestHash string) (Creation, bool, error) {
+	existing, ok := s.idempotency[idempotencyKey]
+	if !ok {
+		return Creation{}, false, nil
+	}
+	if existing.requestHash != requestHash {
+		return Creation{}, false, ErrIdempotencyConflict
+	}
+	stored, ok := s.runs[existing.runID]
+	if !ok {
+		// A failed start can leave the idempotency record behind after its
+		// run was discarded. Treat it as no outcome so the retry mints a
+		// fresh key instead of failing forever on a run that no longer
+		// exists.
+		delete(s.idempotency, idempotencyKey)
+		return Creation{}, false, nil
+	}
+	return Creation{Run: stored.run, Key: stored.key, Replayed: true}, true, nil
+}
+
 // Create implements Store. It holds the lock while minting so two writers
 // cannot mint two keys for one idempotency key; the slice has one replica and
 // a stubbed minter, and Phase 3 revisits the locking when the client does I/O.
@@ -242,20 +283,8 @@ func (s *MemoryStore) Create(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if existing, ok := s.idempotency[idempotencyKey]; ok {
-		if existing.requestHash != requestHash {
-			return Creation{}, ErrIdempotencyConflict
-		}
-		stored, ok := s.runs[existing.runID]
-		if !ok {
-			// A failed start can leave the idempotency record behind after
-			// its run was discarded. Treat it as no outcome so the retry
-			// mints a fresh key instead of failing forever on a run that no
-			// longer exists.
-			delete(s.idempotency, idempotencyKey)
-		} else {
-			return Creation{Run: stored.run, Key: stored.key, Replayed: true}, nil
-		}
+	if creation, found, err := s.replayLocked(idempotencyKey, requestHash); err != nil || found {
+		return creation, err
 	}
 
 	if mint == nil {

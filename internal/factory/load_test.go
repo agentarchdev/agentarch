@@ -289,6 +289,36 @@ func TestLoadWorkspaceAllowList(t *testing.T) {
 	}
 }
 
+// A non-nil empty list is the platform's deny-by-default: it publishes
+// nothing, and it does not fall back to every folder.
+func TestLoadEmptyAllowListPublishesNothing(t *testing.T) {
+	root := writeTree(t, baseFiles())
+
+	tree, err := Load(root, LoadOptions{Workspaces: []string{}})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if len(tree.Workspaces) != 0 {
+		t.Fatalf("workspaces = %+v, want none for an empty allow-list", tree.Workspaces)
+	}
+}
+
+// A folder the platform has not listed cannot block publication of the
+// workspaces it has listed, even when that folder is invalid.
+func TestLoadSkipsAnUnlistedInvalidFolder(t *testing.T) {
+	files := baseFiles()
+	files["unlisted/factory.yaml"] = "runtime: not-a-bundle\n"
+	root := writeTree(t, files)
+
+	tree, err := Load(root, LoadOptions{Workspaces: []string{"ws"}})
+	if err != nil {
+		t.Fatalf("Load() validated an unlisted folder: %v", err)
+	}
+	if len(tree.Workspaces) != 1 || tree.Workspaces[0].Name != "ws" {
+		t.Fatalf("workspaces = %+v, want only ws", tree.Workspaces)
+	}
+}
+
 func TestLoadReportsEveryFinding(t *testing.T) {
 	files := baseFiles()
 	delete(files, "ws/agents/coder.yaml")

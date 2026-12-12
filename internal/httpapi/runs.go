@@ -187,9 +187,39 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The agent is resolved before a key is minted or a run is stored: a
-	// missing snapshot or an unknown agent rejects the create with the object
-	// and name in the problem, and no pod is ever created.
+	requestHash := hashRequest(body)
+
+	// Serialize the create and start of one Idempotency-Key, then answer a
+	// replay before anything reads the factory. A replay is not a new create:
+	// the stored body must come back even if the agent it named has since been
+	// removed or renamed by its team.
+	unlock := h.locks.lock(idempotencyKey)
+	defer unlock()
+
+	creation, found, err := h.deps.Store.Replay(r.Context(), idempotencyKey, requestHash)
+	if err != nil {
+		if errors.Is(err, runs.ErrIdempotencyConflict) {
+			outcome = "conflict"
+			writeProblem(w, r, http.StatusConflict, "Idempotency-Key was already used with a different request body")
+			return
+		}
+		outcome = "error"
+		if h.deps.Logger != nil {
+			h.deps.Logger.Error("read idempotency outcome failed", "error", err)
+		}
+		writeProblem(w, r, http.StatusInternalServerError, "could not create the run")
+		return
+	}
+	if found {
+		outcome = "replayed"
+		w.Header().Set("Location", "/v1/runs/"+creation.Run.ID)
+		writeJSON(w, http.StatusCreated, runCreated{Run: creation.Run, Key: creation.Key})
+		return
+	}
+
+	// A genuinely new create resolves the agent before a key is minted or a
+	// run is stored: a missing snapshot or an unknown agent rejects the create
+	// with the object and name in the problem, and no pod is ever created.
 	resolved, err := h.resolveAgent(r.Context(), req)
 	if err != nil {
 		var declined *rejection
@@ -254,19 +284,12 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 		timeout = 24 * time.Hour
 	}
 
-	// Serialize the create and start of one Idempotency-Key. A replay that
-	// read the outcome while the first attempt was still inside Start could
-	// otherwise answer 201 for a run no workflow owns.
-	unlock := h.locks.lock(idempotencyKey)
-	defer unlock()
-
 	// The key is minted before the pod exists, so it gets the Sandbox
 	// lifetime plus a minute for the revoke to authenticate after the pod's
 	// deadline. timeout_seconds still measures execution from running.
 	keyDuration := runs.KeyLifetime(h.deps.StartupTimeout, timeout)
 
-	requestHash := hashRequest(body)
-	creation, err := h.deps.Store.Create(
+	creation, err = h.deps.Store.Create(
 		r.Context(),
 		run,
 		idempotencyKey,

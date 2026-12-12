@@ -527,7 +527,7 @@ func TestFactoryWorkspaces(t *testing.T) {
 		want    []string
 		wantErr bool
 	}{
-		{name: "unset is all", env: "", want: nil},
+		{name: "unset is none", env: "", want: []string{}},
 		{name: "one", env: "ws-a", want: []string{"ws-a"}},
 		{name: "several trimmed", env: " ws-a, ws-b ", want: []string{"ws-a", "ws-b"}},
 		{name: "empty entry", env: "ws-a,,ws-b", wantErr: true},
@@ -548,6 +548,9 @@ func TestFactoryWorkspaces(t *testing.T) {
 			}
 			if len(got) != len(tt.want) {
 				t.Fatalf("FactoryWorkspaces() = %v, want %v", got, tt.want)
+			}
+			if len(tt.want) == 0 && got == nil {
+				t.Fatal("FactoryWorkspaces() returned nil; want an explicit empty allow-list")
 			}
 			for i := range got {
 				if got[i] != tt.want[i] {

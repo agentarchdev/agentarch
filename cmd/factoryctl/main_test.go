@@ -77,9 +77,44 @@ func TestRunValidateNamesFileAndField(t *testing.T) {
 	}
 }
 
+func TestRunSyncWithoutWorkspacesPublishesNothing(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"sync", "--source", validTree(t), "--dry-run"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run(sync --dry-run) = %d, want 0; stderr %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "no workspaces listed") {
+		t.Fatalf("stdout = %q, want the deny-by-default notice", stdout.String())
+	}
+	if strings.Contains(stdout.String(), "would write") {
+		t.Fatalf("stdout = %q, want nothing written without an allow-list", stdout.String())
+	}
+}
+
+func TestRunSyncSkipsAnUnlistedWorkspace(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"catalog.yaml":            testCatalog,
+		"ws/factory.yaml":         testSettings,
+		"ws/agents/coder.yaml":    testAgent,
+		"other/factory.yaml":      testSettings,
+		"other/agents/other.yaml": "agent: other\nruntime: stub-shell\ninstructions: |\n  Reply\n",
+	})
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"sync", "--source", root, "--workspaces", "ws", "--dry-run"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run(sync --dry-run) = %d, want 0; stderr %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "agento-factory-ws ") {
+		t.Fatalf("stdout = %q, want the listed workspace published", stdout.String())
+	}
+	if strings.Contains(stdout.String(), "agento-factory-other") {
+		t.Fatalf("stdout = %q, want the unlisted workspace skipped", stdout.String())
+	}
+}
+
 func TestRunSyncDryRun(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"sync", "--source", validTree(t), "--namespace", "control-plane", "--dry-run"}, &stdout, &stderr)
+	code := run([]string{"sync", "--source", validTree(t), "--namespace", "control-plane", "--workspaces", "ws", "--dry-run"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("run(sync --dry-run) = %d, want 0; stderr %s", code, stderr.String())
 	}

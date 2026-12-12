@@ -37,10 +37,12 @@ factory-validate:
 
 # Publish the validated tree as immutable, digest-versioned snapshots plus one
 # pointer per workspace. The local loop; the control plane runs the same code
-# against FACTORY_SOURCE_DIR.
+# against FACTORY_SOURCE_DIR. The list is the platform-owned allow-list: a
+# workspace is not published unless it is named here.
 FACTORY_NAMESPACE ?= control-plane
+FACTORY_WORKSPACES ?= ws-acceptance
 factory-sync:
-	go run ./cmd/factoryctl sync --source factory --namespace $(FACTORY_NAMESPACE)
+	go run ./cmd/factoryctl sync --source factory --namespace $(FACTORY_NAMESPACE) --workspaces $(FACTORY_WORKSPACES)
 
 # Resolve the remote charts (agentgateway, litellm, temporal, langfuse, the
 # Collector) into deploy/charts/. Chart.lock pins them, so build is

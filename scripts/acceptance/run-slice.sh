@@ -103,7 +103,10 @@ BOARD_FAILURE_COLUMN="Blocked"
 # The test-only workspace snapshots the checks need. ws-acceptance already
 # exists in the repository tree; these cover check 7's board failures and the
 # team-config checks. They are deleted on exit so a rerun starts clean.
-EXTRA_FACTORY_WORKSPACES="ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn"
+EXTRA_FACTORY_WORKSPACES="ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn ws-unlisted"
+# The platform-owned publication list the host control plane receives. It names
+# every workspace the acceptance source tree publishes, including ws-acceptance.
+ACCEPT_FACTORY_WORKSPACES="ws-acceptance,ws-teamconfig,ws-unconfigured,ws-nosecret,ws-nokey,ws-badcolumn"
 FACTORYCTL_BIN=""
 
 cleanup() {
@@ -334,7 +337,7 @@ prepare_factory_source() {
   rm -rf "$root"
   mkdir -p "$root"
   cp -R "$ACCEPT_ROOT/factory/." "$root/"
-  for ws in ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn; do
+  for ws in ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn ws-unlisted; do
     instructions="Reply with exactly: agento-run-ok"
     if [ "$ws" = ws-teamconfig ]; then
       instructions="Reply with exactly: team-config-v1"
@@ -582,6 +585,9 @@ preflight() {
     # same one a deployed git-sync sidecar feeds.
     printf 'FACTORY_SOURCE_DIR=%s\n' "$ACCEPT_TMP/factory"
     printf 'FACTORY_SYNC_INTERVAL=%s\n' 2s
+    # The platform's publication list. Without it the watcher publishes
+    # nothing; the acceptance names every workspace it generated.
+    printf 'FACTORY_WORKSPACES=%s\n' "$ACCEPT_FACTORY_WORKSPACES"
     printf 'TELEMETRY_ALLOW_UNSCRUBBED=%s\n' false
     # The board handoff. The stub is this script's own host process, so the
     # control plane reaches it on loopback; nothing here needs a credential.
@@ -607,6 +613,16 @@ preflight() {
       return 1
     fi
   done
+  # ws-unlisted is a valid folder in the source tree that the platform's list
+  # does not name. Give the 2s loop another pass or two and assert the folder
+  # never becomes live: a team's merged folder needs the platform's values
+  # change.
+  sleep 3
+  if kubectl -n control-plane get configmap "agento-factory-ws-unlisted" >/dev/null 2>&1; then
+    fail "the unlisted workspace ws-unlisted was published"
+  else
+    pass "unlisted workspace ws-unlisted stayed unpublished"
+  fi
   note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Langfuse $LANGFUSE_PORT, board stub $BOARD_STUB_PORT; control plane :$CP_PORT"
 }
 
@@ -1515,7 +1531,7 @@ check_factory_validation() {
   note "validator: $(printf '%s' "$out" | head -n 1)"
 
   code=0
-  out=$("$FACTORYCTL_BIN" sync --source "$bad" --namespace control-plane 2>&1) || code=$?
+  out=$("$FACTORYCTL_BIN" sync --source "$bad" --namespace control-plane --workspaces "$ws" 2>&1) || code=$?
   if [ "$code" -ne 0 ]; then
     pass "sync refused the bad tree (exit $code)"
   else

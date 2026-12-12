@@ -14,15 +14,17 @@ import (
 	yaml "go.yaml.in/yaml/v3"
 )
 
-// LoadOptions narrows and redirects a load. Zero values mean "all workspaces"
-// and "<source>/catalog.yaml".
+// LoadOptions narrows and redirects a load. A zero value loads every
+// workspace folder and uses "<source>/catalog.yaml".
 type LoadOptions struct {
 	// CatalogPath overrides the catalogue location.
 	CatalogPath string
-	// Workspaces is an allow-list of workspace folder names. Empty means every
-	// folder in the source tree. A folder outside the list is skipped, which is
-	// what lets a workspace's definitions land before the platform switches
-	// runs to them.
+	// Workspaces limits the load to the named folders. A nil slice loads
+	// every folder, which is what validation runs. A non-nil slice, including
+	// an empty one, loads only the listed folders: publication is
+	// deny-by-default until the platform names the workspaces it owns, and an
+	// empty list publishes nothing. A folder outside the list is skipped, so a
+	// workspace's definitions can land before the platform enables it.
 	Workspaces []string
 }
 
@@ -54,6 +56,10 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 	if err != nil {
 		return Tree{}, fmt.Errorf("read factory source %q: %w", source, err)
 	}
+	// A nil allow-list loads the whole tree; a non-nil one, even empty, loads
+	// only what it names. The platform's publication list is therefore
+	// deny-by-default.
+	filtered := opts.Workspaces != nil
 	allowed := make(map[string]bool, len(opts.Workspaces))
 	for _, name := range opts.Workspaces {
 		if name = strings.TrimSpace(name); name != "" {
@@ -69,7 +75,7 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		if len(allowed) > 0 && !allowed[entry.Name()] {
+		if filtered && !allowed[entry.Name()] {
 			continue
 		}
 		workspace, workspaceErrs := loadWorkspace(filepath.Join(source, entry.Name()), entry.Name(), catalog)
@@ -78,7 +84,7 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 			workspaces = append(workspaces, workspace)
 		}
 	}
-	if len(workspaces) == 0 && len(errs) == 0 {
+	if !filtered && len(workspaces) == 0 && len(errs) == 0 {
 		errs = append(errs, fieldError(source, "",
 			"contains no workspace folders; a workspace folder holds factory.yaml and agents/"))
 	}

@@ -76,9 +76,15 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	workspaceList := splitList(*workspaces)
+	if len(workspaceList) == 0 {
+		fmt.Fprintln(stdout, "no workspaces listed; nothing to publish (pass --workspaces)")
+		return 0
+	}
+
 	tree, err := factory.Load(*source, factory.LoadOptions{
 		CatalogPath: *catalog,
-		Workspaces:  splitList(*workspaces),
+		Workspaces:  workspaceList,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -114,9 +120,6 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 }
 
 func splitList(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
 	parts := strings.Split(raw, ",")
 	names := make([]string, 0, len(parts))
 	for _, part := range parts {

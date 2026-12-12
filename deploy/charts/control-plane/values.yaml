@@ -69,15 +69,17 @@ board:
 # pointer per workspace; runs read the pointer at create. Empty sourceDir
 # disables the in-process sync (publish with `factoryctl sync` instead).
 #
-# gitSync runs the upstream git-sync sidecar against an emptyDir. It pins the
-# repository at `revision`, so the reviewed commit is what a run records.
+# gitSync runs the upstream git-sync sidecar against an emptyDir. It checks out
+# `revision`; a run records the digest of the resolved definitions, not the
+# commit, so set revision to a commit SHA when commit pinning is required.
 # Enabling it requires sourceDir to be /factory/source (the sidecar's dest).
 factory:
   sourceDir: ""
   syncInterval: 30s
-  # Allow-list of workspace folders. Empty means every folder. A folder absent
-  # from a non-empty list is skipped, so a workspace can land before runs use
-  # it.
+  # Platform-owned allow-list of workspace folders to publish. Empty publishes
+  # nothing: a workspace folder a team merged is not live until the platform
+  # names it here. A folder outside the list is skipped, so a definition can
+  # land before the platform enables it.
   workspaces: []
   gitSync:
     enabled: false

@@ -216,6 +216,14 @@ func (f *fakeFactory) setError(err error) {
 	f.err = err
 }
 
+// removeAgent simulates a team changing its definition: the agent it named is
+// gone from the next snapshot.
+func (f *fakeFactory) removeAgent(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.snapshot.Agents, name)
+}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	return newHarnessWithOptions(t, 0, testStartupTimeout)
@@ -792,6 +800,70 @@ func TestCreateRunIdempotentReplay(t *testing.T) {
 	}
 	if got := conflict.Header().Get("Content-Type"); got != "application/problem+json" {
 		t.Fatalf("conflict Content-Type = %q, want application/problem+json", got)
+	}
+}
+
+// A replay must not consult the current definition. A team removing or
+// renaming an agent is a normal change, and a client retry within the key's
+// lifetime must still receive the body the first create returned.
+func TestCreateRunReplayAfterAgentRemoved(t *testing.T) {
+	h := newHarness(t)
+
+	first := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-removed-agent")
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first create status = %d, want 201; body %s", first.Code, first.Body.String())
+	}
+	firstBody := first.Body.String()
+
+	h.factory.removeAgent("coder")
+
+	second := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-removed-agent")
+	if second.Code != http.StatusCreated {
+		t.Fatalf("replay after agent removal status = %d, want 201; body %s", second.Code, second.Body.String())
+	}
+	if second.Body.String() != firstBody {
+		t.Fatalf("replay body = %s, want the stored body %s", second.Body.String(), firstBody)
+	}
+
+	generated, _, _ := h.keys.stats()
+	if generated != 1 {
+		t.Fatalf("keys minted = %d, want 1; a replay must not mint", generated)
+	}
+	if got := len(h.workflow.started()); got != 1 {
+		t.Fatalf("workflow starts = %d, want 1", got)
+	}
+	if got := len(h.factory.resolveCalls()); got != 1 {
+		t.Fatalf("factory reads = %d, want 1; a replay must not resolve the agent", got)
+	}
+}
+
+// The same removed agent must still reject a genuinely new create, naming the
+// agent and the snapshot, before any key exists.
+func TestCreateRunNewRequestAfterAgentRemovedNamesIt(t *testing.T) {
+	h := newHarness(t)
+
+	first := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-removed-agent")
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first create status = %d, want 201; body %s", first.Code, first.Body.String())
+	}
+	h.factory.removeAgent("coder")
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, validBody, "idem-new-after-removal")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("new create status = %d, want 422; body %s", rec.Code, rec.Body.String())
+	}
+	detail, _ := decode(t, rec)["detail"].(string)
+	for _, want := range []string{`agent "coder"`, "agento-factory-ws-1-abc123"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("detail = %q, want %q", detail, want)
+		}
+	}
+	generated, _, _ := h.keys.stats()
+	if generated != 1 {
+		t.Fatalf("keys minted = %d, want only the first create's key", generated)
+	}
+	if got := len(h.workflow.started()); got != 1 {
+		t.Fatalf("workflow starts = %d, want 1", got)
 	}
 }
 
