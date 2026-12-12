@@ -118,10 +118,19 @@ The catalogues name the image by **digest**, never by tag.
 
 ## Limits
 
-- `opencode`'s non-interactive permission behavior and its OTel export are
-  verified in this image only by the image build and the wrapper tests, not by
-  a run yet. The first end-to-end run is the real proof; a failure here is a
-  harness-config finding, not a platform-contract change.
+- One live run has proved the path end to end: run
+  `edda35c3-4d5e-44ee-bf2e-5ef522d5d005` on config `35b999d`, card
+  `agentarchdev/agentarch` issue #20 in `Review`, draft pull request #23, one
+  commit `415be035` changing one file (`internal/httpapi/coding_test.go`, +58),
+  and five green checks. That run exercised `opencode`'s non-interactive
+  permissions, single-model discovery, skills materialization, the in-pod gate,
+  the push, and the draft pull request. Its OTel export is still unverified.
+- One run of one small change is not a workload. The 1800 s default and $5
+  default were used but not approached; the 2400 s maximum and $20 budget
+  maximum, and a run that hits either limit, are unexercised.
+- The draft-card refusal is covered by tests, not by a live run. A GitHub
+  Projects draft issue cannot be commented on, so the platform refuses one at
+  handoff; the live run used a real issue.
 - The wrapper and the harness run as the same uid, so the harness can read the
   wrapper's `/proc/<pid>/environ`. The egress policy and the one-hour,
   one-repository token bound that; a git sidecar with a different uid is the
