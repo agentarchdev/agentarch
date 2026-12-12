@@ -424,14 +424,46 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Each agent request's model, tokens, and cost live in Langfuse, linked from the run's trace. This dashboard reads `agento_run_spend_usd`, recorded once when the control plane classifies a failed run's budget; a run that succeeds never reaches classification, so its spend appears in Langfuse only. LiteLLM's own metrics server is off in this profile, so no `litellm_*` series are available.\n\n- Langfuse: the telemetry stack's web UI, project `agento-local`\n- Per-run spend: the `spend` field on the run's virtual key (`/key/info`)"
+        "content": "Each agent request's model, tokens, and cost live in Langfuse, linked from the run's trace. This dashboard reads `agento_run_spend_usd`, recorded once when the control plane classifies a failed run's budget; a run that succeeds never reaches classification, so its spend appears in Langfuse only. LiteLLM's own metrics server is off in this profile, so no `litellm_*` series are available.\n\n- [Open Langfuse](${langfuse_url}) (the `Langfuse URL` variable at the top; the acceptance port-forwards Langfuse on a free port, so paste that port)\n- Per-run spend: the `spend` field on the run's virtual key (`/key/info`)\n- Trace lookup: the run's `trace_id`, shown in the run response\n\nThe **Langfuse traces** link in the dashboard header opens the same address."
       }
     }
   ],
   "templating": {
-    "list": []
+    "list": [
+      {
+        "name": "langfuse_url",
+        "label": "Langfuse URL",
+        "type": "textbox",
+        "description": "Langfuse web UI address; the acceptance port-forwards it on a free port, so set it to that port to follow a run's trace.",
+        "query": "http://localhost:3000",
+        "current": {
+          "selected": false,
+          "text": "http://localhost:3000",
+          "value": "http://localhost:3000"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "http://localhost:3000",
+            "value": "http://localhost:3000"
+          }
+        ],
+        "hide": 0
+      }
+    ]
   },
   "annotations": {
     "list": []
-  }
+  },
+  "links": [
+    {
+      "title": "Langfuse traces",
+      "type": "link",
+      "url": "${langfuse_url}",
+      "targetBlank": true,
+      "icon": "external link",
+      "keepTime": true,
+      "asDropdown": false
+    }
+  ]
 }

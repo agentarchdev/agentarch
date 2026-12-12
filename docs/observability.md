@@ -35,13 +35,24 @@ make observability-verify   # lint, render, dashboard JSON, RBAC, redaction fixt
 
 `deploy/observability/charts/*.tgz` is git-ignored; `make observability-deps`
 only registers the Helm repositories when a chart is missing or has the wrong
-version.
+version. On a machine where no repository is registered yet, it adds
+`prometheus-community` and `grafana` itself before `helm dependency build`, so a
+fresh checkout installs with `make observability` and no earlier setup.
 
 Remove the release with:
 
 ```sh
 make observability-down
 ```
+
+The target runs `helm uninstall` and then deletes the `observability` namespace,
+so the Grafana admin Secret and Prometheus's volume go with the release and the
+next `make observability` starts from an empty namespace. The
+`monitoring.coreos.com` and `PodLogs` custom resource definitions survive,
+because they are cluster-scoped and Helm never removes them. They are harmless
+without the release, and removing them by hand
+(`kubectl delete crd servicemonitors.monitoring.coreos.com …`) would break any
+other Prometheus operator on the cluster, so leave them.
 
 ### Reach the UIs
 
@@ -85,9 +96,13 @@ empty; the platform dashboard's `Targets down` panel shows it.
 `192.168.5.2` is the Colima host gateway. On a different cluster or VM provider
 it is the address pods use to reach the host; override it in
 `values-local.yaml` (`controlPlane.host`) or pass `--set
-controlPlane.host=<address>`. For an in-cluster control plane instead, set
-`controlPlane.enabled: false` and uncomment the ServiceMonitor for the
-`agento-control-plane` Service.
+controlPlane.host=<address>`.
+
+For an in-cluster control plane there is nothing to scrape at the host gateway,
+so set `controlPlane.enabled: false`; the chart renders no ServiceMonitor of its
+own for the platform's `agento-control-plane` Service, because that Service
+belongs to the `agento` release. Add a ServiceMonitor selecting it, or point
+`controlPlane.host` at the Service's cluster address.
 
 The `Endpoints` object is deprecated in Kubernetes 1.33+; the chart still uses
 it because the ServiceMonitor needs an address to scrape and `EndpointSlice`
@@ -182,6 +197,10 @@ The capacity dashboard is the reason the stack exists for sizing: memory limits
 sit above allocatable on the local profile (about 130% measured), which is the
 overcommit the research measured rather than an empty panel.
 
+`agento-spend` carries a `Langfuse URL` dashboard variable (default
+`http://localhost:3000`) and a `Langfuse traces` link in its header; both point
+at the same address, which is the local Langfuse web UI.
+
 `make observability-verify` parses each dashboard and asserts that the rendered
 chart carries one labelled ConfigMap per file. After an install, the same
 checks can be repeated against Grafana itself; the datasource is
@@ -223,11 +242,23 @@ rendered chart, faults on a pattern without a spanning capture group, and
 applies it to fixtures that check both the redacted key and the untouched rest
 of the line.
 
+Redaction only covers strings shaped like a virtual key, and only in logs. It
+cannot cover a secret that reaches a log line in another form, and it cannot
+undo a secret a user pastes into a prompt: the model echoes the secret into its
+completion, the sandbox prints that completion, and the line is stored with the
+secret in the clear. The same happens to a secret an agent reads from a file or
+prints from a tool. Treat Loki as a place where anything a run printed is
+visible, and keep secrets out of prompts and tool output.
+
 Query logs by pod or namespace in Grafana's Explore view, for example:
 
 ```logql
 {namespace="control-plane", pod=~"run-.*"}
 ```
+
+The acceptance deletes a run's sandbox pod when it finishes, so this query is
+the way to read a run's output after the fact; the lines stay in Loki for the
+72h retention period, or until `make observability-down` deletes the volume.
 
 ### RBAC
 
@@ -285,9 +316,10 @@ holds more until compaction drops series that no longer exist.
 
 Two 4Gi volumes are bound while the release is installed: Prometheus and Loki.
 Both are `local-path` claims, so the data survives pod restarts but not
-`colima delete`. Prometheus's claim survives `make observability-down`; Loki's
-StatefulSet sets `persistentVolumeClaimRetentionPolicy: whenDeleted: Delete`,
-so removing the release drops the log history with it.
+`colima delete`. `make observability-down` deletes the namespace, so both
+volumes and their data go with it; Loki's StatefulSet additionally sets
+`persistentVolumeClaimRetentionPolicy: whenDeleted: Delete`, so its claim also
+disappears if the StatefulSet alone is removed.
 
 ## Limits
 
@@ -301,10 +333,17 @@ so removing the release drops the log history with it.
 - The collector's `:8889` endpoint is a Prometheus exporter for OTLP metrics.
   No pipeline sends OTLP metrics today, so the endpoint only answers `up`; its
   panel says so.
-- LiteLLM metrics are off; per-model and per-run spend live in Langfuse.
+- LiteLLM metrics are off; per-model and per-run spend live in Langfuse. The
+  spend dashboard links to it through the `Langfuse URL` variable, whose default
+  is `http://localhost:3000`; the acceptance port-forwards Langfuse on a free
+  port, so set the variable to that port to follow a run's trace.
+- Log redaction matches virtual-key shapes only. A secret a user puts in a
+  prompt comes back in the completion, and the sandbox's log line keeps it in
+  the clear; see [Logs](#logs).
 - The control-plane target is the host gateway, so a run created on the host is
-  scraped at the ServiceMonitor interval (30s). A run shorter than one scrape
-  still appears in the counters, but a `rate()` panel needs a second sample.
+  scraped every 15s (the other ServiceMonitors use 30s). A run shorter than one
+  scrape still appears in the counters, but a `rate()` panel needs a second
+  sample.
 - The run dashboards show counts and durations, not run ids. Trace and log
   lookup by run id goes through Langfuse and Loki.
 - Alloy keeps its read positions in the pod's `/tmp`, so a DaemonSet restart

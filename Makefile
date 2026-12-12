@@ -164,14 +164,18 @@ observability-verify: observability-deps
 observability-log-check:
 	bash scripts/observability/check-loki-redaction.sh
 
-observability:
+observability: observability-deps
 	bash scripts/observability/bootstrap-grafana-secret.sh $(OBSERVABILITY_NAMESPACE)
 	helm upgrade --install $(OBSERVABILITY_RELEASE) deploy/observability \
 		-f deploy/observability/values-local.yaml \
 		-n $(OBSERVABILITY_NAMESPACE) --create-namespace --timeout 15m
 
+# Tear the release down and remove what Helm leaves behind: the namespace, its
+# Grafana admin Secret, and Prometheus's volume. The CRDs the kube-prometheus-stack
+# subchart installed are cluster-scoped, so they stay.
 observability-down:
-	helm uninstall $(OBSERVABILITY_RELEASE) -n $(OBSERVABILITY_NAMESPACE)
+	helm uninstall $(OBSERVABILITY_RELEASE) -n $(OBSERVABILITY_NAMESPACE) --ignore-not-found
+	kubectl delete namespace $(OBSERVABILITY_NAMESPACE) --ignore-not-found --wait=true --timeout=180s
 
 dev-up:
 	colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.34.3+k3s1 --kubernetes-disable=traefik
