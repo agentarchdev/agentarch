@@ -214,9 +214,10 @@ func TestUntouchedAcceptanceWorkspaceKeepsItsDigest(t *testing.T) {
 	}
 	// The catalogue image is digest-pinned, which is a real content
 	// change and moves the shipped workspace's version once. The AgentArch
-	// rename moved the instruction text once more. New optional fields must
-	// not move it again.
-	const want = "f9e4eb4d121c6ec52bdae1cc0fd8643370761a91b8121a5b7c8ee8205cc48603"
+	// rename moved the instruction text once more. The deepseek-flash switch
+	// moved the catalogue and the shipped workspace's model once. New
+	// optional fields must not move it again.
+	const want = "ee3b0a0716e349761dabf49156c245bf35aad6eda34c96c41bc7bee6eaa1397f"
 	if snapshot.Version != want {
 		t.Fatalf("ws-acceptance digest = %s, want %s (the untouched tree must not move)", snapshot.Version, want)
 	}

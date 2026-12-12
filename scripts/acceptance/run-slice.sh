@@ -59,7 +59,7 @@ WORKSPACE_ID="ws-acceptance"
 PROJECT_ID="proj-acceptance"
 SPEC_ID="spec-acceptance"
 AGENT="agent-acceptance"
-MODEL="deepseek-chat"
+MODEL="deepseek-flash"
 
 CP_PID=""
 LITELLM_PF_PID=""
@@ -343,11 +343,11 @@ prepare_factory_source() {
       instructions="Reply with exactly: team-config-v1"
     fi
     mkdir -p "$root/$ws/agents"
-    printf 'runtime: stub-shell\nmodel: deepseek-chat\n' >"$root/$ws/factory.yaml"
+    printf 'runtime: stub-shell\nmodel: deepseek-flash\n' >"$root/$ws/factory.yaml"
     {
       printf 'agent: agent-acceptance\n'
       printf 'runtime: stub-shell\n'
-      printf 'model: deepseek-chat\n'
+      printf 'model: deepseek-flash\n'
       printf 'skills:\n  - go-testing\n'
       printf 'instructions: |\n  %s\n' "$instructions"
     } >"$root/$ws/agents/agent-acceptance.yaml"
@@ -1581,11 +1581,11 @@ check_default_model() {
   fi
 
   wait_sandbox "run-$id" 60 || fail "Sandbox for run $id never appeared"
-  assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_MODEL)" "deepseek-chat" "pod AGENTARCH_MODEL from the agent default"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_MODEL)" "deepseek-flash" "pod AGENTARCH_MODEL from the agent default"
   assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_CONFIG_VERSION)" "$version" "pod AGENTARCH_CONFIG_VERSION"
   assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_INSTRUCTIONS)" "Reply with exactly: team-config-v1" "pod AGENTARCH_INSTRUCTIONS"
   assert_contains "$(sandbox_env_value "run-$id" AGENTARCH_SKILLS)" "go-testing" "pod AGENTARCH_SKILLS"
-  note "run $id: model deepseek-chat from the agent, version $version"
+  note "run $id: model deepseek-flash from the agent, version $version"
 
   code=$(curl -sS -o "$ACCEPT_TMP/default-model.json" -w '%{http_code}' \
     "$API/v1/runs/$id" -H "Authorization: Bearer $DEV_TOKEN" || true)
@@ -1600,7 +1600,7 @@ check_default_model() {
 check_model_override() {
   section "Check 10 — an explicit model records model_source=request"
   local ws="ws-teamconfig" line id version source code
-  line=$(create_team_run "$ws" "$AGENT" deepseek-chat) || return 1
+  line=$(create_team_run "$ws" "$AGENT" deepseek-flash) || return 1
   read -r id version source <<<"$line"
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $id"
   assert_eq "$source" request "create model_source"
@@ -1610,7 +1610,7 @@ check_model_override() {
     fail "create recorded no config_version"
   fi
   wait_sandbox "run-$id" 60 || fail "Sandbox for run $id never appeared"
-  assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_MODEL)" "deepseek-chat" "pod AGENTARCH_MODEL from the request"
+  assert_eq "$(sandbox_env_value "run-$id" AGENTARCH_MODEL)" "deepseek-flash" "pod AGENTARCH_MODEL from the request"
   code=$(curl -sS -o "$ACCEPT_TMP/override.json" -w '%{http_code}' \
     "$API/v1/runs/$id" -H "Authorization: Bearer $DEV_TOKEN" || true)
   assert_eq "$code" 200 "GET overridden-model run HTTP"

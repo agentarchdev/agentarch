@@ -209,8 +209,18 @@ litellm:
     OTEL_SERVICE_NAME: litellm
   proxy_config:
     model_list:
+      - model_name: deepseek-flash
+        litellm_params:
+          # deepseek/ carries LiteLLM 1.110.4's cost map for deepseek-flash:
+          # $0.30/1M input and $1.20/1M output, the published peak rate
+          # (DeepSeek pricing page, 2026-11-18; off-peak is half). Pricing at
+          # the peak rate keeps max_budget conservative.
+          model: deepseek/deepseek-flash
+          api_base: os.environ/DEEPSEEK_API_BASE
+          api_key: os.environ/DEEPSEEK_API_KEY
       - model_name: deepseek-chat
         litellm_params:
+          # Kept as the legacy alias while the upstream still answers it.
           # deepseek/ carries LiteLLM's cost map, so spend and max_budget work.
           model: deepseek/deepseek-chat
           api_base: os.environ/DEEPSEEK_API_BASE

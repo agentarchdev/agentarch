@@ -1,6 +1,6 @@
 agent: agent-acceptance
 runtime: stub-shell
-model: deepseek-chat
+model: deepseek-flash
 skills:
   - go-testing
 instructions: |

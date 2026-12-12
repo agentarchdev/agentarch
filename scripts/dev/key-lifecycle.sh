@@ -83,7 +83,7 @@ wait_for_proxy
 
 alias_name="run-lifecycle-$(date +%s)"
 ttl="1h"
-generate_body="$(printf '{"key_alias":"%s","duration":"%s","models":["deepseek-chat"],"max_budget":0.01,"metadata":{"agentarch.test":"key-lifecycle"}}' "$alias_name" "$ttl")"
+generate_body="$(printf '{"key_alias":"%s","duration":"%s","models":["deepseek-flash"],"max_budget":0.01,"metadata":{"agentarch.test":"key-lifecycle"}}' "$alias_name" "$ttl")"
 
 code="$(post_json /key/generate "$generate_body" "$generate_file")"
 if [[ "$code" != "200" ]]; then

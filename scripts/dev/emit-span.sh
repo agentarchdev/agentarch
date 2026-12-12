@@ -36,7 +36,7 @@ PROJECT_ID="${PROJECT_ID:-proj-smoke}"
 SPEC_ID="${SPEC_ID:-spec-smoke}"
 AGENT_NAME="${AGENT_NAME:-agent-smoke}"
 KEY_ALIAS="${KEY_ALIAS:-key-smoke}"
-MODEL="${MODEL:-deepseek-chat}"
+MODEL="${MODEL:-deepseek-flash}"
 
 command -v curl >/dev/null 2>&1 || { echo "FAIL: curl is not on PATH" >&2; exit 1; }
 command -v openssl >/dev/null 2>&1 || { echo "FAIL: openssl is not on PATH" >&2; exit 1; }

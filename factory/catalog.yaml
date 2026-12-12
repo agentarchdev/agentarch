@@ -6,8 +6,9 @@ bundles:
     # the tools it ships; the shell runner only proves the runtime path.
     # Digest-pinned: a tag would make the snapshot's digest lie about what runs.
     image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
-    default_model: deepseek-chat
+    default_model: deepseek-flash
     models:
+      - deepseek-flash
       - deepseek-chat
     skills:
       - go-testing
@@ -15,5 +16,9 @@ bundles:
       - name: AGENTARCH_RUNNER
         value: stub-shell
 models:
+  deepseek-flash:
+    provider: deepseek
+  # The upstream still serves the legacy alias; keeping it costs nothing and
+  # lets a caller stay on it deliberately. New configurations default to flash.
   deepseek-chat:
     provider: deepseek
