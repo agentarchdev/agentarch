@@ -76,6 +76,7 @@ def documents_from_cluster(namespace: str) -> list[dict]:
         kubectl_get("networkpolicy", None, namespace),
         kubectl_get("configmap", None, namespace),
         kubectl_get("deployment", None, namespace),
+        kubectl_get("service", None, namespace),
     ]
     expanded: list[dict] = []
     for document in documents:
@@ -132,8 +133,10 @@ def check_run_policy(policy: dict) -> None:
     for needed in ("Ingress", "Egress"):
         if needed not in types:
             fail(f"run policy {name} policyTypes must include {needed}, got {sorted(types)}")
-    if spec.get("ingress") != []:
-        fail(f"run policy {name} ingress must be an empty list (deny all inbound)")
+    # The API server omits an empty list on read; absent and [] are the same
+    # deny-all ingress posture when Ingress is in policyTypes.
+    if spec.get("ingress") not in (None, []):
+        fail(f"run policy {name} ingress must be empty (deny all inbound), got {spec.get('ingress')!r}")
 
     rules = spec.get("egress") or []
     if len(rules) != 4:
@@ -296,6 +299,7 @@ def check_live(namespace: str, release: str, template: str) -> int:
     check_proxy_policy(named(documents, "NetworkPolicy", f"{release}-egress-proxy"))
     check_template(documents, template)
     check_proxy_objects(documents, release)
+    check_control_plane(documents, release)
     print("check_egress_policy: ok (live: one narrowed run policy, managed policy gone, proxy allow-list pinned)")
     return 0
 
