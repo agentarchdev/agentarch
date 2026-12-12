@@ -12,6 +12,28 @@ agento-run-completion: ok
 agento-run-span: {"partialSuccess":{}}
 `
 
+func TestBuildArtifactTakesTheTraceFromTheHead(t *testing.T) {
+	head := "agento-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n"
+	tail := `agento-run: completion {"choices":[{"message":{"content":"done"}}]}`
+	artifact := buildArtifact(head, tail, false, "http://localhost:3000")
+	if artifact.TraceURL != "http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1" {
+		t.Fatalf("TraceURL = %q, want the head's trace", artifact.TraceURL)
+	}
+	if artifact.Answer != "done" {
+		t.Fatalf("Answer = %q, want done", artifact.Answer)
+	}
+}
+
+func TestBuildArtifactReportsATruncatedTailWithoutACompletion(t *testing.T) {
+	artifact := buildArtifact("", "tail without the marker", true, "http://localhost:3000")
+	if !strings.Contains(artifact.Absent, "larger than the 1 MiB read bound") {
+		t.Fatalf("Absent = %q, want the read bound named", artifact.Absent)
+	}
+	if strings.Contains(artifact.Absent, "completion was not found") {
+		t.Fatalf("Absent = %q, want no claim that the completion is absent", artifact.Absent)
+	}
+}
+
 func TestBuildArtifactFromTheStubLog(t *testing.T) {
 	artifact := BuildArtifact(stubLog, "http://localhost:3000/")
 	if artifact.Answer != "agento is running locally" {

@@ -344,10 +344,12 @@ credential alive.
 The comment also carries the run's own output, so a reader sees what the agent
 produced without opening the platform: a collapsed `<details>` block with the
 final answer from the run pod's log, capped at 4,000 characters, plus a Langfuse
-trace link when `LANGFUSE_URL` is set. The log read is bounded to the last 16
-KiB. A missing, empty, or unreadable log still posts the existing comment facts
-and records why the output is absent; the handoff never fails because of the
-artifact.
+trace link when `LANGFUSE_URL` is set. The reads are bounded: up to 64 KiB from
+the head for the trace line, and up to 1 MiB from the tail for the answer. A
+longer answer is cut with a truncation note; a log older than the 1 MiB tail is
+reported as exceeding the read bound, not as missing output. A missing, empty,
+or unreadable log still posts the existing comment facts and records why the
+output is absent; the handoff never fails because of the artifact.
 
 | Half | State |
 | --- | --- |

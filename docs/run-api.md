@@ -186,19 +186,26 @@ carries an external reference records
 The handoff comment keeps its facts (run id, workspace, budget) and adds a
 collapsed `<details>` block with the run's final answer. The answer comes from
 the run pod's log, read through the Kubernetes API from `run-<id>` in
-`SANDBOX_NAMESPACE`: the last 200 lines, of which at most the last 16 KiB are
-kept. The read is capped at five seconds so a slow log API cannot consume the
-handoff's activity budget. The parser takes the content of the last parseable
-`agento-run: completion` line, which the stub runner prints after the model
-response. The answer is trimmed and capped at 4,000 characters; a longer answer
-ends with `[output truncated at 4,000 characters]` inside the same fenced
-block.
+`SANDBOX_NAMESPACE` as two bounded reads. A head read of the first 64 KiB
+finds the trace line, which the runner writes first. A tail read of the last
+200 lines keeps at most 1 MiB and finds the completion. The 1 MiB bound is
+larger than the 4,000-character answer cap on purpose: a long single-line
+completion still has its marker in the tail, so it is parsed and cut rather
+than dropped. Both reads share a five-second cap so a slow log API cannot
+consume the handoff's activity budget. The parser takes the content of the
+last parseable `agento-run: completion` line, which the stub runner prints
+after the model response. The answer is trimmed and capped at 4,000
+characters; a longer answer ends with `[output truncated at 4,000 characters]`
+inside the same fenced block. If the retained tail dropped older bytes and no
+completion is in it, the comment says the log is larger than the 1 MiB read
+bound instead of claiming the completion is absent.
 
 When `LANGFUSE_URL` is set, the comment also links the run's trace. The same
 log carries `agento-run: trace <trace_id> span <span_id>`, so the link is
-`<LANGFUSE_URL>/trace/<trace_id>`. With the variable unset the comment omits the
-link rather than guessing an address; it also omits the link when the log has
-no trace line.
+`<LANGFUSE_URL>/trace/<trace_id>`. The link comes from the head read, so a long
+log cannot push the trace line out of the tail. With the variable unset the
+comment omits the link rather than guessing an address; it also omits the link
+when the log has no trace line.
 
 The artifact is best effort and never fails the handoff. If the log cannot be
 read, is empty, or carries no parseable completion, the comment still posts its

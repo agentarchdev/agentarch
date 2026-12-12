@@ -2,6 +2,7 @@ package handoff
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -337,16 +338,48 @@ func TestPermanentMessageIsTheReasonAlone(t *testing.T) {
 }
 
 type fakeLogs struct {
-	log   string
-	err   error
-	pods  []string
-	limit []int64
+	log        string
+	err        error
+	headErr    error
+	tailLines  int
+	headPods   []string
+	tailPods   []string
+	headLimits []int64
+	tailLimits []int64
 }
 
-func (f *fakeLogs) Tail(_ context.Context, pod string, limit int64) (string, error) {
-	f.pods = append(f.pods, pod)
-	f.limit = append(f.limit, limit)
-	return f.log, f.err
+func (f *fakeLogs) Head(_ context.Context, pod string, limit int64) (LogChunk, error) {
+	f.headPods = append(f.headPods, pod)
+	f.headLimits = append(f.headLimits, limit)
+	if f.headErr != nil {
+		return LogChunk{}, f.headErr
+	}
+	text, truncated, err := headText(strings.NewReader(f.log), limit)
+	return LogChunk{Text: text, Truncated: truncated}, err
+}
+
+func (f *fakeLogs) Tail(_ context.Context, pod string, limit int64) (LogChunk, error) {
+	f.tailPods = append(f.tailPods, pod)
+	f.tailLimits = append(f.tailLimits, limit)
+	if f.err != nil {
+		return LogChunk{}, f.err
+	}
+	text := f.log
+	if f.tailLines > 0 {
+		text = lastLines(text, f.tailLines)
+	}
+	tail, truncated, err := tailText(strings.NewReader(text), limit)
+	return LogChunk{Text: tail, Truncated: truncated}, err
+}
+
+// lastLines mimics the API's tailLines parameter: only those lines reach the
+// caller, so a trace line written first is genuinely out of the tail read.
+func lastLines(text string, count int) string {
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	if len(lines) <= count {
+		return text
+	}
+	return strings.Join(lines[len(lines)-count:], "\n") + "\n"
 }
 
 func TestHandoffPostsTheRunOutput(t *testing.T) {
@@ -377,11 +410,122 @@ func TestHandoffPostsTheRunOutput(t *testing.T) {
 			t.Fatalf("comment = %q, want %q", body, want)
 		}
 	}
-	if len(logs.pods) != 1 || logs.pods[0] != "run-run-1" {
-		t.Fatalf("log pods = %v, want run-run-1", logs.pods)
+	if len(logs.headPods) != 1 || logs.headPods[0] != "run-run-1" {
+		t.Fatalf("head pods = %v, want run-run-1", logs.headPods)
 	}
-	if logs.limit[0] != MaxArtifactLogBytes {
-		t.Fatalf("log limit = %d, want %d", logs.limit[0], MaxArtifactLogBytes)
+	if logs.headLimits[0] != MaxArtifactTraceBytes {
+		t.Fatalf("head limit = %d, want %d", logs.headLimits[0], MaxArtifactTraceBytes)
+	}
+	if len(logs.tailPods) != 1 || logs.tailPods[0] != "run-run-1" {
+		t.Fatalf("tail pods = %v, want run-run-1", logs.tailPods)
+	}
+	if logs.tailLimits[0] != MaxArtifactLogBytes {
+		t.Fatalf("tail limit = %d, want %d", logs.tailLimits[0], MaxArtifactLogBytes)
+	}
+}
+
+// A completion larger than the old 16 KiB tail is one JSON line. It must still
+// be posted, cut at the answer cap, rather than reported as missing.
+func TestHandoffPostsALongAnswerTruncatedThroughTheReadPath(t *testing.T) {
+	long := strings.Repeat("long answer ", 2000)
+	payload, err := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{"message": map[string]string{"content": long}}},
+	})
+	if err != nil {
+		t.Fatalf("marshal completion: %v", err)
+	}
+	log := "agento-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n" +
+		"agento-run: completion " + string(payload) + "\n" +
+		"agento-run-completion: ok\n"
+
+	b := &fakeBoard{item: board.Item{Column: "Review"}}
+	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+	svc.Logs = &fakeLogs{log: log, tailLines: 200}
+	svc.LangfuseURL = "http://localhost:3000"
+
+	if _, err := svc.Handoff(context.Background(), request()); err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	body := b.comments[0]
+	if !strings.Contains(body, truncationNote) {
+		t.Fatalf("comment does not carry %q: %q", truncationNote, body)
+	}
+	if strings.Contains(body, "not attached") || strings.Contains(body, "completion was not found") {
+		t.Fatalf("comment claims the completion is missing: %q", body)
+	}
+	if !strings.Contains(body, "long answer") {
+		t.Fatalf("comment does not carry the answer: %q", body)
+	}
+	if !strings.Contains(body, "http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1") {
+		t.Fatalf("comment does not carry the trace link: %q", body)
+	}
+}
+
+// The trace line is first in the log. A tail-only read loses it after 200
+// lines, so the separate head read must supply the link.
+func TestHandoffFindsTheTraceLineBeyondTheTailWindow(t *testing.T) {
+	var log strings.Builder
+	log.WriteString("agento-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n")
+	for i := 0; i < 250; i++ {
+		fmt.Fprintf(&log, "filler line %d\n", i)
+	}
+	log.WriteString(`agento-run: completion {"choices":[{"message":{"content":"after many lines"}}]}` + "\n")
+
+	b := &fakeBoard{item: board.Item{Column: "Review"}}
+	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+	svc.Logs = &fakeLogs{log: log.String(), tailLines: 200}
+	svc.LangfuseURL = "http://localhost:3000"
+
+	if _, err := svc.Handoff(context.Background(), request()); err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	body := b.comments[0]
+	if !strings.Contains(body, "after many lines") {
+		t.Fatalf("comment does not carry the answer: %q", body)
+	}
+	if !strings.Contains(body, "http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1") {
+		t.Fatalf("comment does not carry the trace link: %q", body)
+	}
+}
+
+// When the completion is older than the bounded tail, the comment must say
+// the log exceeded the bound, not claim the completion was never there.
+func TestHandoffReportsALogLargerThanTheReadBound(t *testing.T) {
+	log := `agento-run: completion {"choices":[{"message":{"content":"unreachable"}}]}` + "\n" +
+		strings.Repeat("x", MaxArtifactLogBytes+1024) + "\n"
+
+	b := &fakeBoard{item: board.Item{Column: "Review"}}
+	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+	svc.Logs = &fakeLogs{log: log, tailLines: 200}
+
+	if _, err := svc.Handoff(context.Background(), request()); err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	body := b.comments[0]
+	for _, want := range []string{"- Output: not attached", "larger than the 1 MiB read bound"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("comment = %q, want %q", body, want)
+		}
+	}
+	if strings.Contains(body, "completion was not found") {
+		t.Fatalf("comment wrongly claims the completion is absent: %q", body)
+	}
+}
+
+func TestHandoffReportsAGenuinelyMissingCompletion(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Column: "Review"}}
+	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+	svc.Logs = &fakeLogs{log: "agento-run: calling the model\nagento-run-completion: ok\n"}
+
+	if _, err := svc.Handoff(context.Background(), request()); err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	body := b.comments[0]
+	if !strings.Contains(body, "completion was not found in the run pod's log") {
+		t.Fatalf("comment = %q, want the missing completion named", body)
+	}
+	if strings.Contains(body, "larger than the 1 MiB read bound") {
+		t.Fatalf("comment wrongly claims the log exceeded the bound: %q", body)
 	}
 }
 
@@ -405,7 +549,7 @@ func TestHandoffOmitsTheTraceLinkWithoutLangfuse(t *testing.T) {
 func TestHandoffStillCommentsWhenTheLogCannotBeRead(t *testing.T) {
 	b := &fakeBoard{item: board.Item{Column: "Review"}}
 	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
-	svc.Logs = &fakeLogs{err: errors.New("pods/log is forbidden")}
+	svc.Logs = &fakeLogs{err: errors.New("pods/log is forbidden"), headErr: errors.New("pods/log is forbidden")}
 
 	outcome, err := svc.Handoff(context.Background(), request())
 	if err != nil {

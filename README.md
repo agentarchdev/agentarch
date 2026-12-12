@@ -69,10 +69,10 @@ design documents at the root; it is not what `deploy/` installs.
   pointer. The platform owns that list; an empty list publishes nothing, so a
   team's merged folder is not live until the platform adds it. A merged change
   reaches the next run with no restart.
-- `factoryctl board-view` creates or updates a GitHub Projects v2 view from a
-  workspace's board settings, idempotent by view name. It writes only the view:
-  columns are the project's existing `Status` options and are never created by
-  the platform. `--dry-run` prints the GraphQL without calling GitHub.
+- `factoryctl board-view` creates or updates a GitHub Projects v2 view from the
+  flags you pass it, idempotent by view name. It writes only the view: columns
+  are the project's existing `Status` options and are never created by the
+  platform. `--dry-run` prints the GraphQL without calling GitHub.
 - A create resolves its agent from the workspace's current snapshot before it
   mints a key or creates a pod, records `config_version`, and defaults an
   omitted `model` to the agent's (`model_source=agent`) or records an explicit

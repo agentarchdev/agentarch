@@ -198,8 +198,9 @@ func (permanentError) Is(target error) bool { return target == ErrPermanent }
 // the output is absent; the card still gets its comment.
 const artifactTimeout = 5 * time.Second
 
-// readArtifact reads the run pod's tail and extracts what the card can show.
-// Every failure becomes a reason in the comment, never a handoff error.
+// readArtifact reads the run pod's head for the trace line and its tail for
+// the completion. Every failure becomes a reason in the comment, never a
+// handoff error.
 func (s *Service) readArtifact(ctx context.Context, runID string) Artifact {
 	if strings.TrimSpace(runID) == "" {
 		return Artifact{Absent: "the run has no id, so no pod log could be found"}
@@ -209,11 +210,26 @@ func (s *Service) readArtifact(ctx context.Context, runID string) Artifact {
 	}
 	readCtx, cancel := context.WithTimeout(ctx, artifactTimeout)
 	defer cancel()
-	log, err := s.Logs.Tail(readCtx, "run-"+runID, MaxArtifactLogBytes)
-	if err != nil {
-		return Artifact{Absent: "the run pod's log could not be read"}
+
+	pod := "run-" + runID
+	// Read the tail first: the answer matters more than the link, and a slow
+	// head read must not consume the whole budget before the tail is tried.
+	tail, tailErr := s.Logs.Tail(readCtx, pod, MaxArtifactLogBytes)
+	head, headErr := s.Logs.Head(readCtx, pod, MaxArtifactTraceBytes)
+	if tailErr != nil {
+		// The answer read failed, but a successful head can still supply the
+		// trace link; the missing-output reason stays honest.
+		missing := Artifact{Absent: "the run pod's log could not be read"}
+		if headErr == nil {
+			missing.TraceURL = traceURL(head.Text, "", s.LangfuseURL)
+		}
+		return missing
 	}
-	return BuildArtifact(log, s.LangfuseURL)
+	headLog := ""
+	if headErr == nil {
+		headLog = head.Text
+	}
+	return buildArtifact(headLog, tail.Text, tail.Truncated, s.LangfuseURL)
 }
 
 // Body is the comment text. It names the run id because that id is also the
