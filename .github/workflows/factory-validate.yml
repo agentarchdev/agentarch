@@ -15,12 +15,14 @@ name: factory-validate
 #       secrets:
 #         validator-token: ${{ secrets.VALIDATOR_TOKEN }}
 #
-# The validator repository is private. actions/checkout runs with the caller's
-# GITHUB_TOKEN, which is scoped to the caller repository and cannot read this
-# one, so a caller in another repository must supply validator-token: a
-# fine-grained PAT with Contents: Read on this repository, or a GitHub App
-# installation token. A caller in this repository may omit it and the step
-# falls back to the caller's token.
+# The validator repository is private, so two things are needed:
+#  1. Its Actions access setting must allow workflows from the caller's
+#     repository. With access none, the run fails before any job.
+#  2. actions/checkout runs with the caller's GITHUB_TOKEN, which is scoped to
+#     the caller repository and cannot read this one, so the caller must supply
+#     validator-token: a fine-grained PAT with Contents: Read on this
+#     repository, or a GitHub App installation token. A caller in this
+#     repository may omit it and the step falls back to the caller's token.
 #
 # The workflow also needs a GitHub-hosted runner, Go 1.27, and network access
 # to github.com and proxy.golang.org: there is no published factoryctl image.

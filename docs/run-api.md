@@ -239,8 +239,9 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
   does not filter, so the limit does not bite here; a future lookup that
   filters on a field value has to settle it first.
 - **GitHub's App semantics are unobserved.** A static-token handoff has run
-  against a live project (move, read-back, comment, read-back, restore;
-  `ledger/evidence/board-smoke-live.md`), but not through an App installation.
+  against a live project (move, read-back, comment, read-back, restore; the
+  live board-smoke record is kept outside this repository), but not through an
+  App installation.
   Concurrent-writer behaviour, read-after-write visibility for comments under
   an App token, and rate-limit responses are not recorded; the automated check
   exercises a stub that answers the same GraphQL shapes.
@@ -393,7 +394,7 @@ Check 6 has two parts, and they use two different traces on purpose:
 
 Prompt and completion bodies are not recorded for the run's own span; the
 runner does not emit them and LiteLLM's spans do not carry them. The redaction
-boundary is documented in `ledger/evidence/phase6-telemetry.md`.
+boundary is documented in the telemetry evidence kept outside this repository.
 
 ## Retention, scale, and durability
 

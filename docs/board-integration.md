@@ -410,7 +410,8 @@ GitHub project, on 2026-12-11T21:09Z, with a static token: it moved a card,
 read the column back, commented, read the comment back, and restored the
 column, so the schema, the field and option ids, and both read-backs are
 observed. The App installation path is still unobserved, and so are concurrent
-writers and rate limits. The record is `ledger/evidence/board-smoke-live.md`.
+writers and rate limits. The live board-smoke record is kept outside this
+repository.
 
 ### Limits
 

@@ -2,8 +2,8 @@
 
 This document is the target stack, not the installed platform. Each entry in
 the [reference stack](#2-reference-open-source-stack) carries a status against
-the shipped tree; `ledger/evidence/reference-stack-usage.md` records the
-evidence and the gaps behind every status.
+the shipped tree; the evidence and gaps behind every status are kept outside
+this repository.
 
 ## 1. High-Level Topology
 The platform is structured into five decoupled planes running on Kubernetes:

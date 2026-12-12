@@ -55,11 +55,10 @@ These capabilities are **specified but not shipped** in this slice: project
 and board settings, per-team run policy (timeout, budget cap, approval gate),
 runtimes a team pins by digest, skill content, and MCP servers. The loader does
 not accept them: a file naming them fails validation with the file and field.
-They are specified separately, in the workstream's
-[company-config-repo.md](document://ledger/specs/company-config-repo.md)
-(`ledger/specs/company-config-repo.md`, kept outside this repository), and
-nothing there is approved or built. Until it is, they must not be treated as
-available from the tree, the CLI, or the chart.
+Their specification is kept outside this repository; it is proposed, not
+approved, and nothing in this repository depends on it. Until it is approved
+and implemented, these capabilities must not be treated as available from the
+tree, the CLI, or the chart.
 
 The source tree is:
 
@@ -182,8 +181,8 @@ factory/ws-acceptance/agents/agent-acceptance.yaml: field "runtime": unknown run
 ### In the configuration repository
 
 A company's configuration repository does not copy the loader: it calls
-`.github/workflows/factory-validate.yml` in this repository, which is a
-`workflow_call` workflow. The caller's tree is checked out, the validator is
+`.github/workflows/factory-validate.yml` in the platform repository, which is
+a `workflow_call` workflow. The caller's tree is checked out, the validator is
 checked out at a ref the caller pins, and the same command runs.
 
 ```yaml
@@ -195,11 +194,17 @@ on:
     branches: [main]
 jobs:
   validate:
-    uses: bolacha/agento/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
+    uses: acme/agento/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
+      validator-repository: acme/agento      # the platform repository
       validator-ref: 0123456789abcdef0123456789abcdef01234567
+    secrets:
+      validator-token: ${{ secrets.VALIDATOR_TOKEN }}   # Contents: Read on acme/agento
 ```
+
+`acme/agento` stands for the platform repository: the company's copy of this
+repository, in the same organization as the config repository.
 
 Inputs:
 
@@ -207,16 +212,58 @@ Inputs:
 | --- | --- | --- |
 | `source-path` | `.` | The tree inside the caller repository. |
 | `validator-ref` | `main` | The validator commit or branch. Pin a commit so review and publish run the same loader. |
-| `validator-repository` | `bolacha/agento` | Override only to use a mirror or fork. |
+| `validator-repository` | `bolacha/agento` | Defaults to this repository. A company copy passes its own platform repository. |
 | `go-version` | `1.27.x` | Toolchain for the validator module. |
 
 The workflow needs a GitHub-hosted Ubuntu runner, Go 1.27 through
 `actions/setup-go`, and network access to `github.com` and
-`proxy.golang.org` for the validator's module graph. There is no published
-`factoryctl` image, so a config repository with no egress to the Go proxy must
-vendor the validator or copy the steps onto its own runner; the reusable
-workflow cannot target a self-hosted runner. `permissions: contents: read` is
-enough, and the workflow receives no secrets.
+`proxy.golang.org` for the validator's module graph.
+
+**Access to the validator.** Two things must be true before a caller in another
+repository can use this workflow.
+
+1. **The validator repository must allow the call.** Its Actions settings must
+   configure *Access* for workflows outside the repository. When access is
+   none, a caller fails before any job, with no job logs, and the run page says
+   "This run likely failed because of a workflow file issue". In a company
+   installation, the platform repository and the config repositories share an
+   organization, so the platform owner sets the platform repository's access
+   to that organization.
+2. **The caller must supply a token that can read the validator repository.**
+   `actions/checkout` runs with the caller's `GITHUB_TOKEN`, which is scoped to
+   the caller repository and cannot read a private validator. Pass one secret:
+   `validator-token`, a fine-grained personal access token with **Contents:
+   Read** on the platform repository, or a GitHub App installation token
+   installed on it with the same permission. The workflow uses it only for the
+   validator checkout; the caller's tree checkout and the validation use the
+   caller's token. Store the value as the config repository's
+   `VALIDATOR_TOKEN` secret.
+
+With access allowed and no token, the job starts and the validator checkout
+fails (observed):
+
+```text
+remote: Repository not found.
+##[error]fatal: repository 'https://github.com/bolacha/agento/' not found
+The process '/usr/bin/git' failed with exit code 128
+```
+
+Where the token comes from depends on who owns the two repositories:
+
+- **Same organization.** Store it once as an organization secret and grant it
+  to the config repositories that call the workflow.
+- **Different organizations.** A private validator cannot be shared with an
+  unrelated organization: the access policy has no cross-organization setting,
+  and organization secrets do not cross organizations either. Use a public
+  mirror or fork of the platform repository, vendor the validator, or copy the
+  four steps. A public mirror needs no `validator-token`.
+
+`permissions: contents: read` is enough for the caller's tree and the run; the
+workflow accepts no other secrets. A caller in the validator repository itself
+may omit the secret, because the step falls back to the caller's `GITHUB_TOKEN`.
+There is no published `factoryctl` image, and a reusable workflow cannot target
+a self-hosted runner. A config repository with no egress to the Go proxy must
+vendor the module cache or copy the steps.
 
 A tree that would not load fails the pull request with the same file-and-field
 finding `make factory-validate` prints, so the bad definition never reaches the

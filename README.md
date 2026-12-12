@@ -52,8 +52,8 @@ design documents at the root; it is not what `deploy/` installs.
 - `cmd/board-smoke` performs the same handoff once against a live project.
   A live run with a static token at `2026-12-11T21:09Z` proved the GraphQL
   shapes and both read-backs. The GitHub App installation path remains
-  unverified. See [docs/board-smoke.md](docs/board-smoke.md) and
-  [ledger/evidence/board-smoke-live.md](ledger/evidence/board-smoke-live.md).
+  unverified. See [docs/board-smoke.md](docs/board-smoke.md); the live
+  board-smoke record is kept outside this repository.
 
 **Team-owned configuration**
 
@@ -137,7 +137,7 @@ built.
 ├── docs/                            # Run API, dev environment, secrets, board
 ├── factory/                         # Team-owned agent definitions and catalogue
 ├── scripts/                         # Acceptance, OpenAPI check, dev helpers
-├── ledger/                          # Evidence and promise records
+├── ledger/                          # Local evidence records (not committed)
 ├── Makefile
 ├── Chart.yaml                       # Target design, not the runnable chart
 ├── values-local.yaml                # Target design, not the runnable profile
