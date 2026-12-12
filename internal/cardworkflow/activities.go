@@ -1,0 +1,135 @@
+package cardworkflow
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+
+	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/delivery"
+	"github.com/agentarchdev/agentarch/internal/runcreate"
+	"github.com/agentarchdev/agentarch/internal/runs"
+)
+
+// RunCreator is the one run-creation path. The card workflow reaches it
+// through this interface so a test can decide what a run start returns.
+type RunCreator interface {
+	Create(ctx context.Context, req runcreate.Request, idempotencyKey, requestHash string) (runcreate.Result, error)
+}
+
+// Activities are the card workflow's side effects: the delivery record, the
+// board mirror, and a run start. The workflow holds no credential itself.
+type Activities struct {
+	Creator    RunCreator
+	Board      board.Board
+	Deliveries delivery.Recorder
+	Logger     *slog.Logger
+}
+
+// StartRunRequest is what a stage needs to start one run.
+type StartRunRequest struct {
+	Card       CardRef
+	Stage      string
+	Role       string
+	Agent      string
+	ClaimID    string
+	DeliveryID string
+}
+
+// StartRunResult names the run the stage started.
+type StartRunResult struct {
+	RunID string
+}
+
+// UnconfiguredStageRequest is the one-time comment for a column the squad does
+// not configure.
+type UnconfiguredStageRequest struct {
+	Card   CardRef
+	Column string
+}
+
+// RecordDelivery marks a delivery handled and reports whether it was the
+// first. The record outlives the workflow, so a redelivery that arrives after
+// the workflow closed is still a duplicate.
+func (a *Activities) RecordDelivery(ctx context.Context, deliveryID string) (bool, error) {
+	if a.Deliveries == nil {
+		return false, errors.New("cardworkflow: no delivery recorder")
+	}
+	return a.Deliveries.Record(ctx, deliveryID)
+}
+
+// StartRun creates one run for a stage. The idempotency key is the claim plus
+// the stage, so a retried activity replays the run it already created instead
+// of creating a second one.
+func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRunResult, error) {
+	if a.Creator == nil {
+		return StartRunResult{}, errors.New("cardworkflow: no run creator")
+	}
+	reference := &runs.ExternalRef{
+		Provider: "github",
+		Board:    req.Card.Project,
+		Item:     req.Card.Item,
+	}
+	request := runcreate.Request{
+		WorkspaceID: req.Card.Workspace,
+		ProjectID:   req.Card.Project,
+		SpecID:      req.Card.Item,
+		Agent:       req.Agent,
+		ExternalRef: reference,
+		Stage:       req.Stage,
+		Role:        req.Role,
+		Parent:      "",
+		ClaimID:     req.ClaimID,
+	}
+	result, err := a.Creator.Create(ctx, request, claimStageKey(req.ClaimID, req.Stage), requestHash(request))
+	if err != nil {
+		if a.Logger != nil {
+			a.Logger.Error("card stage could not start a run",
+				"claim_id", req.ClaimID, "stage", req.Stage, "error", err)
+		}
+		return StartRunResult{}, err
+	}
+	return StartRunResult{RunID: result.Creation.Run.ID}, nil
+}
+
+// CommentNoStage posts one comment for an unconfigured column. The marker is
+// the column, so a retry or a repeat event does not post it twice.
+func (a *Activities) CommentNoStage(ctx context.Context, req UnconfiguredStageRequest) error {
+	if a.Board == nil {
+		return nil
+	}
+	body := fmt.Sprintf(
+		"No stage is configured for column %q, so this move started nothing. A workspace configures stages in squad.yaml.",
+		req.Column,
+	)
+	return a.Board.Comment(ctx, itemRef(req.Card), body, "stage-unconfigured:"+req.Column)
+}
+
+func itemRef(card CardRef) board.ItemRef {
+	return board.ItemRef{Board: card.Project, Item: card.Item}
+}
+
+// claimStageKey is the Idempotency-Key for one stage of one claim.
+func claimStageKey(claimID, stage string) string {
+	return claimID + "/" + stage
+}
+
+// requestHash is a stable digest of the fields a stage start sets, so two
+// different requests cannot replay each other under one key.
+func requestHash(req runcreate.Request) string {
+	parts := []string{
+		req.WorkspaceID,
+		req.ProjectID,
+		req.SpecID,
+		req.Agent,
+		req.Stage,
+		req.Role,
+		req.ClaimID,
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:])
+}

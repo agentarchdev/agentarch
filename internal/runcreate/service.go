@@ -68,6 +68,13 @@ type Request struct {
 	BudgetUSD      *float64
 	TimeoutSeconds *int
 	ExternalRef    *runs.ExternalRef
+	// Stage, Role, Parent and ClaimID describe a run the card workflow
+	// started. They travel on the run record and the workflow input only; the
+	// public request body does not accept them.
+	Stage   string
+	Role    string
+	Parent  string
+	ClaimID string
 }
 
 // Result is a created or replayed run and the metric label for it.
@@ -273,6 +280,10 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		PodName:   "run-" + id,
 		CreatedAt: now,
 		UpdatedAt: now,
+		Stage:     req.Stage,
+		Role:      req.Role,
+		Parent:    req.Parent,
+		ClaimID:   req.ClaimID,
 	}
 
 	// The key is minted before the pod exists, so it gets the Sandbox lifetime
