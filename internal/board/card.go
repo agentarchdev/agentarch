@@ -15,3 +15,10 @@ type Card struct {
 type CardReader interface {
 	ReadCard(ctx context.Context, ref ItemRef) (Card, error)
 }
+
+// ColumnReader resolves the columns a policy names to the provider's stable
+// option ids. A delivery names a column, and a later move needs its id, so the
+// card workflow pins the ids from the board once and keeps them.
+type ColumnReader interface {
+	ResolveColumns(ctx context.Context, ref ItemRef, names []string) (map[string]string, error)
+}

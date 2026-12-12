@@ -52,6 +52,35 @@ func TestRecordWritesTheProviderID(t *testing.T) {
 	}
 }
 
+func TestHandledDoesNotWrite(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	recorder := K8s{Client: client, Namespace: testNamespace}
+	ctx := context.Background()
+
+	handled, err := recorder.Handled(ctx, "d1")
+	if err != nil {
+		t.Fatalf("Handled() unexpected error: %v", err)
+	}
+	if handled {
+		t.Fatal("Handled() reported an unrecorded delivery as handled")
+	}
+	if _, err := client.CoreV1().ConfigMaps(testNamespace).
+		Get(ctx, Name("d1"), metav1.GetOptions{}); err == nil {
+		t.Fatal("Handled() wrote a record")
+	}
+
+	if _, err := recorder.Record(ctx, "d1"); err != nil {
+		t.Fatalf("Record() unexpected error: %v", err)
+	}
+	handled, err = recorder.Handled(ctx, "d1")
+	if err != nil {
+		t.Fatalf("Handled() unexpected error: %v", err)
+	}
+	if !handled {
+		t.Fatal("Handled() missed a recorded delivery")
+	}
+}
+
 func TestRecordRefusesAnEmptyID(t *testing.T) {
 	recorder := K8s{Client: fake.NewSimpleClientset(), Namespace: testNamespace}
 	if _, err := recorder.Record(context.Background(), "  "); err == nil {

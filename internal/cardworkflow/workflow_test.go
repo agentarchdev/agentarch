@@ -42,6 +42,12 @@ func (f *fakeRecorder) count() int {
 	return len(f.calls)
 }
 
+func (f *fakeRecorder) Handled(_ context.Context, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.seen[id], nil
+}
+
 // alreadyRecorded answers every delivery as a duplicate, which is what a
 // redelivery sees after the workflow closed and forgot the id.
 type alreadyRecorded struct{ calls int }
@@ -49,6 +55,10 @@ type alreadyRecorded struct{ calls int }
 func (f *alreadyRecorded) Record(context.Context, string) (bool, error) {
 	f.calls++
 	return false, nil
+}
+
+func (f *alreadyRecorded) Handled(context.Context, string) (bool, error) {
+	return true, nil
 }
 
 type fakeCreator struct {
@@ -77,6 +87,7 @@ func (f *fakeCreator) count() int {
 type fakeBoard struct {
 	mu       sync.Mutex
 	comments []string
+	resolved []string
 }
 
 func (f *fakeBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
@@ -85,6 +96,23 @@ func (f *fakeBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
 
 func (f *fakeBoard) Move(context.Context, board.ItemRef, string) error {
 	return errors.New("fakeBoard: Move is not used")
+}
+
+func (f *fakeBoard) ResolveColumns(_ context.Context, _ board.ItemRef, names []string) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resolved = append(f.resolved, names...)
+	ids := make(map[string]string, len(names))
+	for _, name := range names {
+		ids[name] = "option-" + name
+	}
+	return ids, nil
+}
+
+func (f *fakeBoard) resolvedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.resolved)
 }
 
 func (f *fakeBoard) Comment(_ context.Context, _ board.ItemRef, _ string, marker string) error {
@@ -162,9 +190,40 @@ func event(deliveryID, column string) CardEvent {
 	}
 }
 
+// The board answers option ids once per card, on the first event that starts a
+// run. A later event reads what the state already pinned.
+func TestColumnsArePinnedOncePerCard(t *testing.T) {
+	board := &fakeBoard{}
+	creator := &fakeCreator{}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board)}
+	in := testInput()
+	events := []CardEvent{event("d1", "development"), event("d2", "done")}
+	if err := run(t, in, events, acts); err != nil {
+		t.Fatalf("CardWorkflow() unexpected error: %v", err)
+	}
+	if board.resolvedCount() != len(in.Columns) {
+		t.Fatalf("resolved %d columns, want %d", board.resolvedCount(), len(in.Columns))
+	}
+}
+
+func TestPinStoresTheResolvedIDs(t *testing.T) {
+	in := testInput()
+	state := newState(in)
+	if pinned(state, in) {
+		t.Fatal("pinned() on a fresh state: want false")
+	}
+	pin(&state, map[string]string{"development": "OPT_dev", "done": "OPT_done"})
+	if !pinned(state, in) {
+		t.Fatal("pinned() after pin(): want true")
+	}
+	if state.Options["development"] != "OPT_dev" || state.Options["done"] != "OPT_done" {
+		t.Fatalf("options = %+v, want the resolved ids", state.Options)
+	}
+}
+
 func TestOneEventStartsOneRun(t *testing.T) {
 	creator := &fakeCreator{}
-	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Board: &fakeBoard{}}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(&fakeBoard{})}
 	if err := run(t, testInput(), []CardEvent{event("d1", "development")}, acts); err != nil {
 		t.Fatalf("CardWorkflow() unexpected error: %v", err)
 	}
@@ -192,7 +251,7 @@ func TestOneEventStartsOneRun(t *testing.T) {
 func TestDuplicateDeliveryIsOneRun(t *testing.T) {
 	creator := &fakeCreator{}
 	recorder := &fakeRecorder{}
-	acts := &Activities{Creator: creator, Deliveries: recorder, Board: &fakeBoard{}}
+	acts := &Activities{Creator: creator, Deliveries: recorder, Boards: boardFor(&fakeBoard{})}
 	events := []CardEvent{event("d1", "development"), event("d1", "development")}
 	if err := run(t, testInput(), events, acts); err != nil {
 		t.Fatalf("CardWorkflow() unexpected error: %v", err)
@@ -211,7 +270,7 @@ func TestDuplicateDeliveryIsOneRun(t *testing.T) {
 func TestRedeliveryAfterTheWorkflowForgotStartsNothing(t *testing.T) {
 	creator := &fakeCreator{}
 	recorder := &alreadyRecorded{}
-	acts := &Activities{Creator: creator, Deliveries: recorder, Board: &fakeBoard{}}
+	acts := &Activities{Creator: creator, Deliveries: recorder, Boards: boardFor(&fakeBoard{})}
 	if err := run(t, testInput(), []CardEvent{event("d1", "development")}, acts); err != nil {
 		t.Fatalf("CardWorkflow() unexpected error: %v", err)
 	}
@@ -226,7 +285,7 @@ func TestRedeliveryAfterTheWorkflowForgotStartsNothing(t *testing.T) {
 // One stage starts one run, however many moves arrive for it.
 func TestOneStageStartsOneRun(t *testing.T) {
 	creator := &fakeCreator{}
-	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Board: &fakeBoard{}}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(&fakeBoard{})}
 	events := []CardEvent{event("d1", "development"), event("d2", "development")}
 	if err := run(t, testInput(), events, acts); err != nil {
 		t.Fatalf("CardWorkflow() unexpected error: %v", err)
@@ -240,7 +299,7 @@ func TestOneStageStartsOneRun(t *testing.T) {
 func TestUnconfiguredColumnCommentsOnce(t *testing.T) {
 	creator := &fakeCreator{}
 	mirror := &fakeBoard{}
-	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Board: mirror}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(mirror)}
 	events := []CardEvent{event("d1", "nowhere"), event("d2", "nowhere")}
 	if err := run(t, testInput(), events, acts); err != nil {
 		t.Fatalf("CardWorkflow() unexpected error: %v", err)
@@ -261,7 +320,7 @@ func TestUnconfiguredColumnCommentsOnce(t *testing.T) {
 func TestNoneStageDoesNothing(t *testing.T) {
 	creator := &fakeCreator{}
 	mirror := &fakeBoard{}
-	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Board: mirror}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(mirror)}
 	if err := run(t, testInput(), []CardEvent{event("d1", "done")}, acts); err != nil {
 		t.Fatalf("CardWorkflow() unexpected error: %v", err)
 	}
@@ -283,4 +342,9 @@ func TestClaimKeyIsDeterministic(t *testing.T) {
 	if want := "card-ws-7-PVTI_1"; first.Key() != want {
 		t.Fatalf("key = %q, want %q", first.Key(), want)
 	}
+}
+
+// boardFor returns a resolver for one fake board.
+func boardFor(adapter board.Board) BoardFor {
+	return func(context.Context, string) (board.Board, error) { return adapter, nil }
 }

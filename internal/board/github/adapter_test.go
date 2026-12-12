@@ -309,6 +309,34 @@ func TestMoveResolvesTheOptionAndConfirmsReadBack(t *testing.T) {
 	requireCall(t, requests[2], wantProjectItemQuery, itemVariablesFor("PVTI_1"))
 }
 
+func TestResolveColumnsMapsNamesToOptionIDs(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: projectItemTodo})
+	adapter := newAdapter(t, fake, srv)
+
+	resolved, err := adapter.ResolveColumns(context.Background(), testRef, []string{"Todo", "Done"})
+	if err != nil {
+		t.Fatalf("ResolveColumns() unexpected error: %v", err)
+	}
+	want := map[string]string{"Todo": "opt_todo", "Done": "opt_done"}
+	if !reflect.DeepEqual(resolved, want) {
+		t.Fatalf("resolved = %+v, want %+v", resolved, want)
+	}
+	requests := fake.captured()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(requests))
+	}
+	requireCall(t, requests[0], wantProjectItemQuery, itemVariablesFor("PVTI_1"))
+}
+
+func TestResolveColumnsUnknownColumn(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: projectItemTodo})
+	adapter := newAdapter(t, fake, srv)
+
+	if _, err := adapter.ResolveColumns(context.Background(), testRef, []string{"Blocked"}); !errors.Is(err, board.ErrColumnAbsent) {
+		t.Fatalf("ResolveColumns() error = %v, want ErrColumnAbsent", err)
+	}
+}
+
 func TestMoveUnknownColumn(t *testing.T) {
 	fake, srv := newFakeServer(t, responseSpec{body: projectItemTodo})
 	adapter := newAdapter(t, fake, srv)

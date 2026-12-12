@@ -114,6 +114,20 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent) er
 		return nil
 	}
 
+	// Pin the board's option ids once, on the first event that will start
+	// something. A move planned later reads the id, so a rename on the board
+	// cannot retarget a card this workflow already decided about.
+	if !pinned(*state, in) {
+		var resolved map[string]string
+		if err := workflow.ExecuteActivity(actx, (*Activities).PinColumns, PinColumnsRequest{
+			Card:    in.Card,
+			Columns: columns(in),
+		}).Get(actx, &resolved); err != nil {
+			return err
+		}
+		pin(state, resolved)
+	}
+
 	var started StartRunResult
 	// The claim id is the card key the workflow was started with, which is
 	// also its workflow id. Reading it from the state keeps it identical in a

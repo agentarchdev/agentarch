@@ -39,7 +39,7 @@ would.
 
 | Secret | Keys | Source |
 | --- | --- | --- |
-| `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true` (`deploy/charts/control-plane/templates/deployment.yaml:96-103`). |
+| `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey` and `githubWebhookSecret` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true` (`deploy/charts/control-plane/templates/deployment.yaml:96-103`). `githubWebhookSecret` signs board deliveries and is absent in local development, where acceptance supplies it directly. |
 | `agentarch-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `langfuse-init` | `LANGFUSE_INIT_ORG_*`, `LANGFUSE_INIT_PROJECT_*`, `LANGFUSE_INIT_USER_*` | Generated once (`pk-lf-`/`sk-lf-` keys). Langfuse's headless init consumes it through `langfuse.additionalEnvFrom`. |
 | `langfuse-otel-auth` | `LANGFUSE_OTLP_AUTH` | Always derived from `langfuse-init` as `base64(public:secret)`, so deleting this Secret repairs the exporter instead of leaving a stale pair. |
@@ -110,6 +110,7 @@ run starts.
 | `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
+| `GITHUB_WEBHOOK_SECRET` | Secret key `githubWebhookSecret`, optional | HMAC-SHA256 secret the board signs deliveries with. Absent, `POST /v1/hooks/github` answers 503 and no delivery is accepted. |
 | `AGENTARCH_CLAIMS_PRIVATE_KEY` | Secret key `claimsPrivateKey`, optional | PEM-encoded P-256 signing key. Absent, the binary generates an ephemeral key, or refuses to start when `AGENTARCH_ENV=production`. `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` takes a path instead, for a mounted volume. |
 
 The chart does not set `AGENTARCH_ENV`, `AGENTARCH_CLAIMS_ISSUER`, or

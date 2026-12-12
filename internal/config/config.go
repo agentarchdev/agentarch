@@ -199,6 +199,13 @@ func SandboxNamespace() (string, error) {
 	return raw, nil
 }
 
+// GitHubWebhookSecret returns GITHUB_WEBHOOK_SECRET, the shared secret the
+// board signs its deliveries with. Empty disables the hook: an installation
+// that has not registered a webhook should not accept one.
+func GitHubWebhookSecret() (string, error) {
+	return serviceToken("GITHUB_WEBHOOK_SECRET")
+}
+
 // BoardProvider returns BOARD_PROVIDER. Empty means the deployment lands no
 // handoffs, which is what a stack without a board runs.
 func BoardProvider() (string, error) {

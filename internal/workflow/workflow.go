@@ -105,6 +105,13 @@ type Input struct {
 	// configuration pinned at create, so a team file cannot aim a run at
 	// another repository.
 	Repository string `json:"repository,omitempty"`
+	// Stage, Role, ClaimID and Parent are set when a card started the run.
+	// They are the run's provenance: which column asked for it, under which
+	// squad role, for which claim.
+	Stage   string `json:"stage,omitempty"`
+	Role    string `json:"role,omitempty"`
+	ClaimID string `json:"claim_id,omitempty"`
+	Parent  string `json:"parent,omitempty"`
 	// CardTitle, CardBody and CardURL are the card read after approval. The
 	// body is untrusted run input; it is never part of the public run read.
 	CardTitle string `json:"card_title,omitempty"`
@@ -140,6 +147,10 @@ func InputFromRequest(req runs.StartRequest) Input {
 		SkillsConfigMap: req.SkillsConfigMap,
 		MCPServers:      req.MCPServers,
 		Repository:      req.Repository,
+		Stage:           req.Run.Stage,
+		Role:            req.Run.Role,
+		ClaimID:         req.Run.ClaimID,
+		Parent:          req.Run.Parent,
 	}
 }
 
@@ -173,6 +184,10 @@ func (in Input) run() runs.Run {
 		Definition:     in.Definition,
 		CreatedAt:      in.CreatedAt,
 		UpdatedAt:      in.CreatedAt,
+		Stage:          in.Stage,
+		Role:           in.Role,
+		ClaimID:        in.ClaimID,
+		Parent:         in.Parent,
 	}
 }
 
