@@ -25,6 +25,7 @@ variable named, before any clone.
 | `AGENTARCH_CARD_URL` | Card URL, linked from the pull request | no |
 | `AGENTARCH_INSTRUCTIONS` | The agent's trusted workspace prompt | no |
 | `AGENTARCH_SKILLS_DIR` | `/skills` when skill content is mounted | no |
+| `AGENTARCH_SKILLS` | Comma-separated skill names the agent selected | no |
 | `AGENTARCH_MCP_CONFIG` | `/run/secrets/mcp.json` when MCP servers are declared | no |
 | `AGENTARCH_MODEL` | The one model the run key is scoped to | yes |
 | `OPENAI_BASE_URL` | The platform's LiteLLM gateway | yes |
@@ -42,26 +43,32 @@ variable named, before any clone.
    `/workspace/repo` and records the base commit.
 3. Creates the one branch it may push, `agentarch/run-<id>`, and a pre-push
    hook that rejects `main` and tags.
-4. Renders `$HOME/.config/opencode/opencode.json`: a `litellm` provider on the
+4. Materializes the selected skills. The mounted volume is not a directory per
+   skill: it holds `index.json` and content-addressed blobs. For each name in
+   `AGENTARCH_SKILLS` the wrapper reads the index, writes that skill's files to
+   `/workspace/skills/<name>/`, and fails the run when a selected skill is
+   missing from the index or has no `SKILL.md`. An unselected skill is never
+   exposed.
+5. Renders `$HOME/.config/opencode/opencode.json`: a `litellm` provider on the
    platform gateway with `OPENAI_API_KEY`, the model named explicitly (so a
-   single-model key needs no discovery), `skills: ["/skills"]` when content is
-   mounted, the platform `mcpServers` document translated to remote MCP
-   servers, and edit/shell permissions inside the pod.
-5. Writes `/workspace/task.md`: the workspace instructions, the run's rules
+   single-model key needs no discovery), `skills: ["/workspace/skills"]` when
+   skills were materialized, the platform `mcpServers` document translated to
+   remote MCP servers, and edit/shell permissions inside the pod.
+6. Writes `/workspace/task.md`: the workspace instructions, the run's rules
    (branch, never push, never open the pull request, never touch
    `.github/workflows`), then the card in a delimited untrusted section.
-6. Runs `opencode --standalone run --model litellm/<model> ...` with a scrubbed
+7. Runs `opencode --standalone run --model litellm/<model> ...` with a scrubbed
    environment: `GIT_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` and
    `AGENTARCH_CLAIMS_JWT` are removed. The harness can use git locally; it
    cannot authenticate a push.
-7. Copies the baked chart archives into `deploy/charts/` and runs the gate:
+8. Copies the baked chart archives into `deploy/charts/` and runs the gate:
    `go build ./...` and `make verify`.
-8. Refuses a change under `.github/workflows/` (the token has no `workflows`
+9. Refuses a change under `.github/workflows/` (the token has no `workflows`
    permission) and a diff matching a credential shape.
-9. Commits anything left uncommitted, pushes `HEAD:refs/heads/agentarch/run-<id>`,
-   and opens a **draft** pull request against `main` through the REST API. An
-   open pull request for the branch is reused, not duplicated.
-10. Prints the markers the platform parses:
+10. Commits anything left uncommitted, pushes `HEAD:refs/heads/agentarch/run-<id>`,
+    and opens a **draft** pull request against `main` through the REST API. An
+    open pull request for the branch is reused, not duplicated.
+11. Prints the markers the platform parses:
 
 ```text
 agentarch-run: result <one line>

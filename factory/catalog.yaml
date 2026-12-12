@@ -15,6 +15,28 @@ bundles:
     env:
       - name: AGENTARCH_RUNNER
         value: stub-shell
+  coding:
+    # The coding harness. Its image prints the result and pull-request markers
+    # and runs its own gate; the pod carries the resource profile and the
+    # execution cap a checkout needs. Digest-pinned from the runtime-v0.1.0
+    # publish; a tag would make the snapshot's digest lie about what runs.
+    kind: coding
+    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:348ce2ad6354f25652c190c21394e4172951c4bdb7a5e6f4ae5f9288bed58fa3
+    default_model: deepseek-flash
+    models:
+      - deepseek-flash
+      - deepseek-chat
+    skills:
+      - go-testing
+    max_execution_seconds: 2400
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+        ephemeral-storage: 8Gi
 models:
   deepseek-flash:
     provider: deepseek

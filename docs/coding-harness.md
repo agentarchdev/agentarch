@@ -28,10 +28,16 @@ A coding run is a shell run with three additions:
   becomes untrusted task text in `task.md`; an unreadable or empty card fails
   the run with no pod and no spend.
 
-The wrapper clones the repository, runs the model through the run's LiteLLM key
-and the workspace's skills and MCP servers, runs `go build ./...` and
-`make verify`, refuses to touch `.github/workflows`, refuses a diff that looks
-like a credential, pushes `agentarch/run-<id>`, and opens a draft pull request.
+The wrapper clones the repository, materializes the skills the agent selected,
+runs the model through the run's LiteLLM key and the workspace's skills and MCP
+servers, runs `go build ./...` and `make verify`, refuses to touch
+`.github/workflows`, refuses a diff that looks like a credential, pushes
+`agentarch/run-<id>`, and opens a draft pull request.
+
+The skills volume is a manifest (`index.json`) plus content-addressed blobs, not
+a directory per skill. The wrapper reads the index, writes only the selected
+skills to `/workspace/skills/<name>/`, and fails the run when a selected skill
+is missing from the index or has no `SKILL.md`.
 
 ## Platform configuration
 

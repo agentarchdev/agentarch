@@ -46,7 +46,6 @@ func TestRenderHarnessConfigUsesTheGatewayAndOneExplicitModel(t *testing.T) {
 	cfg := Config{
 		Model:         "deepseek-flash",
 		OpenAIBaseURL: "http://gateway.control-plane.svc/v1",
-		SkillsDir:     dir,
 		MCPConfig:     mcp,
 	}
 	raw, err := RenderHarnessConfig(cfg)
@@ -73,8 +72,8 @@ func TestRenderHarnessConfigUsesTheGatewayAndOneExplicitModel(t *testing.T) {
 	if mcpServers["github"].(map[string]any)["type"] != "remote" {
 		t.Fatal("the platform MCP document was not translated to a remote server")
 	}
-	if skills := rendered["skills"].([]any); len(skills) != 1 || skills[0] != dir {
-		t.Fatalf("skills = %v, want the mounted directory", skills)
+	if _, ok := rendered["skills"]; ok {
+		t.Fatalf("skills = %v, want no skill root without a materialized selection", rendered["skills"])
 	}
 }
 

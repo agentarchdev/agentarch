@@ -12,15 +12,19 @@ import (
 // Config is the pod contract rendered into a run. Every value is injected by
 // the platform adapter; none is read from the checkout.
 type Config struct {
-	RunID         string
-	Workspace     string
-	Agent         string
-	Repository    string
-	CardTitle     string
-	CardBody      string
-	CardURL       string
-	Instructions  string
-	SkillsDir     string
+	RunID        string
+	Workspace    string
+	Agent        string
+	Repository   string
+	CardTitle    string
+	CardBody     string
+	CardURL      string
+	Instructions string
+	SkillsDir    string
+	// SkillNames are the skills the agent selected. The mounted volume holds
+	// an index and content blobs; the wrapper materializes only these.
+	SkillNames    []string
+	SkillsRoot    string
 	MCPConfig     string
 	Model         string
 	OpenAIBaseURL string
@@ -87,6 +91,7 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		CardURL:        strings.TrimSpace(get("AGENTARCH_CARD_URL")),
 		Instructions:   get("AGENTARCH_INSTRUCTIONS"),
 		SkillsDir:      strings.TrimSpace(get("AGENTARCH_SKILLS_DIR")),
+		SkillNames:     splitList(get("AGENTARCH_SKILLS")),
 		MCPConfig:      strings.TrimSpace(get("AGENTARCH_MCP_CONFIG")),
 		Model:          strings.TrimSpace(get("AGENTARCH_MODEL")),
 		OpenAIBaseURL:  strings.TrimSpace(get("OPENAI_BASE_URL")),
@@ -131,6 +136,22 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("AGENTARCH_REPOSITORY %q is not owner/name", cfg.Repository)
 	}
 	return cfg, nil
+}
+
+// splitList parses a comma-separated environment value into the names it
+// holds, dropping blanks and duplicates so a doubled name is one skill.
+func splitList(raw string) []string {
+	var names []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return names
 }
 
 // splitRepository separates owner/name and rejects a malformed value.

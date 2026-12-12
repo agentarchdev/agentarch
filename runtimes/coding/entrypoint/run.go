@@ -60,6 +60,11 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if err := createBranch(ctx, cfg); err != nil {
 		return Result{}, err
 	}
+	skillsRoot, err := MaterializeSkills(cfg)
+	if err != nil {
+		return Result{}, err
+	}
+	cfg.SkillsRoot = skillsRoot
 	configPath, err := renderHarnessConfigFile(cfg)
 	if err != nil {
 		return Result{}, err
@@ -312,10 +317,14 @@ func RenderHarnessConfig(cfg Config) ([]byte, error) {
 		Update:    "disable",
 		Snapshots: false,
 	}
-	if cfg.SkillsDir != "" {
-		if info, err := os.Stat(cfg.SkillsDir); err == nil && info.IsDir() {
-			config.Skills = []string{cfg.SkillsDir}
-		}
+	if len(cfg.SkillNames) > 0 && cfg.SkillsRoot == "" {
+		return nil, fmt.Errorf(
+			"skills %s are selected but were not materialized from the mounted volume",
+			strings.Join(cfg.SkillNames, ", "),
+		)
+	}
+	if cfg.SkillsRoot != "" {
+		config.Skills = []string{cfg.SkillsRoot}
 	}
 	servers, err := readMCPServers(cfg.MCPConfig)
 	if err != nil {
