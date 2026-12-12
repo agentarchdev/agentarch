@@ -1,3 +1,12 @@
+{{- $factory := .Values.factory | default dict }}
+{{- $gitSync := $factory.gitSync | default dict }}
+{{- $factorySource := $factory.sourceDir | default "" }}
+{{- if $gitSync.enabled }}
+{{- $factorySource = $factorySource | default "/factory/source" }}
+{{- if ne $factorySource "/factory/source" }}
+{{- fail "factory.sourceDir must be /factory/source when factory.gitSync.enabled is true" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -33,6 +42,13 @@ spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $factorySource }}
+      volumes:
+        # A git-sync sidecar or another writer refills this volume; the
+        # control plane only reads it.
+        - name: factory
+          emptyDir: {}
       {{- end }}
       containers:
         - name: {{ .Chart.Name }}
@@ -88,6 +104,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "control-plane.fullname" . }}
+          {{- if $factorySource }}
+          volumeMounts:
+            - name: factory
+              mountPath: {{ $factorySource | quote }}
+              readOnly: true
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz
@@ -106,6 +128,29 @@ spec:
             failureThreshold: 3
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+        {{- if $gitSync.enabled }}
+        # Upstream git-sync pins the reviewed commit inside the volume the
+        # control plane reads. It replaces the rest of the repository each
+        # pass; the sync loop validates before anything becomes a snapshot.
+        - name: factory-git-sync
+          image: {{ $gitSync.image | default "registry.k8s.io/git-sync/git-sync:v4.4.0" }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --repo={{ required "factory.gitSync.repository is required when gitSync is enabled" $gitSync.repository }}
+            - --ref={{ $gitSync.revision | default "HEAD" }}
+            - --root=/factory
+            - --dest=source
+            - --period={{ $gitSync.period | default "30s" }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: factory
+              mountPath: /factory
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

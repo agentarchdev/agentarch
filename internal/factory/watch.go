@@ -1,0 +1,79 @@
+package factory
+
+import (
+	"context"
+	"log/slog"
+	"time"
+)
+
+// DefaultSyncInterval is how often the control plane re-reads its source
+// directory when FACTORY_SYNC_INTERVAL is unset.
+const DefaultSyncInterval = 30 * time.Second
+
+// Watcher is the control plane's directory-driven sync. A git-sync sidecar or
+// a mounted volume refreshes SourceDir; the watcher reloads it on an interval,
+// so a merged change reaches the next run with no restart. A missing directory,
+// an unreadable file, or an invalid tree logs one line and leaves every pointer
+// where it was: a bad merge never empties the factory.
+type Watcher struct {
+	// SourceDir is the directory to load. Empty disables the watcher; the
+	// caller decides that.
+	SourceDir string
+	// Workspaces is the allow-list. Empty means every folder.
+	Workspaces []string
+	// Syncer writes the snapshots.
+	Syncer Syncer
+	// Interval is the reload period. Zero uses DefaultSyncInterval.
+	Interval time.Duration
+	// Logger records one line per pass. Nil discards it.
+	Logger *slog.Logger
+}
+
+// Run syncs once immediately, then on every tick until ctx is done.
+func (w Watcher) Run(ctx context.Context) {
+	w.syncAndLog(ctx)
+	ticker := time.NewTicker(w.interval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.syncAndLog(ctx)
+		}
+	}
+}
+
+func (w Watcher) interval() time.Duration {
+	if w.Interval <= 0 {
+		return DefaultSyncInterval
+	}
+	return w.Interval
+}
+
+func (w Watcher) syncAndLog(ctx context.Context) {
+	result, err := w.SyncOnce(ctx)
+	if err != nil {
+		if w.Logger != nil {
+			w.Logger.Error("factory sync failed; keeping the current pointer",
+				"source", w.SourceDir, "error", err)
+		}
+		return
+	}
+	if w.Logger != nil && (len(result.Written) > 0 || len(result.Unchanged) > 0) {
+		w.Logger.Info("factory synced",
+			"source", w.SourceDir,
+			"written", len(result.Written),
+			"unchanged", len(result.Unchanged))
+	}
+}
+
+// SyncOnce validates the source tree and publishes it. Validation happens
+// before any write, so an invalid tree changes nothing.
+func (w Watcher) SyncOnce(ctx context.Context) (SyncResult, error) {
+	tree, err := Load(w.SourceDir, LoadOptions{Workspaces: w.Workspaces})
+	if err != nil {
+		return SyncResult{}, err
+	}
+	return w.Syncer.Sync(ctx, tree, false)
+}

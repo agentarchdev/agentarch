@@ -16,6 +16,9 @@ const validCatalog = `bundles:
       - deepseek-chat
     skills:
       - go-testing
+    env:
+      - name: AGENTO_RUNNER
+        value: stub-shell
 models:
   deepseek-chat:
     provider: deepseek
@@ -25,6 +28,8 @@ const validSettings = "runtime: stub-shell\nmodel: deepseek-chat\n"
 
 const validAgent = `agent: coder
 runtime: stub-shell
+skills:
+  - go-testing
 instructions: |
   Reply with exactly: agento-run-ok
 `
@@ -151,7 +156,8 @@ func TestLoadFixtures(t *testing.T) {
 			name: "unknown skill",
 			files: func() map[string]string {
 				files := baseFiles()
-				files["ws/agents/coder.yaml"] = validAgent + "skills:\n  - missing-skill\n"
+				files["ws/agents/coder.yaml"] = strings.Replace(validAgent,
+					"skills:\n  - go-testing", "skills:\n  - missing-skill", 1)
 				return files
 			},
 			wantFile:  "ws/agents/coder.yaml",

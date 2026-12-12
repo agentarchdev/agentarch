@@ -63,6 +63,16 @@ control-plane:
   # How long a run may wait for its Sandbox to become ready. Separate from the
   # run's timeout_seconds, which measures execution from Ready.
   runStartupTimeout: 15m
+  # Team-owned factory definitions. Empty sourceDir disables the in-process
+  # sync; see deploy/charts/control-plane/values.yaml for gitSync.
+  factory:
+    sourceDir: ""
+    syncInterval: 30s
+    workspaces: []
+    gitSync:
+      enabled: false
+      repository: ""
+      revision: ""
   # Temporal frontend for run workflows. The temporal dependency below is
   # installed in this release's namespace, so the short service name works.
   temporal:

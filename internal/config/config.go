@@ -42,6 +42,10 @@ const (
 	DefaultTemporalTaskQueue = "agento-runs"
 )
 
+// DefaultFactorySyncInterval is how often the control plane re-reads its
+// factory source directory when FACTORY_SYNC_INTERVAL is unset.
+const DefaultFactorySyncInterval = 30 * time.Second
+
 // Environments understood by Environment.
 const (
 	EnvDevelopment = "development"
@@ -276,6 +280,54 @@ func WorkflowWorker() (bool, error) {
 		return false, fmt.Errorf("invalid WORKFLOW_WORKER %q: must be a boolean such as true", raw)
 	}
 	return enabled, nil
+}
+
+// FactorySourceDir returns FACTORY_SOURCE_DIR, the directory holding the
+// team-owned factory definitions. Empty disables the in-process sync; a
+// deployment mounts the directory and lets factoryctl publish it instead.
+func FactorySourceDir() (string, error) {
+	return strings.TrimSpace(os.Getenv("FACTORY_SOURCE_DIR")), nil
+}
+
+// FactorySyncInterval returns FACTORY_SYNC_INTERVAL, or
+// DefaultFactorySyncInterval when it is unset. It rejects values that are not
+// a positive duration.
+func FactorySyncInterval() (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv("FACTORY_SYNC_INTERVAL"))
+	if raw == "" {
+		return DefaultFactorySyncInterval, nil
+	}
+	interval, err := time.ParseDuration(raw)
+	if err != nil || interval <= 0 {
+		return 0, fmt.Errorf(
+			"invalid FACTORY_SYNC_INTERVAL %q: must be a positive duration such as 30s", raw,
+		)
+	}
+	return interval, nil
+}
+
+// FactoryWorkspaces returns FACTORY_WORKSPACES as an allow-list. Empty means
+// every workspace folder in the source tree. A workspace absent from a
+// non-empty list is skipped, not fatal, so a folder can land before the
+// platform switches runs to it.
+func FactoryWorkspaces() ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv("FACTORY_WORKSPACES"))
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	workspaces := make([]string, 0, len(parts))
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			return nil, fmt.Errorf("invalid FACTORY_WORKSPACES %q: contains an empty entry", raw)
+		}
+		if strings.ContainsAny(name, " \t\r\n") {
+			return nil, fmt.Errorf("invalid FACTORY_WORKSPACES %q: workspace %q contains whitespace", raw, name)
+		}
+		workspaces = append(workspaces, name)
+	}
+	return workspaces, nil
 }
 
 // ClaimsIssuer returns AGENTO_CLAIMS_ISSUER, or the platform default.

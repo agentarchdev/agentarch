@@ -3,6 +3,11 @@
 {{- $telemetry := $global.telemetry | default dict }}
 {{- $temporal := .Values.temporal | default dict }}
 {{- $board := .Values.board | default dict }}
+{{- $factory := .Values.factory | default dict }}
+{{- $factorySource := $factory.sourceDir | default "" }}
+{{- if $factory.gitSync | default dict | dig "enabled" false }}
+{{- $factorySource = $factorySource | default "/factory/source" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -36,3 +41,9 @@ data:
   # base; the adapter appends /graphql, so a stub answers the same shape.
   BOARD_PROVIDER: {{ dig "provider" "" $board | quote }}
   BOARD_API_URL: {{ dig "apiURL" "https://api.github.com" $board | quote }}
+  # Team-owned definitions. Empty FACTORY_SOURCE_DIR disables the in-process
+  # sync; factoryctl is then the writer. The allow-list is comma-separated;
+  # empty means every workspace folder.
+  FACTORY_SOURCE_DIR: {{ $factorySource | quote }}
+  FACTORY_SYNC_INTERVAL: {{ $factory.syncInterval | default "30s" | quote }}
+  FACTORY_WORKSPACES: {{ join "," ($factory.workspaces | default (list)) | quote }}

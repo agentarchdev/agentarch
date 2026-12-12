@@ -64,6 +64,31 @@ board:
   provider: ""
   apiURL: "https://api.github.com"
 
+# Team-owned factory definitions. The control plane re-reads sourceDir on
+# syncInterval and publishes immutable, digest-versioned snapshots plus one
+# pointer per workspace; runs read the pointer at create. Empty sourceDir
+# disables the in-process sync (publish with `factoryctl sync` instead).
+#
+# gitSync runs the upstream git-sync sidecar against an emptyDir. It pins the
+# repository at `revision`, so the reviewed commit is what a run records.
+# Enabling it requires sourceDir to be /factory/source (the sidecar's dest).
+factory:
+  sourceDir: ""
+  syncInterval: 30s
+  # Allow-list of workspace folders. Empty means every folder. A folder absent
+  # from a non-empty list is skipped, so a workspace can land before runs use
+  # it.
+  workspaces: []
+  gitSync:
+    enabled: false
+    image: registry.k8s.io/git-sync/git-sync:v4.4.0
+    # repository is an https or ssh URL, for example
+    # https://github.com/acme/factory.git
+    repository: ""
+    # revision is a branch, tag, or commit SHA. A SHA is the recommended pin.
+    revision: ""
+    period: 30s
+
 resources:
   requests:
     cpu: 100m

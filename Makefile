@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down
+.PHONY: build test vet lint openapi factory-validate factory-sync helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -34,6 +34,13 @@ openapi:
 # every finding; a team fixes one pull request rather than one run at a time.
 factory-validate:
 	go run ./cmd/factoryctl validate --source factory
+
+# Publish the validated tree as immutable, digest-versioned snapshots plus one
+# pointer per workspace. The local loop; the control plane runs the same code
+# against FACTORY_SOURCE_DIR.
+FACTORY_NAMESPACE ?= control-plane
+factory-sync:
+	go run ./cmd/factoryctl sync --source factory --namespace $(FACTORY_NAMESPACE)
 
 # Resolve the remote charts (agentgateway, litellm, temporal, langfuse, the
 # Collector) into deploy/charts/. Chart.lock pins them, so build is

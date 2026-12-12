@@ -31,6 +31,7 @@ import (
 	"github.com/bolacha/agento/internal/boardconfig"
 	"github.com/bolacha/agento/internal/claims"
 	"github.com/bolacha/agento/internal/config"
+	"github.com/bolacha/agento/internal/factory"
 	"github.com/bolacha/agento/internal/handoff"
 	"github.com/bolacha/agento/internal/httpapi"
 	"github.com/bolacha/agento/internal/litellm"
@@ -134,6 +135,19 @@ func kubeConfig() (*rest.Config, error) {
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 		loadingRules, &clientcmd.ConfigOverrides{},
 	).ClientConfig()
+}
+
+// buildKubeClient returns the typed client the factory reader and sync use.
+func buildKubeClient() (kubeclient.Interface, error) {
+	config, err := kubeConfig()
+	if err != nil {
+		return nil, err
+	}
+	client, err := kubeclient.NewForConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("build Kubernetes client: %w", err)
+	}
+	return client, nil
 }
 
 // buildHandoff returns the board handoff runner, or nil when the deployment
@@ -313,6 +327,18 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	factorySource, err := config.FactorySourceDir()
+	if err != nil {
+		return err
+	}
+	factorySyncInterval, err := config.FactorySyncInterval()
+	if err != nil {
+		return err
+	}
+	factoryWorkspaces, err := config.FactoryWorkspaces()
+	if err != nil {
+		return err
+	}
 
 	temporalClient, err := client.NewLazyClient(client.Options{
 		HostPort:  temporalHostPort,
@@ -418,6 +444,29 @@ func run(logger *slog.Logger) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// A directory refreshed by a git-sync sidecar or a mounted volume feeds the
+	// same loader and writer factoryctl uses. The loop is optional: an
+	// installation that publishes snapshots with factoryctl leaves it off. A
+	// failed pass logs one line and leaves every pointer where it was.
+	if factorySource != "" {
+		typed, err := buildKubeClient()
+		if err != nil {
+			return err
+		}
+		watcher := factory.Watcher{
+			SourceDir:  factorySource,
+			Workspaces: factoryWorkspaces,
+			Syncer:     factory.Syncer{Client: typed, Namespace: namespace},
+			Interval:   factorySyncInterval,
+			Logger:     logger,
+		}
+		go watcher.Run(ctx)
+		logger.Info("factory sync enabled",
+			"source", factorySource,
+			"interval", factorySyncInterval.String(),
+			"allowList", len(factoryWorkspaces))
+	}
 
 	errCh := make(chan error, 2)
 	go func() {

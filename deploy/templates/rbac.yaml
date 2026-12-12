@@ -61,8 +61,10 @@ rules:
       - patch
       - delete
   # The board handoff reads one ConfigMap per workspace
-  # (agento-board-<workspace_id>) at handoff time. No write verbs: the platform
-  # never provisions a team's mapping.
+  # (agento-board-<workspace_id>) at handoff time. The factory sync writes one
+  # immutable snapshot per version plus a pointer per workspace
+  # (agento-factory-<workspace>), and run creation reads them. No write access
+  # to a team's board mapping: the platform never provisions that.
   - apiGroups:
       - ""
     resources:
@@ -71,6 +73,10 @@ rules:
       - get
       - list
       - watch
+      - create
+      - update
+      - patch
+      - delete
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -470,3 +470,90 @@ func TestWorkflowWorker(t *testing.T) {
 		})
 	}
 }
+
+func TestFactorySourceDir(t *testing.T) {
+	t.Setenv("FACTORY_SOURCE_DIR", "  /factory/source  ")
+	got, err := FactorySourceDir()
+	if err != nil {
+		t.Fatalf("FactorySourceDir() unexpected error: %v", err)
+	}
+	if got != "/factory/source" {
+		t.Fatalf("FactorySourceDir() = %q, want /factory/source", got)
+	}
+
+	t.Setenv("FACTORY_SOURCE_DIR", "")
+	if got, err := FactorySourceDir(); err != nil || got != "" {
+		t.Fatalf("FactorySourceDir() = %q, %v; want empty and no error", got, err)
+	}
+}
+
+func TestFactorySyncInterval(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "unset uses default", env: "", want: DefaultFactorySyncInterval},
+		{name: "valid override", env: "2s", want: 2 * time.Second},
+		{name: "zero is invalid", env: "0s", wantErr: true},
+		{name: "negative is invalid", env: "-1s", wantErr: true},
+		{name: "not a duration is invalid", env: "often", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("FACTORY_SYNC_INTERVAL", tt.env)
+			got, err := FactorySyncInterval()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("FactorySyncInterval() with %q: want error", tt.env)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("FactorySyncInterval() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("FactorySyncInterval() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFactoryWorkspaces(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		want    []string
+		wantErr bool
+	}{
+		{name: "unset is all", env: "", want: nil},
+		{name: "one", env: "ws-a", want: []string{"ws-a"}},
+		{name: "several trimmed", env: " ws-a, ws-b ", want: []string{"ws-a", "ws-b"}},
+		{name: "empty entry", env: "ws-a,,ws-b", wantErr: true},
+		{name: "whitespace inside", env: "ws a", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("FACTORY_WORKSPACES", tt.env)
+			got, err := FactoryWorkspaces()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("FactoryWorkspaces() with %q: want error", tt.env)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("FactoryWorkspaces() unexpected error: %v", err)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("FactoryWorkspaces() = %v, want %v", got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Fatalf("FactoryWorkspaces() = %v, want %v", got, tt.want)
+				}
+			}
+		})
+	}
+}
