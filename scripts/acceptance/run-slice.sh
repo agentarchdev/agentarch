@@ -29,6 +29,10 @@
 #      while the first run keeps the version it started with, with no restart
 #  12. a signed board delivery claims one card and starts exactly one run,
 #      a replayed delivery starts nothing, and an unsigned one is refused
+#  13. a signed delivery into a leader column produces a plan whose task
+#      becomes a child card and a child run that reaches succeeded through the
+#      gateway, the board holds exactly one child with the platform's marker,
+#      and a redelivery starts no second child
 #
 # Checks 8-11 drive a host-side factory source directory that the control
 # plane's own sync loop reads, so the change reaches a run the way a merged
@@ -68,12 +72,17 @@ WORKSPACE_ID="ws-acceptance"
 PROJECT_ID="proj-acceptance"
 SPEC_ID="spec-acceptance"
 AGENT="agent-acceptance"
+# The agent the generated squad names as its leader. Check 13 needs a leader
+# stage on the workspace whose board this script drives, and the leader's prompt
+# is generated with the squad.
+LEAD_AGENT="agent-lead-acceptance"
 MODEL="deepseek-flash"
 
 CP_PID=""
 LITELLM_PF_PID=""
 TEMPORAL_PF_PID=""
 LANGFUSE_PF_PID=""
+GATEWAY_PF_PID=""
 # How many times ensure_forward had to replace a dead forward; recorded in the
 # transcript so a pass that needed a recovery is not read as a clean one.
 PF_RESTARTS=0
@@ -97,6 +106,8 @@ TIMELINE=""
 LITELLM_PORT=""
 TEMPORAL_PORT=""
 LANGFUSE_PORT=""
+GATEWAY_PORT=""
+GATEWAY_HOST_URL=""
 LITELLM_URL=""
 TEMPORAL_HOSTPORT=""
 LANGFUSE_URL=""
@@ -116,6 +127,17 @@ BOARD_FAILURE_COLUMN="Blocked"
 # The column check 12 moves the card into, and the squad stage that starts a
 # run from it. It is a Status option the stub defines.
 BOARD_STAGE_COLUMN="In Progress"
+# The column check 13 moves the card into. The squad's leader stage is
+# configured on it, so a delivery here asks the leader for a plan instead of
+# starting an agent run. Todo is the column a fresh card starts in, and no other
+# delivery in this script moves a card there.
+BOARD_LEADER_COLUMN="Todo"
+# The address a run pod uses for the gateway. It is the in-cluster service name
+# because a pod is inside the cluster; the host control plane uses the
+# forwarded port instead. GATEWAY_URL is the host's and RUN_GATEWAY_URL is the
+# pod's, and the two differ here for the same reason they differ in a
+# developer's deployment.
+RUN_GATEWAY_URL="http://agentgateway.agentgateway-system.svc/v1"
 # The HMAC secret the acceptance's own control plane is started with. The
 # delivery payloads below are signed with it; GitHub signs its deliveries the
 # same way with the deployment's secret.
@@ -164,6 +186,7 @@ cleanup() {
   stop_pid "$LITELLM_PF_PID"
   stop_pid "$TEMPORAL_PF_PID"
   stop_pid "$LANGFUSE_PF_PID"
+  stop_pid "$GATEWAY_PF_PID"
   rm -rf "$ACCEPT_TMP"
   exit "$rc"
 }
@@ -184,7 +207,7 @@ finish() {
     fi
     exit 1
   fi
-  record "**RESULT: PASS** — all twelve checks passed."
+  record "**RESULT: PASS** — all thirteen checks passed."
   record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
   exit 0
 }
@@ -234,6 +257,7 @@ start_forward() {
     litellm) LITELLM_PF_PID="$pid" ;;
     temporal) TEMPORAL_PF_PID="$pid" ;;
     langfuse) LANGFUSE_PF_PID="$pid" ;;
+    gateway) GATEWAY_PF_PID="$pid" ;;
   esac
   if wait_for_port "$local_port" 20; then
     pass "port-forward $name on 127.0.0.1:$local_port"
@@ -254,6 +278,9 @@ forward_ok() {
     litellm) curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/health/readiness" 2>/dev/null ;;
     langfuse) curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/api/public/ready" 2>/dev/null ;;
     temporal) port_open "$port" ;;
+    # The gateway answers 401 without a key, which is a live path: any HTTP
+    # status at all means the forward carried the request through.
+    gateway) curl -sS --max-time 3 -o /dev/null "http://127.0.0.1:$port/v1/models" 2>/dev/null ;;
   esac
 }
 
@@ -268,6 +295,7 @@ ensure_forward() {
     litellm) pid="$LITELLM_PF_PID" ;;
     temporal) pid="$TEMPORAL_PF_PID" ;;
     langfuse) pid="$LANGFUSE_PF_PID" ;;
+    gateway) pid="$GATEWAY_PF_PID" ;;
     *) fail "ensure_forward: unknown forward $name"; return 1 ;;
   esac
   if forward_ok "$name" "$port"; then
@@ -285,6 +313,7 @@ ensure_forward() {
     litellm) LITELLM_PF_PID="" ;;
     temporal) TEMPORAL_PF_PID="" ;;
     langfuse) LANGFUSE_PF_PID="" ;;
+    gateway) GATEWAY_PF_PID="" ;;
   esac
   start_forward "$ns" "$svc" "$mapping" "$name"
 }
@@ -383,11 +412,17 @@ EOF
   # claim a board's columns; the acceptance generates the one it drives.
   if [ ! -f "$root/ws-acceptance/squad.yaml" ]; then
     cat >"$root/ws-acceptance/squad.yaml" <<EOF
-leader: $AGENT
+leader: $LEAD_AGENT
 members:
   - role: writer
     agent: $AGENT
 stages:
+  # Check 13 moves the card here, and the leader stage turns it into a plan.
+  # Nothing else delivers into this column, so every other check's card goes
+  # straight to the agent stage below.
+  - column: $BOARD_LEADER_COLUMN
+    action: leader
+    priority: 5
   - column: $BOARD_STAGE_COLUMN
     action: agent
     role: writer
@@ -395,6 +430,22 @@ stages:
   - column: $BOARD_SUCCESS_COLUMN
     action: none
     priority: 40
+EOF
+  fi
+  # The leader's prompt is pinned: check 13 asserts what the plan produces, so
+  # the plan itself must not depend on how a model reads a card. The card body
+  # in this check asks for nothing the prompt does not already fix.
+  if [ ! -f "$root/ws-acceptance/agents/$LEAD_AGENT.yaml" ]; then
+    cat >"$root/ws-acceptance/agents/$LEAD_AGENT.yaml" <<EOF
+agent: $LEAD_AGENT
+runtime: stub-shell
+model: $MODEL
+instructions: |
+  You plan one small piece of work. Answer with a single-plan decision that has
+  exactly one task: key "impl", title "Prove the child run", role "writer",
+  stage "$BOARD_STAGE_COLUMN", budget_usd 0.10, and the acceptance statement
+  "the child run ends succeeded". Keep the summary and the reason to one
+  sentence each.
 EOF
   fi
   for ws in ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-badcolumn ws-unlisted; do
@@ -568,12 +619,19 @@ preflight() {
   LITELLM_PORT=$(free_port)
   TEMPORAL_PORT=$(free_port)
   LANGFUSE_PORT=$(free_port)
+  GATEWAY_PORT=$(free_port)
   LITELLM_URL="http://127.0.0.1:$LITELLM_PORT"
   TEMPORAL_HOSTPORT="127.0.0.1:$TEMPORAL_PORT"
   LANGFUSE_URL="http://127.0.0.1:$LANGFUSE_PORT"
+  GATEWAY_HOST_URL="http://127.0.0.1:$GATEWAY_PORT/v1"
   start_forward control-plane litellm "$LITELLM_PORT:4000" litellm || return 1
   start_forward control-plane temporal-frontend "$TEMPORAL_PORT:7233" temporal || return 1
   start_forward control-plane langfuse-web "$LANGFUSE_PORT:3000" langfuse || return 1
+  # The host control plane's leader turns call the gateway from this machine,
+  # where the in-cluster service name does not resolve. The pods keep that name
+  # (RUN_GATEWAY_URL), which is the address that works from inside the cluster.
+  start_forward agentgateway-system agentgateway "$GATEWAY_PORT:80" gateway || return 1
+  pass "leader turns call the gateway on $GATEWAY_HOST_URL; run pods use $RUN_GATEWAY_URL"
   temporal_path_ready 60 || return 1
   DEV_TOKEN=$(kget_secret control-plane agentarch-control-plane devAuthToken || true)
   INTERNAL_TOKEN=$(kget_secret control-plane agentarch-control-plane internalToken || true)
@@ -653,7 +711,8 @@ preflight() {
     printf 'RUN_STARTUP_TIMEOUT=%ss\n' "$STARTUP_TIMEOUT_SECONDS"
     printf 'SANDBOX_NAMESPACE=%s\n' control-plane
     printf 'SANDBOX_TEMPLATE=%s\n' agent-run
-    printf 'GATEWAY_URL=%s\n' 'http://agentgateway.agentgateway-system.svc/v1'
+    printf 'GATEWAY_URL=%s\n' "$GATEWAY_HOST_URL"
+    printf 'RUN_GATEWAY_URL=%s\n' "$RUN_GATEWAY_URL"
     printf 'AGENT_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agentarch-otel-collector.control-plane.svc:4318'
     printf 'OTEL_EXPORTER_OTLP_ENDPOINT=%s\n' 'http://agentarch-otel-collector.control-plane.svc:4317'
     # The control plane's own sync loop reads this directory. The sidecar is
@@ -702,7 +761,7 @@ preflight() {
   else
     pass "unlisted workspace ws-unlisted stayed unpublished"
   fi
-  note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Langfuse $LANGFUSE_PORT, board stub $BOARD_STUB_PORT; control plane :$CP_PORT"
+  note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Langfuse $LANGFUSE_PORT, gateway $GATEWAY_PORT, board stub $BOARD_STUB_PORT; control plane :$CP_PORT"
 }
 
 check_create() {
@@ -1956,6 +2015,141 @@ PY
     "the replay started nothing"
 }
 
+# check_child_cards proves the materialization slice on a card the platform
+# itself turns into work: a delivery into the leader column, a plan, a child
+# card on the board, a child run that reaches succeeded through the gateway,
+# and a redelivery that starts no second child.
+check_child_cards() {
+  section "Check 13 — a leader plan's task becomes a child card and a run that succeeds"
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
+  ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
+  ensure_forward gateway agentgateway-system agentgateway "$GATEWAY_PORT:80" || true
+  local probe="$ACCEPT_TMP/temporal-probe" card_key payload signature code state
+  local deadline child_run child_issue child_item spent log
+  card_key=$(card_workflow_id)
+  payload="$ACCEPT_TMP/webhook-leader.json"
+
+  # Check 12 drove this same card. End its claim, clear the delivery records and
+  # reset the stub, so this check starts from the card a person would find: one
+  # card in Todo with no comments and no children.
+  "$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode terminate \
+    -workflow-id "$card_key" >"$ACCEPT_TMP/card13-terminate.log" 2>&1 || true
+  for _ in $(seq 1 30); do
+    if "$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode terminate \
+      -workflow-id "$card_key" -timeout 5s 2>/dev/null | grep -q '^no claim'; then
+      break
+    fi
+    sleep 1
+  done
+  kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1 || true
+  board_reset || return 1
+  assert_eq "$(board_field '.column')" "$BOARD_LEADER_COLUMN" "stub card in the leader column"
+  assert_eq "$(board_field '.children | length')" 0 "no child issue before the plan"
+
+  python3 - "$BOARD_PROJECT" "$BOARD_ITEM" "$BOARD_LEADER_COLUMN" >"$payload" <<'PY'
+import json, sys
+project, item, column = sys.argv[1:4]
+print(json.dumps({
+    "action": "edited",
+    "projects_v2_item": {
+        "node_id": item,
+        "project_node_id": "PVT_stub",
+        "content_node_id": "I_" + item.removeprefix("PVTI_"),
+        "content_type": "Issue",
+    },
+    "changes": {"field_value": {
+        "field_name": "Status",
+        "field_type": "single_select",
+        "project_number": int(project),
+        "from": {"id": "OPT_todo", "name": "Todo"},
+        "to": {"id": "OPT_leader", "name": column},
+    }},
+    "sender": {"login": "acceptance"},
+}, separators=(",", ":")))
+PY
+  signature=$(sign_webhook_body "$payload")
+  code=$(post_board_delivery "$payload" "$signature" "delivery-$ACCEPT_STAMP-leader" \
+    "$ACCEPT_TMP/hook-leader.json")
+  assert_eq "$code" 202 "signed delivery into $BOARD_LEADER_COLUMN HTTP"
+
+  # The leader turn is a model call, and the child's run has to start, run, and
+  # be read back by the card's poll: this takes tens of seconds, not
+  # milliseconds.
+  deadline=$(( $(date +%s) + 180 ))
+  state=""
+  child_run=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if state=$("$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode card \
+      -workflow-id "$card_key" -timeout 10s 2>"$ACCEPT_TMP/card13-query.log"); then
+      child_run=$(printf '%s' "$state" | jq -r 'select(.children[0].status == "succeeded") | .children[0].run_id // empty')
+      if [ -n "$child_run" ]; then break; fi
+    fi
+    sleep 2
+  done
+  if [ -z "$child_run" ]; then
+    fail "the claim never settled a child run"
+    detail "$(head -c 500 "$ACCEPT_TMP/card13-query.log" 2>/dev/null || true)"
+    note "card state: $(printf '%s' "${state:-{\}}" | jq -c '{stage, plan_version, children}' 2>/dev/null || true)"
+    return 1
+  fi
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $child_run"
+  child_issue=$(printf '%s' "$state" | jq -r '.children[0].issue // empty')
+  child_item=$(printf '%s' "$state" | jq -r '.children[0].item // empty')
+  spent=$(printf '%s' "$state" | jq -r '.children[0].spent_usd // empty')
+  note "card state: $(printf '%s' "$state" | jq -c '{stage, plan_version, children, leader_spend_usd}')"
+
+  assert_eq "$(printf '%s' "$state" | jq -r '.plan_version // empty')" 1 "plan version"
+  assert_eq "$(printf '%s' "$state" | jq -r '.plan.tasks | length')" 1 "plan task count"
+  assert_eq "$(printf '%s' "$state" | jq -r '.plan.tasks[0].key // empty')" impl "plan task key"
+  assert_eq "$(printf '%s' "$state" | jq -r '.turns[0].outcome // empty')" applied "leader turn outcome"
+  assert_eq "$(printf '%s' "$state" | jq -r '.children | length')" 1 "child records"
+  pass "the plan's task impl became issue $child_issue, item $child_item, run $child_run, status succeeded"
+
+  # The child is charged its run budget rather than left holding it: money the
+  # key allowed the run to spend is not returned when the run ends.
+  assert_eq "$spent" 0.1 "child budget charged"
+  assert_eq "$(printf '%s' "$state" | jq -r '.children[0].released | tostring')" true "child reservation released"
+
+  # The run record agrees the run succeeded and says what it was started for.
+  code=$(curl -sS -o "$ACCEPT_TMP/child-run.json" -w '%{http_code}' \
+    "$API/v1/runs/$child_run" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET the child run HTTP"
+  assert_eq "$(jq -r '.status // empty' "$ACCEPT_TMP/child-run.json")" succeeded "child run status"
+  assert_eq "$(jq -r '.stage // empty' "$ACCEPT_TMP/child-run.json")" "$BOARD_STAGE_COLUMN" "child run stage"
+  assert_eq "$(jq -r '.role // empty' "$ACCEPT_TMP/child-run.json")" writer "child run role"
+  assert_eq "$(jq -r '.claim_id // empty' "$ACCEPT_TMP/child-run.json")" "$card_key" "child run claim"
+  assert_eq "$(jq -r '.parent // empty' "$ACCEPT_TMP/child-run.json")" "$card_key" "child run parent"
+  assert_eq "$(jq -r '.budget_usd // empty' "$ACCEPT_TMP/child-run.json")" 0.1 "child run budget"
+
+  # The board holds exactly one child, carrying the platform's marker and the
+  # link under the parent card, so a person finds the work where the plan put it.
+  assert_eq "$(board_field '.children | length')" 1 "one child issue on the board"
+  assert_eq "$(board_field '.children[0].id')" "$child_issue" "board child id matches the ledger"
+  assert_eq "$(board_field '.children[0].item')" "$child_item" "board child item matches the ledger"
+  assert_contains "$(board_field '.children[0].body')" "Child-Key: $card_key/impl" "child marker in the issue body"
+  assert_contains "$(board_field '.sub_issues | join(",")')" "$child_issue" "child linked under the parent issue"
+
+  # The pod reached the gateway at the in-cluster name the control plane gave it.
+  # The failure this check exists to catch was a pod handed the host's forwarded
+  # address and answering "connection refused".
+  log=$(kubectl -n control-plane logs "run-$child_run" -c agent 2>/dev/null || true)
+  assert_contains "$log" "agentarch-run: calling $RUN_GATEWAY_URL/chat/completions" "child pod gateway call"
+  assert_contains "$log" "agentarch-run-completion: ok" "child pod completion marker"
+
+  # The same delivery again. The claim already ran the leader stage, and the
+  # ledger keeps the child it made: nothing is created a second time.
+  code=$(post_board_delivery "$payload" "$signature" "delivery-$ACCEPT_STAMP-leader-replay" \
+    "$ACCEPT_TMP/hook-leader-replay.json")
+  assert_eq "$code" 202 "replayed leader delivery HTTP"
+  sleep 3
+  state=$("$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode card \
+    -workflow-id "$card_key" -timeout 15s) || fail "claim state unreadable after the replay"
+  assert_eq "$(printf '%s' "$state" | jq -r '.children | length')" 1 "one child after the replay"
+  assert_eq "$(printf '%s' "$state" | jq -r '.children[0].run_id')" "$child_run" \
+    "the replay started no child run"
+  assert_eq "$(board_field '.children | length')" 1 "one child issue after the replay"
+}
+
 {
   printf '# Run API acceptance — %s\n\n' "$ACCEPT_STAMP"
   printf -- '- Host: `%s`\n' "$(hostname)"
@@ -1986,4 +2180,5 @@ check_default_model || true
 check_model_override || true
 check_config_version_rollout || true
 check_board_delivery || true
+check_child_cards || true
 finish
