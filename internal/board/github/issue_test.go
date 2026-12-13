@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/agentarchdev/agentarch/internal/board"
@@ -444,5 +445,35 @@ func TestIssueWriterVariablesRoundTrip(t *testing.T) {
 				t.Fatalf("variables = %s, want %s", raw, tt.want)
 			}
 		})
+	}
+}
+
+// The model writes the body, the platform owns the marker. A marker line the
+// model invented names a key the card does not know, so it is dropped rather
+// than left beside the real one: a body with two markers would identify two
+// children.
+func TestWithMarkerReplacesAModelWrittenMarker(t *testing.T) {
+	body := "Do the thing.\n\nChild-Key: another-card/impl\nMore detail."
+	got := withMarker(body, childMarker)
+
+	if strings.Contains(got, "another-card/impl") {
+		t.Fatalf("withMarker() = %q, want the model's marker dropped", got)
+	}
+	if count := strings.Count(got, "Child-Key: "); count != 1 {
+		t.Fatalf("withMarker() = %q, has %d markers, want exactly 1", got, count)
+	}
+	if !carriesMarker(got, childMarker) {
+		t.Fatalf("withMarker() = %q, want it to carry %q", got, childMarker)
+	}
+	if !strings.HasPrefix(got, "Do the thing.") || !strings.Contains(got, "More detail.") {
+		t.Fatalf("withMarker() = %q, want the model's text kept", got)
+	}
+}
+
+// A body that is nothing but a marker line leaves the platform's marker alone.
+func TestWithMarkerOnAMarkerOnlyBody(t *testing.T) {
+	got := withMarker("Child-Key: another-card/impl\n", childMarker)
+	if got != childMarker {
+		t.Fatalf("withMarker() = %q, want just %q", got, childMarker)
 	}
 }

@@ -211,3 +211,80 @@ func TestMarkersDifferByVersion(t *testing.T) {
 		t.Fatalf("marker %q does not name its version", Marker("c", 7))
 	}
 }
+
+// A plan task that names a stage the squad hands to a leader or a person would
+// start an agent run for work the squad routes elsewhere, so it is refused at
+// validation: the earliest point a person can still read why.
+func TestValidateRefusesATaskStageThatIsNotAnAgentsStage(t *testing.T) {
+	for _, action := range []string{"leader", "human"} {
+		t.Run(action, func(t *testing.T) {
+			decision := validDecision()
+			decision.Plan.Tasks[0].Stage = "triage"
+			policy := testPolicy()
+			policy.Columns["triage"] = true
+			policy.Actions = map[string]string{"triage": action, "development": "agent"}
+
+			plan, findings := Validate(decision, policy)
+			if len(findings) != 1 {
+				t.Fatalf("Validate() findings = %v, want exactly one", findings)
+			}
+			if len(plan.Tasks) != 0 {
+				t.Fatalf("plan = %+v, want none applied", plan)
+			}
+			if !strings.Contains(findings[0], action) {
+				t.Fatalf("finding = %q, want it to name %q", findings[0], action)
+			}
+		})
+	}
+}
+
+// A task key becomes a child card's marker, a workflow id fragment and a label,
+// so it is held to the same alphabet a delivery's key is.
+func TestValidateRefusesAnUnsafeTaskKey(t *testing.T) {
+	for _, key := range []string{"a/b", "build it", "-lead", "emoji-✨"} {
+		t.Run(key, func(t *testing.T) {
+			decision := validDecision()
+			decision.Plan.Tasks[0].Key = key
+
+			plan, findings := Validate(decision, testPolicy())
+			if len(findings) == 0 {
+				t.Fatalf("Validate(%q) findings = none, want a refusal", key)
+			}
+			if len(plan.Tasks) != 0 {
+				t.Fatalf("plan = %+v, want none applied", plan)
+			}
+		})
+	}
+}
+
+// A task that names no budget still spends money, so the plan is summed with
+// the same default the workflow reserves: a plan of five such tasks does not
+// fit a cap that only four of them would.
+func TestValidateSumsTheDefaultBudgetForTasksThatNameNone(t *testing.T) {
+	decision := validDecision()
+	decision.Plan.Tasks = nil
+	for _, key := range []string{"a", "b", "c", "d", "e"} {
+		decision.Plan.Tasks = append(decision.Plan.Tasks, Task{Key: key, Title: key, Role: "writer"})
+	}
+	policy := testPolicy()
+	policy.Limits.MaxChildren = 5
+	policy.Limits.BudgetUSD = 0.45
+	policy.Budget = Budget{CapUSD: 1, RemainingUSD: 0.45}
+
+	plan, findings := Validate(decision, policy)
+	if len(findings) != 1 || !strings.Contains(findings[0], "$0.50") {
+		t.Fatalf("Validate() findings = %v, want one refusal naming the $0.50 sum", findings)
+	}
+	if len(plan.Tasks) != 0 {
+		t.Fatalf("plan = %+v, want none applied", plan)
+	}
+
+	// Five default budgets fit exactly, so the same plan is accepted when the
+	// cap covers them: the sum counts the defaults rather than skipping them.
+	policy.Limits.BudgetUSD = 5 * TaskBudgetDefaultUSD
+	policy.Budget = Budget{CapUSD: 1, RemainingUSD: 5 * TaskBudgetDefaultUSD}
+	plan, findings = Validate(decision, policy)
+	if len(findings) != 0 || len(plan.Tasks) != 5 {
+		t.Fatalf("Validate() findings = %v, want the plan accepted at %v", findings, policy.Limits.BudgetUSD)
+	}
+}

@@ -17,6 +17,11 @@ const (
 	KindNoop = "noop"
 )
 
+// TaskBudgetDefaultUSD is what a task that names no budget is judged on and
+// what the card commits for it. The validator and the card use one number, so a
+// plan is accepted on what it will actually cost.
+const TaskBudgetDefaultUSD = 0.10
+
 // Task statuses. A planned task exists only in workflow state in this slice.
 const (
 	// StatusPlanned is a task the leader proposed and the platform accepted.
@@ -64,8 +69,13 @@ type Decision struct {
 // Policy is what a decision is judged against: the squad pinned on the card,
 // the columns that squad configured, and the card's remaining budget.
 type Policy struct {
-	Roster  []Role
+	Roster []Role
+	// Columns is every column the squad configures.
 	Columns map[string]bool
+	// Actions maps a column to the actor it hands the card to: leader, agent,
+	// human or none. A plan task may only name a column an agent serves,
+	// because a child run is what carries the task out.
+	Actions map[string]string
 	Limits  Limits
 	Budget  Budget
 }
@@ -141,6 +151,9 @@ func Validate(decision Decision, policy Policy) (Plan, []string) {
 		switch {
 		case task.Key == "":
 			refuse("task %d has no key", i+1)
+		case !safeTaskKey(task.Key):
+			refuse("task key %q is not a token: letters, digits, dot, dash and underscore only",
+				task.Key)
 		case seenKey[task.Key]:
 			refuse("task key %q appears twice", task.Key)
 		}
@@ -156,8 +169,17 @@ func Validate(decision Decision, policy Policy) (Plan, []string) {
 		} else if len(roles) > 0 && !roles[task.Role] {
 			refuse("task %q names role %q, which the squad does not declare", task.Key, task.Role)
 		}
-		if task.Stage != "" && !policy.Columns[task.Stage] {
-			refuse("task %q names stage %q, which the squad does not configure", task.Key, task.Stage)
+		if task.Stage != "" {
+			if !policy.Columns[task.Stage] {
+				refuse("task %q names stage %q, which the squad does not configure", task.Key, task.Stage)
+			} else if action, known := policy.Actions[task.Stage]; known &&
+				action != "" && action != "agent" {
+				// A child run can only carry out a stage an agent serves. A
+				// leader or human column would start a run that can never
+				// finish the task the way the plan expects.
+				refuse("task %q names stage %q, which the squad hands to %q, not to an agent",
+					task.Key, task.Stage, action)
+			}
 		}
 		if len(task.DependsOn) > MaxDependsOn {
 			refuse("task %q names %d dependencies, over the cap of %d",
@@ -196,7 +218,13 @@ func Validate(decision Decision, policy Policy) (Plan, []string) {
 
 	planned := 0.0
 	for _, task := range plan.Tasks {
-		planned += task.BudgetUSD
+		if task.BudgetUSD > 0 {
+			planned += task.BudgetUSD
+			continue
+		}
+		// A task that names no budget still commits the default, so the plan
+		// is judged on what it will cost rather than on what it spells out.
+		planned += TaskBudgetDefaultUSD
 	}
 	switch {
 	case policy.Budget.RemainingUSD <= 0 && planned > 0:
@@ -369,4 +397,26 @@ func escapeCell(s string) string {
 func escapeLine(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	return strings.TrimSpace(s)
+}
+
+// safeTaskKey reports whether a key is a token that can carry into a child
+// issue's marker line and the search query built from it: letters, digits, dot,
+// dash and underscore. The key is cut to MaxTaskKeyChars before this check, so
+// an over-long key is refused on its shortened form.
+func safeTaskKey(key string) bool {
+	if key == "" || len(key) > MaxTaskKeyChars {
+		return false
+	}
+	for i, r := range key {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.', r == '-', r == '_':
+			if i == 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }

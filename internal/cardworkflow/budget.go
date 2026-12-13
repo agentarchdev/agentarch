@@ -7,50 +7,76 @@ import (
 )
 
 // Where one plan task stands. A child starts as a record with no card, gets a
-// card, gets a run with a reservation, and ends when that run does.
+// card, gets a run with a reservation, and ends when that run does. A refusal
+// is not an ending: it is a record that waits for the next poll.
 const (
-	// ChildPlanned is a task the plan names and the platform has not
-	// materialized yet.
+	// ChildPlanned is a task the plan names and the platform has not acted on.
 	ChildPlanned = "planned"
+	// ChildWaiting is a task the card could not start yet: no capacity, no
+	// budget, or a start that failed. It is retried on the poll timer, and
+	// stops being retried when its attempts run out.
+	ChildWaiting = "waiting"
 	// ChildCreated is a task with a card and no run yet.
 	ChildCreated = "created"
-	// ChildRunning is a task whose run holds a reservation from the card.
+	// ChildRunning is a task whose run holds a commitment from the card.
 	ChildRunning = "running"
-	// ChildSucceeded is a task whose run finished succeeded.
+	// ChildSucceeded is a task whose run finished succeeded. Its budget is
+	// charged to the card.
 	ChildSucceeded = "succeeded"
-	// ChildFailed is a task whose run finished any other terminal status.
+	// ChildFailed is a task whose run finished any other terminal status. Its
+	// budget is charged to the card.
 	ChildFailed = "failed"
-	// ChildBlocked is a task that will not start because a dependency ended
-	// without succeeding.
+	// ChildBlocked is a task that will not start: a dependency ended without
+	// succeeding, no squad member plays its role, the card has no budget and
+	// nothing left to finish, or its attempts ran out.
 	ChildBlocked = "blocked"
-	// ChildReleased is a task whose reservation was returned because its run
-	// could no longer be found. Its card stays on the board as the record.
+	// ChildReleased is a task whose run the platform could not read past the
+	// run's own deadline. Its reservation is charged, because the card cannot
+	// prove the run spent nothing.
 	ChildReleased = "released"
 )
 
 // Budget constants for children.
 const (
-	// ChildBudgetDefaultUSD is what a task that declares no budget reserves.
+	// ChildBudgetDefaultUSD is what a task that declares no budget commits.
 	// A plan may name a budget per task; when it names none the run still
-	// spends something, and a reservation of zero would let the card's total
-	// grow past its cap one child at a time.
-	ChildBudgetDefaultUSD = 0.10
-	// ReclaimWindow is how long a reservation is held for a child whose run the
-	// platform can no longer read. It is deliberately generous: reclaiming a
-	// live child's capacity would let the card start work it cannot pay for,
-	// while holding a dead child's reservation only delays new work. Thirty
-	// minutes is longer than any run this slice starts in the demo and short
-	// enough that a card recovers its capacity in the same working session.
-	ReclaimWindow = 30 * time.Minute
+	// spends something, and a commitment of zero would let the card's total
+	// grow past its cap one child at a time. It is the same number the plan
+	// validator sums, so a plan is judged on what it will cost.
+	ChildBudgetDefaultUSD = leaderturn.TaskBudgetDefaultUSD
+
+	// MaxChildStartAttempts bounds how many times one task may fail to start
+	// before the card stops trying and reports it. A transient board failure
+	// and a workspace that refuses a second coding run are both retried here;
+	// the cap is what keeps a permanently broken task from polling forever.
+	MaxChildStartAttempts = 3
+
+	// runStartupAllowance is added to a run's own execution window to get the
+	// moment the run must be over by. A run is created with a timeout and its
+	// key expires with the same lifetime, so past start + window + allowance
+	// the run cannot still be working. It covers pod scheduling and a slow
+	// image pull, and is deliberately larger than any startup timeout a
+	// deployment configures.
+	runStartupAllowance = 15 * time.Minute
+	// reclaimGrace is how long a reservation is held past the run's deadline
+	// when the platform cannot read the run. A projection blip is not a dead
+	// child; only a run that must have ended is reclaimed.
+	reclaimGrace = 10 * time.Minute
+	// ReclaimWindowFloor is the window used for a record that was reserved
+	// before the deadline was recorded (an older state carried forward). A
+	// record with no deadline cannot be proven dead sooner than this.
+	ReclaimWindowFloor = runStartupAllowance + reclaimGrace
+
 	// MaxChildRecords bounds the child ledger. A plan carries at most
 	// leaderturn.MaxPlanTasks tasks, so the ledger can hold every one.
 	MaxChildRecords = leaderturn.MaxPlanTasks
 )
 
-// childPollInterval is how often a card with a live child checks its runs. It
-// is the reclaim timer and the status timer in one: a card that starts nothing
-// wakes up this often and does nothing. It is a variable so a test can slow the
-// poll down and watch a whole reclaim window without the card handing off.
+// childPollInterval is how often a card with live or waiting children checks
+// them. It is the status timer, the retry timer and the reclaim timer in one: a
+// card that starts nothing wakes up this often and does nothing. It is a
+// variable so a test can slow the poll down and watch a whole reclaim window
+// without the card handing off.
 var childPollInterval = 15 * time.Second
 
 // ChildRecord is one plan task as the card's ledger holds it. The card's
@@ -64,21 +90,32 @@ type ChildRecord struct {
 	Role  string `json:"role,omitempty"`
 	// Status is one of the Child* constants.
 	Status string `json:"status"`
-	// Issue and URL name the child on the tracker.
+	// Issue and URL name the child on the tracker. They are recorded as soon
+	// as the issue exists, so a retry adopts it by id instead of searching.
 	Issue string `json:"issue,omitempty"`
 	URL   string `json:"url,omitempty"`
-	// Item is the child's project item, which is its card.
+	// Item is the child's project item, which is its card. It is recorded as
+	// soon as the item exists, before the parent is linked.
 	Item string `json:"item,omitempty"`
 	// RunID is the child's run once one is started.
 	RunID string `json:"run_id,omitempty"`
-	// ReservedUSD is what the child holds from the parent's budget. It counts
-	// against the cap until Released.
+	// ReservedUSD is what the child holds from the card's budget right now.
 	ReservedUSD float64 `json:"reserved_usd,omitempty"`
-	// ReservedAt is when the reservation was taken, which the reclaim window
-	// measures from.
+	// ReservedAt is when the reservation was taken.
 	ReservedAt time.Time `json:"reserved_at,omitempty"`
+	// Deadline is when the run must be over: its start, its execution window
+	// and a startup allowance. A reservation is reclaimed only after it.
+	Deadline time.Time `json:"deadline,omitempty"`
+	// SpentUSD is what the child is charged once it ends: its run's budget,
+	// which is the run's key limit and so an upper bound on what it spent. It
+	// keeps counting against the card's cap for the card's whole life.
+	SpentUSD float64 `json:"spent_usd,omitempty"`
 	// Released reports that the reservation no longer counts against the cap.
 	Released bool `json:"released,omitempty"`
+	// Attempts counts starts that failed or were refused for a reason a retry
+	// could fix. A task stopped by its dependency or by a permanent error is
+	// blocked without spending an attempt.
+	Attempts int `json:"attempts,omitempty"`
 	// Note says why a status changed, in a sentence a person can read.
 	Note string `json:"note,omitempty"`
 	// UpdatedAt is when the record last changed.
@@ -102,9 +139,15 @@ func (c ChildRecord) countsCapacity() bool {
 	return !c.Released && c.ReservedUSD > 0
 }
 
-// cardCap is the most a card may spend: its leader turns plus every child
-// reservation. A declared workspace budget bounds it; without one the bound is
-// the decision log's depth, because a card can run at most MaxTurns turns.
+// waits reports whether the card still has work it can advance on a timer.
+func (c ChildRecord) waits() bool {
+	return c.Status == ChildWaiting
+}
+
+// cardCap is the most a card may spend: its leader turns plus every child's
+// committed budget, live or finished. A declared workspace budget bounds it;
+// without one the bound is the decision log's depth, because a card can run at
+// most MaxTurns turns.
 func cardCap(in Input) float64 {
 	capUSD := in.Squad.Limits.BudgetUSD
 	ceiling := float64(MaxTurns) * leaderturn.DefaultTurnBudgetUSD
@@ -114,7 +157,7 @@ func cardCap(in Input) float64 {
 	return capUSD
 }
 
-// reservedUSD is what live children hold from the card's budget.
+// reservedUSD is what live children hold from the card's budget right now.
 func reservedUSD(state CardState) float64 {
 	total := 0.0
 	for _, child := range state.Children {
@@ -126,10 +169,30 @@ func reservedUSD(state CardState) float64 {
 	return total
 }
 
-// remainingUSD is what the card can still commit: its cap minus what leader
-// turns spent and what live children reserved.
+// chargedUSD is what finished children have committed to the card. A finished
+// child is charged its run's budget even when it died early, because the key
+// that bounds the run was minted for that budget and the card cannot prove the
+// run spent less. Charging less than the reservation would let a second child
+// spend what the first already had.
+func chargedUSD(state CardState) float64 {
+	total := 0.0
+	for _, child := range state.Children {
+		total += child.SpentUSD
+	}
+	return total
+}
+
+// committedUSD is everything the card has committed: live reservations plus
+// what finished children were charged. The cap bounds this, so a card whose
+// children run one after another cannot spend the cap once per child.
+func committedUSD(state CardState) float64 {
+	return reservedUSD(state) + chargedUSD(state)
+}
+
+// remainingUSD is what the card can still commit: its cap minus leader spend
+// and everything children committed.
 func remainingUSD(state CardState, in Input) float64 {
-	return cardCap(in) - state.LeaderSpendUSD - reservedUSD(state)
+	return cardCap(in) - state.LeaderSpendUSD - committedUSD(state)
 }
 
 // childByKey returns the child record for a task key, or nil.
@@ -155,20 +218,34 @@ func setChild(state *CardState, key string, now time.Time, apply func(*ChildReco
 	record.UpdatedAt = now
 	state.Children = append(state.Children, record)
 	if len(state.Children) > MaxChildRecords {
-		state.Children = trimChildren(state.Children, MaxChildRecords)
+		state.Children = trimChildren(state.Children, MaxChildRecords, state.Plan)
 	}
 	return record
 }
 
-// trimChildren bounds the ledger without dropping a reservation: a record that
-// still holds capacity is kept, because losing it would lose the budget it
-// holds. The ledger can therefore exceed the bound while every record in it is
-// live, which is bounded by the squad's concurrency cap.
-func trimChildren(children []ChildRecord, limit int) []ChildRecord {
+// trimChildren bounds the ledger without losing anything the card still needs:
+// a record holding capacity stays, and so does a record the current plan can
+// still ask about (a dependency of a task that has not finished). Older
+// released records go first. The ledger can therefore exceed the bound while
+// every record in it is needed, which the plan's own cap of
+// leaderturn.MaxPlanTasks bounds.
+func trimChildren(children []ChildRecord, limit int, plan *leaderturn.Plan) []ChildRecord {
 	drop := len(children) - limit
+	if drop <= 0 {
+		return children
+	}
+	keep := make(map[string]bool, len(children))
+	if plan != nil {
+		for _, task := range plan.Tasks {
+			keep[task.Key] = true
+			for _, dependency := range task.DependsOn {
+				keep[dependency] = true
+			}
+		}
+	}
 	kept := make([]ChildRecord, 0, len(children))
 	for _, child := range children {
-		if drop > 0 && !child.countsCapacity() {
+		if drop > 0 && !child.countsCapacity() && !keep[child.Key] {
 			drop--
 			continue
 		}
@@ -194,13 +271,31 @@ func reserve(state *CardState, key string, usd float64, in Input, now time.Time)
 	}), true
 }
 
-// release returns a child's reservation to the card and records why.
+// charge ends a child and keeps its budget counted: the reservation becomes
+// spend that the card never gets back. spentUSD is what the child is charged,
+// which is never less than what its run could have spent.
+func charge(state *CardState, key, status, note string, spentUSD float64, now time.Time) ChildRecord {
+	return setChild(state, key, now, func(child *ChildRecord) {
+		child.Status = status
+		child.Released = true
+		child.ReservedUSD = 0
+		child.SpentUSD += spentUSD
+		child.ReservedAt = time.Time{}
+		child.Deadline = time.Time{}
+		child.Note = cutText(note, leaderturn.MaxReasonChars)
+	})
+}
+
+// release returns a reservation the card never used: a child that has no run
+// yet, or whose run never started. It charges nothing, because no key was
+// minted and nothing could have been spent.
 func release(state *CardState, key, status, note string, now time.Time) ChildRecord {
 	return setChild(state, key, now, func(child *ChildRecord) {
 		child.Status = status
 		child.Released = true
 		child.ReservedUSD = 0
 		child.ReservedAt = time.Time{}
+		child.Deadline = time.Time{}
 		child.Note = cutText(note, leaderturn.MaxReasonChars)
 	})
 }
@@ -226,12 +321,18 @@ func childCapacity(in Input) int {
 	return maxChildren
 }
 
-// reclaimDue reports whether a reservation is old enough to reclaim when its
-// run cannot be read. The window is what keeps a transient read failure from
-// releasing a reservation for a child that is still alive.
+// reclaimDue reports whether a reservation may be returned when its run cannot
+// be read. The answer is no until the run must have ended: its own execution
+// window plus a startup allowance, plus a grace period for a projection blip.
+// An unknown deadline falls back to the floor and can never be shorter than a
+// run this card could have started.
 func reclaimDue(child ChildRecord, now time.Time) bool {
 	if child.Released || child.RunID == "" || child.ReservedAt.IsZero() {
 		return false
 	}
-	return !now.Before(child.ReservedAt.Add(ReclaimWindow))
+	deadline := child.Deadline
+	if deadline.IsZero() {
+		deadline = child.ReservedAt.Add(ReclaimWindowFloor)
+	}
+	return !now.Before(deadline.Add(reclaimGrace))
 }

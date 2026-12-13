@@ -100,7 +100,10 @@ func buildRuntime(logger *slog.Logger) (sandbox.AgentRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	gatewayURL, err := config.GatewayURL()
+	// The pod's gateway is not always the control plane's: a control plane
+	// running outside the cluster calls a forwarded address while its pods call
+	// the service name. RUN_GATEWAY_URL names the pod's.
+	gatewayURL, err := config.RunGatewayURL()
 	if err != nil {
 		return nil, err
 	}

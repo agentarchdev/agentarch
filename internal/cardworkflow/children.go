@@ -1,22 +1,24 @@
 package cardworkflow
 
 import (
+	"fmt"
 	"time"
 
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
+	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
 )
 
 // childrenStage walks the card's plan: it settles the children it started,
-// then starts what the plan and the budget allow.
+// then starts what the plan, the capacity and the budget allow.
 //
 // It runs after a leader turn that applied a plan and on the poll timer while a
-// child is live. Nothing here can fail the card: a board that cannot create
-// issues, a budget that is spent and a run that cannot be read are all recorded
-// on the child, and the card keeps its plan.
+// child is live or waiting. Nothing here can fail the card: a board that cannot
+// create issues, a budget that is spent and a run that cannot be read are all
+// recorded on the child, and the card keeps its plan.
 func childrenStage(ctx workflow.Context, state *CardState, in Input) error {
 	if state.Plan == nil || len(state.Plan.Tasks) == 0 {
 		return nil
@@ -28,8 +30,9 @@ func childrenStage(ctx workflow.Context, state *CardState, in Input) error {
 	return startReadyChildren(ctx, state, in, now)
 }
 
-// settleChildren reads each live child's run and releases its reservation when
-// the run is terminal or gone.
+// settleChildren reads each live child's run and ends the child when the run
+// is terminal. A run the platform cannot read is not a dead child: its
+// reservation is charged only once the run must have ended by its own window.
 func settleChildren(ctx workflow.Context, state *CardState, now time.Time) error {
 	// Iterate the ledger, not the plan: a later plan replaces the plan, and a
 	// child started under the earlier one still holds a reservation.
@@ -38,62 +41,71 @@ func settleChildren(ctx workflow.Context, state *CardState, now time.Time) error
 		if child.Status != ChildRunning || child.RunID == "" || child.Released {
 			continue
 		}
+		held := child.ReservedUSD
 		status, err := childRunStatus(ctx, child.RunID, state.ClaimID, child.Key)
 		switch {
 		case err != nil:
-			// A read failure is not a dead child: only a reservation that has
-			// outlived the reclaim window is returned.
 			if reclaimDue(*child, now) {
-				release(state, child.Key, ChildReleased,
-					"the child's run could not be read inside the reclaim window: "+err.Error(), now)
+				charge(state, child.Key, ChildReleased,
+					"the child's run could not be read past its deadline; its budget stays charged: "+err.Error(),
+					held, now)
 			}
 		case !status.Found:
 			if reclaimDue(*child, now) {
-				release(state, child.Key, ChildReleased,
-					"the child's run is gone and its reservation outlived the reclaim window", now)
+				charge(state, child.Key, ChildReleased,
+					"the child's run is gone and its deadline passed; its budget stays charged",
+					held, now)
 			}
 		case status.Terminal:
 			if status.Status == succeededStatus() {
-				release(state, child.Key, ChildSucceeded, "the child's run succeeded", now)
+				charge(state, child.Key, ChildSucceeded, "the child's run succeeded", held, now)
 				continue
 			}
-			release(state, child.Key, ChildFailed, "the child's run ended "+status.Status, now)
+			charge(state, child.Key, ChildFailed, "the child's run ended "+status.Status, held, now)
 		}
 	}
 	return nil
 }
 
 // startReadyChildren materializes and starts every task whose dependencies have
-// succeeded, while the squad's concurrency cap and the card's budget allow.
+// succeeded, while the squad's concurrency cap and the card's budget allow. A
+// task it cannot start waits for the next poll; a task it can never start is
+// blocked with a sentence a person can act on.
 func startReadyChildren(ctx workflow.Context, state *CardState, in Input, now time.Time) error {
 	capacity := childCapacity(in)
 	for _, task := range state.Plan.Tasks {
 		child := childByKey(*state, task.Key)
-		if child != nil && child.Status != ChildPlanned {
+		if child != nil && (child.terminal() || child.Status == ChildRunning) {
 			continue
 		}
 		switch ready(state, task) {
 		case taskBlocked:
-			setChild(state, task.Key, now, func(record *ChildRecord) {
-				record.Status = ChildBlocked
-				record.Note = "a task it depends on did not succeed"
-			})
+			blockChild(state, task.Key, now, "a task it depends on did not succeed")
 			continue
 		case taskWaiting:
 			continue
 		}
 		if liveChildren(*state) >= capacity {
-			// The plan is ready to start more than the squad allows at once.
-			// The poll timer comes back to it as children finish.
+			// Nothing can start until a running child ends; the timer comes
+			// back to this task when one does.
+			waitForChild(state, task.Key, now, fmt.Sprintf(
+				"waiting for a free child slot: %d of %d children are running", liveChildren(*state), capacity))
 			return nil
 		}
 		amount := reserveAmount(task)
-		if remainingUSD(*state, in) < amount {
-			setChild(state, task.Key, now, func(record *ChildRecord) {
-				record.Status = ChildBlocked
-				record.Note = "the card has no budget left for this task"
-			})
-			continue
+		if remaining := remainingUSD(*state, in); remaining < amount {
+			if liveChildren(*state) == 0 {
+				// Nothing is left to finish, so waiting would never end. The
+				// card keeps its plan and says what it could not afford.
+				blockChild(state, task.Key, now, fmt.Sprintf(
+					"the card has $%.2f left and this task needs $%.2f; children already charged the rest of the $%.2f cap",
+					remaining, amount, cardCap(in)))
+			} else {
+				waitForChild(state, task.Key, now, fmt.Sprintf(
+					"waiting for budget: $%.2f left, $%.2f needed, %d children still hold the rest",
+					remaining, amount, liveChildren(*state)))
+			}
+			return nil
 		}
 		if err := startChild(ctx, state, in, task, amount, now); err != nil {
 			return err
@@ -102,32 +114,30 @@ func startReadyChildren(ctx workflow.Context, state *CardState, in Input, now ti
 	return nil
 }
 
-// startChild materializes one task's card and starts its run under a
-// reservation. A task that cannot be materialized or started is recorded and
-// the walk continues: one stuck child must not stop the others.
+// startChild takes a reservation, materializes the task's card, and starts its
+// run. Each step records what it produced before the next one runs, so a retry
+// adopts the card instead of searching for it. A start that fails for a reason
+// a retry can fix leaves the task waiting; one that keeps failing is blocked.
 func startChild(
 	ctx workflow.Context, state *CardState, in Input, task leaderturn.Task, amount float64, now time.Time,
 ) error {
 	agent, ok := memberAgent(in.Squad, task.Role)
 	if !ok {
-		setChild(state, task.Key, now, func(record *ChildRecord) {
-			record.Status = ChildBlocked
-			record.Note = "no squad member plays role " + task.Role
-		})
+		blockChild(state, task.Key, now, "no squad member plays role "+task.Role)
 		return nil
 	}
 
-	// The reservation comes before the card: a task the card cannot pay for
-	// leaves nothing behind on the tracker.
-	if _, reserved := reserve(state, task.Key, amount, in, now); !reserved {
-		setChild(state, task.Key, now, func(record *ChildRecord) {
-			record.Status = ChildBlocked
-			record.Note = "the card has no budget left for this task"
-		})
-		return nil
+	record := childByKey(*state, task.Key)
+	if record == nil || record.Released || record.ReservedUSD == 0 {
+		// The reservation comes before the card: a task the card cannot pay
+		// for leaves nothing behind on the tracker.
+		if _, reserved := reserve(state, task.Key, amount, in, now); !reserved {
+			waitForChild(state, task.Key, now, "waiting for the card's budget")
+			return nil
+		}
 	}
 
-	matCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: activityTimeout,
 		RetryPolicy: &temporal.RetryPolicy{
 			InitialInterval:    time.Second,
@@ -135,18 +145,17 @@ func startChild(
 			MaximumAttempts:    activityRetries,
 		},
 	})
+
+	record = childByKey(*state, task.Key)
 	var materialized MaterializeTaskResult
-	err := workflow.ExecuteActivity(matCtx, (*Activities).MaterializeTask, MaterializeTaskRequest{
-		Card:    in.Card,
-		ClaimID: state.ClaimID,
-		Task:    task,
-	}).Get(matCtx, &materialized)
+	err := workflow.ExecuteActivity(actx, (*Activities).MaterializeTask, MaterializeTaskRequest{
+		Card:       in.Card,
+		ClaimID:    state.ClaimID,
+		Task:       task,
+		KnownIssue: board.IssueRef{ID: record.Issue, URL: record.URL},
+	}).Get(actx, &materialized)
 	if err != nil {
-		// A card the platform could not create is a finding on the task, not a
-		// failed parent: the plan stands, and the record says what stopped it.
-		// A person moving the card, or a later turn, is the retry.
-		release(state, task.Key, ChildBlocked,
-			"the child card could not be created: "+err.Error(), now)
+		failStart(state, task.Key, "the child card", err, now)
 		return nil
 	}
 	switch materialized.Outcome {
@@ -158,16 +167,32 @@ func startChild(
 	setChild(state, task.Key, now, func(record *ChildRecord) {
 		record.Title = task.Title
 		record.Role = task.Role
-		record.Item = materialized.Item
 		record.Issue = materialized.Issue
 		record.URL = materialized.URL
 		record.Status = ChildCreated
 		record.Note = materialized.Detail
 	})
 
+	var attached AttachChildResult
+	err = workflow.ExecuteActivity(actx, (*Activities).AttachChild, AttachChildRequest{
+		Card:      in.Card,
+		ClaimID:   state.ClaimID,
+		TaskKey:   task.Key,
+		Issue:     board.IssueRef{ID: materialized.Issue, URL: materialized.URL},
+		KnownItem: record.Item,
+	}).Get(actx, &attached)
+	if err != nil {
+		failStart(state, task.Key, "the child's project item", err, now)
+		return nil
+	}
+	setChild(state, task.Key, now, func(record *ChildRecord) {
+		record.Item = attached.Item
+		record.Note = attached.Detail
+	})
+
 	var started StartRunResult
-	err = workflow.ExecuteActivity(matCtx, (*Activities).StartRun, StartRunRequest{
-		Card:      childCard(in.Card, materialized.Item),
+	err = workflow.ExecuteActivity(actx, (*Activities).StartRun, StartRunRequest{
+		Card:      childCard(in.Card, attached.Item),
 		Stage:     childStage(task, state.Stage, in),
 		Role:      task.Role,
 		Agent:     agent,
@@ -175,20 +200,62 @@ func startChild(
 		Parent:    state.ClaimID,
 		TaskKey:   task.Key,
 		BudgetUSD: amount,
-	}).Get(matCtx, &started)
+	}).Get(actx, &started)
 	if err != nil {
-		// A run that never started holds no capacity. The task is failed
-		// rather than retried here: the card's next event, or a person, decides
-		// whether to try again.
-		release(state, task.Key, ChildFailed, "the child's run could not be started: "+err.Error(), now)
+		failStart(state, task.Key, "the child's run", err, now)
 		return nil
 	}
 	setChild(state, task.Key, now, func(record *ChildRecord) {
 		record.RunID = started.RunID
 		record.Status = ChildRunning
+		record.Deadline = now.Add(started.Lifetime())
 		record.Note = "run " + started.RunID + " started"
 	})
 	return nil
+}
+
+// failStart records a start that did not finish. The reservation returns
+// because no run was minted; the card and item the record already holds are
+// kept, so the next attempt continues instead of starting over. Attempts are
+// bounded, and the last one leaves a sentence that says what failed and that
+// the card stopped trying.
+func failStart(state *CardState, key, what string, err error, now time.Time) {
+	release(state, key, ChildWaiting, "", now)
+	setChild(state, key, now, func(record *ChildRecord) {
+		record.Attempts++
+		switch {
+		case record.Attempts >= MaxChildStartAttempts:
+			record.Status = ChildBlocked
+			record.Note = fmt.Sprintf(
+				"%s failed %d times and the card stopped trying; the last failure: %v",
+				what, record.Attempts, err)
+		default:
+			record.Status = ChildWaiting
+			record.Note = fmt.Sprintf(
+				"%s failed (attempt %d of %d), retrying on the next poll: %v",
+				what, record.Attempts, MaxChildStartAttempts, err)
+		}
+	})
+}
+
+// blockChild records a task that will not start, saying why.
+func blockChild(state *CardState, key string, now time.Time, note string) {
+	setChild(state, key, now, func(record *ChildRecord) {
+		record.Status = ChildBlocked
+		record.Note = cutText(note, leaderturn.MaxReasonChars)
+	})
+}
+
+// waitForChild records a task the card could not start yet. The poll timer
+// comes back to it, so a refusal is never an ending.
+func waitForChild(state *CardState, key string, now time.Time, note string) {
+	setChild(state, key, now, func(record *ChildRecord) {
+		if record.terminal() {
+			return
+		}
+		record.Status = ChildWaiting
+		record.Note = cutText(note, leaderturn.MaxReasonChars)
+	})
 }
 
 // How a task stands relative to the work it waits on.
@@ -220,8 +287,8 @@ func ready(state *CardState, task leaderturn.Task) readiness {
 	return taskReady
 }
 
-// reserveAmount is what one task holds from the card's budget: its declared
-// budget, or the platform default when the plan names none. A reservation of
+// reserveAmount is what one task commits from the card's budget: its declared
+// budget, or the platform default when the plan names none. A commitment of
 // zero would let the card's total grow past its cap one child at a time.
 func reserveAmount(task leaderturn.Task) float64 {
 	if task.BudgetUSD > 0 {
@@ -246,13 +313,13 @@ func childStage(task leaderturn.Task, cardStage string, in Input) string {
 }
 
 // childrenLive reports whether the card still has work that a timer can
-// advance: a child holding a reservation, which is either running or about to.
+// advance: a child holding capacity, or a task waiting for capacity or budget.
 func childrenLive(state CardState) bool {
 	if state.Plan == nil {
 		return false
 	}
 	for _, child := range state.Children {
-		if child.countsCapacity() {
+		if child.countsCapacity() || child.waits() {
 			return true
 		}
 	}

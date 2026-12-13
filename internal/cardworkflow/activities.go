@@ -71,6 +71,22 @@ type StartRunRequest struct {
 // StartRunResult names the run the stage started.
 type StartRunResult struct {
 	RunID string
+	// TimeoutSeconds is the execution window the run was created with. The
+	// card uses it to know when a run must be over even if its status cannot
+	// be read.
+	TimeoutSeconds int
+}
+
+// runStartupAllowanceSeconds is what a run's own window does not cover: pod
+// scheduling, the image pull, and the claim handshake. It is deliberately
+// larger than any startup timeout a deployment configures, because the card
+// uses the result to decide that a run cannot still be alive.
+const runStartupAllowanceSeconds = int(runStartupAllowance / time.Second)
+
+// Lifetime is the longest a started run can still be working, measured from
+// the moment the card started it.
+func (r StartRunResult) Lifetime() time.Duration {
+	return time.Duration(r.TimeoutSeconds+runStartupAllowanceSeconds) * time.Second
 }
 
 // UnconfiguredStageRequest is the one-time comment for a column the squad does
@@ -161,7 +177,10 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		}
 		return StartRunResult{}, err
 	}
-	return StartRunResult{RunID: result.Creation.Run.ID}, nil
+	return StartRunResult{
+		RunID:          result.Creation.Run.ID,
+		TimeoutSeconds: result.Creation.Run.TimeoutSeconds,
+	}, nil
 }
 
 // ChildStatusRequest asks for one child run's status.

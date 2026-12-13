@@ -31,10 +31,8 @@ type childBoard struct {
 	// loseCreateResponse creates the issue and then reports the response lost,
 	// which is the case the marker exists for.
 	loseCreateResponse bool
-	// loseAddResponse adds the item and then reports the response lost.
-	loseAddResponse bool
-	// addFails fails every add with a definite error.
-	addFails bool
+	// attachFails is how many add-item calls fail before one succeeds.
+	attachFails int
 }
 
 type fakeIssue struct {
@@ -86,7 +84,8 @@ func (b *childBoard) CreateIssue(_ context.Context, _ board.ItemRef, draft board
 func (b *childBoard) AddItemToProject(_ context.Context, parent board.ItemRef, issue board.IssueRef) (board.ItemRef, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.addFails {
+	if b.attachFails > 0 {
+		b.attachFails--
 		return board.ItemRef{}, errors.New("board: add failed")
 	}
 	for i := range b.issues {
@@ -94,12 +93,7 @@ func (b *childBoard) AddItemToProject(_ context.Context, parent board.ItemRef, i
 			continue
 		}
 		b.issues[i].Item = "PVTI_" + issue.ID
-		item := board.ItemRef{Board: parent.Board, Item: b.issues[i].Item}
-		if b.loseAddResponse {
-			b.loseAddResponse = false
-			return board.ItemRef{}, fmt.Errorf("%w: add response lost", board.ErrUnconfirmed)
-		}
-		return item, nil
+		return board.ItemRef{Board: parent.Board, Item: b.issues[i].Item}, nil
 	}
 	return board.ItemRef{}, board.ErrItemAbsent
 }
@@ -193,8 +187,7 @@ func encode(t *testing.T, value any) string {
 	return string(encoded)
 }
 
-// childrenInput is a leader card with room for two children and a budget that
-// covers two reservations of ten cents.
+// childrenInput is a leader card with room for children and a budget.
 func childrenInput(maxChildren int, budget float64) Input {
 	in := leaderInput()
 	in.Squad.Limits = factory.SquadLimits{MaxChildren: maxChildren, MaxDepth: 3, BudgetUSD: budget}
@@ -207,10 +200,10 @@ func childrenInput(maxChildren int, budget float64) Input {
 
 // childActivities wires a card whose board can create children and whose run
 // projection the test controls.
-func childActivities(t *testing.T, card board.Board, runs_ *fakeRuns, decision string) (*Activities, *fakeCreator, *childBoard) {
+func childActivities(t *testing.T, card board.Board, projection *fakeRuns, decision string) (*Activities, *fakeCreator, *childBoard) {
 	t.Helper()
 	acts := leaderActivities(t, card, &leaderKeys{spend: 0.01}, decision)
-	acts.Runs = runs_
+	acts.Runs = projection
 	creator, _ := acts.Creator.(*fakeCreator)
 	board_, _ := card.(*childBoard)
 	return acts, creator, board_
@@ -221,12 +214,12 @@ func childActivities(t *testing.T, card board.Board, runs_ *fakeRuns, decision s
 func TestChildrenStageCreatesOneCardPerKeyAcrossALostResponse(t *testing.T) {
 	card := newChildBoard()
 	card.loseCreateResponse = true
-	runs_ := &fakeRuns{}
+	projection := &fakeRuns{}
 	decision := planJSON(t,
 		leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1},
 		leaderturn.Task{Key: "review", Title: "Review it", Role: "reviewer", BudgetUSD: 0.1},
 	)
-	acts, creator, board_ := childActivities(t, card, runs_, decision)
+	acts, creator, board_ := childActivities(t, card, projection, decision)
 
 	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
 		20*time.Second, 25*time.Second)
@@ -261,76 +254,81 @@ func TestChildrenStageCreatesOneCardPerKeyAcrossALostResponse(t *testing.T) {
 	}
 }
 
-// A child whose run the platform can no longer find keeps its reservation until
-// the reclaim window, and then returns it. The card stays readable either way.
-func TestChildrenStageReclaimsADeadChildsReservation(t *testing.T) {
-	// A slower poll keeps the whole window inside one execution: a card hands
-	// off after a hundred events, and ticks count as events.
-	previous := childPollInterval
-	childPollInterval = 30 * time.Second
-	t.Cleanup(func() { childPollInterval = previous })
-
+// A finished child keeps its budget charged, so a card cannot spend its cap
+// once per child. Two children that finish with $0.10 each leave nothing for a
+// second plan, and that plan is refused before anything starts.
+func TestASecondPlanIsRefusedAfterChildrenSpendTheCap(t *testing.T) {
 	card := newChildBoard()
-	runs_ := &fakeRuns{} // every run is unknown
-	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
-	acts, _, _ := childActivities(t, card, runs_, decision)
+	projection := &fakeRuns{}
+	first := planJSON(t,
+		leaderturn.Task{Key: "one", Title: "One", Role: "writer", BudgetUSD: 0.1},
+		leaderturn.Task{Key: "two", Title: "Two", Role: "writer", BudgetUSD: 0.1},
+	)
+	second := planJSON(t, leaderturn.Task{Key: "three", Title: "Three", Role: "writer", BudgetUSD: 0.1})
 
-	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
-		ReclaimWindow+time.Minute, ReclaimWindow+2*time.Minute)
+	in := childrenInput(4, 0.25)
+	// A second leader column gives the card a second turn, which is how a plan
+	// arrives after children have already spent part of the cap.
+	in.Columns["intake2"] = Column{
+		OptionID: "OPT_intake2",
+		Stage:    factory.SquadStage{Column: "intake2", Action: factory.SquadActionLeader},
+	}
+	acts := leaderActivitiesQueue(t, card, &leaderKeys{spend: 0.01}, "", first, second)
+	acts.Runs = projection
+	creator, _ := acts.Creator.(*fakeCreator)
+	claim := in.Card.Key()
 
-	if len(state.Children) != 1 {
-		t.Fatalf("children = %+v, want one", state.Children)
+	state := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake"), event("d2", "intake2")}, acts,
+		40*time.Second, 45*time.Second, func(env *testsuite.TestWorkflowEnvironment) {
+			for _, key := range []string{"one", "two"} {
+				runID := "run-" + claimStageKey(claim, "child-"+key)
+				env.RegisterDelayedCallback(func() {
+					projection.set(runID, runs.StatusSucceeded)
+				}, 5*time.Second)
+			}
+		})
+
+	for _, key := range []string{"one", "two"} {
+		child := childByKey(state, key)
+		if child == nil || child.Status != ChildSucceeded || child.SpentUSD != 0.1 {
+			t.Fatalf("child %q = %+v, want it finished with $0.10 charged", key, child)
+		}
 	}
-	child := state.Children[0]
-	if child.Status != ChildReleased || !child.Released || child.ReservedUSD != 0 {
-		t.Fatalf("child = %+v, want its reservation returned after the window", child)
+	if charged := chargedUSD(state); charged != 0.2 {
+		t.Fatalf("charged = %v, want the two finished children's budgets", charged)
 	}
-	if !strings.Contains(child.Note, "reclaim") {
-		t.Fatalf("note = %q, want it to name the reclaim window", child.Note)
+	// The second turn was refused whole: the plan it asked for would have
+	// committed money the finished children already spent.
+	if state.PlanVersion != 1 || state.Plan == nil || len(state.Plan.Tasks) != 2 {
+		t.Fatalf("plan v%d = %+v, want the first plan kept", state.PlanVersion, state.Plan)
 	}
-	if reserved := reservedUSD(state); reserved != 0 {
-		t.Fatalf("reserved = %v, want nothing held after the reclaim", reserved)
+	if len(state.Turns) != 2 || state.Turns[1].Outcome != TurnRefused {
+		t.Fatalf("turns = %+v, want the second turn refused", state.Turns)
 	}
-	if runs_.pollCount() == 0 {
-		t.Fatal("no run status was read, so the reclaim was not driven by the timer")
+	if !strings.Contains(state.Turns[1].Reason, "0.25") && !strings.Contains(state.Turns[1].Reason, "left") {
+		t.Fatalf("refusal reason = %q, want it to name the money", state.Turns[1].Reason)
+	}
+	if third := childByKey(state, "three"); third != nil {
+		t.Fatalf("third = %+v, want no record for a plan that was refused", third)
+	}
+	if got := creator.count(); got != 2 {
+		t.Fatalf("runs started = %d, want only the two the cap paid for", got)
+	}
+	if committed := committedUSD(state) + state.LeaderSpendUSD; committed > cardCap(in) {
+		t.Fatalf("committed = %v, over the cap %v", committed, cardCap(in))
 	}
 }
 
-// A reservation younger than the reclaim window is not returned, even when the
-// status read fails: a read failure is not a dead child.
-func TestChildrenStageKeepsAReservationInsideTheWindow(t *testing.T) {
-	card := newChildBoard()
-	runs_ := &fakeRuns{err: errors.New("temporal: unavailable")}
-	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
-	acts, _, _ := childActivities(t, card, runs_, decision)
-
-	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
-		time.Minute, 2*time.Minute)
-
-	child := state.Children[0]
-	if child.Status != ChildRunning || child.Released {
-		t.Fatalf("child = %+v, want its reservation held inside the window", child)
-	}
-	if child.ReservedUSD != 0.1 {
-		t.Fatalf("reserved = %v, want 0.1", child.ReservedUSD)
-	}
-}
-
-// Two children reserve at once, and the card's commitments stay under the cap
-// while both are live. A third reservation that would cross the cap is refused:
-// that arithmetic is covered by TestReserveRefusesOverTheCap, because a plan
-// that over-commits the card is refused whole before a child starts.
+// Two children reserve at once and the card's commitments stay under the cap.
 func TestChildrenStageHoldsTwoReservationsUnderTheCap(t *testing.T) {
 	card := newChildBoard()
-	runs_ := &fakeRuns{}
+	projection := &fakeRuns{}
 	decision := planJSON(t,
 		leaderturn.Task{Key: "one", Title: "One", Role: "writer", BudgetUSD: 0.1},
 		leaderturn.Task{Key: "two", Title: "Two", Role: "writer", BudgetUSD: 0.1},
 	)
-	acts, creator, _ := childActivities(t, card, runs_, decision)
+	acts, creator, _ := childActivities(t, card, projection, decision)
 
-	// A cap of 0.25 covers two ten-cent reservations while the leader's turn
-	// has already been paid for out of the same cap.
 	in := childrenInput(4, 0.25)
 	state := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
 		20*time.Second, 25*time.Second)
@@ -341,11 +339,8 @@ func TestChildrenStageHoldsTwoReservationsUnderTheCap(t *testing.T) {
 	if reserved := reservedUSD(state); reserved != 0.2 {
 		t.Fatalf("reserved = %v, want both ten-cent reservations", reserved)
 	}
-	if committed := reservedUSD(state) + state.LeaderSpendUSD; committed > cardCap(in) {
+	if committed := committedUSD(state) + state.LeaderSpendUSD; committed > cardCap(in) {
 		t.Fatalf("committed = %v, over the cap %v", committed, cardCap(in))
-	}
-	if remaining := remainingUSD(state, in); remaining < 0 || remaining > 0.05 {
-		t.Fatalf("remaining = %v, want the cap respected with both children live", remaining)
 	}
 	if got := creator.count(); got != 2 {
 		t.Fatalf("runs started = %d, want 2", got)
@@ -355,26 +350,147 @@ func TestChildrenStageHoldsTwoReservationsUnderTheCap(t *testing.T) {
 	}
 }
 
+// A start that fails for a reason a retry can fix leaves the task waiting, and
+// the next poll starts it. The card and item an earlier attempt made are kept.
+func TestChildrenStageRetriesAFailedStart(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = time.Second
+	t.Cleanup(func() { childPollInterval = previous })
+
+	card := newChildBoard()
+	// The activity retries internally before the workflow sees a failure, so
+	// the fake fails exactly one invocation's worth of attempts.
+	card.attachFails = activityRetries
+	projection := &fakeRuns{}
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, board_ := childActivities(t, card, projection, decision)
+
+	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
+		40*time.Second, 45*time.Second)
+
+	child := childByKey(state, "impl")
+	if child == nil || child.Status != ChildRunning {
+		t.Fatalf("child = %+v, want it started after one retry", child)
+	}
+	if child.Attempts != 1 {
+		t.Fatalf("attempts = %d, want the failed start counted once", child.Attempts)
+	}
+	if got := board_.issueCount(); got != 1 {
+		t.Fatalf("issues = %d, want the card reused across the retry, not created twice", got)
+	}
+	if got := creator.count(); got != 1 {
+		t.Fatalf("runs = %d, want exactly one", got)
+	}
+}
+
+// A task that keeps failing to start stops at the cap and says so.
+func TestChildrenStageBlocksAfterMaxStartAttempts(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = time.Second
+	t.Cleanup(func() { childPollInterval = previous })
+
+	card := newChildBoard()
+	// The activity retries internally before the workflow sees a failure, so
+	// the fake fails exactly one invocation's worth of attempts.
+	card.attachFails = 1_000
+	projection := &fakeRuns{}
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, _ := childActivities(t, card, projection, decision)
+
+	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
+		120*time.Second, 125*time.Second)
+
+	child := childByKey(state, "impl")
+	if child == nil || child.Status != ChildBlocked {
+		t.Fatalf("child = %+v, want it blocked at the attempt cap", child)
+	}
+	if child.Attempts != MaxChildStartAttempts {
+		t.Fatalf("attempts = %d, want %d", child.Attempts, MaxChildStartAttempts)
+	}
+	if !strings.Contains(child.Note, "stopped trying") || !strings.Contains(child.Note, "add failed") {
+		t.Fatalf("note = %q, want the attempts and the last failure", child.Note)
+	}
+	if got := creator.count(); got != 0 {
+		t.Fatalf("runs = %d, want none", got)
+	}
+	if child.ReservedUSD != 0 || !child.Released {
+		t.Fatalf("child = %+v, want its reservation returned", child)
+	}
+}
+
+// A child whose run the platform cannot read keeps its reservation until the
+// run must have ended, and is charged when it is reclaimed.
+func TestChildrenStageReclaimsADeadChildsReservation(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = time.Minute
+	t.Cleanup(func() { childPollInterval = previous })
+
+	card := newChildBoard()
+	projection := &fakeRuns{} // every run is unknown
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, _, _ := childActivities(t, card, projection, decision)
+
+	// The fake run reports a zero execution window, so the deadline is the
+	// startup allowance and the reclaim is due after the grace period.
+	at := runStartupAllowance + reclaimGrace + time.Minute
+	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
+		at, at+time.Minute)
+
+	child := childByKey(state, "impl")
+	if child == nil || child.Status != ChildReleased || !child.Released {
+		t.Fatalf("child = %+v, want it reclaimed after its deadline", child)
+	}
+	if child.ReservedUSD != 0 {
+		t.Fatalf("reserved = %v, want nothing held", child.ReservedUSD)
+	}
+	if child.SpentUSD != 0.1 {
+		t.Fatalf("charged = %v, want the reservation charged, since the card cannot prove it unspent", child.SpentUSD)
+	}
+	if !strings.Contains(child.Note, "charged") {
+		t.Fatalf("note = %q, want it to say the budget stays charged", child.Note)
+	}
+	if projection.pollCount() == 0 {
+		t.Fatal("no run status was read, so the reclaim was not driven by the timer")
+	}
+}
+
+// A read failure inside the run's window is not a dead child.
+func TestChildrenStageKeepsAReservationInsideTheWindow(t *testing.T) {
+	card := newChildBoard()
+	projection := &fakeRuns{err: errors.New("temporal: unavailable")}
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, _, _ := childActivities(t, card, projection, decision)
+
+	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
+		time.Minute, 2*time.Minute)
+
+	child := childByKey(state, "impl")
+	if child.Status != ChildRunning || child.Released {
+		t.Fatalf("child = %+v, want its reservation held inside the run's window", child)
+	}
+	if child.ReservedUSD != 0.1 {
+		t.Fatalf("reserved = %v, want 0.1", child.ReservedUSD)
+	}
+}
+
 // When one child finishes, its reservation returns and the task behind it
 // starts on a later tick.
 func TestChildrenStageStartsADependentTaskWhenItsDependencySucceeds(t *testing.T) {
 	card := newChildBoard()
-	runs_ := &fakeRuns{}
+	projection := &fakeRuns{}
 	decision := planJSON(t,
 		leaderturn.Task{Key: "one", Title: "One", Role: "writer", BudgetUSD: 0.1},
 		leaderturn.Task{Key: "two", Title: "Two", Role: "writer",
 			DependsOn: []string{"one"}, BudgetUSD: 0.1},
 	)
-	acts, creator, board_ := childActivities(t, card, runs_, decision)
+	acts, creator, board_ := childActivities(t, card, projection, decision)
 
 	in := childrenInput(4, 1)
 	firstRun := "run-" + claimStageKey(in.Card.Key(), "child-one")
 	state := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
 		40*time.Second, 45*time.Second, func(env *testsuite.TestWorkflowEnvironment) {
-			// The first child's run succeeds while the card's timer is armed,
-			// so the tick after it settles can start the second.
 			env.RegisterDelayedCallback(func() {
-				runs_.set(firstRun, runs.StatusSucceeded)
+				projection.set(firstRun, runs.StatusSucceeded)
 			}, 5*time.Second)
 		})
 
@@ -385,18 +501,12 @@ func TestChildrenStageStartsADependentTaskWhenItsDependencySucceeds(t *testing.T
 		t.Fatalf("runs = %d, want both tasks started", got)
 	}
 	one := childByKey(state, "one")
-	if one == nil || one.Status != ChildSucceeded || !one.Released {
-		t.Fatalf("one = %+v, want a released success", one)
+	if one == nil || one.Status != ChildSucceeded || !one.Released || one.SpentUSD != 0.1 {
+		t.Fatalf("one = %+v, want a charged success", one)
 	}
 	two := childByKey(state, "two")
 	if two == nil || two.Status != ChildRunning || two.ReservedUSD != 0.1 {
 		t.Fatalf("two = %+v, want it running under a reservation", two)
-	}
-	if reserved := reservedUSD(state); reserved != 0.1 {
-		t.Fatalf("reserved = %v, want only the second child's reservation", reserved)
-	}
-	if remaining := remainingUSD(state, in); remaining < cardCap(in)-state.LeaderSpendUSD-0.11 {
-		t.Fatalf("remaining = %v, want the first reservation returned", remaining)
 	}
 }
 
@@ -404,20 +514,20 @@ func TestChildrenStageStartsADependentTaskWhenItsDependencySucceeds(t *testing.T
 // no card of its own yet.
 func TestChildrenStageWaitsForADependencyBeforeItCreatesACard(t *testing.T) {
 	card := newChildBoard()
-	runs_ := &fakeRuns{}
+	projection := &fakeRuns{}
 	decision := planJSON(t,
 		leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1},
 		leaderturn.Task{Key: "review", Title: "Review it", Role: "reviewer",
 			DependsOn: []string{"impl"}, BudgetUSD: 0.1},
 	)
-	acts, creator, board_ := childActivities(t, card, runs_, decision)
+	acts, creator, board_ := childActivities(t, card, projection, decision)
 
 	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
 		time.Second, 2*time.Second)
 
 	review := childByKey(state, "review")
-	if review != nil && review.Status != ChildPlanned {
-		t.Fatalf("review = %+v, want it still planned behind its dependency", review)
+	if review != nil && review.terminal() {
+		t.Fatalf("review = %+v, want it still waiting for its dependency", review)
 	}
 	if got := board_.issueCount(); got != 1 {
 		t.Fatalf("issues = %d, want only the ready task", got)
@@ -431,26 +541,26 @@ func TestChildrenStageWaitsForADependencyBeforeItCreatesACard(t *testing.T) {
 // records it and creates no card for work that cannot start.
 func TestChildrenStageBlocksADependentTaskWhenItsDependencyFails(t *testing.T) {
 	card := newChildBoard()
-	runs_ := &fakeRuns{}
+	projection := &fakeRuns{}
 	decision := planJSON(t,
 		leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1},
 		leaderturn.Task{Key: "review", Title: "Review it", Role: "reviewer",
 			DependsOn: []string{"impl"}, BudgetUSD: 0.1},
 	)
-	acts, creator, board_ := childActivities(t, card, runs_, decision)
+	acts, creator, board_ := childActivities(t, card, projection, decision)
 
 	in := childrenInput(4, 1)
 	implRun := "run-" + claimStageKey(in.Card.Key(), "child-impl")
 	state := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
 		40*time.Second, 45*time.Second, func(env *testsuite.TestWorkflowEnvironment) {
 			env.RegisterDelayedCallback(func() {
-				runs_.set(implRun, runs.StatusFailed)
+				projection.set(implRun, runs.StatusFailed)
 			}, 5*time.Second)
 		})
 
 	impl := childByKey(state, "impl")
-	if impl == nil || impl.Status != ChildFailed || !impl.Released {
-		t.Fatalf("impl = %+v, want a released failure", impl)
+	if impl == nil || impl.Status != ChildFailed || !impl.Released || impl.SpentUSD != 0.1 {
+		t.Fatalf("impl = %+v, want a charged failure", impl)
 	}
 	review := childByKey(state, "review")
 	if review == nil || review.Status != ChildBlocked {
@@ -484,46 +594,78 @@ func TestReserveRefusesOverTheCap(t *testing.T) {
 	if reserved := reservedUSD(state); reserved != 0.2 {
 		t.Fatalf("reserved = %v, want only the accepted reservations", reserved)
 	}
-	if reserved := reservedUSD(state); reserved > cardCap(in) {
-		t.Fatalf("reserved = %v, over the cap %v", reserved, cardCap(in))
-	}
 	if _, ok := reserve(&state, "one", 0.1, in, now); ok {
 		t.Fatal("reserve() accepted a second reservation for the same task")
 	}
 }
 
-func TestReleaseReturnsCapacity(t *testing.T) {
+// A charge is not a release: what a child finished with stays committed, so the
+// card cannot spend it again.
+func TestChargeKeepsTheCap(t *testing.T) {
+	in := childrenInput(4, 0.25)
+	state := newState(in)
+	now := time.Now()
+
+	reserve(&state, "one", 0.1, in, now)
+	charge(&state, "one", ChildSucceeded, "done", 0.1, now.Add(time.Minute))
+
+	if reserved := reservedUSD(state); reserved != 0 {
+		t.Fatalf("reserved = %v, want nothing held after the charge", reserved)
+	}
+	if charged := chargedUSD(state); charged != 0.1 {
+		t.Fatalf("charged = %v, want the child's budget kept", charged)
+	}
+	if _, ok := reserve(&state, "two", 0.2, in, now.Add(2*time.Minute)); ok {
+		t.Fatal("reserve() accepted a reservation that the charged child already spent")
+	}
+	if _, ok := reserve(&state, "two", 0.1, in, now.Add(2*time.Minute)); !ok {
+		t.Fatal("reserve() refused a reservation the remainder covers")
+	}
+}
+
+// A release returns a reservation the card never used.
+func TestReleaseReturnsUnusedCapacity(t *testing.T) {
 	in := childrenInput(4, 0.15)
 	state := newState(in)
 	now := time.Now()
 
 	reserve(&state, "one", 0.1, in, now)
-	release(&state, "one", ChildSucceeded, "done", now.Add(time.Minute))
+	release(&state, "one", ChildFailed, "the run never started", now.Add(time.Minute))
 
 	if reserved := reservedUSD(state); reserved != 0 {
 		t.Fatalf("reserved = %v, want 0 after release", reserved)
 	}
+	if charged := chargedUSD(state); charged != 0 {
+		t.Fatalf("charged = %v, want nothing charged for a run that never started", charged)
+	}
 	if _, ok := reserve(&state, "two", 0.1, in, now.Add(2*time.Minute)); !ok {
 		t.Fatal("reserve() refused a reservation after capacity returned")
 	}
-	child := childByKey(state, "one")
-	if !child.Released || child.Status != ChildSucceeded {
-		t.Fatalf("child = %+v, want a released succeeded record", child)
-	}
 }
 
-func TestReclaimDueHonoursTheWindow(t *testing.T) {
+func TestReclaimDueHonoursTheRunDeadline(t *testing.T) {
 	now := time.Now()
-	child := ChildRecord{RunID: "run-1", Status: ChildRunning, ReservedAt: now}
-	if reclaimDue(child, now.Add(ReclaimWindow-time.Second)) {
-		t.Fatal("reclaimDue() = true inside the window")
+	child := ChildRecord{RunID: "run-1", Status: ChildRunning, ReservedAt: now,
+		Deadline: now.Add(40 * time.Minute)}
+
+	if reclaimDue(child, now.Add(45*time.Minute)) {
+		t.Fatal("reclaimDue() = true inside the run's own window")
 	}
-	if !reclaimDue(child, now.Add(ReclaimWindow)) {
-		t.Fatal("reclaimDue() = false at the window")
+	if !reclaimDue(child, now.Add(40*time.Minute+reclaimGrace)) {
+		t.Fatal("reclaimDue() = false past the run's window and the grace period")
+	}
+	// A record carried from an older execution has no deadline; the floor is
+	// the only safe answer.
+	legacy := ChildRecord{RunID: "run-2", Status: ChildRunning, ReservedAt: now}
+	if reclaimDue(legacy, now.Add(ReclaimWindowFloor-time.Minute)) {
+		t.Fatal("reclaimDue() = true for a legacy reservation inside the floor")
+	}
+	if !reclaimDue(legacy, now.Add(ReclaimWindowFloor+reclaimGrace)) {
+		t.Fatal("reclaimDue() = false for a legacy reservation past the floor")
 	}
 	released := child
 	released.Released = true
-	if reclaimDue(released, now.Add(2*ReclaimWindow)) {
+	if reclaimDue(released, now.Add(24*time.Hour)) {
 		t.Fatal("reclaimDue() = true for a released reservation")
 	}
 }
@@ -539,9 +681,9 @@ func TestChildMarkerNamesTheParentAndTask(t *testing.T) {
 // instead of failing the card.
 func TestChildrenStageRecordsABoardWithoutIssueSupport(t *testing.T) {
 	card := newCardBoard() // a board with no IssueWriter
-	runs_ := &fakeRuns{}
+	projection := &fakeRuns{}
 	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
-	acts, creator, _ := childActivities(t, card, runs_, decision)
+	acts, creator, _ := childActivities(t, card, projection, decision)
 
 	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
 		20*time.Second, 25*time.Second)
@@ -570,8 +712,6 @@ func TestChildLedgerKeepsLiveReservations(t *testing.T) {
 			record.Released = true
 		})
 	}
-	// Two live children sit at the front of the ledger, then enough releases to
-	// force a trim.
 	live := make([]string, 0, 2)
 	for i := 0; i < 2; i++ {
 		key := fmt.Sprintf("live-%d", i)
@@ -602,5 +742,37 @@ func TestChildLedgerKeepsLiveReservations(t *testing.T) {
 	}
 	if reserved := reservedUSD(state); reserved != 0.2 {
 		t.Fatalf("reserved = %v, want both live reservations", reserved)
+	}
+}
+
+// Trimming keeps a released record the current plan still needs as a
+// dependency, so a dependent task is never left waiting for a record that is
+// gone.
+func TestTrimKeepsADependencyThePlanNeeds(t *testing.T) {
+	plan := &leaderturn.Plan{Tasks: []leaderturn.Task{
+		{Key: "build", DependsOn: []string{"design"}},
+	}}
+	now := time.Now()
+	children := make([]ChildRecord, 0, MaxChildRecords+2)
+	children = append(children, ChildRecord{Key: "design", Status: ChildSucceeded,
+		Released: true, UpdatedAt: now})
+	for i := 0; i < MaxChildRecords+1; i++ {
+		children = append(children, ChildRecord{
+			Key: fmt.Sprintf("old-%d", i), Status: ChildSucceeded, Released: true, UpdatedAt: now,
+		})
+	}
+
+	trimmed := trimChildren(children, MaxChildRecords, plan)
+	if len(trimmed) != MaxChildRecords {
+		t.Fatalf("trimmed = %d records, want %d", len(trimmed), MaxChildRecords)
+	}
+	found := false
+	for _, child := range trimmed {
+		if child.Key == "design" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("trimming dropped the dependency the plan still needs")
 	}
 }

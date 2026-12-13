@@ -33,6 +33,13 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 	// whose children are still running.
 	var childrenTimer workflow.Future
 	for {
+		// Arm the poll from the state, not from the event that created it: a
+		// handoff starts a new execution with live children and no new board
+		// event, so the timer has to be re-armed on entry or the card would
+		// never settle them.
+		if childrenTimer == nil && childrenLive(state) {
+			childrenTimer = workflow.NewTimer(ctx, childPollInterval)
+		}
 		// A selector on the workflow's own cancellation lets the card retire
 		// cleanly instead of being killed mid-activity when an operator
 		// cancels it.
@@ -64,12 +71,8 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 			if state.Events >= ContinueAsNewTrigger {
 				return continueAsNew(ctx, in, state)
 			}
-			if childrenLive(state) {
-				// A child that is still live keeps the card polling: the next
-				// tick is what reclaims a reservation or starts a task that a
-				// finishing child made room for.
-				childrenTimer = workflow.NewTimer(ctx, childPollInterval)
-			}
+			// The loop arms the next tick from the state, so a child that is
+			// still live or still waiting keeps polling.
 			continue
 		}
 		if !received {
@@ -80,9 +83,6 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		}
 		if state.Events >= ContinueAsNewTrigger {
 			return continueAsNew(ctx, in, state)
-		}
-		if live := childrenLive(state); live && childrenTimer == nil {
-			childrenTimer = workflow.NewTimer(ctx, childPollInterval)
 		}
 	}
 }

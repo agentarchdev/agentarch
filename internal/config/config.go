@@ -265,6 +265,18 @@ func GatewayURL() (string, error) {
 	return httpURL("GATEWAY_URL", DefaultGatewayURL)
 }
 
+// RunGatewayURL returns RUN_GATEWAY_URL, the endpoint injected into the agent
+// pod's environment, falling back to GATEWAY_URL. The two are separate because
+// the address a pod uses and the address the control plane uses are not always
+// the same: a control plane running outside the cluster reaches the gateway on
+// a forwarded port while its pods reach it on the service name.
+func RunGatewayURL() (string, error) {
+	if raw := strings.TrimSpace(os.Getenv("RUN_GATEWAY_URL")); raw != "" {
+		return httpURL("RUN_GATEWAY_URL", "")
+	}
+	return GatewayURL()
+}
+
 // AgentOTLPEndpoint returns AGENT_OTEL_EXPORTER_OTLP_ENDPOINT, the Collector
 // endpoint injected into the agent pod's environment.
 func AgentOTLPEndpoint() (string, error) {
