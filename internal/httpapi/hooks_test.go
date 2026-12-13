@@ -88,6 +88,9 @@ func routedIndex(t *testing.T) *boardroute.Index {
 				Column: "development", Action: factory.SquadActionAgent, Role: "writer",
 			}},
 		},
+		Agents: map[string]factory.SnapshotAgent{
+			"lead": {Name: "lead", Model: "deepseek-flash", Instructions: "plan the card"},
+		},
 	}})
 	if err != nil {
 		t.Fatalf("boardroute.Build() unexpected error: %v", err)
@@ -155,6 +158,12 @@ func TestHookAcceptsASignedEvent(t *testing.T) {
 	}
 	if input.PolicyVersion != "v-1" || input.Squad.Leader != "lead" {
 		t.Fatalf("policy = %+v, want the routed snapshot", input)
+	}
+	// The leader the squad names travels with the card, so a leader stage calls
+	// the model and prompt this card was pinned to.
+	if input.Leader.Agent != "lead" || input.Leader.Model != "deepseek-flash" ||
+		input.Leader.Instructions != "plan the card" {
+		t.Fatalf("leader = %+v, want the snapshot's leader agent", input.Leader)
 	}
 	column, ok := input.Columns["development"]
 	if !ok || column.Stage.Action != factory.SquadActionAgent {

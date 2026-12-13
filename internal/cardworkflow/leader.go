@@ -1,0 +1,254 @@
+package cardworkflow
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/workflow"
+
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/leaderturn"
+)
+
+// leaderTurnTimeout bounds one leader turn: the card read, one model call and
+// the key's removal. It is longer than the board timeout because a model call
+// is slower, and it is a single attempt, so it bounds the whole turn.
+const leaderTurnTimeout = 3 * time.Minute
+
+// leaderStage runs one leader turn for a column.
+//
+// The stage calls exactly one activity and validates what comes back before
+// anything is written. A refused or failed turn is recorded and the card keeps
+// its plan: the board is never written from an unvalidated decision, which is
+// the failure this stage exists to prevent.
+func leaderStage(
+	ctx workflow.Context, state *CardState, in Input, column string, event CardEvent,
+) error {
+	if _, ran := state.LeaderTurns[column]; ran {
+		// One stage runs one leader turn, the same way one stage starts one
+		// run. A second event in the same column is a duplicate move.
+		return nil
+	}
+
+	turn := TurnRecord{
+		Version: state.TurnCount + 1,
+		Stage:   column,
+		At:      workflow.Now(ctx),
+	}
+	budget := leaderBudget(*state, in)
+
+	turnCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: leaderTurnTimeout,
+		// A single attempt: a turn that fails is recorded with its spend, and a
+		// retry would mint a second key and pay twice for one decision.
+		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
+	request := leaderturn.TurnRequest{
+		Workspace:     in.Card.Workspace,
+		Project:       in.Card.Project,
+		Item:          in.Card.Item,
+		Column:        column,
+		Actor:         event.Actor,
+		ClaimID:       state.ClaimID,
+		Generation:    state.Generation,
+		PolicyVersion: state.PolicyVersion,
+		TurnNumber:    turn.Version,
+		Leader: leaderturn.LeaderConfig{
+			Agent:        in.Leader.Agent,
+			Model:        in.Leader.Model,
+			Instructions: in.Leader.Instructions,
+		},
+		Roster:    roster(in.Squad),
+		Limits:    limits(in.Squad),
+		Budget:    budget,
+		Plan:      state.Plan,
+		Decisions: decisionLog(*state),
+		Notebook:  state.Notebook,
+	}
+
+	var result leaderturn.TurnResult
+	err := workflow.ExecuteActivity(turnCtx, (*Activities).LeaderTurn, request).Get(turnCtx, &result)
+	turn.Model = result.Model
+	turn.KeyAlias = result.KeyAlias
+	turn.KeyRevoked = result.KeyRevoked
+	turn.SpendUSD = result.SpendUSD
+	turn.SpendKnown = result.SpendKnown
+	turn.PromptTokens = result.PromptTokens
+	turn.CompletionTokens = result.CompletionTokens
+	turn.BriefDigest = result.BriefDigest
+	turn.Kind = result.Decision.Kind
+	// Spend is recorded before anything can refuse the decision: the call was
+	// made either way, and an unbilled leader turn is the cost nobody sees.
+	state.LeaderSpendUSD += result.SpendUSD
+	state.TurnCount = turn.Version
+
+	if err != nil {
+		turn.Outcome = TurnFailed
+		turn.Reason = cutText(err.Error(), leaderturn.MaxReasonChars)
+		appendTurn(state, turn)
+		// A failed turn is retryable: the next event in this stage runs
+		// another one, which is why the column is not marked as turned.
+		return nil
+	}
+	if result.Failure != leaderturn.FailureNone {
+		turn.Outcome = TurnFailed
+		if result.Failure == leaderturn.FailureNoBudget {
+			turn.Outcome = TurnRefused
+		}
+		turn.Reason = cutText(result.Detail, leaderturn.MaxReasonChars)
+		appendTurn(state, turn)
+		return nil
+	}
+
+	// The turn's own spend is gone, so the plan is judged against what is left.
+	spent := budget.SpentUSD + result.SpendUSD
+	policy := leaderturn.Policy{
+		Roster:  request.Roster,
+		Columns: columnSet(in),
+		Limits:  request.Limits,
+		Budget: leaderturn.Budget{
+			CapUSD:       budget.CapUSD,
+			SpentUSD:     spent,
+			RemainingUSD: budget.CapUSD - spent,
+		},
+	}
+	plan, findings := leaderturn.Validate(result.Decision, policy)
+	if len(findings) > 0 {
+		turn.Outcome = TurnRefused
+		turn.Reason = cutText(strings.Join(findings, "; "), leaderturn.MaxReasonChars)
+		appendTurn(state, turn)
+		state.LeaderTurns[column] = 0
+		return nil
+	}
+	if result.Decision.Kind != leaderturn.KindPlan {
+		turn.Outcome = TurnNoop
+		turn.Reason = cutText(result.Decision.Reason, leaderturn.MaxReasonChars)
+		appendTurn(state, turn)
+		state.LeaderTurns[column] = 0
+		return nil
+	}
+
+	version := state.PlanVersion + 1
+	plan.Version = version
+	plan.ID = fmt.Sprintf("%s/plan/v%d", state.ClaimID, version)
+	plan.SourceTurn = fmt.Sprintf("%s/turn-%d", state.ClaimID, turn.Version)
+	state.Plan = &plan
+	state.PlanVersion = version
+	state.LeaderTurns[column] = version
+	turn.Outcome = TurnApplied
+	turn.PlanVersion = version
+	turn.Reason = cutText(result.Decision.Reason, leaderturn.MaxReasonChars)
+
+	// The comment is a mirror, so a board that refuses it does not fail the
+	// turn: the plan is already the card's record, and the next person can
+	// read it in the query.
+	mirrorCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: activityTimeout,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumAttempts:    activityRetries,
+		},
+	})
+	var mirrored MirrorPlanResult
+	mirrorErr := workflow.ExecuteActivity(mirrorCtx, (*Activities).MirrorPlan, MirrorPlanRequest{
+		Card:   in.Card,
+		Plan:   plan,
+		Marker: leaderturn.Marker(state.ClaimID, version),
+		Spend: leaderturn.Spend{
+			Model:            result.Model,
+			USD:              result.SpendUSD,
+			Known:            result.SpendKnown,
+			KeyAlias:         result.KeyAlias,
+			PromptTokens:     result.PromptTokens,
+			CompletionTokens: result.CompletionTokens,
+		},
+	}).Get(mirrorCtx, &mirrored)
+	switch {
+	case mirrorErr != nil:
+		turn.Mirror = MirrorFailed
+		turn.MirrorNote = cutText(mirrorErr.Error(), leaderturn.MaxReasonChars)
+	case mirrored.Outcome == "":
+		turn.Mirror = MirrorFailed
+		turn.MirrorNote = "the mirror activity returned no outcome"
+	default:
+		turn.Mirror = mirrored.Outcome
+		turn.MirrorNote = cutText(mirrored.Detail, leaderturn.MaxReasonChars)
+	}
+	appendTurn(state, turn)
+	return nil
+}
+
+// leaderBudget is what a card may spend on leader turns. A declared workspace
+// budget bounds the card; without one the bound is the decision log's depth,
+// because a card can run at most MaxTurns turns. Either way the number is a
+// cap a person can read off the turn record.
+func leaderBudget(state CardState, in Input) leaderturn.Budget {
+	capUSD := in.Squad.Limits.BudgetUSD
+	ceiling := float64(MaxTurns) * leaderturn.DefaultTurnBudgetUSD
+	if capUSD <= 0 || capUSD > ceiling {
+		capUSD = ceiling
+	}
+	return leaderturn.Budget{
+		CapUSD:       capUSD,
+		SpentUSD:     state.LeaderSpendUSD,
+		RemainingUSD: capUSD - state.LeaderSpendUSD,
+	}
+}
+
+// roster is the squad's roles as the brief and the validator see them.
+func roster(squad factory.Squad) []leaderturn.Role {
+	roles := make([]leaderturn.Role, 0, len(squad.Members))
+	for _, member := range squad.Members {
+		roles = append(roles, leaderturn.Role{Role: member.Role, Agent: member.Agent})
+	}
+	return roles
+}
+
+// limits are the squad's declared caps, which the platform ceiling clamps.
+func limits(squad factory.Squad) leaderturn.Limits {
+	return leaderturn.Limits{
+		MaxChildren: squad.Limits.MaxChildren,
+		MaxDepth:    squad.Limits.MaxDepth,
+		BudgetUSD:   squad.Limits.BudgetUSD,
+	}
+}
+
+// columnSet is every column the squad configures, which is what a task's target
+// stage is checked against.
+func columnSet(in Input) map[string]bool {
+	columns := make(map[string]bool, len(in.Columns))
+	for name := range in.Columns {
+		columns[name] = true
+	}
+	return columns
+}
+
+// decisionLog is the brief's view of recent turns: one line each, newest last.
+func decisionLog(state CardState) []string {
+	log := make([]string, 0, len(state.Turns))
+	for _, turn := range state.Turns {
+		line := fmt.Sprintf("turn %d %s", turn.Version, turn.Outcome)
+		if turn.Kind != "" {
+			line += " (" + turn.Kind + ")"
+		}
+		if turn.Reason != "" {
+			line += ": " + turn.Reason
+		}
+		log = append(log, line)
+	}
+	return log
+}
+
+// cutText bounds a recorded reason. It is a rune-safe cut, so a message with
+// non-ASCII text does not end in a broken character.
+func cutText(s string, max int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if max <= 0 || len(runes) <= max {
+		return s
+	}
+	return strings.TrimSpace(string(runes[:max])) + "…"
+}

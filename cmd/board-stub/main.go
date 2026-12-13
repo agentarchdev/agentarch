@@ -42,6 +42,14 @@ type state struct {
 	column   string
 	comments []string
 	faults   map[string]fault
+	// title, body and url are the card's content. A leader turn reads them,
+	// so the stub carries text the way an issue does.
+	title string
+	body  string
+	url   string
+	// draft makes the card a project draft issue, which has no issue behind it
+	// and therefore no comment target.
+	draft bool
 }
 
 type fault struct {
@@ -64,7 +72,15 @@ func newState(projectNumber int, item string) *state {
 	if item == "" {
 		item = itemNodeID
 	}
-	return &state{number: projectNumber, item: item, column: "Todo", faults: map[string]fault{}}
+	return &state{
+		number: projectNumber,
+		item:   item,
+		column: "Todo",
+		faults: map[string]fault{},
+		title:  "Stub card",
+		body:   "The stub card body.",
+		url:    "https://example.invalid/" + item,
+	}
 }
 
 func (s *state) snapshot() map[string]any {
@@ -75,6 +91,9 @@ func (s *state) snapshot() map[string]any {
 		"item":     s.item,
 		"column":   s.column,
 		"comments": append([]string(nil), s.comments...),
+		"title":    s.title,
+		"body":     s.body,
+		"draft":    s.draft,
 	}
 }
 
@@ -113,9 +132,21 @@ func main() {
 	}
 
 	st := newState(number, item)
+	// A leader turn reads the card's text, so a demo can hand the stub a card
+	// worth planning without a real tracker.
+	if title := strings.TrimSpace(os.Getenv("CARD_TITLE")); title != "" {
+		st.title = title
+	}
+	if body := strings.TrimSpace(os.Getenv("CARD_BODY")); body != "" {
+		st.body = body
+	}
+	if draft := strings.TrimSpace(os.Getenv("CARD_DRAFT")); draft == "true" || draft == "1" {
+		st.draft = true
+	}
 
 	addr := ":" + port
-	logger.Info("board stub listening", "addr", addr, "project", number, "item", item)
+	logger.Info("board stub listening", "addr", addr, "project", number, "item", item,
+		"draft", st.draft)
 	server := &http.Server{Addr: addr, Handler: newHandler(logger, st)}
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("board stub stopped", "error", err)
@@ -188,6 +219,26 @@ func serveGraphQL(logger *slog.Logger, st *state, w http.ResponseWriter, r *http
 	}
 }
 
+// content is the card's content node as both item reads return it. The
+// comments field differs between the two reads, so each caller adds it.
+func (s *state) content() map[string]any {
+	return map[string]any{
+		"__typename": s.typename(),
+		"title":      s.title,
+		"body":       s.body,
+		"url":        s.url,
+		"comments":   map[string]any{"totalCount": len(s.comments)},
+	}
+}
+
+// typename is what tells a draft card from an issue card.
+func (s *state) typename() string {
+	if s.draft {
+		return "ProjectV2DraftIssue"
+	}
+	return "Issue"
+}
+
 func handleItem(st *state, w http.ResponseWriter) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -206,7 +257,7 @@ func handleItem(st *state, w http.ResponseWriter) {
 				},
 			},
 			"fieldValueByName": map[string]any{"name": st.column, "optionId": optionID},
-			"content":          map[string]any{"comments": map[string]any{"totalCount": len(st.comments)}},
+			"content":          st.content(),
 		},
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": data})
@@ -225,8 +276,12 @@ func handleComments(st *state, w http.ResponseWriter) {
 			"id":      st.item,
 			"project": map[string]any{"id": projectID, "number": st.number},
 			"content": map[string]any{
-				"id":       issueNodeID,
-				"comments": map[string]any{"nodes": nodes},
+				"id":         issueNodeID,
+				"__typename": st.typename(),
+				"title":      st.title,
+				"body":       st.body,
+				"url":        st.url,
+				"comments":   map[string]any{"nodes": nodes},
 			},
 		},
 	}

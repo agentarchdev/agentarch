@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/leaderturn"
 )
 
 // Signal names.
@@ -60,6 +61,21 @@ type Input struct {
 	Squad         factory.Squad
 	Columns       map[string]Column
 	Generation    int
+	// Leader is the pinned leader agent a leader stage calls. It comes from the
+	// same snapshot as the squad, so the model that plans a card cannot change
+	// under it.
+	Leader LeaderSpec `json:"leader,omitempty"`
+	// State carries the bounded ledger across a ContinueAsNew handoff. The
+	// starter leaves it nil; only the workflow fills it in.
+	State *CardState `json:"state,omitempty"`
+}
+
+// LeaderSpec is one pinned leader agent: who answers, with which model, and
+// with which workspace prompt.
+type LeaderSpec struct {
+	Agent        string `json:"agent,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Instructions string `json:"instructions,omitempty"`
 }
 
 // CardEvent is one verified board event, already typed. A provider payload is
@@ -92,9 +108,86 @@ type CardState struct {
 	// board on the first event. It is filled once and never re-resolved, so a
 	// rename on the board cannot slide an already-planned card.
 	Options map[string]string `json:"options,omitempty"`
-	// Notebook is bounded room for the leader's notes. Slice 1 never writes
+	// Notebook is bounded room for the leader's notes. Slice 2 does not write
 	// to it; it exists so the shape does not change later.
 	Notebook []string `json:"notebook,omitempty"`
+
+	// Plan is the plan the card follows. Workflow state is the record; the
+	// card comment is a mirror of it.
+	Plan *leaderturn.Plan `json:"plan,omitempty"`
+	// PlanVersion counts applied plans. Every mirror comment is marked with
+	// it, so a retried activity cannot post one version twice.
+	PlanVersion int `json:"plan_version,omitempty"`
+	// Turns is the bounded decision log: what each leader turn decided, what
+	// it spent, and what the board mirror did with it.
+	Turns []TurnRecord `json:"turns,omitempty"`
+	// TurnCount is the number of leader turns this card has run. It is
+	// monotonic even when the log is pruned, so a turn's number and its key
+	// alias stay unique for the card's life.
+	TurnCount int `json:"turn_count,omitempty"`
+	// LeaderSpendUSD is what leader turns have spent on this card. The spend of
+	// a turn that produced nothing is included.
+	LeaderSpendUSD float64 `json:"leader_spend_usd,omitempty"`
+	// LeaderTurns records the plan version a column's leader turn produced, so
+	// a second event in one stage does not run a second turn.
+	LeaderTurns map[string]int `json:"leader_turns,omitempty"`
+	// Events counts the events one execution applied. ContinueAsNew reads it.
+	Events int `json:"events,omitempty"`
+}
+
+// Turn outcomes. A refused decision and a failed model call are both turns the
+// card recorded, and both write nothing to the board.
+const (
+	// TurnApplied is a turn whose plan the platform accepted.
+	TurnApplied = "applied"
+	// TurnRefused is a turn whose decision failed validation.
+	TurnRefused = "refused"
+	// TurnFailed is a turn that could not produce a decision.
+	TurnFailed = "failed"
+	// TurnNoop is a turn that decided there was nothing to do.
+	TurnNoop = "noop"
+)
+
+// Mirror outcomes. The plan comment is advisory, so a mirror that could not be
+// written is recorded and does not fail the turn.
+const (
+	// MirrorPosted is a plan rendered on the card.
+	MirrorPosted = "posted"
+	// MirrorSkippedDraft is a plan left in state because the card is a draft
+	// issue, which GitHub cannot comment on.
+	MirrorSkippedDraft = "skipped_draft"
+	// MirrorSkippedNoBoard is a plan left in state because the workspace has no
+	// board adapter to comment with.
+	MirrorSkippedNoBoard = "skipped_no_board"
+	// MirrorFailed is a comment the board refused or never confirmed.
+	MirrorFailed = "failed"
+)
+
+// TurnRecord is one leader turn as the card's query returns it. It is the
+// record of what the card spent and why it holds the plan it does.
+type TurnRecord struct {
+	// Version is the card's 1-based turn number.
+	Version int    `json:"version"`
+	Stage   string `json:"stage"`
+	Kind    string `json:"kind,omitempty"`
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason,omitempty"`
+
+	Model      string  `json:"model,omitempty"`
+	KeyAlias   string  `json:"key_alias,omitempty"`
+	KeyRevoked bool    `json:"key_revoked,omitempty"`
+	SpendUSD   float64 `json:"spend_usd,omitempty"`
+	SpendKnown bool    `json:"spend_known,omitempty"`
+	// PromptTokens and CompletionTokens are what the provider reported. They
+	// stand in for the priced spend when the proxy has not booked it yet.
+	PromptTokens     int    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int    `json:"completion_tokens,omitempty"`
+	BriefDigest      string `json:"brief_digest,omitempty"`
+
+	PlanVersion int       `json:"plan_version,omitempty"`
+	Mirror      string    `json:"mirror,omitempty"`
+	MirrorNote  string    `json:"mirror_note,omitempty"`
+	At          time.Time `json:"at"`
 }
 
 // Caps on the state a workflow carries. Every growing field has one, because
@@ -104,9 +197,38 @@ const (
 	MaxSeenDeliveries = 32
 	// MaxNotebookEntries bounds the leader's notes.
 	MaxNotebookEntries = 32
+	// MaxTurns bounds the decision log. The log is what makes a card's spend
+	// and its refusals readable, and it is carried by ContinueAsNew like every
+	// other growing field.
+	MaxTurns = 16
+	// ContinueAsNewTrigger is how many events one execution applies before it
+	// hands off to a fresh run. It is deliberately conservative: workflow
+	// history growth per card event is unmeasured, and experiment 8 tunes this
+	// constant. At 100 events a card stays far below Temporal's history
+	// ceiling even if each event grows to a dozen history entries.
+	ContinueAsNewTrigger = 100
 )
 
 func newState(in Input) CardState {
+	if in.State != nil {
+		// A ContinueAsNew handoff: the claim, the plan and every counter came
+		// forward, so the new execution continues the same card instead of
+		// starting a second one.
+		state := *in.State
+		if state.Runs == nil {
+			state.Runs = make(map[string]string, len(in.Columns))
+		}
+		if state.Options == nil {
+			state.Options = make(map[string]string, len(in.Columns))
+		}
+		if state.LeaderTurns == nil {
+			state.LeaderTurns = make(map[string]int)
+		}
+		if state.ClaimID == "" {
+			state.ClaimID = in.Card.Key()
+		}
+		return state
+	}
 	return CardState{
 		Card:          in.Card,
 		ClaimID:       in.Card.Key(),
@@ -114,6 +236,16 @@ func newState(in Input) CardState {
 		Generation:    in.Generation,
 		Runs:          make(map[string]string, len(in.Columns)),
 		Options:       make(map[string]string, len(in.Columns)),
+		LeaderTurns:   make(map[string]int),
+	}
+}
+
+// appendTurn records one turn and keeps the log bounded. The newest turns are
+// the ones a person reading a stuck card needs, so the oldest goes first.
+func appendTurn(state *CardState, turn TurnRecord) {
+	state.Turns = append(state.Turns, turn)
+	if len(state.Turns) > MaxTurns {
+		state.Turns = append([]TurnRecord(nil), state.Turns[len(state.Turns)-MaxTurns:]...)
 	}
 }
 

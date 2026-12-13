@@ -182,3 +182,60 @@ func TestItemQueryReportsTheCard(t *testing.T) {
 		t.Fatalf("comment count = %d, want 0", response.Data.Item.Content.Comments.TotalCount)
 	}
 }
+
+// A leader turn reads the card's text through the same item read the adapter
+// uses, so the stub answers title, body and url the way an issue does.
+func TestItemReadCarriesTheCardText(t *testing.T) {
+	handler, st := newTestHandler(t)
+	st.mu.Lock()
+	st.title = "Move the widget"
+	st.body = "It should move left."
+	st.mu.Unlock()
+
+	rec := graphql(t, handler, `query ProjectItem($item: ID!) { item: node(id: $item) { ... on ProjectV2Item { id } } }`,
+		`{"item":"PVTI_stub"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("read HTTP = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var envelope struct {
+		Data struct {
+			Item struct {
+				Content struct {
+					TypeName string `json:"__typename"`
+					Title    string `json:"title"`
+					Body     string `json:"body"`
+					URL      string `json:"url"`
+				} `json:"content"`
+			} `json:"item"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode item read: %v", err)
+	}
+	content := envelope.Data.Item.Content
+	if content.Title != "Move the widget" || content.Body != "It should move left." ||
+		content.URL != "https://example.invalid/PVTI_stub" {
+		t.Fatalf("content = %+v, want the card's text", content)
+	}
+	if content.TypeName != "Issue" {
+		t.Fatalf("__typename = %q, want Issue", content.TypeName)
+	}
+}
+
+// A draft card is the typename the adapter refuses to comment on, so the stub
+// can prove that branch without a live project.
+func TestDraftCardReportsItsTypename(t *testing.T) {
+	handler, st := newTestHandler(t)
+	st.mu.Lock()
+	st.draft = true
+	st.mu.Unlock()
+
+	rec := graphql(t, handler, `query ItemComments($item: ID!) { item: node(id: $item) { ... on ProjectV2Item { id } } }`,
+		`{"item":"PVTI_stub"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("comments HTTP = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "ProjectV2DraftIssue") {
+		t.Fatalf("draft card answered %s, want the draft typename", rec.Body.String())
+	}
+}
