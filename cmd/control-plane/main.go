@@ -553,6 +553,9 @@ func run(logger *slog.Logger) error {
 		Creator:    creation,
 		Boards:     cardBoards,
 		Deliveries: deliveries,
+		// A child run's status comes from the same projection a person reads,
+		// so the card settles a child on the status the API would show.
+		Runs: projection,
 		Turns: &leaderturn.Turn{
 			Model:  leaderModel,
 			Keys:   keys,

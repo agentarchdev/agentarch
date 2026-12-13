@@ -28,6 +28,10 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 	}
 
 	events := workflow.GetSignalChannel(ctx, SignalCardEvent)
+	// childrenTimer is the poll timer a card with a live child arms. It is the
+	// reclaim timer and the status timer in one: nothing else wakes a card
+	// whose children are still running.
+	var childrenTimer workflow.Future
 	for {
 		// A selector on the workflow's own cancellation lets the card retire
 		// cleanly instead of being killed mid-activity when an operator
@@ -40,9 +44,33 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 			received = true
 		})
 		selector.AddReceive(ctx.Done(), func(workflow.ReceiveChannel, bool) {})
+		ticked := false
+		if childrenTimer != nil {
+			selector.AddFuture(childrenTimer, func(workflow.Future) { ticked = true })
+		}
 		selector.Select(ctx)
 		if ctx.Err() != nil {
 			return nil
+		}
+		childrenTimer = nil
+		if ticked {
+			// A tick is a history step like an event: it counts against the
+			// handoff trigger so a card with a long-running child still hands
+			// off instead of growing one execution forever.
+			state.Events++
+			if err := childrenStage(ctx, &state, in); err != nil {
+				return err
+			}
+			if state.Events >= ContinueAsNewTrigger {
+				return continueAsNew(ctx, in, state)
+			}
+			if childrenLive(state) {
+				// A child that is still live keeps the card polling: the next
+				// tick is what reclaims a reservation or starts a task that a
+				// finishing child made room for.
+				childrenTimer = workflow.NewTimer(ctx, childPollInterval)
+			}
+			continue
 		}
 		if !received {
 			continue
@@ -52,6 +80,9 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		}
 		if state.Events >= ContinueAsNewTrigger {
 			return continueAsNew(ctx, in, state)
+		}
+		if live := childrenLive(state); live && childrenTimer == nil {
+			childrenTimer = workflow.NewTimer(ctx, childPollInterval)
 		}
 	}
 }
@@ -105,7 +136,12 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent) er
 	case factory.SquadActionLeader:
 		// The leader stage is its own decision: one turn, validated before any
 		// write. Human stages arrive in a later slice; none does nothing.
-		return leaderStage(ctx, state, in, column, event)
+		if err := leaderStage(ctx, state, in, column, event); err != nil {
+			return err
+		}
+		// A plan with no children is an intention nobody carries out. The
+		// tasks become cards and runs here, bounded by the card's budget.
+		return childrenStage(ctx, state, in)
 	case factory.SquadActionAgent:
 	default:
 		return nil

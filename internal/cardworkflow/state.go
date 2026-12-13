@@ -131,7 +131,13 @@ type CardState struct {
 	// LeaderTurns records the plan version a column's leader turn produced, so
 	// a second event in one stage does not run a second turn.
 	LeaderTurns map[string]int `json:"leader_turns,omitempty"`
-	// Events counts the events one execution applied. ContinueAsNew reads it.
+	// Children is what the card did about each plan task: its card, its run,
+	// and the budget reservation that run holds. The plan is the intent; this
+	// is the record.
+	Children []ChildRecord `json:"children,omitempty"`
+	// Events counts the steps one execution applied: board events and the poll
+	// ticks a live child arms. ContinueAsNew reads it, because both write
+	// history.
 	Events int `json:"events,omitempty"`
 }
 

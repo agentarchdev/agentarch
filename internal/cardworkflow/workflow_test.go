@@ -78,6 +78,12 @@ func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempoten
 	}, nil
 }
 
+func (f *fakeCreator) idempotencyKeys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.keys...)
+}
+
 func (f *fakeCreator) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -36,6 +36,9 @@ type Activities struct {
 	Creator    RunCreator
 	Boards     BoardFor
 	Deliveries delivery.Recorder
+	// Runs reads a child run's status. It is the projection the public read
+	// uses, so a child's terminal status is the same answer a person gets.
+	Runs runs.Projection
 	// Turns is the leader turn: one card read, one paid model call, and the
 	// key's removal. It is nil when the control plane has no gateway, and a
 	// leader stage then records a failed turn instead of calling anything.
@@ -44,6 +47,10 @@ type Activities struct {
 }
 
 // StartRunRequest is what a stage needs to start one run.
+//
+// A run the card starts for itself names its stage; a run it starts for a plan
+// task names the task instead, and carries the parent claim and the reservation
+// the run may spend.
 type StartRunRequest struct {
 	Card       CardRef
 	Stage      string
@@ -51,6 +58,14 @@ type StartRunRequest struct {
 	Agent      string
 	ClaimID    string
 	DeliveryID string
+	// TaskKey names the plan task a child run serves. Empty for a run the card
+	// starts for itself.
+	TaskKey string
+	// Parent is the claim a child run reports under.
+	Parent string
+	// BudgetUSD is the reservation a child run may spend. Zero uses the
+	// workspace policy.
+	BudgetUSD float64
 }
 
 // StartRunResult names the run the stage started.
@@ -115,18 +130,30 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		Board:    req.Card.Project,
 		Item:     req.Card.Item,
 	}
+	// A child run and the card's own run for the same column are different
+	// runs, so the task key is part of the idempotency key. A retried start for
+	// one task replays its run instead of starting a second one.
+	key := claimStageKey(req.ClaimID, req.Stage)
+	if req.TaskKey != "" {
+		key = claimStageKey(req.ClaimID, "child-"+req.TaskKey)
+	}
+	var budget *float64
+	if req.BudgetUSD > 0 {
+		budget = &req.BudgetUSD
+	}
 	request := runcreate.Request{
 		WorkspaceID: req.Card.Workspace,
 		ProjectID:   req.Card.Project,
 		SpecID:      req.Card.Item,
 		Agent:       req.Agent,
+		BudgetUSD:   budget,
 		ExternalRef: reference,
 		Stage:       req.Stage,
 		Role:        req.Role,
-		Parent:      "",
+		Parent:      req.Parent,
 		ClaimID:     req.ClaimID,
 	}
-	result, err := a.Creator.Create(ctx, request, claimStageKey(req.ClaimID, req.Stage), requestHash(request))
+	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {
 		if a.Logger != nil {
 			a.Logger.Error("card stage could not start a run",
@@ -135,6 +162,42 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		return StartRunResult{}, err
 	}
 	return StartRunResult{RunID: result.Creation.Run.ID}, nil
+}
+
+// ChildStatusRequest asks for one child run's status.
+type ChildStatusRequest struct {
+	RunID   string
+	ClaimID string
+	TaskKey string
+}
+
+// ChildStatusResult is a child run's status.
+type ChildStatusResult struct {
+	// Found reports whether the platform still has the run. A run that is gone
+	// is not an error: the card reclaims its reservation.
+	Found    bool
+	Status   string
+	Terminal bool
+}
+
+// ChildRunStatus reads one child run's status. It is the same projection the
+// public read uses, so the card sees the status a person would.
+func (a *Activities) ChildRunStatus(ctx context.Context, req ChildStatusRequest) (ChildStatusResult, error) {
+	if a.Runs == nil || req.RunID == "" {
+		return ChildStatusResult{}, nil
+	}
+	run, err := a.Runs.Get(ctx, req.RunID)
+	if errors.Is(err, runs.ErrNotFound) {
+		return ChildStatusResult{Found: false}, nil
+	}
+	if err != nil {
+		return ChildStatusResult{}, err
+	}
+	return ChildStatusResult{
+		Found:    true,
+		Status:   string(run.Status),
+		Terminal: run.Status.Terminal(),
+	}, nil
 }
 
 // PriceTurnRequest names the call one turn made, so the proxy's priced row for
