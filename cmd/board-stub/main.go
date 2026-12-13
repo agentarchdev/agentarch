@@ -26,7 +26,6 @@ const (
 	statusField  = "FIELD_status"
 	itemNodeID   = "PVTI_stub"
 	issueNodeID  = "ISSUE_stub"
-	defaultItem  = itemNodeID
 	maxBodyBytes = 1 << 20
 )
 
@@ -57,8 +56,15 @@ var options = []option{
 	{ID: "OPT_blocked", Name: "Blocked"},
 }
 
-func newState(projectNumber int) *state {
-	return &state{number: projectNumber, item: defaultItem, column: "Todo", faults: map[string]fault{}}
+// newState starts the stub with one card. The item id is a parameter so the
+// acceptance can use a fresh card each run: the card's claim id is derived from
+// it, and one stage of one claim starts one run for its lifetime, so a reused
+// item id would make a second run inherit the first one's card.
+func newState(projectNumber int, item string) *state {
+	if item == "" {
+		item = itemNodeID
+	}
+	return &state{number: projectNumber, item: item, column: "Todo", faults: map[string]fault{}}
 }
 
 func (s *state) snapshot() map[string]any {
@@ -101,10 +107,15 @@ func main() {
 		number = parsed
 	}
 
-	st := newState(number)
+	item := strings.TrimSpace(os.Getenv("ITEM_NODE_ID"))
+	if item == "" {
+		item = itemNodeID
+	}
+
+	st := newState(number, item)
 
 	addr := ":" + port
-	logger.Info("board stub listening", "addr", addr, "project", number)
+	logger.Info("board stub listening", "addr", addr, "project", number, "item", item)
 	server := &http.Server{Addr: addr, Handler: newHandler(logger, st)}
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("board stub stopped", "error", err)
@@ -250,10 +261,11 @@ func handleMove(logger *slog.Logger, st *state, w http.ResponseWriter, raw json.
 
 	st.mu.Lock()
 	st.column = column
+	item := st.item
 	st.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"data": map[string]any{"updateProjectV2ItemFieldValue": map[string]any{"projectV2Item": map[string]any{"id": defaultItem}}},
+		"data": map[string]any{"updateProjectV2ItemFieldValue": map[string]any{"projectV2Item": map[string]any{"id": item}}},
 	})
 }
 
