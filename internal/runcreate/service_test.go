@@ -271,12 +271,8 @@ func TestCreateReportsWhatExistsWhenItFails(t *testing.T) {
 		store := newFaultStore()
 		starter := &fakeStarter{}
 		svc := newService(store, &fakeKeys{}, starter, testSnapshot(factory.KindShell))
-		result, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
-		if err != nil {
+		if _, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1"); err != nil {
 			t.Fatalf("Create() unexpected error: %v", err)
-		}
-		if result.Lifespan <= 0 {
-			t.Fatalf("lifespan = %v, want the key's own lifespan reported", result.Lifespan)
 		}
 		if starter.calls != 1 {
 			t.Fatalf("started %d workflows, want one", starter.calls)
@@ -319,49 +315,21 @@ func assertFacts(t *testing.T, err error, want facts) {
 	}
 }
 
-// A coding run's key includes its approval wait, so the lifespan the caller
-// bounds its hold with covers the whole time the run can spend.
-func TestCreateReportsTheKeyLifespanWithApproval(t *testing.T) {
-	store := newFaultStore()
+// The resolved plan carries the workspace's approval wait as declared; the
+// platform ceiling on it is a publication rule, checked in package factory, not
+// a resolve-time rewrite.
+func TestResolveKeepsTheDeclaredApprovalWait(t *testing.T) {
 	required := true
-	approvalSeconds := 1800
-	snapshot := testSnapshot(factory.KindShell)
-	snapshot.Settings.Policy.Approval = &factory.ApprovalPolicy{
-		Required: &required, TimeoutSeconds: &approvalSeconds,
-	}
-	svc := newService(store, &fakeKeys{}, &fakeStarter{}, snapshot)
-
-	result, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
-	if err != nil {
-		t.Fatalf("Create() unexpected error: %v", err)
-	}
-	// The window is the policy default (60s); the lifespan must carry the
-	// approval wait on top of it, which is what the card's deadline uses.
-	window := time.Duration(result.Creation.Run.TimeoutSeconds) * time.Second
-	if result.Lifespan < window+30*time.Minute {
-		t.Fatalf("lifespan = %v, want the run's window plus its 30m approval wait", result.Lifespan)
-	}
-	if result.Lifespan != runs.KeyLifetimeWithApproval(
-		svc.deps.StartupTimeout, window, 30*time.Minute,
-	) {
-		t.Fatalf("lifespan = %v, want the same number the key was minted with", result.Lifespan)
-	}
-}
-
-// An approval wait longer than the platform allows is refused at publication,
-// and clamped at resolve for a snapshot older than the rule.
-func TestApprovalTimeoutIsBounded(t *testing.T) {
-	tooLong := factory.MaxApprovalTimeoutSeconds + 1
-	required := true
+	seconds := 1800
 	policy := &factory.Policy{Approval: &factory.ApprovalPolicy{
-		Required: &required, TimeoutSeconds: &tooLong,
+		Required: &required, TimeoutSeconds: &seconds,
 	}}
 	plan, err := computePolicy("ws", policy, Request{WorkspaceID: "ws"},
 		time.Minute, policyCeilings{TimeoutSeconds: 86400}, 0)
 	if err != nil {
 		t.Fatalf("computePolicy() unexpected error: %v", err)
 	}
-	if want := time.Duration(factory.MaxApprovalTimeoutSeconds) * time.Second; plan.ApprovalTimeout != want {
-		t.Fatalf("approval timeout = %v, want the %v ceiling", plan.ApprovalTimeout, want)
+	if want := 30 * time.Minute; plan.ApprovalTimeout != want {
+		t.Fatalf("approval timeout = %v, want the declared %v", plan.ApprovalTimeout, want)
 	}
 }

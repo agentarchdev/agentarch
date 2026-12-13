@@ -25,10 +25,15 @@ const (
 // same agent may hold a different role in another squad, because the binding
 // belongs here.
 type squadFile struct {
-	Leader  string       `yaml:"leader"`
-	Members []memberFile `yaml:"members"`
-	Stages  []stageFile  `yaml:"stages"`
-	Limits  limitsFile   `yaml:"limits"`
+	Leader   string       `yaml:"leader"`
+	Members  []memberFile `yaml:"members"`
+	Stages   []stageFile  `yaml:"stages"`
+	Limits   limitsFile   `yaml:"limits"`
+	Children childrenFile `yaml:"children"`
+}
+
+type childrenFile struct {
+	Enabled bool `yaml:"enabled"`
 }
 
 type memberFile struct {
@@ -64,6 +69,24 @@ type Squad struct {
 	// deterministic and two loaders produce one digest.
 	Stages []SquadStage `json:"stages"`
 	Limits SquadLimits  `json:"limits,omitempty"`
+	// Children is what a leader plan's tasks may do. It is off unless the
+	// workspace asks for it: a publish that turns a plan into cards and runs on
+	// a board nobody expected is the failure mode this default prevents. It is
+	// a pointer so a squad that says nothing keeps the JSON form it had, and a
+	// published snapshot's digest does not move.
+	Children *SquadChildren `json:"children,omitempty"`
+}
+
+// SquadChildren says whether a leader plan's tasks become cards and runs.
+type SquadChildren struct {
+	// Enabled turns materialization on. Off means the plan stays in the card's
+	// state and its comment, and no issue, item or run is created.
+	Enabled bool `json:"enabled,omitempty"`
+}
+
+// ChildrenEnabled reports whether the squad asked for children.
+func (s Squad) ChildrenEnabled() bool {
+	return s.Children != nil && s.Children.Enabled
 }
 
 // SquadMember binds one role to one agent.
@@ -122,7 +145,11 @@ func validateSquad(file string, raw squadFile, agents map[string]bool) (*Squad, 
 	if len(errs) > 0 {
 		return nil, errs
 	}
-	return &Squad{Leader: leader, Members: members, Stages: stages, Limits: limits}, nil
+	squad := &Squad{Leader: leader, Members: members, Stages: stages, Limits: limits}
+	if raw.Children.Enabled {
+		squad.Children = &SquadChildren{Enabled: true}
+	}
+	return squad, nil
 }
 
 func validateSquadMembers(file string, raw []memberFile, agents map[string]bool) ([]SquadMember, []error) {

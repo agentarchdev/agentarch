@@ -1,12 +1,9 @@
 package cardworkflow
 
 import (
-	"fmt"
 	"time"
 
-	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
-	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // Where one plan task stands. A child starts as a record with no card, gets a
@@ -33,9 +30,9 @@ const (
 	// succeeding, no squad member plays its role, the card has no budget and
 	// nothing left to finish, or its attempts ran out.
 	ChildBlocked = "blocked"
-	// ChildReleased is a task whose run the platform could not read past the
-	// run's own deadline. Its reservation is charged, because the card cannot
-	// prove the run spent nothing.
+	// ChildReleased is a task whose run never existed: no key was minted, so
+	// nothing could have been spent. It is also a task whose start failed and
+	// whose attempts ran out before a run was ever recorded.
 	ChildReleased = "released"
 )
 
@@ -54,17 +51,17 @@ const (
 	// the cap is what keeps a permanently broken task from polling forever.
 	MaxChildStartAttempts = 3
 
-	// runStartupAllowance is added to a run's own execution window to get the
-	// moment the run must be over by. A run is created with a timeout and its
-	// key expires with the same lifetime, so past start + window + allowance
-	// the run cannot still be working. It covers pod scheduling and a slow
-	// image pull, and is deliberately larger than any startup timeout a
-	// deployment configures.
-	runStartupAllowance = 15 * time.Minute
-	// reclaimGrace is how long a reservation is held past the run's deadline
-	// when the platform cannot read the run. A projection blip is not a dead
-	// child; only a run that must have ended is reclaimed.
-	reclaimGrace = 10 * time.Minute
+	// legacyRunStartupAllowance is what the pre-slice settlement added to a
+	// run's execution window to get its deadline. The current rules compute no
+	// deadline, so this exists only so a card recorded before the change
+	// replays the settlement it recorded.
+	legacyRunStartupAllowance = 15 * time.Minute
+	// legacyReclaimGrace is how long the pre-slice settlement held a
+	// reservation past a run's recorded deadline before reclaiming it. The
+	// current rules charge on a terminal status and never compute a deadline,
+	// so this exists only so a card recorded before the change replays the
+	// settlement it recorded.
+	legacyReclaimGrace = 10 * time.Minute
 
 	// MaxChildRecords bounds the child ledger. A plan carries at most
 	// leaderturn.MaxPlanTasks tasks, so the ledger can hold every one.
@@ -72,10 +69,9 @@ const (
 )
 
 // childPollInterval is how often a card with live or waiting children checks
-// them. It is the status timer, the retry timer and the reclaim timer in one: a
-// card that starts nothing wakes up this often and does nothing. It is a
-// variable so a test can slow the poll down and watch a whole reclaim window
-// without the card handing off.
+// them. It is the status timer and the retry timer in one: a card that starts
+// nothing wakes up this often and does nothing. It is a variable so a test can
+// slow the poll down and watch a long-lived run without the card handing off.
 var childPollInterval = 15 * time.Second
 
 // ChildRecord is one plan task as the card's ledger holds it. The card's
@@ -102,8 +98,10 @@ type ChildRecord struct {
 	ReservedUSD float64 `json:"reserved_usd,omitempty"`
 	// ReservedAt is when the reservation was taken.
 	ReservedAt time.Time `json:"reserved_at,omitempty"`
-	// Deadline is when the run must be over: its start, its execution window
-	// and a startup allowance. A reservation is reclaimed only after it.
+	// Deadline is a pre-slice field: the moment the card expected the run to
+	// be over. The current rules never set or read it — settlement charges on a
+	// terminal status and holds on anything else — but a card recorded before
+	// the change carries it, and its settlement is replayed from it.
 	Deadline time.Time `json:"deadline,omitempty"`
 	// SpentUSD is what the child is charged once it ends: its run's budget,
 	// which is the run's key limit and so an upper bound on what it spent. It
@@ -323,53 +321,6 @@ func childCapacity(in Input) int {
 	return maxChildren
 }
 
-// reclaimCeiling is the longest time after a reservation that its budget may
-// stay committed without a recorded deadline. It is the same computation the
-// key itself is minted with, given the worst case a workspace allows: its own
-// execution-window ceiling, the longest approval wait a policy may declare, and
-// the startup allowance. Past it the key would have expired, so no run started
-// under that reservation can still be spending.
-//
-// A run the platform reports uses the key's own lifespan instead; this is the
-// bound for a record that predates stored deadlines or could not be read.
-func reclaimCeiling(in Input) time.Duration {
-	seconds := in.MaxRunSeconds
-	if seconds <= 0 {
-		seconds = factory.DefaultPolicyMaxTimeoutSeconds
-	}
-	return runs.KeyLifetimeWithApproval(
-		runStartupAllowance,
-		time.Duration(seconds)*time.Second,
-		time.Duration(factory.MaxApprovalTimeoutSeconds)*time.Second,
-	)
-}
-
-// reclaimHorizon is the moment after which a reservation may be reclaimed: the
-// record's own deadline when it has one, and the ceiling measured from the
-// reservation when it does not. Every record therefore has a bound, so the card
-// never holds a child forever on an unreadable run.
-func reclaimHorizon(child ChildRecord, in Input) time.Time {
-	if !child.Deadline.IsZero() {
-		return child.Deadline
-	}
-	base := child.ReservedAt
-	if base.IsZero() {
-		base = child.UpdatedAt
-	}
-	return base.Add(reclaimCeiling(in))
-}
-
-// reclaimDue reports whether a reservation may be reclaimed because its run
-// cannot be read or is gone. The answer is no until the run must have ended,
-// plus a grace period for a projection blip: a run may still be live and spend,
-// and reclaiming early would let a second child commit that money.
-func reclaimDue(child ChildRecord, in Input, now time.Time) bool {
-	if child.Released || child.RunID == "" || child.ReservedUSD == 0 {
-		return false
-	}
-	return !now.Before(reclaimHorizon(child, in).Add(reclaimGrace))
-}
-
 // reclaimDueDeadline is the pre-patch rule: a reservation may be reclaimed only
 // from a deadline the card already held. It exists so a card recorded before
 // the patch resolves exactly as it did.
@@ -377,15 +328,5 @@ func reclaimDueDeadline(child ChildRecord, now time.Time) bool {
 	if child.Released || child.RunID == "" || child.ReservedUSD == 0 || child.Deadline.IsZero() {
 		return false
 	}
-	return !now.Before(child.Deadline.Add(reclaimGrace))
-}
-
-// reclaimNote is what a reclaimed child carries: which task, which run, why the
-// card stopped holding the slot, and where the money went.
-func reclaimNote(child ChildRecord, why string, in Input) string {
-	return fmt.Sprintf(
-		"reclaimed $%.2f for task %q: run %s is provably over (%s; no run outlives the %s window plus the start allowance), "+
-			"so the reservation no longer holds a slot. The budget stays charged.",
-		child.ReservedUSD, child.Key, child.RunID, why, reclaimCeiling(in),
-	)
+	return !now.Before(child.Deadline.Add(legacyReclaimGrace))
 }

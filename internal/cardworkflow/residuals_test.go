@@ -9,7 +9,6 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
-	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // These tests pin the four residuals the re-review at f05fb45 reproduced, plus
@@ -226,120 +225,6 @@ func TestChildrenStageReleasesAFailedRunStartAtTheCap(t *testing.T) {
 	}
 }
 
-// A record carried from before deadlines were stored learns its window from
-// the run it reads, so a later reclaim is bounded by that run's own life.
-func TestLegacyChildLearnsItsWindowFromTheRun(t *testing.T) {
-	now := time.Now()
-	in := childrenInput(4, 1)
-	state := newState(in)
-	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
-	state.Children = []ChildRecord{{
-		Key: "impl", Status: ChildRunning, RunID: "run-legacy",
-		ReservedUSD: 0.1, ReservedAt: now.Add(-time.Hour),
-	}}
-	in.State = &state
-
-	projection := &fakeRuns{
-		statuses: map[string]runs.Run{
-			"run-legacy": {ID: "run-legacy", Status: runs.StatusRunning, TimeoutSeconds: 2400},
-		},
-	}
-	decision := ""
-	acts, _, _ := childActivities(t, newChildBoard(), projection, decision)
-
-	queried := runQueryCardUntil(t, in, nil, acts, 20*time.Second, 25*time.Second)
-
-	child := childByKey(queried, "impl")
-	if child == nil || child.Deadline.IsZero() {
-		t.Fatalf("child = %+v, want the deadline learned from its run", child)
-	}
-	want := child.ReservedAt.Add(2400*time.Second + runStartupAllowance)
-	if !child.Deadline.Equal(want) {
-		t.Fatalf("deadline = %v, want %v (the run's own window plus startup)", child.Deadline, want)
-	}
-	if child.Released {
-		t.Fatal("a running child inside its window was ended")
-	}
-}
-
-// A record with no window whose run cannot be read keeps its budget while a
-// run could still be alive: the ceiling is the longest a run may last, so
-// reclaiming before it would let a second child commit money a live run spends.
-func TestUnreadableLegacyChildHoldsUntilTheCeiling(t *testing.T) {
-	previous := childPollInterval
-	childPollInterval = 30 * time.Minute
-	t.Cleanup(func() { childPollInterval = previous })
-
-	now := time.Now()
-	in := childrenInput(4, 1)
-	state := newState(in)
-	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
-	state.Children = []ChildRecord{{
-		Key: "impl", Status: ChildRunning, RunID: "run-legacy",
-		ReservedUSD: 0.1, ReservedAt: now.Add(-time.Hour),
-	}}
-	in.State = &state
-
-	projection := &fakeRuns{err: errors.New("temporal: unavailable")}
-	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
-
-	queried := runQueryCardUntil(t, in, nil, acts, 2*time.Hour, 2*time.Hour+time.Minute)
-
-	child := childByKey(queried, "impl")
-	if child == nil {
-		t.Fatal("the child record was dropped")
-	}
-	if child.Released || child.ReservedUSD != 0.1 {
-		t.Fatalf("child = %+v, want the reservation held: the run may still be alive", child)
-	}
-	if child.Status != ChildRunning {
-		t.Fatalf("status = %q, want the child still running", child.Status)
-	}
-	if projection.pollCount() == 0 {
-		t.Fatal("no run status was read, so the hold was not driven by the timer")
-	}
-}
-
-// Past the ceiling the run is provably over, whatever its status says, so the
-// reservation stops holding a slot and the note says which task, which run and
-// why.
-func TestUnreadableLegacyChildIsReclaimedAtTheCeiling(t *testing.T) {
-	previous := childPollInterval
-	childPollInterval = 10 * time.Minute
-	t.Cleanup(func() { childPollInterval = previous })
-
-	now := time.Now()
-	in := childrenInput(4, 1)
-	state := newState(in)
-	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
-	state.Children = []ChildRecord{{
-		Key: "impl", Status: ChildRunning, RunID: "run-legacy",
-		ReservedUSD: 0.1, ReservedAt: now.Add(-48 * time.Hour),
-	}}
-	in.State = &state
-
-	projection := &fakeRuns{err: errors.New("temporal: unavailable")}
-	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
-
-	queried := runQueryCardUntil(t, in, nil, acts, 40*time.Minute, 50*time.Minute)
-
-	child := childByKey(queried, "impl")
-	if child == nil {
-		t.Fatal("the child record was dropped")
-	}
-	if !child.Released || child.ReservedUSD != 0 {
-		t.Fatalf("child = %+v, want the reservation reclaimed past the ceiling", child)
-	}
-	if child.SpentUSD != 0.1 || chargedUSD(queried) != 0.1 {
-		t.Fatalf("committed = %v, want the reclaimed reservation still committed", chargedUSD(queried))
-	}
-	for _, want := range []string{"reclaimed", `"impl"`, "run-legacy", "provably over"} {
-		if !strings.Contains(child.Note, want) {
-			t.Fatalf("note = %q, want it to contain %q", child.Note, want)
-		}
-	}
-}
-
 // A child marked running with no run at all is not running: nothing was minted,
 // so nothing could have been spent, and the reservation goes back.
 func TestAChildWithNoRunIsReleasedWithANote(t *testing.T) {
@@ -406,10 +291,13 @@ func TestAStartFailureWithARunIsSettledNotOrphaned(t *testing.T) {
 		t.Fatalf("child = %+v, want it running so settlement can finish it", child)
 	}
 	if child.RunID != "run-orphan" {
-		t.Fatalf("run = %q, want the run the failed create may have made", child.RunID)
+		t.Fatalf("run = %q, want the run the failed create kept", child.RunID)
 	}
-	if child.Deadline.IsZero() {
-		t.Fatal("deadline is zero: a record adopted after a failed start must be bounded")
+	if child.ReservedUSD != 0.1 {
+		t.Fatalf("reserved = %v, want the kept run's reservation held", child.ReservedUSD)
+	}
+	if !strings.Contains(child.Note, "/v1/runs/run-orphan/cancel") {
+		t.Fatalf("note = %q, want the cancel call that settles the kept run", child.Note)
 	}
 	if child.SpentUSD != 0 {
 		t.Fatalf("charged = %v, want nothing charged before the run is settled", child.SpentUSD)

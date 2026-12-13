@@ -11,7 +11,6 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
-	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // childrenStage walks the card's plan: it settles the children it started,
@@ -21,35 +20,44 @@ import (
 // child is live or waiting. Nothing here can fail the card: a board that cannot
 // create issues, a budget that is spent and a run that cannot be read are all
 // recorded on the child, and the card keeps its plan.
-func childrenStage(ctx workflow.Context, state *CardState, in Input, patches cardPatches) error {
+func childrenStage(ctx workflow.Context, state *CardState, in Input, patched bool) error {
 	if state.Plan == nil || len(state.Plan.Tasks) == 0 {
 		return nil
 	}
+	// Children are opt-in. A workspace that has not asked for them keeps its
+	// plan in state and on the card comment, and this stage writes nothing to
+	// the tracker and starts nothing.
+	if !in.Squad.ChildrenEnabled() {
+		return nil
+	}
 	now := workflow.Now(ctx)
-	if err := settleChildren(ctx, state, in, now, patches.childSettlement); err != nil {
+	if err := settleChildren(ctx, state, now, patched); err != nil {
 		return err
 	}
-	return startReadyChildren(ctx, state, in, now, patches.childStart)
+	return startReadyChildren(ctx, state, in, now, patched)
 }
 
 // settleChildren dispatches to the branch this card's history takes. The
-// settlement rules changed twice: a card recorded before the patch keeps the
-// rules it was recorded with, because a replayed execution must resolve the
-// same way it did the first time.
-func settleChildren(ctx workflow.Context, state *CardState, in Input, now time.Time, patched bool) error {
+// settlement rules changed, and a card recorded before the change keeps the
+// rules it was recorded with: a replayed execution must resolve the same way it
+// did the first time.
+func settleChildren(ctx workflow.Context, state *CardState, now time.Time, patched bool) error {
 	if !patched {
-		return settleChildrenLegacy(ctx, state, in, now)
+		return settleChildrenLegacy(ctx, state, now)
 	}
-	return settleChildrenBounded(ctx, state, in, now)
+	return settleChildrenOnStatus(ctx, state, now)
 }
 
-// settleChildrenBounded reads each live child's run and ends the child when the
-// run is terminal. A run the platform cannot read is not a dead child: it is
-// reclaimed only once the run must have ended, by its own deadline or by the
-// ceiling its workspace policy allows. Every record therefore has a bound, and
-// while a hold is outstanding the note says which run it waits on and when it
-// is reclaimed.
-func settleChildrenBounded(ctx workflow.Context, state *CardState, in Input, now time.Time) error {
+// settleChildrenOnStatus ends a child when its run says how it ended, and
+// otherwise holds the reservation and names the run. There is no arithmetic: a
+// hold ends when the run ends, or when a person cancels the run.
+//
+// The charge is the child's reservation, not a reconstruction of what the run
+// spent. The reservation is the run's budget, the key that bounds the run was
+// minted for it, and charging less would let a second child spend what the
+// first already had. It is conservative by design and can never exceed the
+// card's cap.
+func settleChildrenOnStatus(ctx workflow.Context, state *CardState, now time.Time) error {
 	// Iterate the ledger, not the plan: a later plan replaces the plan, and a
 	// child started under the earlier one still holds a reservation.
 	for i := range state.Children {
@@ -59,8 +67,7 @@ func settleChildrenBounded(ctx workflow.Context, state *CardState, in Input, now
 		}
 		if child.RunID == "" {
 			// Marked running with no run at all: no key was minted, so nothing
-			// could have been spent. Saying so is better than skipping it and
-			// leaving the reservation to hold a slot for the card's life.
+			// could have been spent.
 			release(state, child.Key, ChildReleased, fmt.Sprintf(
 				"released $%.2f for task %q: it was marked running but no run was ever recorded, so nothing could have spent it",
 				child.ReservedUSD, child.Key), now)
@@ -70,93 +77,50 @@ func settleChildrenBounded(ctx workflow.Context, state *CardState, in Input, now
 		status, err := childRunStatus(ctx, child.RunID, state.ClaimID, child.Key)
 		switch {
 		case err != nil:
-			settleUnreadable(state, child, in, now, held, "its run could not be read: "+err.Error())
+			holdRun(state, child.Key, now, fmt.Sprintf(
+				"run %s could not be read: %v", child.RunID, err))
 		case !status.Found:
-			settleUnreadable(state, child, in, now, held, "the platform has no record of the run")
+			holdRun(state, child.Key, now, fmt.Sprintf(
+				"the platform has no record of run %s", child.RunID))
 		case status.Terminal:
+			// Terminal, so it cannot spend again: charge the reservation once
+			// and record the status that ended it. A released record is skipped
+			// above, so a second poll cannot charge twice.
+			note := fmt.Sprintf("the child's run ended %s; its reservation of $%.2f is charged", status.Status, held)
 			if status.Status == succeededStatus() {
-				charge(state, child.Key, ChildSucceeded, "the child's run succeeded", held, now)
+				charge(state, child.Key, ChildSucceeded, note, held, now)
 				continue
 			}
-			charge(state, child.Key, ChildFailed, "the child's run ended "+status.Status, held, now)
+			charge(state, child.Key, ChildFailed, note, held, now)
 		default:
-			// The run is still working. A record without a deadline learns it
-			// from the run itself, so a later reclaim has the run's own window.
-			if child.Deadline.IsZero() && status.WindowSeconds > 0 {
-				setChild(state, child.Key, now, func(record *ChildRecord) {
-					record.Deadline = record.ReservedAt.Add(
-						time.Duration(status.WindowSeconds)*time.Second + runStartupAllowance)
-				})
-			}
-			waiting := status.Status == string(runs.StatusWaitingForApproval)
-			if waiting && reclaimDue(*child, in, now) {
-				// The gate was never answered and the key has expired. A run is
-				// approved before its pod exists, so a run that only ever
-				// waited cannot have spent: the reservation goes back.
-				release(state, child.Key, ChildReleased, approvalLapsedNote(*child, in), now)
-				continue
-			}
-			setChild(state, child.Key, now, func(record *ChildRecord) {
-				if waiting {
-					record.Note = approvalHoldNote(*record, in)
-					return
-				}
-				record.Note = liveHoldNote(*record, in)
-			})
+			holdRun(state, child.Key, now, fmt.Sprintf(
+				"run %s is %s", child.RunID, status.Status))
 		}
 	}
 	return nil
 }
 
-// liveHoldNote is what a person sees while a child's run is still working: the
-// run, the money it holds, and when the hold ends.
-func liveHoldNote(child ChildRecord, in Input) string {
-	return cutText(fmt.Sprintf(
-		"waiting on run %s: its reservation of $%.2f is held until %s (the longest the run can still be alive), and reclaimed after that if the run never answers",
-		child.RunID, child.ReservedUSD, reclaimHorizon(child, in).UTC().Format(time.RFC3339)),
-		leaderturn.MaxReasonChars)
-}
-
-// approvalHoldNote is what a person sees while a child's run waits for a gate.
-// The key was minted before the wait, so the reservation covers it, and the
-// run's own approval timeout ends it: a run whose wait times out ends without a
-// spend. The hold runs to the key's expiry, not to the execution window, so a
-// reclaim cannot fire while an approval is still possible.
-func approvalHoldNote(child ChildRecord, in Input) string {
-	return cutText(fmt.Sprintf(
-		"run %s is waiting for an approval: its reservation of $%.2f is held until the gate answers or the run's approval window ends the run without a spend, and it is reclaimed at %s, when that window and the run's own have both expired",
-		child.RunID, child.ReservedUSD, reclaimHorizon(child, in).UTC().Format(time.RFC3339)),
-		leaderturn.MaxReasonChars)
-}
-
-// approvalLapsedNote is what a person sees when an approval gate never answered
-// and the run's key expired: the wait ended the run, and nothing was charged.
-func approvalLapsedNote(child ChildRecord, in Input) string {
-	return cutText(fmt.Sprintf(
-		"released $%.2f for run %s: it was still waiting for an approval when its window ended at %s, and a run is approved before its pod exists, so nothing could have been spent",
-		child.ReservedUSD, child.RunID, reclaimHorizon(child, in).UTC().Format(time.RFC3339)),
-		leaderturn.MaxReasonChars)
-}
-
-// settleUnreadable reclaims a reservation past its horizon and says what a
-// person sees before then.
-func settleUnreadable(state *CardState, child *ChildRecord, in Input, now time.Time, held float64, why string) {
-	if reclaimDue(*child, in, now) {
-		charge(state, child.Key, ChildReleased, reclaimNote(*child, why, in), held, now)
-		return
-	}
-	setChild(state, child.Key, now, func(record *ChildRecord) {
-		record.Note = cutText(fmt.Sprintf(
-			"waiting on run %s: %s. Its reservation of $%.2f is held until %s and is reclaimed after that; nothing is released while the run could still be alive",
-			record.RunID, why, record.ReservedUSD, reclaimHorizon(*record, in).UTC().Format(time.RFC3339)),
-			leaderturn.MaxReasonChars)
+// holdRun keeps a reservation while a run exists and has not ended, and says
+// what a person can do about it. A held child is a stalled card with a named
+// run and a call that ends it, not an invisible budget leak.
+func holdRun(state *CardState, key string, now time.Time, condition string) {
+	setChild(state, key, now, func(record *ChildRecord) {
+		record.Note = runHoldNote(*record, condition)
 	})
+}
+
+// runHoldNote is the sentence a held child carries: what the run is doing, the
+// money it holds, and the call that ends it.
+func runHoldNote(child ChildRecord, condition string) string {
+	return cutText(fmt.Sprintf(
+		"%s, so its reservation of $%.2f is held. To settle it now, POST /v1/runs/%s/cancel: cancelling ends the run, and the next poll charges the child",
+		condition, child.ReservedUSD, child.RunID), leaderturn.MaxReasonChars)
 }
 
 // settleChildrenLegacy is the settlement a card recorded before the patch
 // takes. It reclaims only from a deadline the card already had: a record with
 // no window is held, because that branch could not prove the run had ended.
-func settleChildrenLegacy(ctx workflow.Context, state *CardState, in Input, now time.Time) error {
+func settleChildrenLegacy(ctx workflow.Context, state *CardState, now time.Time) error {
 	for i := range state.Children {
 		child := &state.Children[i]
 		if child.Released || child.Status != ChildRunning || child.RunID == "" {
@@ -195,7 +159,7 @@ func settleChildrenLegacy(ctx workflow.Context, state *CardState, in Input, now 
 			if child.Deadline.IsZero() && status.WindowSeconds > 0 {
 				setChild(state, child.Key, now, func(record *ChildRecord) {
 					record.Deadline = record.ReservedAt.Add(
-						time.Duration(status.WindowSeconds)*time.Second + runStartupAllowance)
+						time.Duration(status.WindowSeconds)*time.Second + legacyRunStartupAllowance)
 				})
 			}
 		}
@@ -382,11 +346,14 @@ func startChild(
 		// Pre-patch: the failure carried its classification on the error, and a
 		// replayed execution holds exactly that payload. Reading it keeps the
 		// card resolving the way it did when the history was recorded.
+		// This branch only runs on a replay: a current execution reports a
+		// start outcome instead of failing. It records no deadline, so the
+		// pre-slice settlement holds the reservation and a person settles it,
+		// rather than reintroducing the deadline arithmetic here.
 		if details, ok := legacyStartFailureOf(err); ok && details.MayExist {
 			setChild(state, task.Key, now, func(record *ChildRecord) {
 				record.RunID = details.RunID
 				record.Status = ChildRunning
-				record.Deadline = now.Add(reclaimCeiling(in))
 				record.Note = cutText(
 					"the start failed after a run may have been created, so its budget stays committed until that run is settled: "+
 						details.Reason, leaderturn.MaxReasonChars)
@@ -399,29 +366,20 @@ func startChild(
 
 	if patchedStart {
 		// The platform said what exists, so the card does not guess. A run is
-		// recorded and settled later; a refusal or a failure with no run hands
-		// the reservation back through the bounded retry path.
+		// recorded and settled when it ends; a refusal or a failure with no run
+		// hands the reservation back through the retry path.
 		switch outcome.State {
-		case StartCreated:
+		case StartCreated, StartKeptRun:
+			// A run exists and its key can spend. The reservation stays until
+			// the run ends, and the note names the run and the call that ends it.
+			condition := "run " + outcome.RunID + " started"
+			if outcome.State == StartKeptRun {
+				condition = "run " + outcome.RunID + " was recorded but its workflow did not start"
+			}
 			setChild(state, task.Key, now, func(record *ChildRecord) {
 				record.RunID = outcome.RunID
 				record.Status = ChildRunning
-				record.Deadline = now.Add(outcome.Lifetime())
-				record.Note = runStartedNote(outcome, now)
-			})
-			return nil
-		case StartKeptRun:
-			// A run was written and kept: no workflow may own it, but its key
-			// exists and can spend, so the card bounds the hold by the same
-			// ceiling and lets settlement end it.
-			setChild(state, task.Key, now, func(record *ChildRecord) {
-				record.RunID = outcome.RunID
-				record.Status = ChildRunning
-				record.Deadline = now.Add(reclaimCeiling(in))
-				record.Note = cutText(
-					"the start failed after the platform kept run "+outcome.RunID+
-						"; its reservation is held until that run is settled: "+outcome.Reason,
-					leaderturn.MaxReasonChars)
+				record.Note = runHoldNote(*record, condition)
 			})
 			return nil
 		case StartRefused, StartFailedNoRun:
@@ -436,7 +394,7 @@ func startChild(
 		}
 	}
 
-	// The pre-patch branch reads the run id it always did.
+	// The pre-patch branch reads the run id and window it always did.
 	if outcome.RunID == "" {
 		failStart(state, task.Key, "the child's run", errors.New(outcome.Reason), now)
 		return nil
@@ -444,19 +402,10 @@ func startChild(
 	setChild(state, task.Key, now, func(record *ChildRecord) {
 		record.RunID = outcome.RunID
 		record.Status = ChildRunning
-		record.Deadline = now.Add(outcome.Lifetime())
-		record.Note = runStartedNote(outcome, now)
+		record.Deadline = now.Add(time.Duration(outcome.TimeoutSeconds)*time.Second + legacyRunStartupAllowance)
+		record.Note = "run " + outcome.RunID + " started"
 	})
 	return nil
-}
-
-// runStartedNote is what a person sees while a child run holds a reservation:
-// which run, and until when the hold is bounded.
-func runStartedNote(outcome StartRunOutcome, now time.Time) string {
-	return cutText(fmt.Sprintf(
-		"run %s started; its reservation is held until %s, when the run's key expires and it can no longer spend",
-		outcome.RunID, now.Add(outcome.Lifetime()).UTC().Format(time.RFC3339)),
-		leaderturn.MaxReasonChars)
 }
 
 // holdUnknownStart keeps a reservation while the card retries a start that told
@@ -470,7 +419,6 @@ func holdUnknownStart(state *CardState, key string, err error, now time.Time) {
 			record.Released = true
 			record.ReservedUSD = 0
 			record.ReservedAt = time.Time{}
-			record.Deadline = time.Time{}
 			record.Note = cutText(fmt.Sprintf(
 				"the start never answered after %d attempts (%v); the reservation is released, but a run may exist under this task's idempotency key, so check the platform before trusting the card's spend",
 				record.Attempts, err), leaderturn.MaxReasonChars)

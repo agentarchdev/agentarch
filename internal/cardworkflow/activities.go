@@ -94,31 +94,13 @@ type StartRunOutcome struct {
 	// RunID is the run the platform created, or the one it kept after a
 	// failed start. Empty when nothing exists.
 	RunID string
-	// TimeoutSeconds is the run's execution window.
+	// TimeoutSeconds is the run's execution window. The current settlement
+	// never reads it: a hold ends when the run does. It stays because a card
+	// recorded before the change replays its deadline from this number.
 	TimeoutSeconds int
-	// Lifespan is how long the run's key was minted for: startup, execution
-	// and any approval wait, plus the revoke margin. Past it the key has
-	// expired and the run cannot spend, so the card's deadline is start plus
-	// this number. Zero on a replayed creation, which does not carry it.
-	Lifespan time.Duration
 	// Reason is why the start did not create a run, as the platform said it.
 	Reason string
 }
-
-// Lifetime is the longest the run can still be working. It prefers the key's
-// own lifespan, which is the authoritative number, and falls back to the
-// window plus the startup allowance only when the creation was replayed.
-func (r StartRunOutcome) Lifetime() time.Duration {
-	if r.Lifespan > 0 {
-		return r.Lifespan
-	}
-	return time.Duration(r.TimeoutSeconds+runStartupAllowanceSeconds) * time.Second
-}
-
-// runStartupAllowanceSeconds is what a run's own window does not cover: pod
-// scheduling, the image pull, and the claim handshake. It is the fallback for
-// a creation that could not report its key's lifespan.
-const runStartupAllowanceSeconds = int(runStartupAllowance / time.Second)
 
 // UnconfiguredStageRequest is the one-time comment for a column the squad does
 // not configure.
@@ -229,7 +211,6 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		State:          StartCreated,
 		RunID:          result.Creation.Run.ID,
 		TimeoutSeconds: result.Creation.Run.TimeoutSeconds,
-		Lifespan:       result.Lifespan,
 	}, nil
 }
 
@@ -274,13 +255,12 @@ type ChildStatusRequest struct {
 // ChildStatusResult is a child run's status.
 type ChildStatusResult struct {
 	// Found reports whether the platform still has the run. A run that is gone
-	// is not an error: the card reclaims its reservation.
+	// is not an error: the card holds the reservation and names the run.
 	Found    bool
 	Status   string
 	Terminal bool
-	// WindowSeconds is the execution window the run was created with. A
-	// record that predates stored deadlines learns its window here, so a later
-	// reclaim is bounded by the run's own life rather than a guess.
+	// WindowSeconds is the execution window the run was created with. Only the
+	// pre-slice settlement reads it, to replay the deadline it recorded.
 	WindowSeconds int
 }
 

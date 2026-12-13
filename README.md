@@ -330,6 +330,7 @@ and `docs/`. It does not run `make dev-up` or the acceptance.
 - [Local development environment](docs/dev-environment.md)
 - [Secrets and environment variables](docs/secrets.md)
 - [Upgrading from Agento to AgentArch](docs/upgrade.md)
+- [Squad configuration](docs/squad.md)
 - [Board integration scope and status](docs/board-integration.md)
 - [Live GitHub board smoke check](docs/board-smoke.md)
 - [Observability stack: metrics, dashboards, logs](docs/observability.md)

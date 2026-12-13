@@ -35,20 +35,6 @@ type Entry struct {
 	// the squad. Its model and instructions travel to the card, so a publish
 	// mid-card cannot change who plans the card or with which prompt.
 	Leader factory.SnapshotAgent
-	// MaxRunSeconds is the workspace's own ceiling on a run's execution
-	// window, from policy.timeout.max_seconds. A card bounds a reservation it
-	// cannot date with it, so a workspace that runs thirty-minute work holds a
-	// reservation for about an hour, not for the platform's day. Zero means the
-	// workspace declared none and the deployment maximum applies.
-	MaxRunSeconds int
-}
-
-// policyMaxRunSeconds reads a workspace's own execution-window ceiling.
-func policyMaxRunSeconds(settings factory.Settings) int {
-	if settings.Policy == nil || settings.Policy.Timeout == nil || settings.Policy.Timeout.MaxSeconds == nil {
-		return 0
-	}
-	return *settings.Policy.Timeout.MaxSeconds
 }
 
 // Index is a read model from a board to its workspace. It is safe for
@@ -123,7 +109,6 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 			PolicyVersion: snapshot.Version,
 			Squad:         &squad,
 			Leader:        leader,
-			MaxRunSeconds: policyMaxRunSeconds(snapshot.Settings),
 		}
 	}
 	return index, nil

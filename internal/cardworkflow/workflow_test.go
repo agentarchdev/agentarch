@@ -75,9 +75,6 @@ type fakeCreator struct {
 	// err, when set, is returned as-is: a card recorded before the patch holds
 	// an application error in its history rather than a classified outcome.
 	err error
-	// lifespan is what the created run's key was minted for. Zero means the
-	// platform did not report it, which is the replay case.
-	lifespan time.Duration
 }
 
 func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempotencyKey, _ string) (runcreate.Result, error) {
@@ -98,7 +95,6 @@ func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempoten
 	return runcreate.Result{
 		Creation: runs.Creation{Run: runs.Run{ID: "run-" + idempotencyKey}},
 		Outcome:  "created",
-		Lifespan: f.lifespan,
 	}, nil
 }
 

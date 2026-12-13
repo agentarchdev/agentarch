@@ -81,13 +81,6 @@ type Request struct {
 type Result struct {
 	Creation runs.Creation
 	Outcome  string
-	// Lifespan is how long the run's key was minted for: startup, execution
-	// and any approval wait, plus the revoke margin. It is the run's whole
-	// horizon — past it the key has expired and the run cannot spend — so a
-	// caller that holds budget bounds its hold with this number rather than
-	// rebuilding it. Zero on a replayed creation, whose original lifespan the
-	// store does not carry.
-	Lifespan time.Duration
 }
 
 // Failure is a create the platform refused or could not finish. Status and
@@ -134,11 +127,6 @@ func (f *Failure) Unwrap() error { return f.Err }
 // policy, mints the key, stores the record, and starts the workflow. A
 // replayed creation starts nothing.
 func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, requestHash string) (Result, error) {
-	// keyDuration is the run's whole horizon: it is what the key is minted
-	// for, and the caller bounds its hold with it. Zero means the creation was
-	// replayed and the original lifespan was not carried.
-	var keyDuration time.Duration
-
 	// Serialize the create and start of one Idempotency-Key, then answer a
 	// replay before anything reads the factory. A replay is not a new create:
 	// the stored body must come back even if the agent it named has since been
@@ -342,7 +330,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	// plus a minute for the revoke to authenticate after the pod's deadline. A
 	// workspace approval gate holds the run before CreateRun, so the key's
 	// lifetime also includes that window.
-	keyDuration = runs.KeyLifetime(s.deps.StartupTimeout, plan.Timeout)
+	keyDuration := runs.KeyLifetime(s.deps.StartupTimeout, plan.Timeout)
 	if plan.ApprovalTimeout > 0 {
 		keyDuration = runs.KeyLifetimeWithApproval(
 			s.deps.StartupTimeout, plan.Timeout, plan.ApprovalTimeout,
@@ -450,7 +438,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	if creation.Replayed {
 		outcome = "replayed"
 	}
-	return Result{Creation: creation, Outcome: outcome, Lifespan: keyDuration}, nil
+	return Result{Creation: creation, Outcome: outcome}, nil
 }
 
 func (s *Service) logError(message string, err error) {

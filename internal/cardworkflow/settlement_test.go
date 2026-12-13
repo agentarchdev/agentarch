@@ -2,24 +2,23 @@ package cardworkflow
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
-	"strings"
-
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 
-	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
-// withLegacyPatches makes a card take the branch it took before these patch ids
-// existed. The test environment records the markers on a fresh execution, so a
-// pre-slice history cannot be produced here; forcing the default is the same
-// selector the replay would make.
-func withLegacyPatches(t *testing.T) {
+// withLegacySettlement makes a card take the settlement a history recorded
+// before the change takes. The test environment records the marker on a fresh
+// execution, so a pre-slice history cannot be produced here; forcing the answer
+// GetVersion gives an unmarked history is the same decision a replayer makes.
+func withLegacySettlement(t *testing.T) {
 	t.Helper()
 	previous := getVersion
 	getVersion = func(_ workflow.Context, _ string, minSupported, _ workflow.Version) workflow.Version {
@@ -28,107 +27,163 @@ func withLegacyPatches(t *testing.T) {
 	t.Cleanup(func() { getVersion = previous })
 }
 
-// The one place the default is decided: an unmarked history keeps the pre-slice
-// branch, and each id is independent so one change can land without the other.
-func TestChildPatchesDefaultToThePreSliceBranch(t *testing.T) {
-	legacy := childPatches(workflow.DefaultVersion, workflow.DefaultVersion)
-	if legacy.childSettlement || legacy.childStart {
-		t.Fatalf("childPatches(default) = %+v, want both branches pre-slice", legacy)
+// The decision is taken once and carried in the state, because a ContinueAsNew
+// starts from an empty history where GetVersion would answer for the fresh
+// execution rather than for the card.
+func TestTheSettlementDecisionIsCarriedAcrossAHandoff(t *testing.T) {
+	if settlementPatched(&CardState{}) {
+		t.Fatal("settlementPatched(chosen=0) = true, want the choice made first")
 	}
-	current := childPatches(1, 1)
-	if !current.childSettlement || !current.childStart {
-		t.Fatalf("childPatches(1, 1) = %+v, want both branches patched", current)
+	if settlementPatched(&CardState{ChildSettlement: -1}) {
+		t.Fatal("settlementPatched(-1) = true, want the pre-slice settlement")
 	}
-	mixed := childPatches(1, workflow.DefaultVersion)
-	if !mixed.childSettlement || mixed.childStart {
-		t.Fatalf("childPatches(1, default) = %+v, want the settlement patch alone", mixed)
+	if !settlementPatched(&CardState{ChildSettlement: 1}) {
+		t.Fatal("settlementPatched(1) = false, want charge-on-finish")
+	}
+	carried := newState(Input{
+		Card:    CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"},
+		Columns: map[string]Column{},
+		State:   &CardState{ClaimID: "claim", ChildSettlement: 1},
+	})
+	if carried.ChildSettlement != 1 {
+		t.Fatalf("child_settlement = %d, want the handoff to carry it", carried.ChildSettlement)
 	}
 }
 
-// A card recorded before the patch keeps the settlement it was recorded with: a
-// record with no window is held, and a record marked running with no run is left
-// alone. Both are the behaviors the new branch changed.
-func TestAPreSliceCardKeepsThePreSliceSettlement(t *testing.T) {
-	withLegacyPatches(t)
+// helperRun is the run id a card gives its first child for the given task.
+func helperRun(in Input, key string) string {
+	return "run-" + claimStageKey(in.Card.Key(), "child-"+key)
+}
+
+// runCardFor is a card whose one child task is running under a run the test
+// names, with a status the test controls.
+func runCardFor(t *testing.T, status runs.Status) (Input, *fakeRuns, *childBoard, *Activities) {
+	t.Helper()
+	in := childrenInput(4, 1)
+	projection := &fakeRuns{}
+	runID := helperRun(in, "impl")
+	if status != "" {
+		projection.set(runID, status)
+	}
+	card := newChildBoard()
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, _, _ := childActivities(t, card, projection, decision)
+	return in, projection, card, acts
+}
+
+// A run that ended is charged its reservation exactly once: the charge is the
+// reservation, not a re-measurement of what the run spent, and a released record
+// is skipped by every later poll.
+func TestATerminalRunChargesOnce(t *testing.T) {
 	previous := childPollInterval
-	childPollInterval = 10 * time.Minute
+	childPollInterval = 10 * time.Second
 	t.Cleanup(func() { childPollInterval = previous })
 
-	now := time.Now()
-	unreadable := childrenInput(4, 1)
-	state := newState(unreadable)
-	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
-	state.Children = []ChildRecord{
-		{Key: "impl", Status: ChildRunning, RunID: "run-legacy", ReservedUSD: 0.1, ReservedAt: now.Add(-72 * time.Hour)},
-		{Key: "audit", Status: ChildRunning, ReservedUSD: 0.1, ReservedAt: now.Add(-72 * time.Hour)},
-	}
-	unreadable.State = &state
+	in, projection, _, acts := runCardFor(t, "")
+	state := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		60*time.Second, 65*time.Second, func(env *testsuite.TestWorkflowEnvironment) {
+			// The run is live for two polls and ends before the third, so the
+			// test sees the hold, the charge, and the polls after it.
+			env.RegisterDelayedCallback(func() {
+				projection.set(helperRun(in, "impl"), runs.StatusSucceeded)
+			}, 25*time.Second)
+		})
 
-	projection := &fakeRuns{err: errors.New("temporal: unavailable")}
-	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
-	queried := runQueryCardUntil(t, unreadable, nil, acts, 40*time.Minute, 50*time.Minute)
-
-	held := childByKey(queried, "impl")
-	if held == nil || held.Released || held.ReservedUSD != 0.1 {
-		t.Fatalf("child = %+v, want the pre-slice hold: no window meant no reclaim", held)
+	child := childByKey(state, "impl")
+	if child == nil || child.Status != ChildSucceeded || !child.Released {
+		t.Fatalf("child = %+v, want it succeeded and its reservation closed", child)
 	}
-	if !strings.Contains(held.Note, "stays committed until a person settles it") {
-		t.Fatalf("note = %q, want the pre-slice wording", held.Note)
+	if child.SpentUSD != 0.1 {
+		t.Fatalf("charged = %v, want the 0.10 reservation charged once", child.SpentUSD)
 	}
-	noRun := childByKey(queried, "audit")
-	if noRun == nil || noRun.Released || noRun.ReservedUSD != 0.1 {
-		t.Fatalf("child = %+v, want the pre-slice branch to leave a run-less record alone", noRun)
+	if child.ReservedUSD != 0 {
+		t.Fatalf("reserved = %v, want nothing held after the charge", child.ReservedUSD)
+	}
+	if !strings.Contains(child.Note, "ended succeeded") || !strings.Contains(child.Note, "charged") {
+		t.Fatalf("note = %q, want it to say the status and that the reservation is charged", child.Note)
+	}
+	if projection.pollCount() < 3 {
+		t.Fatalf("polls = %d, want the card to have polled past the end too, so a second charge would show",
+			projection.pollCount())
 	}
 }
 
-// A workspace that runs half-hour work must not hold a reservation for the
-// platform's day: the ceiling comes from its own policy, and the approval wait
-// is part of it because the key includes that wait.
-func TestTheHoldCeilingComesFromTheWorkspacePolicy(t *testing.T) {
-	workspace := childrenInput(4, 1)
-	workspace.MaxRunSeconds = 1800
-	want := runs.KeyLifetimeWithApproval(
-		runStartupAllowance,
-		30*time.Minute,
-		time.Duration(factory.MaxApprovalTimeoutSeconds)*time.Second,
-	)
-	if got := reclaimCeiling(workspace); got != want {
-		t.Fatalf("reclaimCeiling() = %v, want %v (the workspace's own window plus the approval ceiling)", got, want)
+// A run that has not ended keeps its reservation for as long as it exists: a
+// day of polling neither releases it nor charges it, and the record names the
+// run and the call that settles it.
+func TestAHeldChildIsNeverReleasedAndNamesTheCancel(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = 6 * time.Hour
+	t.Cleanup(func() { childPollInterval = previous })
+
+	in, _, _, acts := runCardFor(t, runs.StatusRunning)
+	state := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		25*time.Hour, 26*time.Hour)
+
+	child := childByKey(state, "impl")
+	if child == nil {
+		t.Fatal("the child record was dropped")
 	}
-	// No workspace ceiling: the deployment's maximum is the fallback, and it is
-	// larger than any workspace that declared one.
-	fallback := childrenInput(4, 1)
-	if reclaimCeiling(fallback) <= reclaimCeiling(workspace) {
-		t.Fatalf("fallback ceiling = %v, want it larger than the workspace's %v",
-			reclaimCeiling(fallback), reclaimCeiling(workspace))
+	if child.Released || child.ReservedUSD != 0.1 {
+		t.Fatalf("child = %+v, want the reservation still held after a day", child)
+	}
+	if child.SpentUSD != 0 {
+		t.Fatalf("charged = %v, want nothing charged while the run has not ended", child.SpentUSD)
+	}
+	for _, want := range []string{"run " + helperRun(in, "impl") + " is running", "/v1/runs/" + helperRun(in, "impl") + "/cancel"} {
+		if !strings.Contains(child.Note, want) {
+			t.Fatalf("note = %q, want it to contain %q", child.Note, want)
+		}
 	}
 }
 
-// A started child's deadline is the run's key lifespan, which carries the
-// approval wait. A reclaim computed from the execution window alone would fire
-// while the run is still waiting for approval and could still spend.
-func TestAChildDeadlineCoversItsApprovalWait(t *testing.T) {
-	card := newChildBoard()
-	projection := &fakeRuns{}
-	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
-	acts, creator, _ := childActivities(t, card, projection, decision)
-	lifespan := 2 * time.Hour
-	creator.lifespan = lifespan
+// A run the platform cannot read is held, never released on an unknown: the
+// note names the run so a person can end it.
+func TestAnUnreadableRunHoldsWithTheCancelNote(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = 6 * time.Hour
+	t.Cleanup(func() { childPollInterval = previous })
 
-	in := childrenInput(4, 1)
-	queried := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
-		10*time.Second, 15*time.Second)
+	in, projection, _, acts := runCardFor(t, "")
+	projection.err = errors.New("temporal: unavailable")
+	state := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		25*time.Hour, 26*time.Hour)
 
-	child := childByKey(queried, "impl")
-	if child == nil || child.Status != ChildRunning {
-		t.Fatalf("child = %+v, want it running", child)
+	child := childByKey(state, "impl")
+	if child == nil || child.Released || child.ReservedUSD != 0.1 {
+		t.Fatalf("child = %+v, want the reservation held rather than released on an unknown", child)
 	}
-	started := child.UpdatedAt
-	if child.Deadline.Before(started.Add(lifespan - time.Minute)) {
-		t.Fatalf("deadline = %v, want the run's %v lifespan counted from the start", child.Deadline, lifespan)
+	if child.SpentUSD != 0 {
+		t.Fatalf("charged = %v, want nothing charged for a run the card cannot read", child.SpentUSD)
 	}
-	if !strings.Contains(child.Note, "held until") {
-		t.Fatalf("note = %q, want the hold and its horizon named for a person", child.Note)
+	for _, want := range []string{"could not be read", "/v1/runs/" + helperRun(in, "impl") + "/cancel"} {
+		if !strings.Contains(child.Note, want) {
+			t.Fatalf("note = %q, want it to contain %q", child.Note, want)
+		}
+	}
+}
+
+// A run waiting for an approval is not an ending either: it holds, and the note
+// names the run and the cancel call, which is the only way to settle a wait
+// nobody answered.
+func TestAWaitingRunHoldsAndNamesTheCancel(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = 10 * time.Second
+	t.Cleanup(func() { childPollInterval = previous })
+
+	in, _, _, acts := runCardFor(t, runs.StatusWaitingForApproval)
+	state := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		25*time.Second, 30*time.Second)
+
+	child := childByKey(state, "impl")
+	if child == nil || child.Released || child.ReservedUSD != 0.1 {
+		t.Fatalf("child = %+v, want the reservation held while the gate can still answer", child)
+	}
+	if !strings.Contains(child.Note, "waiting_for_approval") {
+		t.Fatalf("note = %q, want the status named", child.Note)
+	}
+	if !strings.Contains(child.Note, "/v1/runs/"+helperRun(in, "impl")+"/cancel") {
+		t.Fatalf("note = %q, want the cancel call", child.Note)
 	}
 }
 
@@ -194,85 +249,58 @@ func TestAnUnknownStartBlocksReleasedAtTheCap(t *testing.T) {
 	}
 }
 
-// approvalCard is a card whose one child is running under a key minted for a
-// lifespan that includes the approval wait.
-func approvalCard(t *testing.T, lifespan time.Duration) (Input, *fakeRuns) {
-	t.Helper()
+// A card recorded before the change keeps the settlement it recorded: a record
+// with a past deadline is reclaimed and charged, and one with no window is
+// held, which is what that branch did.
+func TestAPreSliceCardKeepsItsSettlement(t *testing.T) {
+	withLegacySettlement(t)
+	previous := childPollInterval
+	childPollInterval = 30 * time.Minute
+	t.Cleanup(func() { childPollInterval = previous })
+
 	now := time.Now()
 	in := childrenInput(4, 1)
 	state := newState(in)
-	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
-	state.Children = []ChildRecord{{
-		Key:         "impl",
-		Status:      ChildRunning,
-		RunID:       "run-impl",
-		ReservedUSD: 0.1,
-		ReservedAt:  now.Add(-5 * time.Minute),
-		Deadline:    now.Add(lifespan),
+	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{
+		{Key: "impl", Title: "Implement it", Role: "writer"},
+		{Key: "audit", Title: "Audit it", Role: "writer"},
 	}}
+	state.Children = []ChildRecord{
+		{
+			Key: "impl", Status: ChildRunning, RunID: "run-legacy",
+			ReservedUSD: 0.1, ReservedAt: now.Add(-4 * time.Hour),
+			Deadline: now.Add(-2 * time.Hour),
+		},
+		{
+			Key: "audit", Status: ChildRunning, RunID: "run-unreadable",
+			ReservedUSD: 0.1, ReservedAt: now.Add(-48 * time.Hour),
+		},
+	}
 	in.State = &state
-	projection := &fakeRuns{}
-	projection.set("run-impl", runs.StatusWaitingForApproval)
-	return in, projection
-}
 
-// While a run sits in approval the card holds its reservation, and the note a
-// person reads names the wait and the moment the hold ends — which is the key's
-// expiry, past the approval window, so no reclaim can fire while an approval is
-// still possible.
-func TestAWaitingRunHoldsItsReservationAndNamesTheApproval(t *testing.T) {
-	in, projection := approvalCard(t, 90*time.Minute)
+	projection := &fakeRuns{err: errors.New("temporal: unavailable")}
 	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
-	queried := runQueryCardUntil(t, in, nil, acts, 10*time.Minute, 15*time.Minute)
 
-	child := childByKey(queried, "impl")
-	if child == nil {
-		t.Fatal("the child record was dropped")
+	queried := runQueryCardUntil(t, in, nil, acts, 40*time.Minute, 50*time.Minute)
+
+	charged := childByKey(queried, "impl")
+	if charged == nil || !charged.Released || charged.SpentUSD != 0.1 {
+		t.Fatalf("child = %+v, want the pre-slice reclaim: charged past the recorded deadline", charged)
 	}
-	if child.Released || child.ReservedUSD != 0.1 || child.SpentUSD != 0 {
-		t.Fatalf("child = %+v, want the reservation held while the gate can still answer", child)
+	held := childByKey(queried, "audit")
+	if held == nil || held.Released || held.ReservedUSD != 0.1 {
+		t.Fatalf("child = %+v, want the pre-slice hold: no window meant no reclaim", held)
 	}
-	if !strings.Contains(child.Note, "waiting for an approval") {
-		t.Fatalf("note = %q, want it to name the approval wait", child.Note)
-	}
-	if !strings.Contains(child.Note, "without a spend") {
-		t.Fatalf("note = %q, want it to say a timed-out wait ends without a spend", child.Note)
+	if !strings.Contains(held.Note, "stays committed until a person settles it") {
+		t.Fatalf("note = %q, want the pre-slice wording", held.Note)
 	}
 }
 
-// When the approval window and the run's own window have both expired the wait
-// ends the run, and because a run is approved before its pod exists the
-// reservation goes back rather than being reclaimed.
-func TestALapsedApprovalReleasesItsReservation(t *testing.T) {
-	// Polls are pushed out so a long virtual wait does not trip the card's
-	// continue-as-new trigger, which is about events, not time.
-	previous := childPollInterval
-	childPollInterval = 20 * time.Minute
-	t.Cleanup(func() { childPollInterval = previous })
-
-	in, projection := approvalCard(t, 60*time.Minute)
-	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
-	queried := runQueryCardUntil(t, in, nil, acts, 85*time.Minute, 90*time.Minute)
-
-	child := childByKey(queried, "impl")
-	if child == nil || !child.Released || child.ReservedUSD != 0 {
-		t.Fatalf("child = %+v, want the reservation released once the wait has lapsed", child)
-	}
-	if child.SpentUSD != 0 {
-		t.Fatalf("spent = %v, want nothing charged: the run never reached a pod", child.SpentUSD)
-	}
-	if !strings.Contains(child.Note, "released") || !strings.Contains(child.Note, "nothing could have been spent") {
-		t.Fatalf("note = %q, want it to say the money was released because nothing could have been spent", child.Note)
-	}
-}
-
-// A card recorded before the patch holds its start failure as an application
+// A card recorded before the change holds its start failure as an application
 // error payload, not as a classified outcome. A replay reaches that event with
-// no activity to run, so the card must still read the payload it recorded and
-// resolve the child the way it did the first time: running, with the run it was
-// told about, its budget committed.
+// no activity to run, so the card must still read the payload it recorded.
 func TestAPreSliceCardReadsTheStartFailureItRecorded(t *testing.T) {
-	withLegacyPatches(t)
+	withLegacySettlement(t)
 	card := newChildBoard()
 	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
 	acts, creator, _ := childActivities(t, card, &fakeRuns{}, decision)
@@ -294,7 +322,33 @@ func TestAPreSliceCardReadsTheStartFailureItRecorded(t *testing.T) {
 	if child.Released || child.ReservedUSD != 0.1 {
 		t.Fatalf("child = %+v, want its budget committed until that run is settled", child)
 	}
-	if child.Deadline.IsZero() {
-		t.Fatal("deadline = zero, want the pre-patch ceiling so the record is not held forever")
+}
+
+// Children are off unless a workspace asks for them: a plan stays in the state
+// and writes nothing to the tracker.
+func TestChildrenDisabledWritesNothing(t *testing.T) {
+	card := newChildBoard()
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, board_ := childActivities(t, card, &fakeRuns{}, decision)
+
+	in := childrenInput(4, 1)
+	in.Squad.Children = nil
+	state := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		10*time.Second, 15*time.Second)
+
+	if got := board_.issueCount(); got != 0 {
+		t.Fatalf("issues = %d, want none: children are off", got)
+	}
+	if got := board_.addCount(); got != 0 {
+		t.Fatalf("project items = %d, want none: children are off", got)
+	}
+	if got := creator.count(); got != 0 {
+		t.Fatalf("runs = %d, want none: children are off", got)
+	}
+	if len(state.Children) != 0 {
+		t.Fatalf("children = %+v, want an empty ledger", state.Children)
+	}
+	if state.Plan == nil || len(state.Plan.Tasks) != 1 {
+		t.Fatalf("plan = %+v, want the plan kept in state", state.Plan)
 	}
 }

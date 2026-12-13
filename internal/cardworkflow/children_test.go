@@ -224,6 +224,7 @@ func encode(t *testing.T, value any) string {
 func childrenInput(maxChildren int, budget float64) Input {
 	in := leaderInput()
 	in.Squad.Limits = factory.SquadLimits{MaxChildren: maxChildren, MaxDepth: 3, BudgetUSD: budget}
+	in.Squad.Children = &factory.SquadChildren{Enabled: true}
 	in.Squad.Members = []factory.SquadMember{
 		{Role: "writer", Agent: "coder"},
 		{Role: "reviewer", Agent: "reviewer"},
@@ -451,44 +452,9 @@ func TestChildrenStageBlocksAfterMaxStartAttempts(t *testing.T) {
 	}
 }
 
-// A child whose run the platform cannot read keeps its reservation until the
-// run must have ended, and is charged when it is reclaimed.
-func TestChildrenStageReclaimsADeadChildsReservation(t *testing.T) {
-	previous := childPollInterval
-	childPollInterval = time.Minute
-	t.Cleanup(func() { childPollInterval = previous })
-
-	card := newChildBoard()
-	projection := &fakeRuns{} // every run is unknown
-	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
-	acts, _, _ := childActivities(t, card, projection, decision)
-
-	// The fake run reports a zero execution window, so the deadline is the
-	// startup allowance and the reclaim is due after the grace period.
-	at := runStartupAllowance + reclaimGrace + time.Minute
-	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
-		at, at+time.Minute)
-
-	child := childByKey(state, "impl")
-	if child == nil || child.Status != ChildReleased || !child.Released {
-		t.Fatalf("child = %+v, want it reclaimed after its deadline", child)
-	}
-	if child.ReservedUSD != 0 {
-		t.Fatalf("reserved = %v, want nothing held", child.ReservedUSD)
-	}
-	if child.SpentUSD != 0.1 {
-		t.Fatalf("charged = %v, want the reservation charged, since the card cannot prove it unspent", child.SpentUSD)
-	}
-	if !strings.Contains(child.Note, "charged") {
-		t.Fatalf("note = %q, want it to say the budget stays charged", child.Note)
-	}
-	if projection.pollCount() == 0 {
-		t.Fatal("no run status was read, so the reclaim was not driven by the timer")
-	}
-}
-
-// A read failure inside the run's window is not a dead child.
-func TestChildrenStageKeepsAReservationInsideTheWindow(t *testing.T) {
+// A run the platform cannot read is not a dead child: the reservation stays,
+// and the record names the run so a person can cancel it.
+func TestChildrenStageHoldsARunItCannotRead(t *testing.T) {
 	card := newChildBoard()
 	projection := &fakeRuns{err: errors.New("temporal: unavailable")}
 	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
@@ -499,10 +465,13 @@ func TestChildrenStageKeepsAReservationInsideTheWindow(t *testing.T) {
 
 	child := childByKey(state, "impl")
 	if child.Status != ChildRunning || child.Released {
-		t.Fatalf("child = %+v, want its reservation held inside the run's window", child)
+		t.Fatalf("child = %+v, want its reservation held", child)
 	}
 	if child.ReservedUSD != 0.1 {
 		t.Fatalf("reserved = %v, want 0.1", child.ReservedUSD)
+	}
+	if !strings.Contains(child.Note, "/v1/runs/"+child.RunID+"/cancel") {
+		t.Fatalf("note = %q, want the cancel call for run %s", child.Note, child.RunID)
 	}
 }
 
@@ -673,35 +642,6 @@ func TestReleaseReturnsUnusedCapacity(t *testing.T) {
 	}
 	if _, ok := reserve(&state, "two", 0.1, in, now.Add(2*time.Minute)); !ok {
 		t.Fatal("reserve() refused a reservation after capacity returned")
-	}
-}
-
-func TestReclaimDueHonoursTheRunDeadline(t *testing.T) {
-	now := time.Now()
-	in := childrenInput(4, 0.15)
-	child := ChildRecord{RunID: "run-1", Status: ChildRunning, ReservedAt: now, ReservedUSD: 0.1,
-		Deadline: now.Add(40 * time.Minute)}
-
-	if reclaimDue(child, in, now.Add(45*time.Minute)) {
-		t.Fatal("reclaimDue() = true inside the run's own window")
-	}
-	if !reclaimDue(child, in, now.Add(40*time.Minute+reclaimGrace)) {
-		t.Fatal("reclaimDue() = false past the run's window and the grace period")
-	}
-	// A record carried from an older execution has no window of its own. The
-	// card bounds it with the platform ceiling: the longest window a run may
-	// be given plus the startup allowance, so it is never held forever.
-	legacy := ChildRecord{RunID: "run-2", Status: ChildRunning, ReservedAt: now, ReservedUSD: 0.1}
-	if reclaimDue(legacy, in, now.Add(reclaimCeiling(in))) {
-		t.Fatal("reclaimDue() = true inside the platform ceiling")
-	}
-	if !reclaimDue(legacy, in, now.Add(reclaimCeiling(in)+reclaimGrace)) {
-		t.Fatal("reclaimDue() = false past the platform ceiling and the grace period")
-	}
-	released := child
-	released.Released = true
-	if reclaimDue(released, in, now.Add(72*time.Hour)) {
-		t.Fatal("reclaimDue() = true for a released reservation")
 	}
 }
 

@@ -36,8 +36,9 @@ type BudgetPolicy struct {
 
 // MaxApprovalTimeoutSeconds is the longest approval wait a workspace may
 // declare. A run's key is minted before it waits, so the wait is part of the
-// run's whole lifespan and of the card's reclaim bound: a workspace that waits
-// longer than an hour is describing a stalled process, not an approval.
+// run's whole lifespan: a workspace that waits longer than an hour is describing
+// a stalled process, not an approval. It is checked at publication, which is the
+// only place it is used.
 const MaxApprovalTimeoutSeconds = 3600
 
 // ApprovalPolicy turns on the approval gate. When required is true the

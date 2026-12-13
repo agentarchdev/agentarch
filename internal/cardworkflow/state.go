@@ -61,11 +61,6 @@ type Input struct {
 	Squad         factory.Squad
 	Columns       map[string]Column
 	Generation    int
-	// MaxRunSeconds is the platform's ceiling on an execution window, pinned
-	// with the squad. A child with no recorded deadline is bounded by it: no run
-	// can outlive that window plus the startup allowance, so past it the run is
-	// provably over whatever its status says. Zero uses the factory default.
-	MaxRunSeconds int
 	// Leader is the pinned leader agent a leader stage calls. It comes from the
 	// same snapshot as the squad, so the model that plans a card cannot change
 	// under it.
@@ -144,6 +139,11 @@ type CardState struct {
 	// ticks a live child arms. ContinueAsNew reads it, because both write
 	// history.
 	Events int `json:"events,omitempty"`
+	// ChildSettlement is the settlement rule this card was recorded with: the
+	// workflow.GetVersion answer, taken once on the first execution and carried
+	// across every handoff. Zero means the first execution has not chosen yet;
+	// -1 is a history recorded before the change, 1 is charge-on-finish.
+	ChildSettlement int `json:"child_settlement,omitempty"`
 }
 
 // Turn outcomes. A refused decision and a failed model call are both turns the
