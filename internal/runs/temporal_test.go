@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -288,7 +290,10 @@ func TestTemporalProjectionFallbackSkipsTerminalRecord(t *testing.T) {
 	}
 }
 
-func TestTemporalProjectionOtherErrorsAreNotRetried(t *testing.T) {
+// An error the projection cannot classify still means the status could not be
+// read, so it is retried like any other unreadable answer and surfaces only
+// when there is no create record to answer from.
+func TestTemporalProjectionUnclassifiedErrorsSurfaceWithoutAFallback(t *testing.T) {
 	want := errors.New("permission denied")
 	client := &fakeQueryClient{err: want}
 	projection := &TemporalProjection{Client: client, Attempts: 3, RetryDelay: 0}
@@ -296,8 +301,130 @@ func TestTemporalProjectionOtherErrorsAreNotRetried(t *testing.T) {
 	if _, err := projection.Get(context.Background(), "run-1"); !errors.Is(err, want) {
 		t.Fatalf("Get() error = %v, want %v", err, want)
 	}
-	if client.calls != 1 {
-		t.Fatalf("query calls = %d, want 1", client.calls)
+	if client.calls != 3 {
+		t.Fatalf("query calls = %d, want 3", client.calls)
+	}
+}
+
+// The reproduction of the acceptance 500: three failed attempts take longer
+// than the fallback window, and the record must still answer because it was
+// fresh when the client asked.
+func TestTemporalProjectionFallsBackWhenTheAttemptsOutlastTheWindow(t *testing.T) {
+	run := testRun("run-1")
+	store := NewMemoryStore()
+	if _, err := store.Create(context.Background(), run, "idem-1", "hash", func(context.Context) (string, error) {
+		return "sk-1", nil
+	}); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	client := &fakeQueryClient{err: context.DeadlineExceeded}
+	projection := &TemporalProjection{
+		Client: client, Attempts: 3, RetryDelay: 20 * time.Millisecond,
+		Fallback: store, FallbackWindow: 25 * time.Millisecond,
+	}
+
+	got, err := projection.Get(context.Background(), run.ID)
+	if err != nil {
+		t.Fatalf("Get() unexpected error after %d attempts: %v", client.calls, err)
+	}
+	if got.ID != run.ID || got.Status != StatusPending {
+		t.Fatalf("Get() = %+v, want the stored pending run", got)
+	}
+}
+
+// A refused connection is what a frontend that rolled looks like: the error is
+// a wrapped dial failure, not a serviceerror, and it must still answer from the
+// create record while the run is young.
+func TestTemporalProjectionFallsBackOnAClassifiedConnectionError(t *testing.T) {
+	run := testRun("run-1")
+	store := NewMemoryStore()
+	if _, err := store.Create(context.Background(), run, "idem-1", "hash", func(context.Context) (string, error) {
+		return "sk-1", nil
+	}); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	client := &fakeQueryClient{err: fmt.Errorf("failed reaching server: %w", io.ErrUnexpectedEOF)}
+	projection := &TemporalProjection{Client: client, Attempts: 2, RetryDelay: 0, Fallback: store}
+
+	got, err := projection.Get(context.Background(), run.ID)
+	if err != nil {
+		t.Fatalf("Get() unexpected error: %v", err)
+	}
+	if got.ID != run.ID || got.Status != StatusPending {
+		t.Fatalf("Get() = %+v, want the stored pending run", got)
+	}
+}
+
+// A frontend that cannot be reached says nothing about the run. Just after
+// create the create record is the honest answer; a read must not turn a blip
+// into a 500, which is what one acceptance run saw on GET right after POST.
+func TestTemporalProjectionFallsBackWhenTheFrontendIsUnreachable(t *testing.T) {
+	run := testRun("run-1")
+	store := NewMemoryStore()
+	if _, err := store.Create(context.Background(), run, "idem-1", "hash", func(context.Context) (string, error) {
+		return "sk-1", nil
+	}); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	metricSet := metrics.New()
+	client := &fakeQueryClient{err: serviceerror.NewUnavailable("frontend connection lost")}
+	projection := &TemporalProjection{
+		Client: client, Attempts: 3, RetryDelay: 0, Fallback: store, Metrics: metricSet,
+	}
+
+	got, err := projection.Get(context.Background(), run.ID)
+	if err != nil {
+		t.Fatalf("Get() unexpected error: %v", err)
+	}
+	if got.ID != run.ID || got.Status != StatusPending {
+		t.Fatalf("Get() = %+v, want the stored pending run", got)
+	}
+	if client.calls != 3 {
+		t.Fatalf("query calls = %d, want 3 before the fallback", client.calls)
+	}
+	want := `
+# HELP agentarch_temporal_query_total Temporal run query attempts by result.
+# TYPE agentarch_temporal_query_total counter
+agentarch_temporal_query_total{result="unavailable"} 3
+`
+	if err := testutil.GatherAndCompare(metricSet.Gatherer(), strings.NewReader(want),
+		"agentarch_temporal_query_total"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTemporalProjectionUnreachableWithoutAFallbackIsAnError(t *testing.T) {
+	client := &fakeQueryClient{err: serviceerror.NewDeadlineExceeded("query timed out")}
+	projection := &TemporalProjection{Client: client, Attempts: 2, RetryDelay: 0}
+
+	if _, err := projection.Get(context.Background(), "run-1"); err == nil {
+		t.Fatal("Get() = nil error, want the query failure")
+	}
+	if client.calls != 2 {
+		t.Fatalf("query calls = %d, want 2", client.calls)
+	}
+}
+
+// The reproduction of the acceptance 500: the query returns a plain context
+// deadline, not a serviceerror, and the read must still answer from the create
+// record while the run is young.
+func TestTemporalProjectionFallsBackOnAContextDeadline(t *testing.T) {
+	run := testRun("run-1")
+	store := NewMemoryStore()
+	if _, err := store.Create(context.Background(), run, "idem-1", "hash", func(context.Context) (string, error) {
+		return "sk-1", nil
+	}); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	client := &fakeQueryClient{err: context.DeadlineExceeded}
+	projection := &TemporalProjection{Client: client, Attempts: 2, RetryDelay: 0, Fallback: store}
+
+	got, err := projection.Get(context.Background(), run.ID)
+	if err != nil {
+		t.Fatalf("Get() unexpected error: %v", err)
+	}
+	if got.ID != run.ID || got.Status != StatusPending {
+		t.Fatalf("Get() = %+v, want the stored pending run", got)
 	}
 }
 
