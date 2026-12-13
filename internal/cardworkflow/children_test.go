@@ -33,6 +33,14 @@ type childBoard struct {
 	loseCreateResponse bool
 	// attachFails is how many add-item calls fail before one succeeds.
 	attachFails int
+	// linkFails is how many link calls fail before one succeeds.
+	linkFails int
+	// loseAddResponse adds the item and then reports the add lost, so a test
+	// can drive the one case the item record cannot cover.
+	loseAddResponse int
+	// adds counts add-item calls, so a test can prove an issue already on the
+	// project was not added a second time.
+	adds int
 }
 
 type fakeIssue struct {
@@ -84,6 +92,7 @@ func (b *childBoard) CreateIssue(_ context.Context, _ board.ItemRef, draft board
 func (b *childBoard) AddItemToProject(_ context.Context, parent board.ItemRef, issue board.IssueRef) (board.ItemRef, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.adds++
 	if b.attachFails > 0 {
 		b.attachFails--
 		return board.ItemRef{}, errors.New("board: add failed")
@@ -93,6 +102,11 @@ func (b *childBoard) AddItemToProject(_ context.Context, parent board.ItemRef, i
 			continue
 		}
 		b.issues[i].Item = "PVTI_" + issue.ID
+		if b.loseAddResponse > 0 {
+			// The item exists; the caller could not tell.
+			b.loseAddResponse--
+			return board.ItemRef{}, fmt.Errorf("%w: add response lost", board.ErrUnconfirmed)
+		}
 		return board.ItemRef{Board: parent.Board, Item: b.issues[i].Item}, nil
 	}
 	return board.ItemRef{}, board.ErrItemAbsent
@@ -101,8 +115,27 @@ func (b *childBoard) AddItemToProject(_ context.Context, parent board.ItemRef, i
 func (b *childBoard) LinkParent(_ context.Context, _ board.ItemRef, child board.IssueRef) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.linkFails > 0 {
+		b.linkFails--
+		return errors.New("board: link failed")
+	}
 	b.linked[child.ID] = true
 	return nil
+}
+
+// addCount is how many add-item calls the board saw.
+func (b *childBoard) addCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.adds
+}
+
+// seedIssue puts an issue on the board as if an earlier attempt had created
+// it, so a test can drive the adoption path.
+func (b *childBoard) seedIssue(issue fakeIssue) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.issues = append(b.issues, issue)
 }
 
 func (b *childBoard) issueCount() int {
@@ -654,14 +687,12 @@ func TestReclaimDueHonoursTheRunDeadline(t *testing.T) {
 	if !reclaimDue(child, now.Add(40*time.Minute+reclaimGrace)) {
 		t.Fatal("reclaimDue() = false past the run's window and the grace period")
 	}
-	// A record carried from an older execution has no deadline; the floor is
-	// the only safe answer.
+	// A record carried from an older execution has no window. The card cannot
+	// prove a run ended, and the platform permits a run to last up to its
+	// policy ceiling, so such a record is never reclaimed by a timer.
 	legacy := ChildRecord{RunID: "run-2", Status: ChildRunning, ReservedAt: now}
-	if reclaimDue(legacy, now.Add(ReclaimWindowFloor-time.Minute)) {
-		t.Fatal("reclaimDue() = true for a legacy reservation inside the floor")
-	}
-	if !reclaimDue(legacy, now.Add(ReclaimWindowFloor+reclaimGrace)) {
-		t.Fatal("reclaimDue() = false for a legacy reservation past the floor")
+	if reclaimDue(legacy, now.Add(24*time.Hour)) {
+		t.Fatal("reclaimDue() = true for a record with no recorded window")
 	}
 	released := child
 	released.Released = true

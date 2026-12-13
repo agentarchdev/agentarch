@@ -109,6 +109,13 @@ type MaterializeTaskResult struct {
 	// Issue and URL name the issue behind the card.
 	Issue string
 	URL   string
+	// Item is the project item the issue already is, when the search found it
+	// on the parent's project. It is empty for a fresh issue, which the attach
+	// step adds. Carrying it is what stops an adopted child from being added a
+	// second time.
+	Item string
+	// OnProject reports whether Item is a project item the search found.
+	OnProject bool
 	// Outcome is one of the Materialized* constants.
 	Outcome string
 	// Detail says what happened, in a sentence the card's ledger keeps.
@@ -182,10 +189,12 @@ func (a *Activities) MaterializeTask(ctx context.Context, req MaterializeTaskReq
 				return MaterializeTaskResult{}, err
 			}
 			return MaterializeTaskResult{
-				Issue:   child.Issue.ID,
-				URL:     child.Issue.URL,
-				Outcome: MaterializedReused,
-				Detail:  "adopted the issue a lost create response left behind",
+				Issue:     child.Issue.ID,
+				URL:       child.Issue.URL,
+				Item:      child.Item.Item,
+				OnProject: child.OnProject,
+				Outcome:   MaterializedReused,
+				Detail:    "adopted the issue a lost create response left behind",
 			}, nil
 		}
 		return MaterializeTaskResult{
@@ -196,10 +205,12 @@ func (a *Activities) MaterializeTask(ctx context.Context, req MaterializeTaskReq
 		}, nil
 	}
 	return MaterializeTaskResult{
-		Issue:   child.Issue.ID,
-		URL:     child.Issue.URL,
-		Outcome: MaterializedReused,
-		Detail:  "found the child card already on the board: " + firstNonEmpty(child.Issue.URL, child.Issue.ID),
+		Issue:     child.Issue.ID,
+		URL:       child.Issue.URL,
+		Item:      child.Item.Item,
+		OnProject: child.OnProject,
+		Outcome:   MaterializedReused,
+		Detail:    "found the child card already on the board: " + firstNonEmpty(child.Issue.URL, child.Issue.ID),
 	}, nil
 }
 
@@ -231,16 +242,21 @@ func awaitChild(
 	}
 }
 
-// AttachChildRequest asks for a child's project item and its link under the
-// parent issue.
+// AttachChildRequest asks for a child's project item.
 type AttachChildRequest struct {
 	Card    CardRef
 	ClaimID string
 	TaskKey string
 	// Issue is the issue the card recorded for this task.
 	Issue board.IssueRef
-	// KnownItem is the project item the card already recorded, if any.
+	// KnownItem is the project item the card already recorded, or the item a
+	// marker search found the issue already on. When it is set the activity
+	// never adds the issue again.
 	KnownItem string
+	// Marker is the child issue's marker line. When the item is unknown the
+	// activity searches for it before adding, which is what keeps an add whose
+	// response was lost from adding the same issue twice.
+	Marker string
 }
 
 // AttachChildResult names the child's card.
@@ -251,9 +267,15 @@ type AttachChildResult struct {
 	Detail string
 }
 
-// AttachChild puts a child issue on the parent's project and links it under the
-// parent issue. It adopts the item the card already recorded, and the link is
-// idempotent at the adapter: a child already under the parent is a read.
+// AttachChild ensures a child issue is an item of the parent's project. It
+// adopts the item the card already recorded, or the item a marker search found,
+// and only adds the issue when neither exists. Adding an issue that is already
+// on the project is the duplicate the marker exists to prevent, so the known
+// item is checked first.
+//
+// The link under the parent issue is a separate activity (LinkChild) on
+// purpose: a link that fails must not throw away the item this activity just
+// learned, because a retry would then add the issue a second time.
 func (a *Activities) AttachChild(ctx context.Context, req AttachChildRequest) (AttachChildResult, error) {
 	if strings.TrimSpace(req.Issue.ID) == "" {
 		return AttachChildResult{}, errors.New("cardworkflow: the child issue is missing")
@@ -275,6 +297,19 @@ func (a *Activities) AttachChild(ctx context.Context, req AttachChildRequest) (A
 
 	parent := itemRef(req.Card)
 	item := board.ItemRef{Board: req.Card.Project, Item: strings.TrimSpace(req.KnownItem)}
+	if item.Item == "" && strings.TrimSpace(req.Marker) != "" {
+		// An add whose response was lost leaves the issue on the project with
+		// no item recorded. The search is the only way to learn that, and it
+		// must come before the add: adding an issue that is already on the
+		// project is the duplicate this guards against.
+		child, found, err := writer.FindChild(ctx, parent, req.Marker)
+		if err != nil {
+			return AttachChildResult{}, err
+		}
+		if found && child.OnProject && child.Issue.ID == req.Issue.ID {
+			item = child.Item
+		}
+	}
 	if item.Item == "" {
 		added, err := writer.AddItemToProject(ctx, parent, req.Issue)
 		if err != nil {
@@ -282,14 +317,46 @@ func (a *Activities) AttachChild(ctx context.Context, req AttachChildRequest) (A
 		}
 		item = added
 	}
-	if err := writer.LinkParent(ctx, parent, req.Issue); err != nil {
-		return AttachChildResult{}, err
-	}
 	return AttachChildResult{
 		Item: item.Item,
 		Detail: fmt.Sprintf("child card %s in project %s",
 			firstNonEmpty(req.Issue.URL, req.Issue.ID), req.Card.Project),
 	}, nil
+}
+
+// LinkChildRequest asks for a child issue to be linked under the parent.
+type LinkChildRequest struct {
+	Card    CardRef
+	ClaimID string
+	TaskKey string
+	Issue   board.IssueRef
+}
+
+// LinkChild links a child issue under the parent issue. The adapter makes the
+// link idempotent: a child already under the parent is a read.
+func (a *Activities) LinkChild(ctx context.Context, req LinkChildRequest) (string, error) {
+	if strings.TrimSpace(req.Issue.ID) == "" {
+		return "", errors.New("cardworkflow: the child issue is missing")
+	}
+	if a.Boards == nil {
+		return "", errors.New("cardworkflow: no board resolver")
+	}
+	adapter, err := a.Boards(ctx, req.Card.Workspace)
+	if err != nil {
+		return "", err
+	}
+	if adapter == nil {
+		return "", errors.New("cardworkflow: the workspace has no board")
+	}
+	writer, ok := adapter.(board.IssueWriter)
+	if !ok {
+		return "", errors.New("cardworkflow: the board cannot create issues")
+	}
+	parent := itemRef(req.Card)
+	if err := writer.LinkParent(ctx, parent, req.Issue); err != nil {
+		return "", err
+	}
+	return "child " + firstNonEmpty(req.Issue.URL, req.Issue.ID) + " linked under " + parent.Item, nil
 }
 
 // childCard is the card reference of a materialized task: the parent's

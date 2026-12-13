@@ -62,10 +62,6 @@ const (
 	// when the platform cannot read the run. A projection blip is not a dead
 	// child; only a run that must have ended is reclaimed.
 	reclaimGrace = 10 * time.Minute
-	// ReclaimWindowFloor is the window used for a record that was reserved
-	// before the deadline was recorded (an older state carried forward). A
-	// record with no deadline cannot be proven dead sooner than this.
-	ReclaimWindowFloor = runStartupAllowance + reclaimGrace
 
 	// MaxChildRecords bounds the child ledger. A plan carries at most
 	// leaderturn.MaxPlanTasks tasks, so the ledger can hold every one.
@@ -224,11 +220,13 @@ func setChild(state *CardState, key string, now time.Time, apply func(*ChildReco
 }
 
 // trimChildren bounds the ledger without losing anything the card still needs:
-// a record holding capacity stays, and so does a record the current plan can
-// still ask about (a dependency of a task that has not finished). Older
-// released records go first. The ledger can therefore exceed the bound while
-// every record in it is needed, which the plan's own cap of
-// leaderturn.MaxPlanTasks bounds.
+// a record holding capacity stays, a record the current plan can still ask
+// about (a dependency of a task that has not finished) stays, and a **charged**
+// record always stays. The last rule is the cap: a charged record's SpentUSD is
+// money the card already committed, and dropping it would hand that budget back
+// to a later plan. Older released records that were never charged go first. The
+// ledger can therefore exceed the bound while every record in it is needed,
+// which the plan's own cap of leaderturn.MaxPlanTasks and the charge rule bound.
 func trimChildren(children []ChildRecord, limit int, plan *leaderturn.Plan) []ChildRecord {
 	drop := len(children) - limit
 	if drop <= 0 {
@@ -245,7 +243,8 @@ func trimChildren(children []ChildRecord, limit int, plan *leaderturn.Plan) []Ch
 	}
 	kept := make([]ChildRecord, 0, len(children))
 	for _, child := range children {
-		if drop > 0 && !child.countsCapacity() && !keep[child.Key] {
+		charged := child.SpentUSD > 0
+		if drop > 0 && !charged && !child.countsCapacity() && !keep[child.Key] {
 			drop--
 			continue
 		}
@@ -324,15 +323,18 @@ func childCapacity(in Input) int {
 // reclaimDue reports whether a reservation may be returned when its run cannot
 // be read. The answer is no until the run must have ended: its own execution
 // window plus a startup allowance, plus a grace period for a projection blip.
-// An unknown deadline falls back to the floor and can never be shorter than a
-// run this card could have started.
+//
+// A record with no recorded deadline has no window to prove the run ended, so
+// the answer is always no. The platform permits a run to last up to its policy
+// ceiling, which the card does not know for an older record, and releasing such
+// a reservation would let a second child commit money a run that is still live
+// may spend. Such a record stays charged and visible until a person settles it.
 func reclaimDue(child ChildRecord, now time.Time) bool {
 	if child.Released || child.RunID == "" || child.ReservedAt.IsZero() {
 		return false
 	}
-	deadline := child.Deadline
-	if deadline.IsZero() {
-		deadline = child.ReservedAt.Add(ReclaimWindowFloor)
+	if child.Deadline.IsZero() {
+		return false
 	}
-	return !now.Before(deadline.Add(reclaimGrace))
+	return !now.Before(child.Deadline.Add(reclaimGrace))
 }

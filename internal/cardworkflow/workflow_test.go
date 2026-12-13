@@ -65,6 +65,10 @@ type fakeCreator struct {
 	mu       sync.Mutex
 	requests []runcreate.Request
 	keys     []string
+	// fail is how many creates fail before one succeeds. A create that fails
+	// is the case a reservation must not be handed back on blindly: the run
+	// service may have minted a key and started a run before the error.
+	fail int
 }
 
 func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempotencyKey, _ string) (runcreate.Result, error) {
@@ -72,6 +76,10 @@ func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempoten
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req)
 	f.keys = append(f.keys, idempotencyKey)
+	if f.fail > 0 {
+		f.fail--
+		return runcreate.Result{}, errors.New("runcreate: start failed")
+	}
 	return runcreate.Result{
 		Creation: runs.Creation{Run: runs.Run{ID: "run-" + idempotencyKey}},
 		Outcome:  "created",

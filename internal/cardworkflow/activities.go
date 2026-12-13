@@ -197,6 +197,10 @@ type ChildStatusResult struct {
 	Found    bool
 	Status   string
 	Terminal bool
+	// WindowSeconds is the execution window the run was created with. A
+	// record that predates stored deadlines learns its window here, so a later
+	// reclaim is bounded by the run's own life rather than a guess.
+	WindowSeconds int
 }
 
 // ChildRunStatus reads one child run's status. It is the same projection the
@@ -213,9 +217,10 @@ func (a *Activities) ChildRunStatus(ctx context.Context, req ChildStatusRequest)
 		return ChildStatusResult{}, err
 	}
 	return ChildStatusResult{
-		Found:    true,
-		Status:   string(run.Status),
-		Terminal: run.Status.Terminal(),
+		Found:         true,
+		Status:        string(run.Status),
+		Terminal:      run.Status.Terminal(),
+		WindowSeconds: run.TimeoutSeconds,
 	}, nil
 }
 
