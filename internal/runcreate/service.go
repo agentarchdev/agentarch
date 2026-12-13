@@ -83,6 +83,12 @@ type Result struct {
 	Outcome  string
 }
 
+// Replay answers what an idempotency key already created. A caller that lost a
+// create's answer asks the key instead of guessing whether a run exists.
+func (s *Service) Replay(ctx context.Context, idempotencyKey, requestHash string) (runs.Creation, bool, error) {
+	return s.deps.Store.Replay(ctx, idempotencyKey, requestHash)
+}
+
 // Failure is a create the platform refused or could not finish. Status and
 // Problem are the client-facing answer; Outcome is the metric label; Err is
 // the cause a handler logs instead of showing.
@@ -106,6 +112,10 @@ type Failure struct {
 	Kept bool
 	// Refused reports a decision taken before anything was written.
 	Refused bool
+	// Unknown reports a create that could not learn what exists: the store
+	// could not say whether the key already holds a run. A caller must not read
+	// it as an absence — it holds its reservation and asks the key.
+	Unknown bool
 }
 
 // RunExists reports whether the failure left a run a caller must settle.
@@ -153,6 +163,10 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Problem: "could not create the run",
 			Outcome: "error",
 			Err:     err,
+			// The store could not say whether this key already holds a run, so
+			// this is not an absence: a caller holding budget must ask the key
+			// rather than hand the money back.
+			Unknown: true,
 		}
 	}
 	if found {

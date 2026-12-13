@@ -113,6 +113,11 @@ type ChildRecord struct {
 	// could fix. A task stopped by its dependency or by a permanent error is
 	// blocked without spending an attempt.
 	Attempts int `json:"attempts,omitempty"`
+	// Unresolved reports a child the card cannot settle: its run may exist under
+	// an idempotency key the platform would not answer for, or a run the key
+	// found may or may not have a workflow. Its reservation stays held on
+	// purpose, so settlement leaves it alone until a person reconciles it.
+	Unresolved bool `json:"unresolved,omitempty"`
 	// Note says why a status changed, in a sentence a person can read.
 	Note string `json:"note,omitempty"`
 	// UpdatedAt is when the record last changed.

@@ -231,6 +231,7 @@ func TestAChildWithNoRunIsReleasedWithANote(t *testing.T) {
 	now := time.Now()
 	in := childrenInput(4, 1)
 	state := newState(in)
+	state.ChildSettlement = 1
 	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
 	state.Children = []ChildRecord{{
 		Key: "impl", Status: ChildRunning, ReservedUSD: 0.1, ReservedAt: now.Add(-time.Hour),
@@ -262,9 +263,10 @@ func TestAChildWithNoRunIsReleasedWithANote(t *testing.T) {
 	}
 }
 
-// A start that fails after a run may have been created keeps the reservation
-// and records the run, so settlement finishes it instead of orphaning it.
-func TestAStartFailureWithARunIsSettledNotOrphaned(t *testing.T) {
+// A run record kept after a failed start has no workflow: nothing can spend it,
+// and the cancel call would not answer, so the card releases and says what is
+// left behind.
+func TestAKeptRunWithNoWorkflowIsReleased(t *testing.T) {
 	card := newChildBoard()
 	projection := &fakeRuns{}
 	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
@@ -287,20 +289,24 @@ func TestAStartFailureWithARunIsSettledNotOrphaned(t *testing.T) {
 	if child == nil {
 		t.Fatal("the child record was dropped")
 	}
-	if child.Status != ChildRunning || child.Released {
-		t.Fatalf("child = %+v, want it running so settlement can finish it", child)
-	}
-	if child.RunID != "run-orphan" {
-		t.Fatalf("run = %q, want the run the failed create kept", child.RunID)
-	}
-	if child.ReservedUSD != 0.1 {
-		t.Fatalf("reserved = %v, want the kept run's reservation held", child.ReservedUSD)
-	}
-	if !strings.Contains(child.Note, "/v1/runs/run-orphan/cancel") {
-		t.Fatalf("note = %q, want the cancel call that settles the kept run", child.Note)
+	if !child.Released || child.ReservedUSD != 0 {
+		t.Fatalf("child = %+v, want the reservation released: no workflow can spend it", child)
 	}
 	if child.SpentUSD != 0 {
-		t.Fatalf("charged = %v, want nothing charged before the run is settled", child.SpentUSD)
+		t.Fatalf("charged = %v, want nothing: the run never started", child.SpentUSD)
+	}
+	if child.RunID != "run-orphan" {
+		t.Fatalf("run = %q, want the record kept for a person to find", child.RunID)
+	}
+	for _, want := range []string{"never started", "key was not revoked"} {
+		if !strings.Contains(child.Note, want) {
+			t.Fatalf("note = %q, want it to contain %q", child.Note, want)
+		}
+	}
+	// The cancel call would answer 404 for a run with no workflow, so the note
+	// must not name it.
+	if strings.Contains(child.Note, "/cancel") {
+		t.Fatalf("note = %q, want no cancel call for a run with no workflow", child.Note)
 	}
 }
 

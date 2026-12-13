@@ -21,18 +21,23 @@ import (
 // create issues, a budget that is spent and a run that cannot be read are all
 // recorded on the child, and the card keeps its plan.
 func childrenStage(ctx workflow.Context, state *CardState, in Input, patched bool) error {
+	now := workflow.Now(ctx)
+	// Settlement is not creation. A card whose squad no longer enables children
+	// still holds reservations from the ones it made, and they have to end, so
+	// this runs before the gate that stops new work.
+	if len(state.Children) > 0 {
+		if err := settleChildren(ctx, state, now, patched); err != nil {
+			return err
+		}
+	}
 	if state.Plan == nil || len(state.Plan.Tasks) == 0 {
 		return nil
 	}
 	// Children are opt-in. A workspace that has not asked for them keeps its
-	// plan in state and on the card comment, and this stage writes nothing to
-	// the tracker and starts nothing.
+	// plan in state and still gets the plan comment the leader stage mirrors,
+	// but no issue, no project item and no run is created.
 	if !in.Squad.ChildrenEnabled() {
 		return nil
-	}
-	now := workflow.Now(ctx)
-	if err := settleChildren(ctx, state, now, patched); err != nil {
-		return err
 	}
 	return startReadyChildren(ctx, state, in, now, patched)
 }
@@ -62,7 +67,17 @@ func settleChildrenOnStatus(ctx workflow.Context, state *CardState, now time.Tim
 	// child started under the earlier one still holds a reservation.
 	for i := range state.Children {
 		child := &state.Children[i]
-		if child.Released || child.Status != ChildRunning {
+		if child.Released {
+			continue
+		}
+		if child.Status != ChildRunning {
+			// A record that ended without settling its reservation - blocked by
+			// a dependency, or left waiting by a plan that replaced it - must
+			// not hold budget. The one exception is a child a person has to
+			// reconcile, whose run may exist.
+			if child.countsCapacity() && !child.Unresolved {
+				releaseStale(state, child.Key, now)
+			}
 			continue
 		}
 		if child.RunID == "" {
@@ -110,11 +125,27 @@ func holdRun(state *CardState, key string, now time.Time, condition string) {
 }
 
 // runHoldNote is the sentence a held child carries: what the run is doing, the
-// money it holds, and the call that ends it.
+// money it holds, and the call that ends it. It is only for a run the platform
+// started, because only then does the cancel call exist.
 func runHoldNote(child ChildRecord, condition string) string {
 	return cutText(fmt.Sprintf(
 		"%s, so its reservation of $%.2f is held. To settle it now, POST /v1/runs/%s/cancel: cancelling ends the run, and the next poll charges the child",
 		condition, child.ReservedUSD, child.RunID), leaderturn.MaxReasonChars)
+}
+
+// releaseStale ends a reservation that outlived the child holding it. It keeps
+// the child's status: the work is still blocked or waiting, only its money goes
+// back, and the note says why.
+func releaseStale(state *CardState, key string, now time.Time) {
+	setChild(state, key, now, func(child *ChildRecord) {
+		held := child.ReservedUSD
+		child.Released = true
+		child.ReservedUSD = 0
+		child.ReservedAt = time.Time{}
+		child.Note = cutText(fmt.Sprintf(
+			"released $%.2f: the child is %s and holds no run, so nothing could spend it. %s",
+			held, child.Status, child.Note), leaderturn.MaxReasonChars)
+	})
 }
 
 // settleChildrenLegacy is the settlement a card recorded before the patch
@@ -340,7 +371,7 @@ func startChild(
 		// reservation stays with the card while it retries, because releasing
 		// it could let a second child commit money a run is still spending.
 		if patchedStart {
-			holdUnknownStart(state, task.Key, err, now)
+			holdUnknownStart(state, task.Key, claimStageKey(state.ClaimID, "child-"+task.Key), err, now)
 			return nil
 		}
 		// Pre-patch: the failure carried its classification on the error, and a
@@ -365,22 +396,43 @@ func startChild(
 	}
 
 	if patchedStart {
-		// The platform said what exists, so the card does not guess. A run is
-		// recorded and settled when it ends; a refusal or a failure with no run
-		// hands the reservation back through the retry path.
+		// The start key is the card's idempotency answer for this task: a person
+		// reconciling a child needs it to find what the platform did.
+		startKey := claimStageKey(state.ClaimID, "child-"+task.Key)
+		// The platform said what exists, so the card does not guess.
 		switch outcome.State {
-		case StartCreated, StartKeptRun:
-			// A run exists and its key can spend. The reservation stays until
-			// the run ends, and the note names the run and the call that ends it.
-			condition := "run " + outcome.RunID + " started"
-			if outcome.State == StartKeptRun {
-				condition = "run " + outcome.RunID + " was recorded but its workflow did not start"
-			}
+		case StartCreated:
+			// A run exists and a workflow owns it. The reservation stays until
+			// it ends, and the note names the run and the call that ends it.
 			setChild(state, task.Key, now, func(record *ChildRecord) {
 				record.RunID = outcome.RunID
 				record.Status = ChildRunning
-				record.Note = runHoldNote(*record, condition)
+				record.Note = runHoldNote(*record, "run "+outcome.RunID+" started")
 			})
+			return nil
+		case StartKeptRun:
+			// The record was kept but its workflow never started, so nothing can
+			// spend it and the cancel call would not answer. Release, and say
+			// what remains: the record and a key nobody revoked.
+			setChild(state, task.Key, now, func(record *ChildRecord) {
+				held := record.ReservedUSD
+				record.RunID = outcome.RunID
+				record.Status = ChildBlocked
+				record.Released = true
+				record.ReservedUSD = 0
+				record.ReservedAt = time.Time{}
+				record.Deadline = time.Time{}
+				record.Note = cutText(fmt.Sprintf(
+					"run %s was recorded but its workflow never started, so nothing can spend it and its reservation of $%.2f is released. The run's key was not revoked, so the record remains.",
+					outcome.RunID, held), leaderturn.MaxReasonChars)
+			})
+			return nil
+		case StartAmbiguous:
+			// The key holds a run, but the card cannot tell whether anything
+			// owns it. Holding is the only honest answer, and a person settles
+			// it: no endpoint is named that may not answer.
+			holdUnresolved(state, task.Key, outcome.RunID, startKey,
+				"the platform kept a run for this task but the card could not confirm its workflow started", now)
 			return nil
 		case StartRefused, StartFailedNoRun:
 			failStart(state, task.Key, "the child's run", errors.New(outcome.Reason), now)
@@ -389,7 +441,8 @@ func startChild(
 			// An answer this build does not know (a replayed result from an
 			// older worker, for instance): treat it as unknown rather than
 			// releasing money on a guess.
-			holdUnknownStart(state, task.Key, fmt.Errorf("the start answered %q", outcome.State), now)
+			holdUnknownStart(state, task.Key, startKey,
+				fmt.Errorf("the start answered %q", outcome.State), now)
 			return nil
 		}
 	}
@@ -409,25 +462,39 @@ func startChild(
 }
 
 // holdUnknownStart keeps a reservation while the card retries a start that told
-// it nothing. Releasing is the last resort: until the attempts run out a run
-// may exist, and the money it could spend must stay committed.
-func holdUnknownStart(state *CardState, key string, err error, now time.Time) {
+// it nothing. It never releases on an unknown: a run may exist under the start
+// key, and handing its money to the next child could spend it twice. When the
+// attempts run out the child blocks with the reservation still held, and the
+// note names the key a person has to reconcile.
+func holdUnknownStart(state *CardState, key, startKey string, err error, now time.Time) {
 	setChild(state, key, now, func(record *ChildRecord) {
 		record.Attempts++
 		if record.Attempts >= MaxChildStartAttempts {
 			record.Status = ChildBlocked
-			record.Released = true
-			record.ReservedUSD = 0
-			record.ReservedAt = time.Time{}
+			record.Unresolved = true
 			record.Note = cutText(fmt.Sprintf(
-				"the start never answered after %d attempts (%v); the reservation is released, but a run may exist under this task's idempotency key, so check the platform before trusting the card's spend",
-				record.Attempts, err), leaderturn.MaxReasonChars)
+				"the start never answered after %d attempts (%v). A run may exist under idempotency key %s, so the reservation of $%.2f is held and a person must reconcile it: find the run the key names, end it if it exists, then settle the child.",
+				record.Attempts, err, startKey, record.ReservedUSD), leaderturn.MaxReasonChars)
 			return
 		}
 		record.Status = ChildWaiting
 		record.Note = cutText(fmt.Sprintf(
-			"the start did not answer (attempt %d of %d), so its reservation is held while the card retries: %v",
-			record.Attempts, MaxChildStartAttempts, err), leaderturn.MaxReasonChars)
+			"the start did not answer (attempt %d of %d): a run may exist under idempotency key %s, so its reservation of $%.2f is held while the card retries: %v",
+			record.Attempts, MaxChildStartAttempts, startKey, record.ReservedUSD, err), leaderturn.MaxReasonChars)
+	})
+}
+
+// holdUnresolved blocks a child the platform will not answer for. The
+// reservation stays held and the note names the run and the key, never an
+// action that may not exist: a person reconciles it.
+func holdUnresolved(state *CardState, key, runID, startKey, why string, now time.Time) {
+	setChild(state, key, now, func(record *ChildRecord) {
+		record.RunID = runID
+		record.Status = ChildBlocked
+		record.Unresolved = true
+		record.Note = cutText(fmt.Sprintf(
+			"%s: run %s exists under idempotency key %s, so its reservation of $%.2f is held and a person must reconcile it. Settle it once the run ends, or discard the record if nothing ever started it.",
+			why, runID, startKey, record.ReservedUSD), leaderturn.MaxReasonChars)
 	})
 }
 
@@ -455,12 +522,10 @@ func failStart(state *CardState, key, what string, err error, now time.Time) {
 	})
 }
 
-// blockChild records a task that will not start, saying why.
+// blockChild records a task that will not start, saying why. It returns the
+// reservation: a blocked child that never reached a run must not hold budget.
 func blockChild(state *CardState, key string, now time.Time, note string) {
-	setChild(state, key, now, func(record *ChildRecord) {
-		record.Status = ChildBlocked
-		record.Note = cutText(note, leaderturn.MaxReasonChars)
-	})
+	release(state, key, ChildBlocked, note, now)
 }
 
 // waitForChild records a task the card could not start yet. The poll timer

@@ -77,17 +77,27 @@ With children on, each task gets a child issue under the parent's project, a
   is free, and the card's remaining budget covers it. A task that can never
   start — a failed dependency, a role no member plays, a budget the card cannot
   meet — is recorded as blocked with a sentence that says which.
-- A child ends when its run ends. Its reservation is charged to the card then:
-  the charge is the reservation, not a re-measurement of what the run spent, so
-  it can never exceed the card's cap.
+- A child ends when its run ends. Its reservation is charged to the card then,
+  once: the charge is the reservation, not a re-measurement of what the run
+  spent, so it can never exceed the card's cap.
+- A child that ends without a run — blocked by a failed dependency, dropped from
+  the plan, or started without one — releases its reservation. Whatever ends a
+  child charges or releases, so no reservation outlives the work it reserved.
 - A child whose run has not ended keeps its reservation. The card's child record
   names the run and the call that settles it:
   `POST /v1/runs/<id>/cancel`. Cancelling terminates the run, the next poll
   charges the child, and the card moves on. A card holding a child therefore
-  shows which run it waits on instead of hiding a reservation.
-- A start the platform refuses, or one that fails before a run exists, returns
-  the reservation and is retried on the card's poll timer up to a small attempt
-  cap. Nothing is charged for a run that was never written.
+  shows which run it waits on instead of hiding a reservation. A run the
+  platform cannot read is held the same way, never released on an unknown.
+- A start the platform refuses, or one that fails with the key still empty,
+  returns the reservation and is retried on the card's poll timer up to a small
+  attempt cap. Nothing is charged for a run that was never written.
+- A start that did not answer is settled by its idempotency key: a run under the
+  key is adopted, a key that is empty is the case above, and a key that cannot be
+  read is not an absence. An adopted run whose workflow never started, and a
+  start that kept hitting an unreadable key, keep their reservation for a person
+  and say so in the record, with the key named. The record then promises no call:
+  a run with no workflow has nothing to cancel.
 
 The card's `card` query returns the children ledger — each child's status, run
 id and note — so a held child can be found without reading logs. The run API's

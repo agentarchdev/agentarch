@@ -162,7 +162,9 @@ func TestCreateReportsWhatExistsWhenItFails(t *testing.T) {
 		starter := &fakeStarter{}
 		svc := newService(store, keys, starter, testSnapshot(factory.KindShell))
 		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
-		assertFacts(t, err, facts{recorded: false, kept: false, refused: false, runID: false})
+		// The store could not say whether the key holds a run, which is not an
+		// absence: the caller holds its reservation and asks the key.
+		assertFacts(t, err, facts{unknown: true})
 		if starter.calls != 0 {
 			t.Fatalf("started %d workflows, want none", starter.calls)
 		}
@@ -289,7 +291,7 @@ func (f *failingDeleteKeys) Delete(context.Context, string) error {
 }
 
 type facts struct {
-	refused, recorded, kept, runID bool
+	refused, recorded, kept, runID, unknown bool
 }
 
 func assertFacts(t *testing.T, err error, want facts) {
@@ -310,8 +312,45 @@ func assertFacts(t *testing.T, err error, want facts) {
 	if (failure.RunID != "") != want.runID {
 		t.Fatalf("%s: run id = %q, want one: %v", failure.Problem, failure.RunID, want.runID)
 	}
+	if failure.Unknown != want.unknown {
+		t.Fatalf("%s: unknown = %v, want %v", failure.Problem, failure.Unknown, want.unknown)
+	}
 	if got := failure.RunExists(); got != (want.recorded && want.kept) {
 		t.Fatalf("%s: RunExists() = %v, want %v", failure.Problem, got, want.recorded && want.kept)
+	}
+}
+
+// A replay answers from the key, not from the factory: the stored body comes
+// back even when the agent it named is gone, and an unused key is a definite
+// absence rather than an error.
+func TestReplayAnswersFromTheKeyAlone(t *testing.T) {
+	store := newFaultStore()
+	svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindShell))
+	svc.deps.Factory = &fakeFactory{err: errors.New("the factory is unreachable")}
+
+	if _, found, err := svc.Replay(context.Background(), "k1", "h1"); err != nil || found {
+		t.Fatalf("Replay(unused key) = found %v, err %v: want a definite absence", found, err)
+	}
+
+	if _, err := store.Create(context.Background(),
+		runs.Run{ID: "run-1", WorkspaceID: "ws", Agent: "coder", Status: runs.StatusRunning},
+		"k1", "h1", func(context.Context) (string, error) { return "sk-1", nil }); err != nil {
+		t.Fatalf("seed the key: %v", err)
+	}
+	creation, found, err := svc.Replay(context.Background(), "k1", "h1")
+	if err != nil || !found {
+		t.Fatalf("Replay(used key) = found %v, err %v: want the stored run", found, err)
+	}
+	if creation.Run.ID != "run-1" {
+		t.Fatalf("run = %q, want the stored run", creation.Run.ID)
+	}
+	if _, _, err := svc.Replay(context.Background(), "k1", "other"); !errors.Is(err, runs.ErrIdempotencyConflict) {
+		t.Fatalf("Replay(different body) = %v, want a conflict", err)
+	}
+
+	store.replayErr = errors.New("temporal: unavailable")
+	if _, found, err := svc.Replay(context.Background(), "k1", "h1"); err == nil {
+		t.Fatalf("Replay(unreadable store) = found %v, err nil: want an error, never an absence", found)
 	}
 }
 

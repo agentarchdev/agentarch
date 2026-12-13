@@ -33,12 +33,13 @@ var getVersion = workflow.GetVersion
 // settlementPatched reports whether this card uses the charge-on-finish
 // settlement.
 //
-// The decision is taken once and carried in the state, not re-read in every
-// execution: a ContinueAsNew starts from an empty history, so GetVersion there
-// would answer for the fresh execution rather than for the card, and a card
-// could switch rules mid-life.
+// The decision is taken once, on the execution a card starts with, and carried
+// in the state. A ContinueAsNew has an empty history, so GetVersion there would
+// answer for the fresh execution rather than for the card; asking it again is
+// what let a pre-slice card switch rules mid-life. A state without the field is
+// a card recorded before the change, which means the pre-slice settlement.
 func settlementPatched(state *CardState) bool {
-	return state.ChildSettlement >= 1
+	return state.ChildSettlement == 1
 }
 
 // CardWorkflow owns one card. It receives typed events, decides what the
@@ -46,10 +47,12 @@ func settlementPatched(state *CardState) bool {
 // workflow id, so the same card never has two live executions.
 func CardWorkflow(ctx workflow.Context, in Input) error {
 	state := newState(in)
-	if state.ChildSettlement == 0 {
-		// First execution of this card: an unmarked history (the default
-		// version) keeps the pre-slice settlement.
-		state.ChildSettlement = int(getVersion(ctx, patchChildSettlement, workflow.DefaultVersion, 1))
+	// A card the starter began is the only execution that asks the version
+	// question; every handoff carries the answer in the state it passes on.
+	if in.State == nil {
+		if getVersion(ctx, patchChildSettlement, workflow.DefaultVersion, 1) >= 1 {
+			state.ChildSettlement = 1
+		}
 	}
 	patched := settlementPatched(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {

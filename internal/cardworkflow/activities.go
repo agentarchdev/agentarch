@@ -24,6 +24,9 @@ import (
 // through this interface so a test can decide what a run start returns.
 type RunCreator interface {
 	Create(ctx context.Context, req runcreate.Request, idempotencyKey, requestHash string) (runcreate.Result, error)
+	// Replay answers what an idempotency key already created, so a start that
+	// lost its answer can adopt the run instead of guessing.
+	Replay(ctx context.Context, idempotencyKey, requestHash string) (runs.Creation, bool, error)
 }
 
 // BoardFor resolves a workspace's board. The card workflow carries no
@@ -82,8 +85,13 @@ const (
 	// store wrote nothing, or a failed start was cleaned up.
 	StartFailedNoRun = "failed_no_run"
 	// StartKeptRun is a create that failed after a run record was written and
-	// kept. The card settles that run; it never releases its reservation.
+	// kept, and whose workflow never started. Nothing can spend it, so the card
+	// releases its reservation and says the record remains.
 	StartKeptRun = "kept_run"
+	// StartAmbiguous is a start that could not tell whether the run has a
+	// workflow: the key answered that a run exists, but not whether anything
+	// owns it. The card holds the reservation and asks a person to reconcile.
+	StartAmbiguous = "ambiguous"
 )
 
 // StartRunOutcome is what one start did. It is a result rather than an error
@@ -184,18 +192,22 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {
-		var failure *runcreate.Failure
-		if !errors.As(err, &failure) {
-			// Nothing is known: not a refusal, not a fact about what exists.
-			// An error is the only honest answer, and Temporal retries it.
+		if _, legacy := legacyStartFailureOf(err); legacy {
+			// A card recorded before the change holds this payload in its
+			// history. Returning it unchanged lets the pre-slice branch read it;
+			// a current card treats it as an unknown and asks the key.
 			return StartRunOutcome{}, err
 		}
-		if a.Logger != nil {
-			a.Logger.Error("card stage could not start a run",
-				"claim_id", req.ClaimID, "stage", req.Stage,
-				"refused", failure.Refused, "recorded", failure.Recorded,
-				"kept", failure.Kept, "error", err)
+		var failure *runcreate.Failure
+		if !errors.As(err, &failure) || failure.Unknown {
+			// The create said nothing about what exists. The key can: adopt the
+			// run it already made, or report an absence only when the key is
+			// definitively empty. An error from the key is not evidence of
+			// absence, so it is returned as one.
+			a.logStartFailure(req, failure, err)
+			return a.askTheKey(ctx, request, key, err)
 		}
+		a.logStartFailure(req, failure, err)
 		outcome := StartRunOutcome{RunID: failure.RunID, Reason: failure.Error()}
 		switch {
 		case failure.Refused:
@@ -211,6 +223,46 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		State:          StartCreated,
 		RunID:          result.Creation.Run.ID,
 		TimeoutSeconds: result.Creation.Run.TimeoutSeconds,
+	}, nil
+}
+
+// logStartFailure records a create the card could not act on, with the facts it
+// carried, so a stuck child can be traced without reading the card.
+func (a *Activities) logStartFailure(req StartRunRequest, failure *runcreate.Failure, err error) {
+	if a.Logger == nil {
+		return
+	}
+	attrs := []any{"claim_id", req.ClaimID, "stage", req.Stage, "task", req.TaskKey, "error", err}
+	if failure != nil {
+		attrs = append(attrs,
+			"refused", failure.Refused, "recorded", failure.Recorded,
+			"kept", failure.Kept, "unknown", failure.Unknown)
+	}
+	a.Logger.Error("card stage could not start a run", attrs...)
+}
+
+// askTheKey settles a start the create could not answer by asking the
+// idempotency key itself. A run under the key is adopted; a definitive absence
+// is reported as one; an error from the key is returned, because an error is
+// not evidence that a run is missing.
+func (a *Activities) askTheKey(
+	ctx context.Context, request runcreate.Request, key string, cause error,
+) (StartRunOutcome, error) {
+	creation, found, err := a.Creator.Replay(ctx, key, requestHash(request))
+	if err != nil {
+		return StartRunOutcome{}, fmt.Errorf(
+			"%w; the idempotency key %s could not be replayed: %v", cause, key, err)
+	}
+	if !found {
+		return StartRunOutcome{State: StartFailedNoRun, Reason: cause.Error()}, nil
+	}
+	// The key holds a run. Whether its workflow started is what the card cannot
+	// see, so it does not promise an action that may not answer.
+	return StartRunOutcome{
+		State:          StartAmbiguous,
+		RunID:          creation.Run.ID,
+		TimeoutSeconds: creation.Run.TimeoutSeconds,
+		Reason:         fmt.Sprintf("the create did not answer and key %s holds run %s", key, creation.Run.ID),
 	}, nil
 }
 
