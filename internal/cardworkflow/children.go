@@ -11,6 +11,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // childrenStage walks the card's plan: it settles the children it started,
@@ -87,15 +88,54 @@ func settleChildrenBounded(ctx workflow.Context, state *CardState, in Input, now
 						time.Duration(status.WindowSeconds)*time.Second + runStartupAllowance)
 				})
 			}
+			waiting := status.Status == string(runs.StatusWaitingForApproval)
+			if waiting && reclaimDue(*child, in, now) {
+				// The gate was never answered and the key has expired. A run is
+				// approved before its pod exists, so a run that only ever
+				// waited cannot have spent: the reservation goes back.
+				release(state, child.Key, ChildReleased, approvalLapsedNote(*child, in), now)
+				continue
+			}
 			setChild(state, child.Key, now, func(record *ChildRecord) {
-				record.Note = cutText(fmt.Sprintf(
-					"waiting on run %s: its reservation of $%.2f is held until %s (the longest the run can still be alive), and reclaimed after that if the run never answers",
-					record.RunID, record.ReservedUSD, reclaimHorizon(*record, in).UTC().Format(time.RFC3339)),
-					leaderturn.MaxReasonChars)
+				if waiting {
+					record.Note = approvalHoldNote(*record, in)
+					return
+				}
+				record.Note = liveHoldNote(*record, in)
 			})
 		}
 	}
 	return nil
+}
+
+// liveHoldNote is what a person sees while a child's run is still working: the
+// run, the money it holds, and when the hold ends.
+func liveHoldNote(child ChildRecord, in Input) string {
+	return cutText(fmt.Sprintf(
+		"waiting on run %s: its reservation of $%.2f is held until %s (the longest the run can still be alive), and reclaimed after that if the run never answers",
+		child.RunID, child.ReservedUSD, reclaimHorizon(child, in).UTC().Format(time.RFC3339)),
+		leaderturn.MaxReasonChars)
+}
+
+// approvalHoldNote is what a person sees while a child's run waits for a gate.
+// The key was minted before the wait, so the reservation covers it, and the
+// run's own approval timeout ends it: a run whose wait times out ends without a
+// spend. The hold runs to the key's expiry, not to the execution window, so a
+// reclaim cannot fire while an approval is still possible.
+func approvalHoldNote(child ChildRecord, in Input) string {
+	return cutText(fmt.Sprintf(
+		"run %s is waiting for an approval: its reservation of $%.2f is held until the gate answers or the run's approval window ends the run without a spend, and it is reclaimed at %s, when that window and the run's own have both expired",
+		child.RunID, child.ReservedUSD, reclaimHorizon(child, in).UTC().Format(time.RFC3339)),
+		leaderturn.MaxReasonChars)
+}
+
+// approvalLapsedNote is what a person sees when an approval gate never answered
+// and the run's key expired: the wait ended the run, and nothing was charged.
+func approvalLapsedNote(child ChildRecord, in Input) string {
+	return cutText(fmt.Sprintf(
+		"released $%.2f for run %s: it was still waiting for an approval when its window ended at %s, and a run is approved before its pod exists, so nothing could have been spent",
+		child.ReservedUSD, child.RunID, reclaimHorizon(child, in).UTC().Format(time.RFC3339)),
+		leaderturn.MaxReasonChars)
 }
 
 // settleUnreadable reclaims a reservation past its horizon and says what a

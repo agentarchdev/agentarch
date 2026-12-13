@@ -192,3 +192,75 @@ func TestAnUnknownStartBlocksReleasedAtTheCap(t *testing.T) {
 		t.Fatalf("note = %q, want it to warn that a run may exist", child.Note)
 	}
 }
+
+// approvalCard is a card whose one child is running under a key minted for a
+// lifespan that includes the approval wait.
+func approvalCard(t *testing.T, lifespan time.Duration) (Input, *fakeRuns) {
+	t.Helper()
+	now := time.Now()
+	in := childrenInput(4, 1)
+	state := newState(in)
+	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
+	state.Children = []ChildRecord{{
+		Key:         "impl",
+		Status:      ChildRunning,
+		RunID:       "run-impl",
+		ReservedUSD: 0.1,
+		ReservedAt:  now.Add(-5 * time.Minute),
+		Deadline:    now.Add(lifespan),
+	}}
+	in.State = &state
+	projection := &fakeRuns{}
+	projection.set("run-impl", runs.StatusWaitingForApproval)
+	return in, projection
+}
+
+// While a run sits in approval the card holds its reservation, and the note a
+// person reads names the wait and the moment the hold ends — which is the key's
+// expiry, past the approval window, so no reclaim can fire while an approval is
+// still possible.
+func TestAWaitingRunHoldsItsReservationAndNamesTheApproval(t *testing.T) {
+	in, projection := approvalCard(t, 90*time.Minute)
+	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
+	queried := runQueryCardUntil(t, in, nil, acts, 10*time.Minute, 15*time.Minute)
+
+	child := childByKey(queried, "impl")
+	if child == nil {
+		t.Fatal("the child record was dropped")
+	}
+	if child.Released || child.ReservedUSD != 0.1 || child.SpentUSD != 0 {
+		t.Fatalf("child = %+v, want the reservation held while the gate can still answer", child)
+	}
+	if !strings.Contains(child.Note, "waiting for an approval") {
+		t.Fatalf("note = %q, want it to name the approval wait", child.Note)
+	}
+	if !strings.Contains(child.Note, "without a spend") {
+		t.Fatalf("note = %q, want it to say a timed-out wait ends without a spend", child.Note)
+	}
+}
+
+// When the approval window and the run's own window have both expired the wait
+// ends the run, and because a run is approved before its pod exists the
+// reservation goes back rather than being reclaimed.
+func TestALapsedApprovalReleasesItsReservation(t *testing.T) {
+	// Polls are pushed out so a long virtual wait does not trip the card's
+	// continue-as-new trigger, which is about events, not time.
+	previous := childPollInterval
+	childPollInterval = 20 * time.Minute
+	t.Cleanup(func() { childPollInterval = previous })
+
+	in, projection := approvalCard(t, 60*time.Minute)
+	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
+	queried := runQueryCardUntil(t, in, nil, acts, 85*time.Minute, 90*time.Minute)
+
+	child := childByKey(queried, "impl")
+	if child == nil || !child.Released || child.ReservedUSD != 0 {
+		t.Fatalf("child = %+v, want the reservation released once the wait has lapsed", child)
+	}
+	if child.SpentUSD != 0 {
+		t.Fatalf("spent = %v, want nothing charged: the run never reached a pod", child.SpentUSD)
+	}
+	if !strings.Contains(child.Note, "released") || !strings.Contains(child.Note, "nothing could have been spent") {
+		t.Fatalf("note = %q, want it to say the money was released because nothing could have been spent", child.Note)
+	}
+}
