@@ -22,6 +22,25 @@ type fakeKeys struct {
 	spend    float64
 	infoErr  error
 	delErr   error
+	// logged is what the spend log answers for a request id, and spent is
+	// whether that read was asked for at all.
+	logged      map[string]float64
+	spendErr    error
+	spendLookup []string
+}
+
+func (f *fakeKeys) Spend(_ context.Context, req litellm.SpendRequest) (litellm.SpendRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.spendLookup = append(f.spendLookup, req.RequestID)
+	if f.spendErr != nil {
+		return litellm.SpendRecord{}, f.spendErr
+	}
+	usd, ok := f.logged[req.RequestID]
+	if !ok {
+		return litellm.SpendRecord{}, nil
+	}
+	return litellm.SpendRecord{Found: true, USD: usd, RequestID: req.RequestID}, nil
 }
 
 func (f *fakeKeys) Generate(_ context.Context, req litellm.GenerateRequest) (litellm.Generated, error) {
@@ -276,4 +295,91 @@ func TestTurnReportsUnknownSpend(t *testing.T) {
 	if !result.KeyRevoked {
 		t.Fatal("a turn that could not read its spend did not revoke its key")
 	}
+}
+
+// The key's own total is zero until the proxy books the call, so the turn reads
+// the priced row from the spend log by the request id the completion returned.
+func TestTurnPricesItselfFromTheSpendLog(t *testing.T) {
+	payload, _ := json.Marshal(validDecision())
+	keys := &fakeKeys{spend: 0, logged: map[string]float64{"req-42": 0.000491418}}
+	turn := testTurn(t, keys, fakeCardBoard{card: board.Card{Title: "Move the widget"}}, string(payload))
+	// The fake model answers with the proxy's request id.
+	turn.Model = withRequestID(t, turn.Model, "req-42")
+
+	result, err := turn.Run(context.Background(), testRequest())
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.SpendKnown || result.SpendUSD != 0.000491418 {
+		t.Fatalf("spend = %v (known %v), want the priced row from the spend log",
+			result.SpendUSD, result.SpendKnown)
+	}
+	if result.SpendSource != SpendSourceLog {
+		t.Fatalf("spend source = %q, want %q", result.SpendSource, SpendSourceLog)
+	}
+	if len(keys.spendLookup) != 1 || keys.spendLookup[0] != "req-42" {
+		t.Fatalf("spend lookups = %v, want one for the request id", keys.spendLookup)
+	}
+}
+
+// A spend log that is down is bookkeeping, not the turn: the decision stands,
+// the key is still revoked, and the record says the spend is unknown.
+func TestTurnSurvivesAnUnreadableSpendLog(t *testing.T) {
+	payload, _ := json.Marshal(validDecision())
+	keys := &fakeKeys{spend: 0, spendErr: errors.New("litellm: unavailable")}
+	turn := testTurn(t, keys, fakeCardBoard{card: board.Card{Title: "Move the widget"}}, string(payload))
+	turn.Model = withRequestID(t, turn.Model, "req-9")
+
+	result, err := turn.Run(context.Background(), testRequest())
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if result.Failure != FailureNone || result.Decision.Kind != KindPlan {
+		t.Fatalf("turn = %+v, want the decision kept", result)
+	}
+	if result.SpendKnown || result.SpendUSD != 0 {
+		t.Fatalf("spend = %v (known %v), want it left unclaimed", result.SpendUSD, result.SpendKnown)
+	}
+	if !result.KeyRevoked {
+		t.Fatal("a turn that could not price itself left its key behind")
+	}
+}
+
+// A key total that already answers is the cheaper read, so the spend log is not
+// asked at all.
+func TestTurnPrefersTheKeyTotal(t *testing.T) {
+	payload, _ := json.Marshal(validDecision())
+	keys := &fakeKeys{spend: 0.004, logged: map[string]float64{"req-1": 0.004}}
+	turn := testTurn(t, keys, fakeCardBoard{card: board.Card{Title: "Move the widget"}}, string(payload))
+	turn.Model = withRequestID(t, turn.Model, "req-1")
+
+	result, err := turn.Run(context.Background(), testRequest())
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.SpendKnown || result.SpendSource != SpendSourceKey {
+		t.Fatalf("spend = %+v, want the key's own total", result)
+	}
+	if len(keys.spendLookup) != 0 {
+		t.Fatalf("spend lookups = %v, want none when the key already answers", keys.spendLookup)
+	}
+}
+
+// withRequestID makes the fake model report the proxy's request id, which is
+// what a real completion carries.
+func withRequestID(t *testing.T, model *Model, requestID string) *Model {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		payload, _ := json.Marshal(validDecision())
+		encoded, _ := json.Marshal(string(payload))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"` + requestID + `","choices":[{"message":{"content":` + string(encoded) + `}}],
+			"usage":{"prompt_tokens":120,"completion_tokens":45}}`))
+	}))
+	t.Cleanup(server.Close)
+	patched, err := NewModel(ModelConfig{BaseURL: server.URL + "/v1", Client: server.Client()})
+	if err != nil {
+		t.Fatalf("NewModel() unexpected error: %v", err)
+	}
+	return patched
 }

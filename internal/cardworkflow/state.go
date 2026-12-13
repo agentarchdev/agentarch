@@ -178,6 +178,9 @@ type TurnRecord struct {
 	KeyRevoked bool    `json:"key_revoked,omitempty"`
 	SpendUSD   float64 `json:"spend_usd,omitempty"`
 	SpendKnown bool    `json:"spend_known,omitempty"`
+	// SpendSource says where the priced figure came from: the turn key's own
+	// total, or the proxy's spend log for the request.
+	SpendSource string `json:"spend_source,omitempty"`
 	// PromptTokens and CompletionTokens are what the provider reported. They
 	// stand in for the priced spend when the proxy has not booked it yet.
 	PromptTokens     int    `json:"prompt_tokens,omitempty"`

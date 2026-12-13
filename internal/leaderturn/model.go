@@ -82,6 +82,9 @@ func NewModel(cfg ModelConfig) (*Model, error) {
 type Usage struct {
 	PromptTokens     int
 	CompletionTokens int
+	// RequestID is the proxy's id for this call, which is what prices it in the
+	// spend log once the bookkeeping catches up.
+	RequestID string
 }
 
 type chatMessage struct {
@@ -97,6 +100,7 @@ type chatRequest struct {
 }
 
 type chatResponse struct {
+	ID      string `json:"id"`
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
@@ -173,6 +177,7 @@ func (m *Model) Decide(ctx context.Context, brief Brief, model, instructions, ap
 	usage := Usage{
 		PromptTokens:     decoded.Usage.PromptTokens,
 		CompletionTokens: decoded.Usage.CompletionTokens,
+		RequestID:        decoded.ID,
 	}
 	decision, err := parseDecision(decoded.Choices[0].Message.Content)
 	if err != nil {

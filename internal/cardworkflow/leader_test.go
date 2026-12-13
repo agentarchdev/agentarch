@@ -39,6 +39,13 @@ func (f *leaderKeys) Info(context.Context, string) (litellm.KeyInfo, error) {
 	return litellm.KeyInfo{Spend: f.spend, MaxBudget: 0.05}, nil
 }
 
+func (f *leaderKeys) Spend(_ context.Context, req litellm.SpendRequest) (litellm.SpendRecord, error) {
+	if req.RequestID == "" {
+		return litellm.SpendRecord{}, nil
+	}
+	return litellm.SpendRecord{Found: true, USD: f.spend, RequestID: req.RequestID}, nil
+}
+
 func (f *leaderKeys) Delete(_ context.Context, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

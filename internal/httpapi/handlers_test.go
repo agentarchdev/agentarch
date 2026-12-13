@@ -69,6 +69,11 @@ func (f *fakeKeys) Info(context.Context, string) (litellm.KeyInfo, error) {
 	return litellm.KeyInfo{}, nil
 }
 
+// Spend is not used by these paths: only a leader turn prices a request.
+func (f *fakeKeys) Spend(context.Context, litellm.SpendRequest) (litellm.SpendRecord, error) {
+	return litellm.SpendRecord{}, litellm.ErrNotImplemented
+}
+
 func (f *fakeKeys) Delete(_ context.Context, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

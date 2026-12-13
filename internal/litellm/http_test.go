@@ -459,3 +459,65 @@ func TestNewHTTPClientDisablesKeepAlives(t *testing.T) {
 		t.Fatal("keep-alives are enabled: a connection pooled across a run can be closed by the proxy, and a revoke's POST is not replayed")
 	}
 }
+
+// The spend read answers what one priced request cost. The proxy filters by
+// request id, and the client checks the id again so a proxy that ignores the
+// filter cannot answer with another request's price.
+func TestSpendReadsOneRequestByID(t *testing.T) {
+	client, call := newFakeProxy(t, http.StatusOK,
+		`[{"request_id":"req-1","spend":0.000491418,"model":"deepseek/deepseek-flash"},
+		  {"request_id":"req-2","spend":9.5,"model":"other"}]`)
+
+	record, err := client.Spend(context.Background(), SpendRequest{RequestID: "req-1"})
+	if err != nil {
+		t.Fatalf("Spend() unexpected error: %v", err)
+	}
+	if !record.Found || record.USD != 0.000491418 || record.RequestID != "req-1" {
+		t.Fatalf("record = %+v, want the priced row for req-1", record)
+	}
+	if call.method != http.MethodGet || call.path != "/spend/logs" {
+		t.Fatalf("request = %s %s, want GET /spend/logs", call.method, call.path)
+	}
+	if !strings.Contains(call.query, "request_id=req-1") {
+		t.Fatalf("query = %q, want the request id filter", call.query)
+	}
+}
+
+// A request the proxy has not priced yet is not an error: the answer arrives
+// with the bookkeeping, not with the completion.
+func TestSpendReportsAnUnpricedRequest(t *testing.T) {
+	client, _ := newFakeProxy(t, http.StatusOK, `[]`)
+	record, err := client.Spend(context.Background(), SpendRequest{RequestID: "req-9"})
+	if err != nil {
+		t.Fatalf("Spend() unexpected error: %v", err)
+	}
+	if record.Found {
+		t.Fatalf("record = %+v, want Found=false", record)
+	}
+}
+
+func TestSpendNeedsAName(t *testing.T) {
+	client, _ := newFakeProxy(t, http.StatusOK, `[]`)
+	if _, err := client.Spend(context.Background(), SpendRequest{}); err == nil {
+		t.Fatal("Spend() accepted a request that names nothing")
+	}
+}
+
+// The master key is the credential, and the query is the only place a key
+// appears; a failure must not echo either.
+func TestSpendSendsTheMasterKeyAndHidesItOnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	srv.Close()
+
+	client, err := NewHTTPClient(srv.URL, testMasterKey)
+	if err != nil {
+		t.Fatalf("NewHTTPClient() unexpected error: %v", err)
+	}
+	_, err = client.Spend(context.Background(), SpendRequest{APIKey: "sk-secret-key-1234"})
+	if err == nil {
+		t.Fatal("Spend() against a closed proxy returned no error")
+	}
+	if strings.Contains(err.Error(), "sk-secret-key-1234") || strings.Contains(err.Error(), testMasterKey) {
+		t.Fatalf("error leaks a credential: %v", err)
+	}
+}

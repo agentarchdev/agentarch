@@ -21,8 +21,30 @@ type Client interface {
 	Generate(ctx context.Context, req GenerateRequest) (Generated, error)
 	// Info reports a key's spend and limits.
 	Info(ctx context.Context, key string) (KeyInfo, error)
+	// Spend reports what one priced request cost. LiteLLM books a request's
+	// spend after it completes, so this is the read that answers "what did this
+	// call cost" when the key's own total has not caught up yet.
+	Spend(ctx context.Context, req SpendRequest) (SpendRecord, error)
 	// Delete removes a key. Deleting an already absent key is not an error.
 	Delete(ctx context.Context, key string) error
+}
+
+// SpendRequest names one request whose price to read. A caller has the
+// gateway's request id from the completion it just made; the key is the
+// fallback when a proxy does not return one.
+type SpendRequest struct {
+	RequestID string
+	APIKey    string
+}
+
+// SpendRecord is one priced request. Found is false when the proxy has no log
+// row for it yet, which is not an error: the price arrives with the
+// bookkeeping, not with the answer.
+type SpendRecord struct {
+	Found     bool
+	USD       float64
+	Model     string
+	RequestID string
 }
 
 // GenerateRequest is the subset of /key/generate the slice uses.
@@ -70,6 +92,11 @@ func (Stub) Generate(context.Context, GenerateRequest) (Generated, error) {
 // Info implements Client.
 func (Stub) Info(context.Context, string) (KeyInfo, error) {
 	return KeyInfo{}, ErrNotImplemented
+}
+
+// Spend implements Client.
+func (Stub) Spend(context.Context, SpendRequest) (SpendRecord, error) {
+	return SpendRecord{}, ErrNotImplemented
 }
 
 // Delete implements Client.

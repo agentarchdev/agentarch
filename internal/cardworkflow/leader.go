@@ -75,6 +75,7 @@ func leaderStage(
 	turn.KeyRevoked = result.KeyRevoked
 	turn.SpendUSD = result.SpendUSD
 	turn.SpendKnown = result.SpendKnown
+	turn.SpendSource = result.SpendSource
 	turn.PromptTokens = result.PromptTokens
 	turn.CompletionTokens = result.CompletionTokens
 	turn.BriefDigest = result.BriefDigest
