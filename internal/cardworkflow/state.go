@@ -173,12 +173,16 @@ type TurnRecord struct {
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason,omitempty"`
 
-	Model       string  `json:"model,omitempty"`
-	KeyAlias    string  `json:"key_alias,omitempty"`
-	KeyRevoked  bool    `json:"key_revoked,omitempty"`
-	SpendUSD    float64 `json:"spend_usd,omitempty"`
-	SpendKnown  bool    `json:"spend_known,omitempty"`
-	BriefDigest string  `json:"brief_digest,omitempty"`
+	Model      string  `json:"model,omitempty"`
+	KeyAlias   string  `json:"key_alias,omitempty"`
+	KeyRevoked bool    `json:"key_revoked,omitempty"`
+	SpendUSD   float64 `json:"spend_usd,omitempty"`
+	SpendKnown bool    `json:"spend_known,omitempty"`
+	// PromptTokens and CompletionTokens are what the provider reported. They
+	// stand in for the priced spend when the proxy has not booked it yet.
+	PromptTokens     int    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int    `json:"completion_tokens,omitempty"`
+	BriefDigest      string `json:"brief_digest,omitempty"`
 
 	PlanVersion int       `json:"plan_version,omitempty"`
 	Mirror      string    `json:"mirror,omitempty"`

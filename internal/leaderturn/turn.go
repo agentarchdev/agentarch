@@ -213,10 +213,14 @@ func (t *Turn) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 			t.Logger.Warn("leader turn could not read its key spend",
 				"claim_id", req.ClaimID, "alias", alias, "error", err)
 		}
-	} else {
+	} else if info.Spend > 0 {
 		result.SpendUSD = info.Spend
 		result.SpendKnown = true
 	}
+	// A zero here is the proxy not having priced the call yet, not a free
+	// call: LiteLLM books spend after the request completes. The record keeps
+	// the tokens and says the spend is unknown rather than claiming a cost of
+	// nothing. SpendKnown stays false in that case.
 	if err := t.Keys.Delete(cleanup, generated.Key); err != nil {
 		// The key is capped at this turn's budget and expires with TTL, so a
 		// failed revoke is a logged warning with a bounded cost, not a failure

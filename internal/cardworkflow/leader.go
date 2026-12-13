@@ -75,6 +75,8 @@ func leaderStage(
 	turn.KeyRevoked = result.KeyRevoked
 	turn.SpendUSD = result.SpendUSD
 	turn.SpendKnown = result.SpendKnown
+	turn.PromptTokens = result.PromptTokens
+	turn.CompletionTokens = result.CompletionTokens
 	turn.BriefDigest = result.BriefDigest
 	turn.Kind = result.Decision.Kind
 	// Spend is recorded before anything can refuse the decision: the call was
@@ -156,10 +158,12 @@ func leaderStage(
 		Plan:   plan,
 		Marker: leaderturn.Marker(state.ClaimID, version),
 		Spend: leaderturn.Spend{
-			Model:    result.Model,
-			USD:      result.SpendUSD,
-			Known:    result.SpendKnown,
-			KeyAlias: result.KeyAlias,
+			Model:            result.Model,
+			USD:              result.SpendUSD,
+			Known:            result.SpendKnown,
+			KeyAlias:         result.KeyAlias,
+			PromptTokens:     result.PromptTokens,
+			CompletionTokens: result.CompletionTokens,
 		},
 	}).Get(mirrorCtx, &mirrored)
 	switch {

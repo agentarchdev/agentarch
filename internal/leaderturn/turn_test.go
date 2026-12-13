@@ -235,6 +235,30 @@ func TestTurnRecordsABoardFailure(t *testing.T) {
 	}
 }
 
+// LiteLLM books spend after the call completes, so a zero read the moment it
+// returns means "not priced yet". Reporting it as a known zero would claim the
+// turn was free, which is the opposite of an honest cost record.
+func TestTurnReportsAZeroReadingAsNotYetPriced(t *testing.T) {
+	payload, _ := json.Marshal(validDecision())
+	keys := &fakeKeys{spend: 0}
+	turn := testTurn(t, keys, fakeCardBoard{card: board.Card{Title: "Move the widget"}}, string(payload))
+
+	result, err := turn.Run(context.Background(), testRequest())
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if result.SpendKnown {
+		t.Fatal("a zero reading was reported as a known spend")
+	}
+	if result.SpendUSD != 0 {
+		t.Fatalf("spend = %v, want nothing claimed", result.SpendUSD)
+	}
+	// The tokens are what the provider did report, so they are kept.
+	if result.PromptTokens == 0 && result.CompletionTokens == 0 {
+		t.Fatal("turn dropped the token counts the provider reported")
+	}
+}
+
 // An unreadable spend is reported as unknown rather than as zero: a person
 // reading the record must be able to tell "free" from "not measured".
 func TestTurnReportsUnknownSpend(t *testing.T) {

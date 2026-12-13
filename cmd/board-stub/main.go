@@ -132,9 +132,21 @@ func main() {
 	}
 
 	st := newState(number, item)
+	// A leader turn reads the card's text, so a demo can hand the stub a card
+	// worth planning without a real tracker.
+	if title := strings.TrimSpace(os.Getenv("CARD_TITLE")); title != "" {
+		st.title = title
+	}
+	if body := strings.TrimSpace(os.Getenv("CARD_BODY")); body != "" {
+		st.body = body
+	}
+	if draft := strings.TrimSpace(os.Getenv("CARD_DRAFT")); draft == "true" || draft == "1" {
+		st.draft = true
+	}
 
 	addr := ":" + port
-	logger.Info("board stub listening", "addr", addr, "project", number, "item", item)
+	logger.Info("board stub listening", "addr", addr, "project", number, "item", item,
+		"draft", st.draft)
 	server := &http.Server{Addr: addr, Handler: newHandler(logger, st)}
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("board stub stopped", "error", err)

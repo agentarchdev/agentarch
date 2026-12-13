@@ -280,6 +280,11 @@ type Spend struct {
 	USD      float64
 	Known    bool
 	KeyAlias string
+	// Tokens are what the provider reported. They are the one cost figure
+	// available the moment a call returns, so they are shown when the priced
+	// spend is not yet available.
+	PromptTokens     int
+	CompletionTokens int
 }
 
 // RenderPlan renders a plan as a card comment: the readable mirror of what the
@@ -333,9 +338,13 @@ func RenderPlan(plan Plan, claimID string, spend Spend) string {
 	cost := "spend not yet reported"
 	switch {
 	case spend.Known:
-		cost = fmt.Sprintf("spend $%.4f", spend.USD)
-	case spend.KeyAlias != "":
-		cost = "spend not yet reported"
+		cost = fmt.Sprintf("spend $%.5f", spend.USD)
+	case spend.PromptTokens > 0 || spend.CompletionTokens > 0:
+		// The proxy prices a call after it completes, so the priced figure is
+		// not available yet; the tokens are, and they are not a claim about
+		// money.
+		cost = fmt.Sprintf("spend not yet priced · %d in / %d out tokens",
+			spend.PromptTokens, spend.CompletionTokens)
 	}
 	fmt.Fprintf(&body, "\n_plan:%s/v%d · leader turn", claimID, plan.Version)
 	if spend.Model != "" {

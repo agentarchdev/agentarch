@@ -193,7 +193,7 @@ func TestRenderPlanCarriesTheVersionMarker(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Plan v3", "Build it", "writer", "| 2 | Check it | reviewer | 2 |",
-		"the test passes", "spend $0.0031", "key leader-card-ws-7-PVTI_1-t1",
+		"the test passes", "spend $0.00310", "key leader-card-ws-7-PVTI_1-t1",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("comment is missing %q:\n%s", want, body)
