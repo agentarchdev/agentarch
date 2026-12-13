@@ -216,7 +216,14 @@ func computePolicy(
 				),
 			}
 		}
-		plan.ApprovalTimeout = time.Duration(*policy.Approval.TimeoutSeconds) * time.Second
+		approval := time.Duration(*policy.Approval.TimeoutSeconds) * time.Second
+		// A snapshot published before the ceiling existed can still name a
+		// longer wait. The wait is part of the run's lifespan and the card's
+		// reclaim bound, so it is clamped here as well as refused at publish.
+		if limit := time.Duration(factory.MaxApprovalTimeoutSeconds) * time.Second; approval > limit {
+			approval = limit
+		}
+		plan.ApprovalTimeout = approval
 	}
 
 	return plan, nil

@@ -370,6 +370,11 @@ func TestAChildWithNoRunIsReleasedWithANote(t *testing.T) {
 	if !strings.Contains(child.Note, "no run was ever recorded") {
 		t.Fatalf("note = %q, want it to say no run was recorded", child.Note)
 	}
+	// Nothing was charged, so the note says released: "reclaimed" would claim
+	// money was taken.
+	if !strings.Contains(child.Note, "released") || strings.Contains(child.Note, "reclaimed") {
+		t.Fatalf("note = %q, want it to say the reservation was released, not reclaimed", child.Note)
+	}
 }
 
 // A start that fails after a run may have been created keeps the reservation
@@ -380,11 +385,13 @@ func TestAStartFailureWithARunIsSettledNotOrphaned(t *testing.T) {
 	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
 	acts, creator, _ := childActivities(t, card, projection, decision)
 	creator.failure = &runcreate.Failure{
-		Status:  500,
-		Problem: "could not start the run workflow",
-		Outcome: "start_failed",
-		Err:     errors.New("temporal: namespace unavailable"),
-		RunID:   "run-orphan",
+		Status:   500,
+		Problem:  "could not start the run workflow",
+		Outcome:  "start_failed",
+		Err:      errors.New("temporal: namespace unavailable"),
+		RunID:    "run-orphan",
+		Recorded: true,
+		Kept:     true,
 	}
 
 	in := childrenInput(4, 1)
@@ -425,6 +432,7 @@ func TestAPreCreateRefusalIsNeverCharged(t *testing.T) {
 		Status:  429,
 		Problem: `workspace "ws" already has an active coding run`,
 		Outcome: "coding_busy",
+		Refused: true,
 	}
 
 	in := childrenInput(4, 1)

@@ -122,10 +122,11 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 		PolicyVersion: entry.PolicyVersion,
 		Squad:         *entry.Squad,
 		Columns:       columnsFor(*entry.Squad),
-		// The card bounds a child's reservation by the same ceiling a run's
-		// window is clamped to, so a record with no deadline is never held
-		// forever.
-		MaxRunSeconds: deps.PolicyMaxTimeoutSeconds,
+		// The card bounds a child's reservation by the workspace's own window
+		// ceiling, and by the deployment's only when the workspace declares
+		// none: a workspace that runs thirty-minute work must not hold a
+		// reservation for the platform's day.
+		MaxRunSeconds: maxRunSeconds(entry.MaxRunSeconds, deps.PolicyMaxTimeoutSeconds),
 		// The leader agent travels with the squad it was resolved with, so a
 		// leader stage calls the model and prompt this card was pinned to.
 		Leader: cardworkflow.LeaderSpec{
@@ -165,4 +166,12 @@ func writeAccepted(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte(`{"status":"accepted"}` + "\n"))
+}
+
+// maxRunSeconds prefers the workspace's own ceiling over the deployment's.
+func maxRunSeconds(workspace, deployment int) int {
+	if workspace > 0 {
+		return workspace
+	}
+	return deployment
 }

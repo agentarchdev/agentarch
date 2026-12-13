@@ -81,39 +81,43 @@ type Request struct {
 type Result struct {
 	Creation runs.Creation
 	Outcome  string
+	// Lifespan is how long the run's key was minted for: startup, execution
+	// and any approval wait, plus the revoke margin. It is the run's whole
+	// horizon — past it the key has expired and the run cannot spend — so a
+	// caller that holds budget bounds its hold with this number rather than
+	// rebuilding it. Zero on a replayed creation, whose original lifespan the
+	// store does not carry.
+	Lifespan time.Duration
 }
 
 // Failure is a create the platform refused or could not finish. Status and
 // Problem are the client-facing answer; Outcome is the metric label; Err is
 // the cause a handler logs instead of showing.
+//
+// The facts say what exists, so a caller holding budget never infers it from
+// an error type: RunID is the id the create allocated, Recorded says the store
+// wrote the record, and Kept says nothing removed it afterwards. A refusal is
+// a decision taken before anything was written.
 type Failure struct {
 	Status  int
 	Problem string
 	Outcome string
 	Err     error
-	// RunID is the run the failure may have left behind. It is set when the
-	// create failed after the run was minted, so a caller that holds a
-	// reservation can settle that run instead of guessing.
+
+	// RunID is the id the create allocated, when it got that far.
 	RunID string
+	// Recorded reports that the store wrote the run record.
+	Recorded bool
+	// Kept reports that a recorded run was kept. It is false when a failed
+	// start was cleaned up: the key was revoked and the record discarded.
+	Kept bool
+	// Refused reports a decision taken before anything was written.
+	Refused bool
 }
 
-// MayHaveCreated reports whether a create failure may have left a run behind,
-// and the run id to settle when it knows one.
-//
-// A refusal happens before anything is minted: an invalid request, a policy
-// refusal, a busy coding queue, or an idempotency key used with another body.
-// A store or workflow failure can happen after the run record exists, so a
-// caller holding budget must settle that id rather than hand the money back.
-func MayHaveCreated(err error) (bool, string) {
-	var failure *Failure
-	if !errors.As(err, &failure) {
-		return false, ""
-	}
-	switch failure.Outcome {
-	case "invalid", "policy_rejected", "coding_busy", "conflict":
-		return false, ""
-	}
-	return true, failure.RunID
+// RunExists reports whether the failure left a run a caller must settle.
+func (f *Failure) RunExists() bool {
+	return f != nil && f.Recorded && f.Kept
 }
 
 func (f *Failure) Error() string {
@@ -130,6 +134,11 @@ func (f *Failure) Unwrap() error { return f.Err }
 // policy, mints the key, stores the record, and starts the workflow. A
 // replayed creation starts nothing.
 func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, requestHash string) (Result, error) {
+	// keyDuration is the run's whole horizon: it is what the key is minted
+	// for, and the caller bounds its hold with it. Zero means the creation was
+	// replayed and the original lifespan was not carried.
+	var keyDuration time.Duration
+
 	// Serialize the create and start of one Idempotency-Key, then answer a
 	// replay before anything reads the factory. A replay is not a new create:
 	// the stored body must come back even if the agent it named has since been
@@ -145,6 +154,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				Problem: "Idempotency-Key was already used with a different request body",
 				Outcome: "conflict",
 				Err:     err,
+				// Nothing was written for this request: the key belongs to
+				// another body.
+				Refused: true,
 			}
 		}
 		s.logError("read idempotency outcome failed", err)
@@ -168,7 +180,13 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		var missing *factory.PreflightError
 		switch {
 		case errors.As(err, &declined), errors.As(err, &missing), errors.Is(err, factory.ErrNotConfigured):
-			return Result{}, &Failure{Status: 422, Problem: err.Error(), Outcome: "invalid", Err: err}
+			return Result{}, &Failure{
+				Status:  422,
+				Problem: err.Error(),
+				Outcome: "invalid",
+				Err:     err,
+				Refused: true,
+			}
 		default:
 			s.logErrorArgs("resolve run agent failed", err,
 				"workspace_id", req.WorkspaceID, "agent", req.Agent)
@@ -211,7 +229,13 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				"allowed", refused.allowed,
 			)
 		}
-		return Result{}, &Failure{Status: 422, Problem: refused.problem, Outcome: "policy_rejected", Err: err}
+		return Result{}, &Failure{
+			Status:  422,
+			Problem: refused.problem,
+			Outcome: "policy_rejected",
+			Err:     err,
+			Refused: true,
+		}
 	}
 
 	// A run's card must belong to the project the workspace is configured for.
@@ -227,6 +251,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 					req.WorkspaceID,
 				),
 				Outcome: "invalid",
+				Refused: true,
 			}
 		case resolved.board.ProjectNumber != req.ExternalRef.Board:
 			return Result{}, &Failure{
@@ -236,6 +261,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 					req.ExternalRef.Item, req.ExternalRef.Board, req.WorkspaceID, resolved.board.ProjectNumber,
 				),
 				Outcome: "invalid",
+				Refused: true,
 			}
 		}
 	}
@@ -262,6 +288,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 					req.WorkspaceID, activeID,
 				),
 				Outcome: "coding_busy",
+				// The refusal is decided before an id is allocated, so a
+				// caller's reservation may go back without settling anything.
+				Refused: true,
 			}
 		}
 	}
@@ -313,7 +342,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	// plus a minute for the revoke to authenticate after the pod's deadline. A
 	// workspace approval gate holds the run before CreateRun, so the key's
 	// lifetime also includes that window.
-	keyDuration := runs.KeyLifetime(s.deps.StartupTimeout, plan.Timeout)
+	keyDuration = runs.KeyLifetime(s.deps.StartupTimeout, plan.Timeout)
 	if plan.ApprovalTimeout > 0 {
 		keyDuration = runs.KeyLifetimeWithApproval(
 			s.deps.StartupTimeout, plan.Timeout, plan.ApprovalTimeout,
@@ -344,6 +373,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Problem: "Idempotency-Key was already used with a different request body",
 			Outcome: "conflict",
 			Err:     err,
+			// The store already held a different run under this id, so the
+			// run it returned is not this request's: no id to report.
+			Refused: true,
 		}
 	}
 	if err != nil {
@@ -353,9 +385,12 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Problem: "could not create the run",
 			Outcome: "error",
 			Err:     err,
-			// The write may have landed before the error: the id is the one
-			// the platform allocated, so a caller can look for it.
-			RunID: run.ID,
+			// The id is reported for a log line, and Recorded is what the
+			// caller acts on: the store says whether its write landed, and a
+			// store that minted a key but failed the write left no run.
+			RunID:    run.ID,
+			Recorded: creation.Stored,
+			Kept:     creation.Stored,
 		}
 	}
 
@@ -383,20 +418,30 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			// The start failure is the response; a cleanup failure cannot be
 			// reported on top of it, so the key's audit trail and the logs are
 			// the record.
+			// The record is discarded when the key could be revoked, and kept
+			// when it could not. Whether the discard itself worked is the
+			// difference between "no run exists" and "a run exists that no
+			// workflow will finish", so it is reported rather than assumed.
+			kept := true
 			if revokeErr := s.deps.Keys.Delete(cleanupCtx, creation.Key); revokeErr == nil {
-				_ = s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey)
+				if discardErr := s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey); discardErr == nil {
+					kept = false
+				} else {
+					s.logErrorArgs("discard run record after a failed start failed",
+						discardErr, "run_id", creation.Run.ID)
+				}
 			} else {
 				_ = s.deps.Store.ReleaseIdempotency(cleanupCtx, creation.Run.ID, idempotencyKey)
 			}
 			s.logErrorArgs("start run workflow failed", err, "run_id", creation.Run.ID)
 			return Result{}, &Failure{
-				Status:  500,
-				Problem: "could not start the run workflow",
-				Outcome: "start_failed",
-				Err:     err,
-				// The record is discarded when the key could be revoked, but a
-				// failed revoke keeps it: the id is what a caller settles.
-				RunID: creation.Run.ID,
+				Status:   500,
+				Problem:  "could not start the run workflow",
+				Outcome:  "start_failed",
+				Err:      err,
+				RunID:    creation.Run.ID,
+				Recorded: true,
+				Kept:     kept,
 			}
 		}
 	}
@@ -405,7 +450,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	if creation.Replayed {
 		outcome = "replayed"
 	}
-	return Result{Creation: creation, Outcome: outcome}, nil
+	return Result{Creation: creation, Outcome: outcome, Lifespan: keyDuration}, nil
 }
 
 func (s *Service) logError(message string, err error) {
@@ -455,7 +500,11 @@ func (s *Service) activeCodingRun(ctx context.Context, workspace string) (string
 }
 
 // newID returns a random RFC 4122 version 4 UUID.
-func newID() (string, error) {
+// newID is a variable so a test can drive the allocation failure: it is the
+// one create step whose fault cannot be injected through a dependency.
+var newID = newRunID
+
+func newRunID() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err

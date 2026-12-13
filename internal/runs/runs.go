@@ -203,6 +203,11 @@ type Creation struct {
 	Run      Run
 	Key      string
 	Replayed bool
+	// Stored reports that the run record exists in the store. It is the one
+	// fact a caller needs after a failed create: a store error with Stored
+	// false left nothing behind, so a caller holding budget may let it go.
+	// The store sets it from the write itself, never from the error.
+	Stored bool
 }
 
 // Store keeps run records and the idempotency outcomes that make retries safe.
@@ -403,7 +408,7 @@ func (s *MemoryStore) replayLocked(idempotencyKey, requestHash string) (Creation
 		delete(s.idempotency, idempotencyKey)
 		return Creation{}, false, nil
 	}
-	return Creation{Run: stored.run, Key: stored.key, Replayed: true}, true, nil
+	return Creation{Run: stored.run, Key: stored.key, Replayed: true, Stored: true}, true, nil
 }
 
 // Create implements Store. It holds the lock while minting so two writers
@@ -443,7 +448,7 @@ func (s *MemoryStore) Create(
 		key:         key,
 		requestHash: requestHash,
 	}
-	return Creation{Run: r, Key: key}, nil
+	return Creation{Run: r, Key: key, Stored: true}, nil
 }
 
 // Get implements Store and Projection.

@@ -6,6 +6,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // Where one plan task stands. A child starts as a record with no card, gets a
@@ -323,16 +324,24 @@ func childCapacity(in Input) int {
 }
 
 // reclaimCeiling is the longest time after a reservation that its budget may
-// stay committed without a recorded deadline. It is derived, not chosen: the
-// platform clamps every run's execution window to the deployment's policy
-// ceiling, and a run also spends the startup allowance before its pod is up, so
-// no run started under that reservation can still be alive after both.
+// stay committed without a recorded deadline. It is the same computation the
+// key itself is minted with, given the worst case a workspace allows: its own
+// execution-window ceiling, the longest approval wait a policy may declare, and
+// the startup allowance. Past it the key would have expired, so no run started
+// under that reservation can still be spending.
+//
+// A run the platform reports uses the key's own lifespan instead; this is the
+// bound for a record that predates stored deadlines or could not be read.
 func reclaimCeiling(in Input) time.Duration {
 	seconds := in.MaxRunSeconds
 	if seconds <= 0 {
 		seconds = factory.DefaultPolicyMaxTimeoutSeconds
 	}
-	return time.Duration(seconds)*time.Second + runStartupAllowance
+	return runs.KeyLifetimeWithApproval(
+		runStartupAllowance,
+		time.Duration(seconds)*time.Second,
+		time.Duration(factory.MaxApprovalTimeoutSeconds)*time.Second,
+	)
 }
 
 // reclaimHorizon is the moment after which a reservation may be reclaimed: the
@@ -359,6 +368,16 @@ func reclaimDue(child ChildRecord, in Input, now time.Time) bool {
 		return false
 	}
 	return !now.Before(reclaimHorizon(child, in).Add(reclaimGrace))
+}
+
+// reclaimDueDeadline is the pre-patch rule: a reservation may be reclaimed only
+// from a deadline the card already held. It exists so a card recorded before
+// the patch resolves exactly as it did.
+func reclaimDueDeadline(child ChildRecord, now time.Time) bool {
+	if child.Released || child.RunID == "" || child.ReservedUSD == 0 || child.Deadline.IsZero() {
+		return false
+	}
+	return !now.Before(child.Deadline.Add(reclaimGrace))
 }
 
 // reclaimNote is what a reclaimed child carries: which task, which run, why the

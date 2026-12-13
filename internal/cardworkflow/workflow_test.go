@@ -70,8 +70,11 @@ type fakeCreator struct {
 	// service may have minted a key and started a run before the error.
 	fail int
 	// failure, when set, is what a create returns: the run service's own
-	// classification of what the failure left behind.
+	// account of what it wrote, kept or refused.
 	failure *runcreate.Failure
+	// lifespan is what the created run's key was minted for. Zero means the
+	// platform did not report it, which is the replay case.
+	lifespan time.Duration
 }
 
 func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempotencyKey, _ string) (runcreate.Result, error) {
@@ -89,6 +92,7 @@ func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempoten
 	return runcreate.Result{
 		Creation: runs.Creation{Run: runs.Run{ID: "run-" + idempotencyKey}},
 		Outcome:  "created",
+		Lifespan: f.lifespan,
 	}, nil
 }
 

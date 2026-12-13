@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"go.temporal.io/sdk/temporal"
-
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
@@ -70,26 +68,55 @@ type StartRunRequest struct {
 	BudgetUSD float64
 }
 
-// StartRunResult names the run the stage started.
-type StartRunResult struct {
+// Start states. A start reports what exists, not what an error suggests.
+const (
+	// StartCreated is a run the create made and a workflow owns.
+	StartCreated = "created"
+	// StartRefused is a create the platform refused before writing anything:
+	// an invalid request, a policy refusal, a busy coding queue, a
+	// conflicting idempotency key.
+	StartRefused = "refused"
+	// StartFailedNoRun is a create that failed with no run left behind: the
+	// store wrote nothing, or a failed start was cleaned up.
+	StartFailedNoRun = "failed_no_run"
+	// StartKeptRun is a create that failed after a run record was written and
+	// kept. The card settles that run; it never releases its reservation.
+	StartKeptRun = "kept_run"
+)
+
+// StartRunOutcome is what one start did. It is a result rather than an error
+// because Temporal discards an activity's result when it fails: a domain
+// outcome travels as data, and only an unknown failure travels as an error.
+type StartRunOutcome struct {
+	State string
+	// RunID is the run the platform created, or the one it kept after a
+	// failed start. Empty when nothing exists.
 	RunID string
-	// TimeoutSeconds is the execution window the run was created with. The
-	// card uses it to know when a run must be over even if its status cannot
-	// be read.
+	// TimeoutSeconds is the run's execution window.
 	TimeoutSeconds int
+	// Lifespan is how long the run's key was minted for: startup, execution
+	// and any approval wait, plus the revoke margin. Past it the key has
+	// expired and the run cannot spend, so the card's deadline is start plus
+	// this number. Zero on a replayed creation, which does not carry it.
+	Lifespan time.Duration
+	// Reason is why the start did not create a run, as the platform said it.
+	Reason string
+}
+
+// Lifetime is the longest the run can still be working. It prefers the key's
+// own lifespan, which is the authoritative number, and falls back to the
+// window plus the startup allowance only when the creation was replayed.
+func (r StartRunOutcome) Lifetime() time.Duration {
+	if r.Lifespan > 0 {
+		return r.Lifespan
+	}
+	return time.Duration(r.TimeoutSeconds+runStartupAllowanceSeconds) * time.Second
 }
 
 // runStartupAllowanceSeconds is what a run's own window does not cover: pod
-// scheduling, the image pull, and the claim handshake. It is deliberately
-// larger than any startup timeout a deployment configures, because the card
-// uses the result to decide that a run cannot still be alive.
+// scheduling, the image pull, and the claim handshake. It is the fallback for
+// a creation that could not report its key's lifespan.
 const runStartupAllowanceSeconds = int(runStartupAllowance / time.Second)
-
-// Lifetime is the longest a started run can still be working, measured from
-// the moment the card started it.
-func (r StartRunResult) Lifetime() time.Duration {
-	return time.Duration(r.TimeoutSeconds+runStartupAllowanceSeconds) * time.Second
-}
 
 // UnconfiguredStageRequest is the one-time comment for a column the squad does
 // not configure.
@@ -139,9 +166,9 @@ func (a *Activities) RecordDelivery(ctx context.Context, deliveryID string) (boo
 // StartRun creates one run for a stage. The idempotency key is the claim plus
 // the stage, so a retried activity replays the run it already created instead
 // of creating a second one.
-func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRunResult, error) {
+func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRunOutcome, error) {
 	if a.Creator == nil {
-		return StartRunResult{}, errors.New("cardworkflow: no run creator")
+		return StartRunOutcome{}, errors.New("cardworkflow: no run creator")
 	}
 	reference := &runs.ExternalRef{
 		Provider: "github",
@@ -173,63 +200,35 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {
+		var failure *runcreate.Failure
+		if !errors.As(err, &failure) {
+			// Nothing is known: not a refusal, not a fact about what exists.
+			// An error is the only honest answer, and Temporal retries it.
+			return StartRunOutcome{}, err
+		}
 		if a.Logger != nil {
 			a.Logger.Error("card stage could not start a run",
-				"claim_id", req.ClaimID, "stage", req.Stage, "error", err)
+				"claim_id", req.ClaimID, "stage", req.Stage,
+				"refused", failure.Refused, "recorded", failure.Recorded,
+				"kept", failure.Kept, "error", err)
 		}
-		return StartRunResult{}, startRunFailure(err)
+		outcome := StartRunOutcome{RunID: failure.RunID, Reason: failure.Error()}
+		switch {
+		case failure.Refused:
+			outcome.State = StartRefused
+		case failure.RunExists():
+			outcome.State = StartKeptRun
+		default:
+			outcome.State = StartFailedNoRun
+		}
+		return outcome, nil
 	}
-	return StartRunResult{
+	return StartRunOutcome{
+		State:          StartCreated,
 		RunID:          result.Creation.Run.ID,
 		TimeoutSeconds: result.Creation.Run.TimeoutSeconds,
+		Lifespan:       result.Lifespan,
 	}, nil
-}
-
-// StartFailureType is the error type a failed child start carries. Temporal
-// loses an activity's result when it fails, so the classification travels on
-// the error instead.
-const StartFailureType = "child-run-start"
-
-// StartFailureDetails is what a failed create tells the card about what it may
-// have left behind.
-type StartFailureDetails struct {
-	// MayExist reports that a run may have been created before the failure.
-	MayExist bool
-	// RunID is the run to settle, when the platform knows it.
-	RunID string
-	// Reason is the failure as the create reported it.
-	Reason string
-}
-
-// startRunFailure wraps a create failure so the workflow can tell a refusal
-// (nothing was minted, so the reservation may be handed back) from a failure
-// after the run may exist (the reservation must be settled).
-func startRunFailure(err error) error {
-	mayExist, runID := runcreate.MayHaveCreated(err)
-	details := StartFailureDetails{MayExist: mayExist, RunID: runID, Reason: err.Error()}
-	if !mayExist {
-		// A refusal is not fixed by retrying the same request here. The card
-		// retries on its own poll, under its own attempt cap, which is where
-		// the budget decision lives.
-		return temporal.NewNonRetryableApplicationError(err.Error(), StartFailureType, err, details)
-	}
-	return temporal.NewApplicationErrorWithCause(err.Error(), StartFailureType, err, details)
-}
-
-// startFailureOf reads the classification a failed child start carries.
-func startFailureOf(err error) (StartFailureDetails, bool) {
-	var applicationErr *temporal.ApplicationError
-	if !errors.As(err, &applicationErr) {
-		return StartFailureDetails{}, false
-	}
-	if applicationErr.Type() != StartFailureType {
-		return StartFailureDetails{}, false
-	}
-	var details StartFailureDetails
-	if decodeErr := applicationErr.Details(&details); decodeErr != nil {
-		return StartFailureDetails{}, false
-	}
-	return details, true
 }
 
 // ChildStatusRequest asks for one child run's status.

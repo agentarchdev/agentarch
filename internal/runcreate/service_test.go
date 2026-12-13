@@ -1,0 +1,367 @@
+package runcreate
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/runs"
+)
+
+// The card holding a reservation reads these facts, so every failure site is
+// driven through the real Service rather than a synthetic error: a planner's
+// task survives a bad minute only if the platform says what exists.
+
+type faultStore struct {
+	*runs.MemoryStore
+	replayErr    error
+	createErr    error
+	createStored bool
+	allErr       error
+	discardErr   error
+	discarded    int
+	released     int
+}
+
+func newFaultStore() *faultStore { return &faultStore{MemoryStore: runs.NewMemoryStore()} }
+
+func (s *faultStore) Replay(ctx context.Context, key, hash string) (runs.Creation, bool, error) {
+	if s.replayErr != nil {
+		return runs.Creation{}, false, s.replayErr
+	}
+	return s.MemoryStore.Replay(ctx, key, hash)
+}
+
+func (s *faultStore) Create(
+	ctx context.Context, r runs.Run, key, hash string, mint func(context.Context) (string, error),
+) (runs.Creation, error) {
+	if s.createErr != nil {
+		return runs.Creation{Stored: s.createStored}, s.createErr
+	}
+	return s.MemoryStore.Create(ctx, r, key, hash, mint)
+}
+
+func (s *faultStore) All(ctx context.Context) ([]runs.Run, error) {
+	if s.allErr != nil {
+		return nil, s.allErr
+	}
+	return s.MemoryStore.All(ctx)
+}
+
+func (s *faultStore) Discard(ctx context.Context, id, key string) error {
+	s.discarded++
+	if s.discardErr != nil {
+		return s.discardErr
+	}
+	return s.MemoryStore.Discard(ctx, id, key)
+}
+
+func (s *faultStore) ReleaseIdempotency(ctx context.Context, id, key string) error {
+	s.released++
+	return s.MemoryStore.ReleaseIdempotency(ctx, id, key)
+}
+
+type fakeKeys struct {
+	err     error
+	deleted int
+}
+
+func (f *fakeKeys) Generate(context.Context, litellm.GenerateRequest) (litellm.Generated, error) {
+	if f.err != nil {
+		return litellm.Generated{}, f.err
+	}
+	return litellm.Generated{Key: "sk-test"}, nil
+}
+
+func (f *fakeKeys) Info(context.Context, string) (litellm.KeyInfo, error) {
+	return litellm.KeyInfo{}, nil
+}
+
+func (f *fakeKeys) Spend(context.Context, litellm.SpendRequest) (litellm.SpendRecord, error) {
+	return litellm.SpendRecord{}, nil
+}
+
+func (f *fakeKeys) Delete(context.Context, string) error {
+	f.deleted++
+	return nil
+}
+
+type fakeStarter struct {
+	err     error
+	calls   int
+	cancels int
+}
+
+func (f *fakeStarter) Start(context.Context, runs.StartRequest) error {
+	f.calls++
+	return f.err
+}
+
+func (f *fakeStarter) Cancel(context.Context, string) error {
+	f.cancels++
+	return nil
+}
+
+func (f *fakeStarter) Approve(context.Context, string, runs.ApprovalDecision, string) error {
+	return nil
+}
+
+type fakeFactory struct {
+	snapshot factory.Snapshot
+	err      error
+}
+
+func (f *fakeFactory) Current(context.Context, string) (factory.Snapshot, error) {
+	if f.err != nil {
+		return factory.Snapshot{}, f.err
+	}
+	return f.snapshot, nil
+}
+
+func testSnapshot(kind string) factory.Snapshot {
+	return factory.Snapshot{
+		Workspace: "ws",
+		Name:      "ws",
+		Version:   "v1",
+		Settings: factory.Settings{
+			Runtime: kind,
+			Model:   "test-model",
+			Policy: &factory.Policy{
+				Timeout: &factory.TimeoutPolicy{DefaultSeconds: iptr(60), MaxSeconds: iptr(600)},
+			},
+		},
+		Agents: map[string]factory.SnapshotAgent{
+			"coder": {Name: "coder", Runtime: kind, Model: "test-model", Image: "img", Kind: kind},
+		},
+	}
+}
+
+func iptr(v int) *int { return &v }
+
+func newService(store runs.Store, keys litellm.Client, starter *fakeStarter, snapshot factory.Snapshot) *Service {
+	return New(Deps{
+		Store:          store,
+		Keys:           keys,
+		Workflow:       starter,
+		Factory:        &fakeFactory{snapshot: snapshot},
+		Repositories:   map[string]string{"ws": "agentarchdev/agentarch"},
+		KeyTTL:         time.Minute,
+		StartupTimeout: time.Minute,
+	})
+}
+
+// Every site the create can fail at, driven through Service.Create.
+func TestCreateReportsWhatExistsWhenItFails(t *testing.T) {
+	t.Run("replay error", func(t *testing.T) {
+		store := newFaultStore()
+		store.replayErr = errors.New("temporal: unavailable")
+		keys := &fakeKeys{}
+		starter := &fakeStarter{}
+		svc := newService(store, keys, starter, testSnapshot(factory.KindShell))
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: false, kept: false, refused: false, runID: false})
+		if starter.calls != 0 {
+			t.Fatalf("started %d workflows, want none", starter.calls)
+		}
+	})
+
+	t.Run("resolve error", func(t *testing.T) {
+		store := newFaultStore()
+		svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindShell))
+		svc.deps.Factory = &fakeFactory{err: errors.New("temporal: unavailable")}
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: false, refused: false})
+	})
+
+	t.Run("policy error", func(t *testing.T) {
+		store := newFaultStore()
+		budget := 20.0
+		max := 1.0
+		snapshot := testSnapshot(factory.KindShell)
+		snapshot.Settings.Policy.BudgetUSD = &factory.BudgetPolicy{Default: &max, Max: &max}
+		svc := newService(store, &fakeKeys{}, &fakeStarter{}, snapshot)
+		_, err := svc.Create(context.Background(), Request{
+			WorkspaceID: "ws", Agent: "coder", BudgetUSD: &budget,
+		}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: false, refused: true})
+	})
+
+	t.Run("active-run error", func(t *testing.T) {
+		store := newFaultStore()
+		store.allErr = errors.New("store unavailable")
+		svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindCoding))
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: false, refused: false})
+	})
+
+	t.Run("busy coding queue", func(t *testing.T) {
+		store := newFaultStore()
+		ctx := context.Background()
+		// An active coding run in the same workspace is what the queue check
+		// finds: the run itself needs no workflow.
+		if _, err := store.MemoryStore.Create(ctx, runs.Run{
+			ID: "run-active", WorkspaceID: "ws", Status: runs.StatusRunning,
+			Definition: runs.AgentConfig{Name: "coder", Kind: factory.KindCoding},
+		}, "other", "hash", func(context.Context) (string, error) { return "sk-x", nil }); err != nil {
+			t.Fatalf("seed an active run: %v", err)
+		}
+		svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindCoding))
+		_, err := svc.Create(ctx, Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: false, refused: true})
+	})
+
+	t.Run("id allocation error", func(t *testing.T) {
+		original := newID
+		newID = func() (string, error) { return "", errors.New("no ids") }
+		t.Cleanup(func() { newID = original })
+		store := newFaultStore()
+		svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindShell))
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: false, refused: false})
+	})
+
+	t.Run("store create error", func(t *testing.T) {
+		store := newFaultStore()
+		store.createErr = errors.New("disk full")
+		svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindShell))
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		// The id is allocated and reported for the log line, and `recorded`
+		// is what the caller acts on: the store says its write did not land,
+		// so no run exists and the reservation may go back.
+		assertFacts(t, err, facts{recorded: false, refused: false, runID: true})
+	})
+
+	t.Run("workflow start error, cleanup succeeds", func(t *testing.T) {
+		store := newFaultStore()
+		starter := &fakeStarter{err: errors.New("temporal: namespace unavailable")}
+		svc := newService(store, &fakeKeys{}, starter, testSnapshot(factory.KindShell))
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: true, kept: false, refused: false, runID: true})
+		if store.discarded != 1 {
+			t.Fatalf("discarded %d records, want the failed start cleaned up", store.discarded)
+		}
+	})
+
+	t.Run("workflow start error, discard fails", func(t *testing.T) {
+		store := newFaultStore()
+		store.discardErr = errors.New("store unavailable")
+		starter := &fakeStarter{err: errors.New("temporal: namespace unavailable")}
+		svc := newService(store, &fakeKeys{}, starter, testSnapshot(factory.KindShell))
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: true, kept: true, refused: false, runID: true})
+	})
+
+	t.Run("workflow start error, revoke fails", func(t *testing.T) {
+		store := newFaultStore()
+		keys := &fakeKeys{err: nil}
+		starter := &fakeStarter{err: errors.New("temporal: namespace unavailable")}
+		svc := newService(store, keys, starter, testSnapshot(factory.KindShell))
+		svc.deps.Keys = &failingDeleteKeys{fakeKeys: keys}
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: true, kept: true, refused: false, runID: true})
+		if store.released != 1 {
+			t.Fatalf("released %d idempotency records, want the kept run's record released", store.released)
+		}
+	})
+
+	t.Run("created", func(t *testing.T) {
+		store := newFaultStore()
+		starter := &fakeStarter{}
+		svc := newService(store, &fakeKeys{}, starter, testSnapshot(factory.KindShell))
+		result, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		if err != nil {
+			t.Fatalf("Create() unexpected error: %v", err)
+		}
+		if result.Lifespan <= 0 {
+			t.Fatalf("lifespan = %v, want the key's own lifespan reported", result.Lifespan)
+		}
+		if starter.calls != 1 {
+			t.Fatalf("started %d workflows, want one", starter.calls)
+		}
+	})
+}
+
+// failingDeleteKeys refuses every revoke, which is what keeps a run record
+// after a failed start.
+type failingDeleteKeys struct{ *fakeKeys }
+
+func (f *failingDeleteKeys) Delete(context.Context, string) error {
+	return errors.New("gateway: unavailable")
+}
+
+type facts struct {
+	refused, recorded, kept, runID bool
+}
+
+func assertFacts(t *testing.T, err error, want facts) {
+	t.Helper()
+	var failure *Failure
+	if !errors.As(err, &failure) {
+		t.Fatalf("error = %v, want a *Failure with facts", err)
+	}
+	if failure.Refused != want.refused {
+		t.Fatalf("%s: refused = %v, want %v", failure.Problem, failure.Refused, want.refused)
+	}
+	if failure.Recorded != want.recorded {
+		t.Fatalf("%s: recorded = %v, want %v", failure.Problem, failure.Recorded, want.recorded)
+	}
+	if failure.Kept != want.kept {
+		t.Fatalf("%s: kept = %v, want %v", failure.Problem, failure.Kept, want.kept)
+	}
+	if (failure.RunID != "") != want.runID {
+		t.Fatalf("%s: run id = %q, want one: %v", failure.Problem, failure.RunID, want.runID)
+	}
+	if got := failure.RunExists(); got != (want.recorded && want.kept) {
+		t.Fatalf("%s: RunExists() = %v, want %v", failure.Problem, got, want.recorded && want.kept)
+	}
+}
+
+// A coding run's key includes its approval wait, so the lifespan the caller
+// bounds its hold with covers the whole time the run can spend.
+func TestCreateReportsTheKeyLifespanWithApproval(t *testing.T) {
+	store := newFaultStore()
+	required := true
+	approvalSeconds := 1800
+	snapshot := testSnapshot(factory.KindShell)
+	snapshot.Settings.Policy.Approval = &factory.ApprovalPolicy{
+		Required: &required, TimeoutSeconds: &approvalSeconds,
+	}
+	svc := newService(store, &fakeKeys{}, &fakeStarter{}, snapshot)
+
+	result, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+	if err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	// The window is the policy default (60s); the lifespan must carry the
+	// approval wait on top of it, which is what the card's deadline uses.
+	window := time.Duration(result.Creation.Run.TimeoutSeconds) * time.Second
+	if result.Lifespan < window+30*time.Minute {
+		t.Fatalf("lifespan = %v, want the run's window plus its 30m approval wait", result.Lifespan)
+	}
+	if result.Lifespan != runs.KeyLifetimeWithApproval(
+		svc.deps.StartupTimeout, window, 30*time.Minute,
+	) {
+		t.Fatalf("lifespan = %v, want the same number the key was minted with", result.Lifespan)
+	}
+}
+
+// An approval wait longer than the platform allows is refused at publication,
+// and clamped at resolve for a snapshot older than the rule.
+func TestApprovalTimeoutIsBounded(t *testing.T) {
+	tooLong := factory.MaxApprovalTimeoutSeconds + 1
+	required := true
+	policy := &factory.Policy{Approval: &factory.ApprovalPolicy{
+		Required: &required, TimeoutSeconds: &tooLong,
+	}}
+	plan, err := computePolicy("ws", policy, Request{WorkspaceID: "ws"},
+		time.Minute, policyCeilings{TimeoutSeconds: 86400}, 0)
+	if err != nil {
+		t.Fatalf("computePolicy() unexpected error: %v", err)
+	}
+	if want := time.Duration(factory.MaxApprovalTimeoutSeconds) * time.Second; plan.ApprovalTimeout != want {
+		t.Fatalf("approval timeout = %v, want the %v ceiling", plan.ApprovalTimeout, want)
+	}
+}

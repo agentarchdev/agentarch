@@ -16,11 +16,48 @@ const (
 	activityRetries = 5
 )
 
+// Patch ids. A card lives for days and a ContinueAsNew replays through
+// whatever worker is running, so a change in behavior is gated by its own id:
+// a history recorded before the change takes the branch it took the first time.
+const (
+	// patchChildSettlement gates the bounded settlement: a ceiling from the
+	// workspace policy, a run-less record released, and hold notes.
+	patchChildSettlement = "slice-3-child-settlement"
+	// patchChildStart gates the start that reads the platform's facts instead
+	// of inferring them from an error.
+	patchChildStart = "slice-3-child-start"
+)
+
+// getVersion is workflow.GetVersion. It is a variable so a test can drive the
+// branch a pre-slice history takes: the test environment records the markers on
+// a fresh execution, so it cannot produce a history that predates them.
+var getVersion = workflow.GetVersion
+
+// cardPatches says which behavior this execution may use.
+type cardPatches struct {
+	childSettlement bool
+	childStart      bool
+}
+
+// childPatches is the one place the default is decided: an unmarked history (the
+// default version) keeps the pre-slice branch.
+func childPatches(settlement, start workflow.Version) cardPatches {
+	return cardPatches{childSettlement: settlement >= 1, childStart: start >= 1}
+}
+
+func cardPatchesFor(ctx workflow.Context) cardPatches {
+	return childPatches(
+		getVersion(ctx, patchChildSettlement, workflow.DefaultVersion, 1),
+		getVersion(ctx, patchChildStart, workflow.DefaultVersion, 1),
+	)
+}
+
 // CardWorkflow owns one card. It receives typed events, decides what the
 // target column means, and starts at most one run per stage. The claim is the
 // workflow id, so the same card never has two live executions.
 func CardWorkflow(ctx workflow.Context, in Input) error {
 	state := newState(in)
+	patches := cardPatchesFor(ctx)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {
 		return state, nil
 	}); err != nil {
@@ -65,7 +102,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 			// handoff trigger so a card with a long-running child still hands
 			// off instead of growing one execution forever.
 			state.Events++
-			if err := childrenStage(ctx, &state, in); err != nil {
+			if err := childrenStage(ctx, &state, in, patches); err != nil {
 				return err
 			}
 			if state.Events >= ContinueAsNewTrigger {
@@ -78,7 +115,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if !received {
 			continue
 		}
-		if err := apply(ctx, &state, in, event); err != nil {
+		if err := apply(ctx, &state, in, event, patches); err != nil {
 			return err
 		}
 		if state.Events >= ContinueAsNewTrigger {
@@ -89,7 +126,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 
 // apply handles one event. A duplicate and a stage already started are both
 // no-ops; the two guards fail in opposite directions, so both are checked.
-func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent) error {
+func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, patches cardPatches) error {
 	if event.DeliveryID == "" {
 		return nil
 	}
@@ -141,7 +178,7 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent) er
 		}
 		// A plan with no children is an intention nobody carries out. The
 		// tasks become cards and runs here, bounded by the card's budget.
-		return childrenStage(ctx, state, in)
+		return childrenStage(ctx, state, in, patches)
 	case factory.SquadActionAgent:
 	default:
 		return nil
@@ -173,7 +210,7 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent) er
 		pin(state, resolved)
 	}
 
-	var started StartRunResult
+	var started StartRunOutcome
 	// The claim id is the card key the workflow was started with, which is
 	// also its workflow id. Reading it from the state keeps it identical in a
 	// test, where the execution id is the harness's own.
