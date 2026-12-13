@@ -56,6 +56,7 @@ type limitsFile struct {
 	MaxDepth            int     `yaml:"max_depth"`
 	BudgetUSD           float64 `yaml:"budget_usd"`
 	HumanTimeoutSeconds int     `yaml:"human_timeout_seconds"`
+	MaxAttempts         int     `yaml:"max_attempts"`
 }
 
 // Squad is one workspace's validated roster, stages and limits. It travels in
@@ -117,6 +118,32 @@ type SquadLimits struct {
 	MaxDepth            int     `json:"max_depth,omitempty"`
 	BudgetUSD           float64 `json:"budget_usd,omitempty"`
 	HumanTimeoutSeconds int     `json:"human_timeout_seconds,omitempty"`
+	MaxAttempts         int     `json:"max_attempts,omitempty"`
+}
+
+// Rework attempts per card. A card's attempt is the number of times its work
+// has been started: 1 is the first pass, so a cap of 3 allows two reworks.
+const (
+	// MaxAttemptsDefault is the cap a squad that declares none gets. It is
+	// low on purpose: a card that has been sent back twice needs a person to
+	// read it, not a third round trip.
+	MaxAttemptsDefault = 3
+	// MaxAttemptsCeiling is the platform ceiling. A squad may lower the cap
+	// but not raise it past this, so one card can never loop unbounded.
+	MaxAttemptsCeiling = 8
+)
+
+// AttemptCap is the effective rework cap: the declared limit, the platform
+// default when none is declared, and never more than the ceiling.
+func (l SquadLimits) AttemptCap() int {
+	capAttempts := l.MaxAttempts
+	if capAttempts <= 0 {
+		capAttempts = MaxAttemptsDefault
+	}
+	if capAttempts > MaxAttemptsCeiling {
+		capAttempts = MaxAttemptsCeiling
+	}
+	return capAttempts
 }
 
 // validateSquad resolves one squad.yaml against the workspace's agents. It
