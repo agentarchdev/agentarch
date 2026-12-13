@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -133,6 +135,54 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		return StartRunResult{}, err
 	}
 	return StartRunResult{RunID: result.Creation.Run.ID}, nil
+}
+
+// PriceTurnRequest names the call one turn made, so the proxy's priced row for
+// it can be read once it has been written.
+type PriceTurnRequest struct {
+	RequestID string
+	Alias     string
+	ClaimID   string
+}
+
+// PriceTurnResult reports the priced figure, when the proxy has written it.
+type PriceTurnResult struct {
+	Found bool
+	USD   float64
+}
+
+// PriceTurn reads what the proxy booked for one call. The proxy writes the
+// spend row a few seconds after it answers, so this runs behind a settle delay
+// and waits for the row. Every outcome is advisory: a spend log that is down or
+// still empty leaves the turn's record saying its price is not known yet.
+func (a *Activities) PriceTurn(ctx context.Context, req PriceTurnRequest) (PriceTurnResult, error) {
+	if a.Turns == nil || a.Turns.Keys == nil || req.RequestID == "" {
+		return PriceTurnResult{}, nil
+	}
+	readCtx, cancel := context.WithTimeout(ctx, leaderturn.SpendReadTimeout)
+	defer cancel()
+	send := litellm.SpendRequest{RequestID: req.RequestID}
+	for attempt := 1; ; attempt++ {
+		record, err := a.Turns.Keys.Spend(readCtx, send)
+		if err != nil {
+			// A spend log that answers with an error is not going to answer
+			// with a price; waiting again only holds the card open.
+			if a.Logger != nil {
+				a.Logger.Warn("card could not price a leader turn",
+					"claim_id", req.ClaimID, "alias", req.Alias,
+					"request_id", req.RequestID, "error", err)
+			}
+			return PriceTurnResult{}, nil
+		}
+		if record.Found || attempt >= priceAttempts {
+			return PriceTurnResult{Found: record.Found, USD: record.USD}, nil
+		}
+		select {
+		case <-readCtx.Done():
+			return PriceTurnResult{}, nil
+		case <-time.After(priceInterval):
+		}
+	}
 }
 
 // MirrorPlanRequest asks for one plan version to be rendered on the card.

@@ -36,6 +36,7 @@ const (
 	generatePath = "/key/generate"
 	infoPath     = "/key/info"
 	deletePath   = "/key/delete"
+	spendPath    = "/spend/logs"
 
 	// maxResponseBytes bounds how much of a reply is read. Key listings are
 	// small; anything larger is a proxy problem, not a payload to buffer.
@@ -169,6 +170,46 @@ func (c *HTTPClient) Info(ctx context.Context, key string) (KeyInfo, error) {
 		MaxBudget: maxBudget,
 		Expires:   parseTimestamp(detail.Expires),
 	}, nil
+}
+
+// spendRow is the subset of one /spend/logs row the turn record needs.
+type spendRow struct {
+	RequestID string  `json:"request_id"`
+	Spend     float64 `json:"spend"`
+	Model     string  `json:"model"`
+}
+
+// Spend implements Client. The proxy prices a request after it completes, so a
+// row may be missing for a moment; that is Found=false, not an error. The
+// filter is applied locally as well as in the query, because a proxy that
+// ignores an unknown filter would otherwise answer with someone else's cost.
+func (c *HTTPClient) Spend(ctx context.Context, req SpendRequest) (SpendRecord, error) {
+	if req.RequestID == "" && req.APIKey == "" {
+		return SpendRecord{}, errors.New("litellm: a spend read needs a request id or a key")
+	}
+	query := "limit=20"
+	if req.RequestID != "" {
+		query += "&request_id=" + url.QueryEscape(req.RequestID)
+	}
+	if req.APIKey != "" {
+		query += "&api_key=" + url.QueryEscape(req.APIKey)
+	}
+	var rows []spendRow
+	if err := c.do(ctx, http.MethodGet, spendPath, query, nil, &rows); err != nil {
+		return SpendRecord{}, err
+	}
+	for _, row := range rows {
+		if req.RequestID != "" && row.RequestID != req.RequestID {
+			continue
+		}
+		return SpendRecord{
+			Found:     true,
+			USD:       row.Spend,
+			Model:     row.Model,
+			RequestID: row.RequestID,
+		}, nil
+	}
+	return SpendRecord{}, nil
 }
 
 type deleteBody struct {

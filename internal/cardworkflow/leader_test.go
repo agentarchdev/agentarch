@@ -20,12 +20,19 @@ import (
 )
 
 // leaderKeys is the key client a leader turn calls: one minted key, a priced
-// spend, and the delete that closes it.
+// spend, and the delete that closes it. The key's own total and the spend log
+// answer separately, because they come from different places at different
+// times: spend is what the key answers, logUSD what the log answers, and
+// misses how many log reads answer "not written yet".
 type leaderKeys struct {
 	mu       sync.Mutex
 	requests []litellm.GenerateRequest
 	deleted  []string
 	spend    float64
+	logUSD   float64
+	misses   int
+	logErr   error
+	lookups  []string
 }
 
 func (f *leaderKeys) Generate(_ context.Context, req litellm.GenerateRequest) (litellm.Generated, error) {
@@ -37,6 +44,29 @@ func (f *leaderKeys) Generate(_ context.Context, req litellm.GenerateRequest) (l
 
 func (f *leaderKeys) Info(context.Context, string) (litellm.KeyInfo, error) {
 	return litellm.KeyInfo{Spend: f.spend, MaxBudget: 0.05}, nil
+}
+
+func (f *leaderKeys) Spend(_ context.Context, req litellm.SpendRequest) (litellm.SpendRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups = append(f.lookups, req.RequestID)
+	if f.logErr != nil {
+		return litellm.SpendRecord{}, f.logErr
+	}
+	if f.misses > 0 {
+		f.misses--
+		return litellm.SpendRecord{}, nil
+	}
+	if f.logUSD == 0 || req.RequestID == "" {
+		return litellm.SpendRecord{}, nil
+	}
+	return litellm.SpendRecord{Found: true, USD: f.logUSD, RequestID: req.RequestID}, nil
+}
+
+func (f *leaderKeys) spendLookups() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.lookups...)
 }
 
 func (f *leaderKeys) Delete(_ context.Context, key string) error {
@@ -121,11 +151,20 @@ func leaderInput() Input {
 // the given decision.
 func leaderActivities(t *testing.T, card *cardBoard, keys litellm.Client, decision string) *Activities {
 	t.Helper()
+	return leaderActivitiesWithRequestID(t, card, keys, decision, "")
+}
+
+// leaderActivitiesWithRequestID makes the gateway answer with a request id,
+// which is what a real completion carries and what the spend log is keyed on.
+func leaderActivitiesWithRequestID(
+	t *testing.T, card *cardBoard, keys litellm.Client, decision, requestID string,
+) *Activities {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		encoded, _ := json.Marshal(decision)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":` + string(encoded) + `}}],
-			"usage":{"prompt_tokens":10,"completion_tokens":20}}`))
+		_, _ = w.Write([]byte(`{"id":"` + requestID + `","choices":[{"message":{"content":` +
+			string(encoded) + `}}],"usage":{"prompt_tokens":10,"completion_tokens":20}}`))
 	}))
 	t.Cleanup(server.Close)
 	model, err := leaderturn.NewModel(leaderturn.ModelConfig{BaseURL: server.URL + "/v1", Client: server.Client()})
@@ -162,8 +201,21 @@ func validPlanJSON() string {
 // runQueryCard feeds events, queries the card while it is live, then cancels it.
 func runQueryCard(t *testing.T, in Input, events []CardEvent, acts *Activities) CardState {
 	t.Helper()
+	return runQueryCardUntil(t, in, events, acts, 2*time.Second, 3*time.Second)
+}
+
+// runQueryCardUntil is runQueryCard with the query and cancel points named, so a
+// stage that waits out the pricing settle delay can be read after it settles.
+func runQueryCardUntil(
+	t *testing.T, in Input, events []CardEvent, acts *Activities,
+	queryAt, cancelAt time.Duration,
+) CardState {
+	t.Helper()
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	// The environment's own timeout bounds the whole test in real time; a stage
+	// that waits out the settle delay needs more than the default.
+	env.SetTestTimeout(cancelAt + time.Minute)
 	env.RegisterWorkflow(CardWorkflow)
 	env.RegisterActivity(acts)
 
@@ -181,10 +233,10 @@ func runQueryCard(t *testing.T, in Input, events []CardEvent, acts *Activities) 
 			return
 		}
 		queryErr = value.Get(&queried)
-	}, 2*time.Second)
+	}, queryAt)
 	env.RegisterDelayedCallback(func() {
 		env.CancelWorkflow()
-	}, 3*time.Second)
+	}, cancelAt)
 	env.ExecuteWorkflow(CardWorkflow, in)
 
 	if err := env.GetWorkflowError(); err != nil {
@@ -441,5 +493,68 @@ func TestMirrorNeedsAMarker(t *testing.T) {
 	}
 	if _, err := acts.MirrorPlan(context.Background(), MirrorPlanRequest{}); err == nil {
 		t.Fatal("MirrorPlan() posted a plan without a version marker")
+	}
+}
+
+// The proxy prices a call a few seconds after it answers, so a turn whose key
+// total was still zero is priced from the spend log behind a settle delay. The
+// record, the card's ledger and the mirrored comment all carry the dollars.
+func TestLeaderStagePricesTheTurnFromTheSpendLog(t *testing.T) {
+	card := newCardBoard()
+	keys := &leaderKeys{spend: 0, logUSD: 0.000491418, misses: 3}
+	acts := leaderActivitiesWithRequestID(t, card, keys, validPlanJSON(), "req-priced")
+
+	state := runQueryCardUntil(t, leaderInput(), []CardEvent{event("d1", "intake")}, acts,
+		30*time.Second, 35*time.Second)
+
+	if len(state.Turns) != 1 {
+		t.Fatalf("turns = %+v, want one", state.Turns)
+	}
+	turn := state.Turns[0]
+	if !turn.SpendKnown || turn.SpendUSD != 0.000491418 {
+		t.Fatalf("turn spend = %v (known %v), want the priced row", turn.SpendUSD, turn.SpendKnown)
+	}
+	if turn.SpendSource != leaderturn.SpendSourceLog {
+		t.Fatalf("spend source = %q, want %q", turn.SpendSource, leaderturn.SpendSourceLog)
+	}
+	if state.LeaderSpendUSD != 0.000491418 {
+		t.Fatalf("card spend = %v, want the priced turn", state.LeaderSpendUSD)
+	}
+	if turn.Outcome != TurnApplied || turn.Mirror != MirrorPosted {
+		t.Fatalf("turn = %+v, want the plan applied and mirrored", turn)
+	}
+	if lookups := keys.spendLookups(); len(lookups) == 0 {
+		t.Fatal("no spend log read was made, so the price was invented")
+	}
+	comments := card.posted()
+	if len(comments) != 1 || !strings.Contains(comments[0], "0.00049") {
+		t.Fatalf("comment = %+v, want the priced figure beside the turn", comments)
+	}
+}
+
+// Pricing is bookkeeping: a spend log that is down leaves the record saying the
+// price is not known yet, and the turn keeps its plan, its mirror and its
+// revoke.
+func TestLeaderStageKeepsTheTurnWhenPricingFails(t *testing.T) {
+	card := newCardBoard()
+	keys := &leaderKeys{spend: 0, logErr: errors.New("litellm: unavailable")}
+	acts := leaderActivitiesWithRequestID(t, card, keys, validPlanJSON(), "req-broken")
+
+	state := runQueryCardUntil(t, leaderInput(), []CardEvent{event("d1", "intake")}, acts,
+		30*time.Second, 35*time.Second)
+
+	turn := state.Turns[0]
+	if turn.SpendKnown || turn.SpendUSD != 0 {
+		t.Fatalf("turn spend = %v (known %v), want it left unclaimed", turn.SpendUSD, turn.SpendKnown)
+	}
+	if turn.Outcome != TurnApplied || turn.Mirror != MirrorPosted || !turn.KeyRevoked {
+		t.Fatalf("turn = %+v, want the turn intact", turn)
+	}
+	if turn.PromptTokens != 10 || turn.CompletionTokens != 20 {
+		t.Fatalf("tokens = %d/%d, want them kept beside the unknown spend",
+			turn.PromptTokens, turn.CompletionTokens)
+	}
+	if state.Plan == nil || state.PlanVersion != 1 {
+		t.Fatalf("plan = %+v, want the applied plan", state.Plan)
 	}
 }

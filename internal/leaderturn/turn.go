@@ -22,10 +22,28 @@ const (
 	// has no run record to budget against: the card's declared budget bounds
 	// the card, and this bounds one turn of it.
 	DefaultTurnBudgetUSD = 0.05
+	// SpendReadTimeout bounds the bookkeeping read that prices a turn. A slow
+	// spend log must not hold a turn open: the record says the spend is unknown
+	// and the turn keeps its decision.
+	SpendReadTimeout = 5 * time.Second
+	// SpendReadAttempts and SpendReadInterval space the bookkeeping read out
+	// while the proxy writes the spend row, all inside SpendReadTimeout.
+	SpendReadAttempts = 3
+	SpendReadInterval = 200 * time.Millisecond
 	// TurnKeyLifetime bounds the ephemeral key's life. The call has its own
 	// timeout; this exists so a worker that dies mid-turn cannot leave a usable
 	// key behind.
 	TurnKeyLifetime = 5 * time.Minute
+)
+
+// Where a turn's priced spend came from.
+const (
+	// SpendSourceKey is the key's own running total, which answers once the
+	// proxy has booked the call.
+	SpendSourceKey = "key"
+	// SpendSourceLog is the spend log row for the request, read when the key's
+	// total had not caught up.
+	SpendSourceLog = "spend_log"
 )
 
 // ErrNoBudget reports a card that has spent its leader budget. It is a refused
@@ -93,6 +111,12 @@ type TurnResult struct {
 	SpendUSD    float64
 	SpendKnown  bool
 	KeyRevoked  bool
+	// SpendSource says where the priced figure came from: the key's own total,
+	// or the proxy's spend log once it booked the request.
+	SpendSource string
+	// RequestID is the proxy's id for the call. A turn whose spend is not
+	// known yet is priced later by this id.
+	RequestID string
 	// Failure is FailureNone or one of the kinds above; Detail says why in a
 	// sentence a person can read in the card's turn log.
 	Failure string
@@ -216,11 +240,16 @@ func (t *Turn) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 	} else if info.Spend > 0 {
 		result.SpendUSD = info.Spend
 		result.SpendKnown = true
+		result.SpendSource = SpendSourceKey
 	}
 	// A zero here is the proxy not having priced the call yet, not a free
 	// call: LiteLLM books spend after the request completes. The record keeps
 	// the tokens and says the spend is unknown rather than claiming a cost of
-	// nothing. SpendKnown stays false in that case.
+	// nothing, then tries the spend log, which prices the request by id.
+	if !result.SpendKnown {
+		result.SpendUSD, result.SpendKnown, result.SpendSource = t.pricedSpend(cleanup, req, usage.RequestID, alias)
+	}
+	result.RequestID = usage.RequestID
 	if err := t.Keys.Delete(cleanup, generated.Key); err != nil {
 		// The key is capped at this turn's budget and expires with TTL, so a
 		// failed revoke is a logged warning with a bounded cost, not a failure
@@ -240,6 +269,46 @@ func (t *Turn) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 	}
 	result.Decision = decision
 	return result, nil
+}
+
+// pricedSpend reads what the proxy booked for this request. It is bookkeeping:
+// a spend log that is slow, unreachable or not yet written leaves the record
+// saying the spend is unknown, and never fails the turn.
+//
+// The proxy books a request a moment after the completion returns, so the read
+// waits for the row instead of taking the first miss for an answer.
+func (t *Turn) pricedSpend(
+	ctx context.Context, req TurnRequest, requestID, alias string,
+) (float64, bool, string) {
+	if t.Keys == nil || requestID == "" {
+		return 0, false, ""
+	}
+	readCtx, cancel := context.WithTimeout(ctx, SpendReadTimeout)
+	defer cancel()
+	send := litellm.SpendRequest{RequestID: requestID}
+	for attempt := 1; ; attempt++ {
+		record, err := t.Keys.Spend(readCtx, send)
+		if err != nil {
+			// A spend log that answers with an error is not going to answer
+			// with a price; waiting again only holds the turn open.
+			if t.Logger != nil {
+				t.Logger.Warn("leader turn could not read its priced spend",
+					"claim_id", req.ClaimID, "alias", alias, "request_id", requestID, "error", err)
+			}
+			return 0, false, ""
+		}
+		if record.Found {
+			return record.USD, true, SpendSourceLog
+		}
+		if attempt >= SpendReadAttempts {
+			return 0, false, ""
+		}
+		select {
+		case <-readCtx.Done():
+			return 0, false, ""
+		case <-time.After(SpendReadInterval):
+		}
+	}
 }
 
 // readCard reads the text the plan is made from. The read is required: a plan
