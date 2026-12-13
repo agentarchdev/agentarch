@@ -26,6 +26,10 @@ const (
 	// spend log must not hold a turn open: the record says the spend is unknown
 	// and the turn keeps its decision.
 	SpendReadTimeout = 5 * time.Second
+	// SpendReadAttempts and SpendReadInterval space the bookkeeping read out
+	// while the proxy writes the spend row, all inside SpendReadTimeout.
+	SpendReadAttempts = 3
+	SpendReadInterval = 200 * time.Millisecond
 	// TurnKeyLifetime bounds the ephemeral key's life. The call has its own
 	// timeout; this exists so a worker that dies mid-turn cannot leave a usable
 	// key behind.
@@ -110,6 +114,9 @@ type TurnResult struct {
 	// SpendSource says where the priced figure came from: the key's own total,
 	// or the proxy's spend log once it booked the request.
 	SpendSource string
+	// RequestID is the proxy's id for the call. A turn whose spend is not
+	// known yet is priced later by this id.
+	RequestID string
 	// Failure is FailureNone or one of the kinds above; Detail says why in a
 	// sentence a person can read in the card's turn log.
 	Failure string
@@ -242,6 +249,7 @@ func (t *Turn) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 	if !result.SpendKnown {
 		result.SpendUSD, result.SpendKnown, result.SpendSource = t.pricedSpend(cleanup, req, usage.RequestID, alias)
 	}
+	result.RequestID = usage.RequestID
 	if err := t.Keys.Delete(cleanup, generated.Key); err != nil {
 		// The key is capped at this turn's budget and expires with TTL, so a
 		// failed revoke is a logged warning with a bounded cost, not a failure
@@ -266,6 +274,9 @@ func (t *Turn) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 // pricedSpend reads what the proxy booked for this request. It is bookkeeping:
 // a spend log that is slow, unreachable or not yet written leaves the record
 // saying the spend is unknown, and never fails the turn.
+//
+// The proxy books a request a moment after the completion returns, so the read
+// waits for the row instead of taking the first miss for an answer.
 func (t *Turn) pricedSpend(
 	ctx context.Context, req TurnRequest, requestID, alias string,
 ) (float64, bool, string) {
@@ -274,18 +285,30 @@ func (t *Turn) pricedSpend(
 	}
 	readCtx, cancel := context.WithTimeout(ctx, SpendReadTimeout)
 	defer cancel()
-	record, err := t.Keys.Spend(readCtx, litellm.SpendRequest{RequestID: requestID})
-	if err != nil {
-		if t.Logger != nil {
-			t.Logger.Warn("leader turn could not read its priced spend",
-				"claim_id", req.ClaimID, "alias", alias, "request_id", requestID, "error", err)
+	send := litellm.SpendRequest{RequestID: requestID}
+	for attempt := 1; ; attempt++ {
+		record, err := t.Keys.Spend(readCtx, send)
+		if err != nil {
+			// A spend log that answers with an error is not going to answer
+			// with a price; waiting again only holds the turn open.
+			if t.Logger != nil {
+				t.Logger.Warn("leader turn could not read its priced spend",
+					"claim_id", req.ClaimID, "alias", alias, "request_id", requestID, "error", err)
+			}
+			return 0, false, ""
 		}
-		return 0, false, ""
+		if record.Found {
+			return record.USD, true, SpendSourceLog
+		}
+		if attempt >= SpendReadAttempts {
+			return 0, false, ""
+		}
+		select {
+		case <-readCtx.Done():
+			return 0, false, ""
+		case <-time.After(SpendReadInterval):
+		}
 	}
-	if !record.Found {
-		return 0, false, ""
-	}
-	return record.USD, true, SpendSourceLog
 }
 
 // readCard reads the text the plan is made from. The read is required: a plan

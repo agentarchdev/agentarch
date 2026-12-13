@@ -17,6 +17,17 @@ import (
 // is slower, and it is a single attempt, so it bounds the whole turn.
 const leaderTurnTimeout = 3 * time.Minute
 
+// Pricing one turn after the fact. The proxy writes a call's spend row a few
+// seconds after it answers, so the stage waits out the settle delay and the
+// activity then waits for the row inside its own timeout. Both bounds exist so
+// a spend log that never answers costs a bounded pause and nothing else.
+const (
+	spendSettleDelay = 10 * time.Second
+	priceAttempts    = 5
+	priceInterval    = time.Second
+	priceTurnTimeout = 30 * time.Second
+)
+
 // leaderStage runs one leader turn for a column.
 //
 // The stage calls exactly one activity and validates what comes back before
@@ -80,6 +91,21 @@ func leaderStage(
 	turn.CompletionTokens = result.CompletionTokens
 	turn.BriefDigest = result.BriefDigest
 	turn.Kind = result.Decision.Kind
+	// A zero reading from the key is the proxy not having priced the call yet,
+	// not a free call. The priced row appears a few seconds later, so the stage
+	// waits it out and reads it here, before the record is written. This is the
+	// only thing pricing decides: a read that fails leaves the turn saying its
+	// price is not known yet.
+	if !result.SpendKnown && result.RequestID != "" {
+		if usd, ok := priceTurn(ctx, result.RequestID, result.KeyAlias, state.ClaimID); ok {
+			result.SpendUSD = usd
+			result.SpendKnown = true
+			result.SpendSource = leaderturn.SpendSourceLog
+			turn.SpendUSD = usd
+			turn.SpendKnown = true
+			turn.SpendSource = leaderturn.SpendSourceLog
+		}
+	}
 	// Spend is recorded before anything can refuse the decision: the call was
 	// made either way, and an unbilled leader turn is the cost nobody sees.
 	state.LeaderSpendUSD += result.SpendUSD
@@ -180,6 +206,30 @@ func leaderStage(
 	}
 	appendTurn(state, turn)
 	return nil
+}
+
+// priceTurn waits for the proxy to book one call and reads what it booked. It
+// reports false for every kind of trouble, because a price is bookkeeping: the
+// turn keeps its decision and its tokens, and the record says the spend is not
+// known yet.
+func priceTurn(ctx workflow.Context, requestID, alias, claimID string) (float64, bool) {
+	if err := workflow.Sleep(ctx, spendSettleDelay); err != nil {
+		return 0, false
+	}
+	priceCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: priceTurnTimeout,
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
+	var priced PriceTurnResult
+	err := workflow.ExecuteActivity(priceCtx, (*Activities).PriceTurn, PriceTurnRequest{
+		RequestID: requestID,
+		Alias:     alias,
+		ClaimID:   claimID,
+	}).Get(priceCtx, &priced)
+	if err != nil || !priced.Found {
+		return 0, false
+	}
+	return priced.USD, true
 }
 
 // leaderBudget is what a card may spend on leader turns. A declared workspace

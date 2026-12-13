@@ -22,9 +22,11 @@ type fakeKeys struct {
 	spend    float64
 	infoErr  error
 	delErr   error
-	// logged is what the spend log answers for a request id, and spent is
-	// whether that read was asked for at all.
+	// logged is what the spend log answers for a request id, misses is how many
+	// reads answer "not yet written" before the row lands, and spendLookup
+	// records the ids the turn asked for.
 	logged      map[string]float64
+	misses      int
 	spendErr    error
 	spendLookup []string
 }
@@ -35,6 +37,10 @@ func (f *fakeKeys) Spend(_ context.Context, req litellm.SpendRequest) (litellm.S
 	f.spendLookup = append(f.spendLookup, req.RequestID)
 	if f.spendErr != nil {
 		return litellm.SpendRecord{}, f.spendErr
+	}
+	if f.misses > 0 {
+		f.misses--
+		return litellm.SpendRecord{}, nil
 	}
 	usd, ok := f.logged[req.RequestID]
 	if !ok {
@@ -382,4 +388,25 @@ func withRequestID(t *testing.T, model *Model, requestID string) *Model {
 		t.Fatalf("NewModel() unexpected error: %v", err)
 	}
 	return patched
+}
+
+// The proxy books a request a moment after the completion returns, so the read
+// waits for the row instead of taking the first miss for an answer.
+func TestTurnWaitsForTheSpendRowToLand(t *testing.T) {
+	payload, _ := json.Marshal(validDecision())
+	keys := &fakeKeys{spend: 0, logged: map[string]float64{"req-late": 0.0007}, misses: 2}
+	turn := testTurn(t, keys, fakeCardBoard{card: board.Card{Title: "Move the widget"}}, string(payload))
+	turn.Model = withRequestID(t, turn.Model, "req-late")
+
+	result, err := turn.Run(context.Background(), testRequest())
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.SpendKnown || result.SpendUSD != 0.0007 || result.SpendSource != SpendSourceLog {
+		t.Fatalf("spend = %v (known %v, source %q), want the row that landed late",
+			result.SpendUSD, result.SpendKnown, result.SpendSource)
+	}
+	if len(keys.spendLookup) != 3 {
+		t.Fatalf("spend reads = %d, want 2 misses and the answer", len(keys.spendLookup))
+	}
 }
