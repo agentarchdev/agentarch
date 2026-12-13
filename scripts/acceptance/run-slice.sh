@@ -132,6 +132,10 @@ BOARD_STAGE_COLUMN="In Progress"
 # starting an agent run. Todo is the column a fresh card starts in, and no other
 # delivery in this script moves a card there.
 BOARD_LEADER_COLUMN="Todo"
+# Check 13 drives a card of its own. A claim is a workflow id and the workflow
+# refuses a second generation for the same card, so the leader check cannot
+# reuse check 12's card: it restarts the stub on this item instead.
+BOARD_LEADER_ITEM="PVTI_leader_${ACCEPT_STAMP}"
 # The address a run pod uses for the gateway. It is the in-cluster service name
 # because a pod is inside the cluster; the host control plane uses the
 # forwarded port instead. GATEWAY_URL is the host's and RUN_GATEWAY_URL is the
@@ -1849,8 +1853,9 @@ post_board_delivery() {
 }
 
 # card_workflow_id is the deterministic claim the platform derives from a card.
+# It names the check-12 card unless another item is given.
 card_workflow_id() {
-  printf 'card-%s-%s-%s' "$WORKSPACE_ID" "$BOARD_PROJECT" "$BOARD_ITEM"
+  printf 'card-%s-%s-%s' "$WORKSPACE_ID" "$BOARD_PROJECT" "${1:-$BOARD_ITEM}"
 }
 
 check_board_delivery() {
@@ -2026,27 +2031,27 @@ check_child_cards() {
   ensure_forward gateway agentgateway-system agentgateway "$GATEWAY_PORT:80" || true
   local probe="$ACCEPT_TMP/temporal-probe" card_key payload signature code state
   local deadline child_run child_issue child_item spent log
-  card_key=$(card_workflow_id)
+  card_key=$(card_workflow_id "$BOARD_LEADER_ITEM")
   payload="$ACCEPT_TMP/webhook-leader.json"
 
-  # Check 12 drove this same card. End its claim, clear the delivery records and
-  # reset the stub, so this check starts from the card a person would find: one
-  # card in Todo with no comments and no children.
-  "$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode terminate \
-    -workflow-id "$card_key" >"$ACCEPT_TMP/card13-terminate.log" 2>&1 || true
-  for _ in $(seq 1 30); do
-    if "$probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode terminate \
-      -workflow-id "$card_key" -timeout 5s 2>/dev/null | grep -q '^no claim'; then
-      break
-    fi
-    sleep 1
-  done
-  kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1 || true
-  board_reset || return 1
-  assert_eq "$(board_field '.column')" "$BOARD_LEADER_COLUMN" "stub card in the leader column"
+  # The claim is the card's workflow id, and the platform refuses a second
+  # generation for a card that closed. Check 12's card is closed by now, so this
+  # check restarts the stub on a card of its own: one card in Todo, no comments,
+  # no children, and a claim id nothing has used.
+  stop_pid "$BOARD_STUB_PID"
+  PORT="$BOARD_STUB_PORT" PROJECT_NUMBER="$BOARD_PROJECT" ITEM_NODE_ID="$BOARD_LEADER_ITEM" \
+    "$ACCEPT_TMP/board-stub" >"$ACCEPT_TMP/board-stub-leader.log" 2>&1 &
+  BOARD_STUB_PID=$!
+  if ! wait_for_http "$BOARD_STUB_URL/healthz" 20; then
+    fail "board stub did not answer /healthz after moving to the leader card"
+    tail -n 5 "$ACCEPT_TMP/board-stub-leader.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  pass "board stub moved to the leader card $BOARD_LEADER_ITEM"
+  assert_eq "$(board_field '.column')" "$BOARD_LEADER_COLUMN" "leader card starts in $BOARD_LEADER_COLUMN"
   assert_eq "$(board_field '.children | length')" 0 "no child issue before the plan"
 
-  python3 - "$BOARD_PROJECT" "$BOARD_ITEM" "$BOARD_LEADER_COLUMN" >"$payload" <<'PY'
+  python3 - "$BOARD_PROJECT" "$BOARD_LEADER_ITEM" "$BOARD_LEADER_COLUMN" >"$payload" <<'PY'
 import json, sys
 project, item, column = sys.argv[1:4]
 print(json.dumps({
@@ -2062,7 +2067,7 @@ print(json.dumps({
         "field_type": "single_select",
         "project_number": int(project),
         "from": {"id": "OPT_todo", "name": "Todo"},
-        "to": {"id": "OPT_leader", "name": column},
+        "to": {"id": "OPT_todo", "name": column},
     }},
     "sender": {"login": "acceptance"},
 }, separators=(",", ":")))
@@ -2136,9 +2141,9 @@ PY
   assert_contains "$log" "agentarch-run: calling $RUN_GATEWAY_URL/chat/completions" "child pod gateway call"
   assert_contains "$log" "agentarch-run-completion: ok" "child pod completion marker"
 
-  # The same delivery again. The claim already ran the leader stage, and the
-  # ledger keeps the child it made: nothing is created a second time.
-  code=$(post_board_delivery "$payload" "$signature" "delivery-$ACCEPT_STAMP-leader-replay" \
+  # The same delivery again, with the id GitHub would resend. The durable
+  # record answers it without waking the claim, so nothing is created twice.
+  code=$(post_board_delivery "$payload" "$signature" "delivery-$ACCEPT_STAMP-leader" \
     "$ACCEPT_TMP/hook-leader-replay.json")
   assert_eq "$code" 202 "replayed leader delivery HTTP"
   sleep 3
