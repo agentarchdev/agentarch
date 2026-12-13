@@ -122,6 +122,10 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 		PolicyVersion: entry.PolicyVersion,
 		Squad:         *entry.Squad,
 		Columns:       columnsFor(*entry.Squad),
+		// The card bounds a child's reservation by the same ceiling a run's
+		// window is clamped to, so a record with no deadline is never held
+		// forever.
+		MaxRunSeconds: deps.PolicyMaxTimeoutSeconds,
 		// The leader agent travels with the squad it was resolved with, so a
 		// leader stage calls the model and prompt this card was pinned to.
 		Leader: cardworkflow.LeaderSpec{

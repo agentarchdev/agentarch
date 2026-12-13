@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"go.temporal.io/sdk/temporal"
+
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
@@ -175,12 +177,59 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 			a.Logger.Error("card stage could not start a run",
 				"claim_id", req.ClaimID, "stage", req.Stage, "error", err)
 		}
-		return StartRunResult{}, err
+		return StartRunResult{}, startRunFailure(err)
 	}
 	return StartRunResult{
 		RunID:          result.Creation.Run.ID,
 		TimeoutSeconds: result.Creation.Run.TimeoutSeconds,
 	}, nil
+}
+
+// StartFailureType is the error type a failed child start carries. Temporal
+// loses an activity's result when it fails, so the classification travels on
+// the error instead.
+const StartFailureType = "child-run-start"
+
+// StartFailureDetails is what a failed create tells the card about what it may
+// have left behind.
+type StartFailureDetails struct {
+	// MayExist reports that a run may have been created before the failure.
+	MayExist bool
+	// RunID is the run to settle, when the platform knows it.
+	RunID string
+	// Reason is the failure as the create reported it.
+	Reason string
+}
+
+// startRunFailure wraps a create failure so the workflow can tell a refusal
+// (nothing was minted, so the reservation may be handed back) from a failure
+// after the run may exist (the reservation must be settled).
+func startRunFailure(err error) error {
+	mayExist, runID := runcreate.MayHaveCreated(err)
+	details := StartFailureDetails{MayExist: mayExist, RunID: runID, Reason: err.Error()}
+	if !mayExist {
+		// A refusal is not fixed by retrying the same request here. The card
+		// retries on its own poll, under its own attempt cap, which is where
+		// the budget decision lives.
+		return temporal.NewNonRetryableApplicationError(err.Error(), StartFailureType, err, details)
+	}
+	return temporal.NewApplicationErrorWithCause(err.Error(), StartFailureType, err, details)
+}
+
+// startFailureOf reads the classification a failed child start carries.
+func startFailureOf(err error) (StartFailureDetails, bool) {
+	var applicationErr *temporal.ApplicationError
+	if !errors.As(err, &applicationErr) {
+		return StartFailureDetails{}, false
+	}
+	if applicationErr.Type() != StartFailureType {
+		return StartFailureDetails{}, false
+	}
+	var details StartFailureDetails
+	if decodeErr := applicationErr.Details(&details); decodeErr != nil {
+		return StartFailureDetails{}, false
+	}
+	return details, true
 }
 
 // ChildStatusRequest asks for one child run's status.

@@ -678,25 +678,29 @@ func TestReleaseReturnsUnusedCapacity(t *testing.T) {
 
 func TestReclaimDueHonoursTheRunDeadline(t *testing.T) {
 	now := time.Now()
-	child := ChildRecord{RunID: "run-1", Status: ChildRunning, ReservedAt: now,
+	in := childrenInput(4, 0.15)
+	child := ChildRecord{RunID: "run-1", Status: ChildRunning, ReservedAt: now, ReservedUSD: 0.1,
 		Deadline: now.Add(40 * time.Minute)}
 
-	if reclaimDue(child, now.Add(45*time.Minute)) {
+	if reclaimDue(child, in, now.Add(45*time.Minute)) {
 		t.Fatal("reclaimDue() = true inside the run's own window")
 	}
-	if !reclaimDue(child, now.Add(40*time.Minute+reclaimGrace)) {
+	if !reclaimDue(child, in, now.Add(40*time.Minute+reclaimGrace)) {
 		t.Fatal("reclaimDue() = false past the run's window and the grace period")
 	}
-	// A record carried from an older execution has no window. The card cannot
-	// prove a run ended, and the platform permits a run to last up to its
-	// policy ceiling, so such a record is never reclaimed by a timer.
-	legacy := ChildRecord{RunID: "run-2", Status: ChildRunning, ReservedAt: now}
-	if reclaimDue(legacy, now.Add(24*time.Hour)) {
-		t.Fatal("reclaimDue() = true for a record with no recorded window")
+	// A record carried from an older execution has no window of its own. The
+	// card bounds it with the platform ceiling: the longest window a run may
+	// be given plus the startup allowance, so it is never held forever.
+	legacy := ChildRecord{RunID: "run-2", Status: ChildRunning, ReservedAt: now, ReservedUSD: 0.1}
+	if reclaimDue(legacy, in, now.Add(reclaimCeiling(in))) {
+		t.Fatal("reclaimDue() = true inside the platform ceiling")
+	}
+	if !reclaimDue(legacy, in, now.Add(reclaimCeiling(in)+reclaimGrace)) {
+		t.Fatal("reclaimDue() = false past the platform ceiling and the grace period")
 	}
 	released := child
 	released.Released = true
-	if reclaimDue(released, now.Add(24*time.Hour)) {
+	if reclaimDue(released, in, now.Add(72*time.Hour)) {
 		t.Fatal("reclaimDue() = true for a released reservation")
 	}
 }

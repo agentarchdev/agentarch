@@ -61,6 +61,11 @@ type Input struct {
 	Squad         factory.Squad
 	Columns       map[string]Column
 	Generation    int
+	// MaxRunSeconds is the platform's ceiling on an execution window, pinned
+	// with the squad. A child with no recorded deadline is bounded by it: no run
+	// can outlive that window plus the startup allowance, so past it the run is
+	// provably over whatever its status says. Zero uses the factory default.
+	MaxRunSeconds int
 	// Leader is the pinned leader agent a leader stage calls. It comes from the
 	// same snapshot as the squad, so the model that plans a card cannot change
 	// under it.

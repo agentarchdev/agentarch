@@ -1,8 +1,10 @@
 package cardworkflow
 
 import (
+	"fmt"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
 )
 
@@ -320,21 +322,51 @@ func childCapacity(in Input) int {
 	return maxChildren
 }
 
-// reclaimDue reports whether a reservation may be returned when its run cannot
-// be read. The answer is no until the run must have ended: its own execution
-// window plus a startup allowance, plus a grace period for a projection blip.
-//
-// A record with no recorded deadline has no window to prove the run ended, so
-// the answer is always no. The platform permits a run to last up to its policy
-// ceiling, which the card does not know for an older record, and releasing such
-// a reservation would let a second child commit money a run that is still live
-// may spend. Such a record stays charged and visible until a person settles it.
-func reclaimDue(child ChildRecord, now time.Time) bool {
-	if child.Released || child.RunID == "" || child.ReservedAt.IsZero() {
+// reclaimCeiling is the longest time after a reservation that its budget may
+// stay committed without a recorded deadline. It is derived, not chosen: the
+// platform clamps every run's execution window to the deployment's policy
+// ceiling, and a run also spends the startup allowance before its pod is up, so
+// no run started under that reservation can still be alive after both.
+func reclaimCeiling(in Input) time.Duration {
+	seconds := in.MaxRunSeconds
+	if seconds <= 0 {
+		seconds = factory.DefaultPolicyMaxTimeoutSeconds
+	}
+	return time.Duration(seconds)*time.Second + runStartupAllowance
+}
+
+// reclaimHorizon is the moment after which a reservation may be reclaimed: the
+// record's own deadline when it has one, and the ceiling measured from the
+// reservation when it does not. Every record therefore has a bound, so the card
+// never holds a child forever on an unreadable run.
+func reclaimHorizon(child ChildRecord, in Input) time.Time {
+	if !child.Deadline.IsZero() {
+		return child.Deadline
+	}
+	base := child.ReservedAt
+	if base.IsZero() {
+		base = child.UpdatedAt
+	}
+	return base.Add(reclaimCeiling(in))
+}
+
+// reclaimDue reports whether a reservation may be reclaimed because its run
+// cannot be read or is gone. The answer is no until the run must have ended,
+// plus a grace period for a projection blip: a run may still be live and spend,
+// and reclaiming early would let a second child commit that money.
+func reclaimDue(child ChildRecord, in Input, now time.Time) bool {
+	if child.Released || child.RunID == "" || child.ReservedUSD == 0 {
 		return false
 	}
-	if child.Deadline.IsZero() {
-		return false
-	}
-	return !now.Before(child.Deadline.Add(reclaimGrace))
+	return !now.Before(reclaimHorizon(child, in).Add(reclaimGrace))
+}
+
+// reclaimNote is what a reclaimed child carries: which task, which run, why the
+// card stopped holding the slot, and where the money went.
+func reclaimNote(child ChildRecord, why string, in Input) string {
+	return fmt.Sprintf(
+		"reclaimed $%.2f for task %q: run %s is provably over (%s; no run outlives the %s window plus the start allowance), "+
+			"so the reservation no longer holds a slot. The budget stays charged.",
+		child.ReservedUSD, child.Key, child.RunID, why, reclaimCeiling(in),
+	)
 }

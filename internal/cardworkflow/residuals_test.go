@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -186,10 +187,10 @@ func TestChildrenStageSearchesBeforeAddingAfterALostAddResponse(t *testing.T) {
 	}
 }
 
-// A run start that keeps failing may still have created a run: the create's
-// error does not prove no key was minted. The last attempt charges the
-// reservation instead of handing it back.
-func TestChildrenStageChargesAFailedRunStartAtTheCap(t *testing.T) {
+// A start that keeps failing with no run to look for never charges the card:
+// the retries end, the child is blocked with the last failure, and the money
+// goes back so a later child can use it.
+func TestChildrenStageReleasesAFailedRunStartAtTheCap(t *testing.T) {
 	previous := childPollInterval
 	childPollInterval = time.Second
 	t.Cleanup(func() { childPollInterval = previous })
@@ -197,6 +198,8 @@ func TestChildrenStageChargesAFailedRunStartAtTheCap(t *testing.T) {
 	card := newChildBoard()
 	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
 	acts, creator, _ := childActivities(t, card, &fakeRuns{}, decision)
+	// A failure that carries no run: the create refused or never reached the
+	// store, so nothing exists to settle.
 	creator.fail = 1_000
 
 	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
@@ -212,11 +215,11 @@ func TestChildrenStageChargesAFailedRunStartAtTheCap(t *testing.T) {
 	if !child.Released || child.ReservedUSD != 0 {
 		t.Fatalf("child = %+v, want the reservation ended", child)
 	}
-	if math.Abs(child.SpentUSD-0.1) > 1e-9 {
-		t.Fatalf("charged = %v, want the whole reservation: a failed create may have started a run", child.SpentUSD)
+	if child.SpentUSD != 0 {
+		t.Fatalf("charged = %v, want nothing: no run exists to have spent it", child.SpentUSD)
 	}
-	if math.Abs(committedUSD(state)-0.1) > 1e-9 {
-		t.Fatalf("committed = %v, want 0.1: the card must not hand this budget to another child", committedUSD(state))
+	if committed := committedUSD(state); committed != 0 {
+		t.Fatalf("committed = %v, want 0: a start that left no run must not burn the card's budget", committed)
 	}
 	if got := creator.count(); got < MaxChildStartAttempts {
 		t.Fatalf("create attempts = %d, want at least the %d the card retries", got, MaxChildStartAttempts)
@@ -259,12 +262,50 @@ func TestLegacyChildLearnsItsWindowFromTheRun(t *testing.T) {
 	}
 }
 
-// A record with no window whose run cannot be read is never reclaimed: the
-// card cannot prove the run ended, and releasing the reservation would let a
-// second child commit money a live run may still spend.
-func TestUnreadableLegacyChildIsNeverReclaimed(t *testing.T) {
+// A record with no window whose run cannot be read keeps its budget while a
+// run could still be alive: the ceiling is the longest a run may last, so
+// reclaiming before it would let a second child commit money a live run spends.
+func TestUnreadableLegacyChildHoldsUntilTheCeiling(t *testing.T) {
 	previous := childPollInterval
 	childPollInterval = 30 * time.Minute
+	t.Cleanup(func() { childPollInterval = previous })
+
+	now := time.Now()
+	in := childrenInput(4, 1)
+	state := newState(in)
+	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
+	state.Children = []ChildRecord{{
+		Key: "impl", Status: ChildRunning, RunID: "run-legacy",
+		ReservedUSD: 0.1, ReservedAt: now.Add(-time.Hour),
+	}}
+	in.State = &state
+
+	projection := &fakeRuns{err: errors.New("temporal: unavailable")}
+	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
+
+	queried := runQueryCardUntil(t, in, nil, acts, 2*time.Hour, 2*time.Hour+time.Minute)
+
+	child := childByKey(queried, "impl")
+	if child == nil {
+		t.Fatal("the child record was dropped")
+	}
+	if child.Released || child.ReservedUSD != 0.1 {
+		t.Fatalf("child = %+v, want the reservation held: the run may still be alive", child)
+	}
+	if child.Status != ChildRunning {
+		t.Fatalf("status = %q, want the child still running", child.Status)
+	}
+	if projection.pollCount() == 0 {
+		t.Fatal("no run status was read, so the hold was not driven by the timer")
+	}
+}
+
+// Past the ceiling the run is provably over, whatever its status says, so the
+// reservation stops holding a slot and the note says which task, which run and
+// why.
+func TestUnreadableLegacyChildIsReclaimedAtTheCeiling(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = 10 * time.Minute
 	t.Cleanup(func() { childPollInterval = previous })
 
 	now := time.Now()
@@ -280,22 +321,130 @@ func TestUnreadableLegacyChildIsNeverReclaimed(t *testing.T) {
 	projection := &fakeRuns{err: errors.New("temporal: unavailable")}
 	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
 
-	queried := runQueryCardUntil(t, in, nil, acts, 2*time.Hour, 2*time.Hour+time.Minute)
+	queried := runQueryCardUntil(t, in, nil, acts, 40*time.Minute, 50*time.Minute)
 
 	child := childByKey(queried, "impl")
 	if child == nil {
 		t.Fatal("the child record was dropped")
 	}
-	if child.Released || child.ReservedUSD != 0.1 {
-		t.Fatalf("child = %+v, want the reservation held: a run with no window cannot be proven dead", child)
+	if !child.Released || child.ReservedUSD != 0 {
+		t.Fatalf("child = %+v, want the reservation reclaimed past the ceiling", child)
 	}
-	if child.Status != ChildRunning {
-		t.Fatalf("status = %q, want the child still running", child.Status)
+	if child.SpentUSD != 0.1 || chargedUSD(queried) != 0.1 {
+		t.Fatalf("committed = %v, want the reclaimed reservation still committed", chargedUSD(queried))
 	}
-	if !strings.Contains(child.Note, "stays committed") {
-		t.Fatalf("note = %q, want it to say the budget stays committed for a person", child.Note)
+	for _, want := range []string{"reclaimed", `"impl"`, "run-legacy", "provably over"} {
+		if !strings.Contains(child.Note, want) {
+			t.Fatalf("note = %q, want it to contain %q", child.Note, want)
+		}
 	}
-	if projection.pollCount() == 0 {
-		t.Fatal("no run status was read, so the hold was not driven by the timer")
+}
+
+// A child marked running with no run at all is not running: nothing was minted,
+// so nothing could have been spent, and the reservation goes back.
+func TestAChildWithNoRunIsReleasedWithANote(t *testing.T) {
+	now := time.Now()
+	in := childrenInput(4, 1)
+	state := newState(in)
+	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
+	state.Children = []ChildRecord{{
+		Key: "impl", Status: ChildRunning, ReservedUSD: 0.1, ReservedAt: now.Add(-time.Hour),
+	}}
+	in.State = &state
+
+	projection := &fakeRuns{}
+	acts, _, _ := childActivities(t, newChildBoard(), projection, "")
+
+	queried := runQueryCardUntil(t, in, nil, acts, 20*time.Second, 25*time.Second)
+
+	child := childByKey(queried, "impl")
+	if child == nil {
+		t.Fatal("the child record was dropped")
+	}
+	if !child.Released || child.ReservedUSD != 0 {
+		t.Fatalf("child = %+v, want the reservation returned", child)
+	}
+	if child.SpentUSD != 0 {
+		t.Fatalf("charged = %v, want nothing charged for a run that never existed", child.SpentUSD)
+	}
+	if !strings.Contains(child.Note, "no run was ever recorded") {
+		t.Fatalf("note = %q, want it to say no run was recorded", child.Note)
+	}
+}
+
+// A start that fails after a run may have been created keeps the reservation
+// and records the run, so settlement finishes it instead of orphaning it.
+func TestAStartFailureWithARunIsSettledNotOrphaned(t *testing.T) {
+	card := newChildBoard()
+	projection := &fakeRuns{}
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, _ := childActivities(t, card, projection, decision)
+	creator.failure = &runcreate.Failure{
+		Status:  500,
+		Problem: "could not start the run workflow",
+		Outcome: "start_failed",
+		Err:     errors.New("temporal: namespace unavailable"),
+		RunID:   "run-orphan",
+	}
+
+	in := childrenInput(4, 1)
+	queried := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		10*time.Second, 15*time.Second)
+
+	child := childByKey(queried, "impl")
+	if child == nil {
+		t.Fatal("the child record was dropped")
+	}
+	if child.Status != ChildRunning || child.Released {
+		t.Fatalf("child = %+v, want it running so settlement can finish it", child)
+	}
+	if child.RunID != "run-orphan" {
+		t.Fatalf("run = %q, want the run the failed create may have made", child.RunID)
+	}
+	if child.Deadline.IsZero() {
+		t.Fatal("deadline is zero: a record adopted after a failed start must be bounded")
+	}
+	if child.SpentUSD != 0 {
+		t.Fatalf("charged = %v, want nothing charged before the run is settled", child.SpentUSD)
+	}
+}
+
+// A refusal that happens before anything is minted never charges the card: the
+// retries end, the child is blocked with the reason, and the committed total is
+// unchanged.
+func TestAPreCreateRefusalIsNeverCharged(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = time.Second
+	t.Cleanup(func() { childPollInterval = previous })
+
+	card := newChildBoard()
+	projection := &fakeRuns{}
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, _ := childActivities(t, card, projection, decision)
+	creator.failure = &runcreate.Failure{
+		Status:  429,
+		Problem: `workspace "ws" already has an active coding run`,
+		Outcome: "coding_busy",
+	}
+
+	in := childrenInput(4, 1)
+	queried := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		20*time.Second, 25*time.Second)
+
+	child := childByKey(queried, "impl")
+	if child == nil {
+		t.Fatal("the child record was dropped")
+	}
+	if child.Status != ChildBlocked {
+		t.Fatalf("status = %q, want the child blocked after its attempts ran out", child.Status)
+	}
+	if child.SpentUSD != 0 || chargedUSD(queried) != 0 {
+		t.Fatalf("charged = %v, want nothing charged for a run that never existed", child.SpentUSD)
+	}
+	if reserved := reservedUSD(queried); reserved != 0 {
+		t.Fatalf("reserved = %v, want the reservation returned", reserved)
+	}
+	if !strings.Contains(child.Note, "coding") && !strings.Contains(child.Note, "active") {
+		t.Fatalf("note = %q, want the refusal named", child.Note)
 	}
 }

@@ -24,52 +24,50 @@ func childrenStage(ctx workflow.Context, state *CardState, in Input) error {
 		return nil
 	}
 	now := workflow.Now(ctx)
-	if err := settleChildren(ctx, state, now); err != nil {
+	if err := settleChildren(ctx, state, in, now); err != nil {
 		return err
 	}
 	return startReadyChildren(ctx, state, in, now)
 }
 
 // settleChildren reads each live child's run and ends the child when the run
-// is terminal. A run the platform cannot read is not a dead child: its
-// reservation is charged only once the run must have ended by its own window.
+// is terminal. A run the platform cannot read is not a dead child: it is
+// reclaimed only once the run must have ended, by its own window or by the
+// platform ceiling.
 //
 // A record carried forward from a version that did not store the deadline has
-// no window until its run is read once: the read reports the run's own window,
-// which is recorded here. A record whose run cannot be read and that still has
-// no window is never reclaimed; it says so in its note and stays committed,
-// because the platform permits a run to last up to its policy ceiling and the
-// card has no smaller bound to prove the run ended.
-func settleChildren(ctx workflow.Context, state *CardState, now time.Time) error {
+// no window of its own until its run is read once: the read reports the run's
+// window, which is recorded here. With no window the ceiling bounds it, so no
+// record is held forever.
+func settleChildren(ctx workflow.Context, state *CardState, in Input, now time.Time) error {
 	// Iterate the ledger, not the plan: a later plan replaces the plan, and a
 	// child started under the earlier one still holds a reservation.
 	for i := range state.Children {
 		child := &state.Children[i]
-		if child.Status != ChildRunning || child.RunID == "" || child.Released {
+		if child.Released || child.Status != ChildRunning {
+			continue
+		}
+		if child.RunID == "" {
+			// Marked running with no run at all: no key was minted, so nothing
+			// could have been spent. Saying so is better than skipping it and
+			// leaving the reservation to hold a slot for the card's life.
+			release(state, child.Key, ChildReleased, fmt.Sprintf(
+				"reclaimed $%.2f for task %q: it was marked running but no run was ever recorded, so nothing could have spent it",
+				child.ReservedUSD, child.Key), now)
 			continue
 		}
 		held := child.ReservedUSD
 		status, err := childRunStatus(ctx, child.RunID, state.ClaimID, child.Key)
 		switch {
 		case err != nil:
-			if child.Deadline.IsZero() {
-				holdUnbounded(state, child.Key, err.Error(), now)
-				continue
-			}
-			if reclaimDue(*child, now) {
+			if reclaimDue(*child, in, now) {
 				charge(state, child.Key, ChildReleased,
-					"the child's run could not be read past its deadline; its budget stays charged: "+err.Error(),
-					held, now)
+					reclaimNote(*child, "its run could not be read: "+err.Error(), in), held, now)
 			}
 		case !status.Found:
-			if child.Deadline.IsZero() {
-				holdUnbounded(state, child.Key, "the platform has no record of the run", now)
-				continue
-			}
-			if reclaimDue(*child, now) {
+			if reclaimDue(*child, in, now) {
 				charge(state, child.Key, ChildReleased,
-					"the child's run is gone and its deadline passed; its budget stays charged",
-					held, now)
+					reclaimNote(*child, "the platform has no record of the run", in), held, now)
 			}
 		case status.Terminal:
 			if status.Status == succeededStatus() {
@@ -89,17 +87,6 @@ func settleChildren(ctx workflow.Context, state *CardState, now time.Time) error
 		}
 	}
 	return nil
-}
-
-// holdUnbounded records a reservation the card cannot settle and will not
-// release. The money stays committed and the record stays in the ledger until
-// a person reads the card and decides.
-func holdUnbounded(state *CardState, key, reason string, now time.Time) {
-	setChild(state, key, now, func(child *ChildRecord) {
-		child.Note = cutText(fmt.Sprintf(
-			"this child has no recorded run window and its run cannot be read (%s); its budget of $%.2f stays committed until a person settles it",
-			reason, child.ReservedUSD), leaderturn.MaxReasonChars)
-	})
 }
 
 // startReadyChildren materializes and starts every task whose dependencies have
@@ -260,15 +247,28 @@ func startChild(
 		BudgetUSD: amount,
 	}).Get(actx, &started)
 	if err != nil {
-		// A create that returned an error may still have minted the child's
-		// key and started its run, so this failure is not a released
-		// reservation. It is retried, and the last attempt charges the
-		// reservation: the card holds what the run could have spent rather
-		// than handing it to the next child.
-		failStart(state, task.Key, "the child's run", err, now)
-		if record := childByKey(*state, task.Key); record != nil && record.Status == ChildBlocked {
-			charge(state, task.Key, ChildBlocked, record.Note, amount, now)
+		// What a failed start leaves behind decides what the card does with the
+		// reservation. The create tells the card which case this is:
+		//
+		//   - a run may exist: keep the reservation, record the run and the
+		//     ceiling, and let settlement end it. Blocking would orphan a run
+		//     that may be spending, and releasing would let a second child
+		//     commit the same money.
+		//   - a refusal before anything was minted (a busy coding queue, an
+		//     invalid request): nothing to settle, so retry under the attempt
+		//     cap and end released, never charged.
+		if details, ok := startFailureOf(err); ok && details.MayExist {
+			setChild(state, task.Key, now, func(record *ChildRecord) {
+				record.RunID = details.RunID
+				record.Status = ChildRunning
+				record.Deadline = now.Add(reclaimCeiling(in))
+				record.Note = cutText(
+					"the start failed after a run may have been created, so its budget stays committed until that run is settled: "+
+						details.Reason, leaderturn.MaxReasonChars)
+			})
+			return nil
 		}
+		failStart(state, task.Key, "the child's run", err, now)
 		return nil
 	}
 	setChild(state, task.Key, now, func(record *ChildRecord) {

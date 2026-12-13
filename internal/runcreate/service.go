@@ -91,6 +91,29 @@ type Failure struct {
 	Problem string
 	Outcome string
 	Err     error
+	// RunID is the run the failure may have left behind. It is set when the
+	// create failed after the run was minted, so a caller that holds a
+	// reservation can settle that run instead of guessing.
+	RunID string
+}
+
+// MayHaveCreated reports whether a create failure may have left a run behind,
+// and the run id to settle when it knows one.
+//
+// A refusal happens before anything is minted: an invalid request, a policy
+// refusal, a busy coding queue, or an idempotency key used with another body.
+// A store or workflow failure can happen after the run record exists, so a
+// caller holding budget must settle that id rather than hand the money back.
+func MayHaveCreated(err error) (bool, string) {
+	var failure *Failure
+	if !errors.As(err, &failure) {
+		return false, ""
+	}
+	switch failure.Outcome {
+	case "invalid", "policy_rejected", "coding_busy", "conflict":
+		return false, ""
+	}
+	return true, failure.RunID
 }
 
 func (f *Failure) Error() string {
@@ -330,6 +353,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Problem: "could not create the run",
 			Outcome: "error",
 			Err:     err,
+			// The write may have landed before the error: the id is the one
+			// the platform allocated, so a caller can look for it.
+			RunID: run.ID,
 		}
 	}
 
@@ -368,6 +394,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				Problem: "could not start the run workflow",
 				Outcome: "start_failed",
 				Err:     err,
+				// The record is discarded when the key could be revoked, but a
+				// failed revoke keeps it: the id is what a caller settles.
+				RunID: creation.Run.ID,
 			}
 		}
 	}
