@@ -134,11 +134,15 @@ func leaderStage(
 	policy := leaderturn.Policy{
 		Roster:  request.Roster,
 		Columns: columnSet(in),
+		Actions: actionSet(in),
 		Limits:  request.Limits,
 		Budget: leaderturn.Budget{
-			CapUSD:       budget.CapUSD,
-			SpentUSD:     spent,
-			RemainingUSD: budget.CapUSD - spent,
+			CapUSD:   budget.CapUSD,
+			SpentUSD: spent + committedUSD(*state),
+			// The plan is judged against what children already committed, not
+			// only against leader spend: a live reservation and a charged child
+			// are both unavailable to a new plan.
+			RemainingUSD: budget.CapUSD - spent - committedUSD(*state),
 		},
 	}
 	plan, findings := leaderturn.Validate(result.Decision, policy)
@@ -275,6 +279,16 @@ func columnSet(in Input) map[string]bool {
 		columns[name] = true
 	}
 	return columns
+}
+
+// actionSet is what each column hands the card to. A plan task may only name a
+// column an agent serves, so the validator needs the action, not just the name.
+func actionSet(in Input) map[string]string {
+	actions := make(map[string]string, len(in.Columns))
+	for name, column := range in.Columns {
+		actions[name] = column.Stage.Action
+	}
+	return actions
 }
 
 // decisionLog is the brief's view of recent turns: one line each, newest last.

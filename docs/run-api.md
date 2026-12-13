@@ -579,7 +579,8 @@ The control plane reads:
 | `LANGFUSE_URL` | empty | Langfuse web UI base for the card comment's trace link. Empty omits the link. Chart key `control-plane.langfuseURL` (subchart `langfuseURL`). |
 | `SANDBOX_NAMESPACE` | `control-plane` | Namespace for the run Sandbox and its Secret. |
 | `SANDBOX_TEMPLATE` | `agent-run` | SandboxTemplate blueprint for a run. |
-| `GATEWAY_URL` | `http://agentgateway.agentgateway-system.svc/v1` | Injected into the pod as `OPENAI_BASE_URL`. |
+| `GATEWAY_URL` | `http://agentgateway.agentgateway-system.svc/v1` | The gateway the control plane itself calls, for a leader turn. |
+| `RUN_GATEWAY_URL` | `GATEWAY_URL` | Injected into the pod as `OPENAI_BASE_URL`. Separate from `GATEWAY_URL` because a control plane outside the cluster reaches the gateway on a forwarded address while its pods reach it on the service name. |
 | `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT` | `http://agentarch-otel-collector.control-plane.svc:4318` | Injected into the pod as `OTEL_EXPORTER_OTLP_ENDPOINT`. |
 | `TEMPORAL_HOSTPORT` | `localhost:7233` | Temporal frontend. In-cluster: `temporal-frontend:7233`. |
 | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace. |

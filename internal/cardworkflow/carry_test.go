@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // A ContinueAsNew handoff carries the card: the claim, the plan, the turn
@@ -122,5 +124,45 @@ func TestLeaderStageRecordsAFailedTurn(t *testing.T) {
 	if !state.Turns[0].SpendKnown || state.LeaderSpendUSD != 0.0007 {
 		t.Fatalf("spend = %v (turn %+v), want the failed call's cost recorded",
 			state.LeaderSpendUSD, state.Turns[0])
+	}
+}
+
+// A handoff starts an execution with live children and no board event. The poll
+// has to be armed from the carried state, or a card would hold a reservation
+// for a run that finished and never settle it.
+func TestCarryArmsThePollWithLiveChildren(t *testing.T) {
+	card := newChildBoard()
+	projection := &fakeRuns{}
+	in := childrenInput(4, 1)
+	claim := in.Card.Key()
+	runID := "run-" + claimStageKey(claim, "child-impl")
+	projection.set(runID, runs.StatusSucceeded)
+
+	in.State = &CardState{
+		Card:        in.Card,
+		ClaimID:     claim,
+		Stage:       "development",
+		PlanVersion: 1,
+		Plan: &leaderturn.Plan{Version: 1, Tasks: []leaderturn.Task{
+			{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1},
+		}},
+		Children: []ChildRecord{{
+			Key: "impl", Status: ChildRunning, RunID: runID,
+			ReservedUSD: 0.1, ReservedAt: time.Now(),
+		}},
+	}
+	acts := leaderActivities(t, card, &leaderKeys{spend: 0}, validPlanJSON())
+	acts.Runs = projection
+
+	// No delivery at all: the poll interval is 15s, so settling the child on
+	// the first tick is the only thing that can have happened by 20s.
+	state := runQueryCardUntil(t, in, nil, acts, 20*time.Second, 25*time.Second)
+
+	child := childByKey(state, "impl")
+	if child == nil || child.Status != ChildSucceeded {
+		t.Fatalf("child = %+v, want the carried child settled by the entry poll", child)
+	}
+	if child.SpentUSD != 0.1 || child.ReservedUSD != 0 {
+		t.Fatalf("child = %+v, want its budget charged and the reservation returned", child)
 	}
 }

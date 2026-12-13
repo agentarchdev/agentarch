@@ -713,3 +713,51 @@ func TestEgressNoProxy(t *testing.T) {
 		t.Fatalf("EgressNoProxy = %q, want the configured value", got)
 	}
 }
+
+// The host's control plane talks to the gateway through a port-forward, while
+// a run pod reaches the same gateway by its in-cluster name. RUN_GATEWAY_URL
+// separates them; unset, it is just GATEWAY_URL.
+func TestRunGatewayURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		gateway string
+		run     string
+		want    string
+		wantErr bool
+	}{
+		{name: "unset falls back to the gateway url", gateway: "http://127.0.0.1:16143/v1", want: "http://127.0.0.1:16143/v1"},
+		{name: "both unset is the platform default", want: DefaultGatewayURL},
+		{name: "set wins over the gateway url",
+			gateway: "http://127.0.0.1:16143/v1",
+			run:     "http://agentgateway.agentgateway-system.svc/v1",
+			want:    "http://agentgateway.agentgateway-system.svc/v1"},
+		{name: "set alone is enough", run: "http://10.0.0.5/v1", want: "http://10.0.0.5/v1"},
+		{name: "https is accepted", run: "https://runs.example/v1", want: "https://runs.example/v1"},
+		{name: "trailing slash is trimmed", run: "http://10.0.0.5/v1/", want: "http://10.0.0.5/v1"},
+		{name: "missing scheme is invalid", run: "10.0.0.5/v1", wantErr: true},
+		{name: "wrong scheme is invalid", run: "ftp://10.0.0.5/v1", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GATEWAY_URL", tt.gateway)
+			t.Setenv("RUN_GATEWAY_URL", tt.run)
+			got, err := RunGatewayURL()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("RunGatewayURL() with RUN_GATEWAY_URL=%q: want error, got %q", tt.run, got)
+				}
+				if !strings.Contains(err.Error(), "RUN_GATEWAY_URL") {
+					t.Fatalf("error does not name the field: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RunGatewayURL() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("RunGatewayURL() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

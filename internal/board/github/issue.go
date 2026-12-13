@@ -56,7 +56,9 @@ func (a *Adapter) CreateIssue(ctx context.Context, parent board.ItemRef, draft b
 	// can search for is one the platform can find after a retry.
 	after, err := a.readIssue(ctx, issue.ID, mutationRequest)
 	if err != nil {
-		return board.IssueRef{}, err
+		// The create may have landed; a confirmation read that cannot complete
+		// leaves the caller unable to tell, which is what unconfirmed means.
+		return board.IssueRef{}, fmt.Errorf("%w: confirming issue %q: %v", board.ErrUnconfirmed, issue.ID, err)
 	}
 	if !carriesMarker(after.Body, marker) {
 		return board.IssueRef{}, fmt.Errorf(
@@ -64,6 +66,12 @@ func (a *Adapter) CreateIssue(ctx context.Context, parent board.ItemRef, draft b
 	}
 	return board.IssueRef{ID: after.ID, Number: after.Number, URL: after.URL}, nil
 }
+
+// markerPrefix starts the one line that identifies a child issue. A body that
+// already carries a line with this prefix is stripped of it before the
+// platform's own marker is appended, so no model-written text can stand in for
+// the marker.
+const markerPrefix = "Child-Key: "
 
 // AddItemToProject adds the issue to the parent's project and confirms the new
 // item by reading it back: the item must belong to the project and carry the
@@ -90,7 +98,8 @@ func (a *Adapter) AddItemToProject(ctx context.Context, parent board.ItemRef, is
 
 	after, err := a.readItemContent(ctx, added.AddItem.Item.ID, mutationRequest)
 	if err != nil {
-		return board.ItemRef{}, err
+		return board.ItemRef{}, fmt.Errorf(
+			"%w: confirming item %q: %v", board.ErrUnconfirmed, added.AddItem.Item.ID, err)
 	}
 	if after.Content == nil || after.Content.ID != issue.ID {
 		return board.ItemRef{}, fmt.Errorf(
@@ -139,7 +148,7 @@ func (a *Adapter) LinkParent(ctx context.Context, parent board.ItemRef, child bo
 	// so a failure here is unconfirmed, not a retryable read error.
 	after, err := a.readSubIssues(ctx, parentIssue, mutationRequest)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: confirming the link of %q: %v", board.ErrUnconfirmed, child.ID, err)
 	}
 	if !after.has(child.ID) {
 		return fmt.Errorf(
@@ -263,10 +272,14 @@ func carriesMarker(body, marker string) bool {
 
 // withMarker puts the marker in the body exactly once.
 func withMarker(body, marker string) string {
-	trimmed := strings.TrimSpace(body)
-	if strings.Contains(trimmed, marker) {
-		return trimmed
+	kept := make([]string, 0, 8)
+	for _, line := range strings.Split(strings.TrimSpace(body), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), markerPrefix) {
+			continue
+		}
+		kept = append(kept, line)
 	}
+	trimmed := strings.TrimSpace(strings.Join(kept, "\n"))
 	if trimmed == "" {
 		return marker
 	}

@@ -160,7 +160,26 @@ func leaderActivitiesWithRequestID(
 	t *testing.T, card board.Board, keys litellm.Client, decision, requestID string,
 ) *Activities {
 	t.Helper()
+	return leaderActivitiesQueue(t, card, keys, requestID, decision)
+}
+
+// leaderActivitiesQueue answers with the decisions in order, repeating the last
+// one: a card with two leader stages runs two turns, and the second plan in a
+// test is usually the one under examination.
+func leaderActivitiesQueue(
+	t *testing.T, card board.Board, keys litellm.Client, requestID string, decisions ...string,
+) *Activities {
+	t.Helper()
+	var mu sync.Mutex
+	var served int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		decision := decisions[len(decisions)-1]
+		if served < len(decisions) {
+			decision = decisions[served]
+		}
+		served++
+		mu.Unlock()
 		encoded, _ := json.Marshal(decision)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"` + requestID + `","choices":[{"message":{"content":` +
