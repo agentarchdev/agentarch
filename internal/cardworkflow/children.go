@@ -379,6 +379,20 @@ func startChild(
 			holdUnknownStart(state, task.Key, err, now)
 			return nil
 		}
+		// Pre-patch: the failure carried its classification on the error, and a
+		// replayed execution holds exactly that payload. Reading it keeps the
+		// card resolving the way it did when the history was recorded.
+		if details, ok := legacyStartFailureOf(err); ok && details.MayExist {
+			setChild(state, task.Key, now, func(record *ChildRecord) {
+				record.RunID = details.RunID
+				record.Status = ChildRunning
+				record.Deadline = now.Add(reclaimCeiling(in))
+				record.Note = cutText(
+					"the start failed after a run may have been created, so its budget stays committed until that run is settled: "+
+						details.Reason, leaderturn.MaxReasonChars)
+			})
+			return nil
+		}
 		failStart(state, task.Key, "the child's run", err, now)
 		return nil
 	}

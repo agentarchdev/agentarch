@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"go.temporal.io/sdk/temporal"
+
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
@@ -229,6 +231,37 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		TimeoutSeconds: result.Creation.Run.TimeoutSeconds,
 		Lifespan:       result.Lifespan,
 	}, nil
+}
+
+// StartFailureType is the type a failed start carried before the patch. A card
+// recorded then holds that payload in its history, and a replay has to classify
+// it the way the worker that recorded it did, so the type stays readable.
+const StartFailureType = "child-run-start"
+
+// StartFailureDetails is what a pre-patch failed start told the card about what
+// it may have left behind. It is decoded from a replayed history and never
+// produced.
+type StartFailureDetails struct {
+	MayExist bool
+	RunID    string
+	Reason   string
+}
+
+// legacyStartFailureOf reads the classification a pre-patch failed start
+// carried on its error.
+func legacyStartFailureOf(err error) (StartFailureDetails, bool) {
+	var applicationErr *temporal.ApplicationError
+	if !errors.As(err, &applicationErr) {
+		return StartFailureDetails{}, false
+	}
+	if applicationErr.Type() != StartFailureType {
+		return StartFailureDetails{}, false
+	}
+	var details StartFailureDetails
+	if decodeErr := applicationErr.Details(&details); decodeErr != nil {
+		return StartFailureDetails{}, false
+	}
+	return details, true
 }
 
 // ChildStatusRequest asks for one child run's status.

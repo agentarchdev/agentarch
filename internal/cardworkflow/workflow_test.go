@@ -72,12 +72,18 @@ type fakeCreator struct {
 	// failure, when set, is what a create returns: the run service's own
 	// account of what it wrote, kept or refused.
 	failure *runcreate.Failure
+	// err, when set, is returned as-is: a card recorded before the patch holds
+	// an application error in its history rather than a classified outcome.
+	err error
 	// lifespan is what the created run's key was minted for. Zero means the
 	// platform did not report it, which is the replay case.
 	lifespan time.Duration
 }
 
 func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempotencyKey, _ string) (runcreate.Result, error) {
+	if f.err != nil {
+		return runcreate.Result{}, f.err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req)

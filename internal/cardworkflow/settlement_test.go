@@ -7,6 +7,7 @@ import (
 
 	"strings"
 
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
@@ -262,5 +263,38 @@ func TestALapsedApprovalReleasesItsReservation(t *testing.T) {
 	}
 	if !strings.Contains(child.Note, "released") || !strings.Contains(child.Note, "nothing could have been spent") {
 		t.Fatalf("note = %q, want it to say the money was released because nothing could have been spent", child.Note)
+	}
+}
+
+// A card recorded before the patch holds its start failure as an application
+// error payload, not as a classified outcome. A replay reaches that event with
+// no activity to run, so the card must still read the payload it recorded and
+// resolve the child the way it did the first time: running, with the run it was
+// told about, its budget committed.
+func TestAPreSliceCardReadsTheStartFailureItRecorded(t *testing.T) {
+	withLegacyPatches(t)
+	card := newChildBoard()
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, _ := childActivities(t, card, &fakeRuns{}, decision)
+	creator.err = temporal.NewApplicationErrorWithCause(
+		"could not start the run workflow",
+		StartFailureType,
+		errors.New("temporal: namespace unavailable"),
+		StartFailureDetails{MayExist: true, RunID: "run-old", Reason: "could not start the run workflow"},
+	)
+
+	in := childrenInput(4, 1)
+	queried := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		10*time.Second, 15*time.Second)
+
+	child := childByKey(queried, "impl")
+	if child == nil || child.Status != ChildRunning || child.RunID != "run-old" {
+		t.Fatalf("child = %+v, want it running on the run the recorded failure named", child)
+	}
+	if child.Released || child.ReservedUSD != 0.1 {
+		t.Fatalf("child = %+v, want its budget committed until that run is settled", child)
+	}
+	if child.Deadline.IsZero() {
+		t.Fatal("deadline = zero, want the pre-patch ceiling so the record is not held forever")
 	}
 }
