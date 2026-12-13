@@ -50,6 +50,9 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if err := apply(ctx, &state, in, event); err != nil {
 			return err
 		}
+		if state.Events >= ContinueAsNewTrigger {
+			return continueAsNew(ctx, in, state)
+		}
 	}
 }
 
@@ -96,9 +99,15 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent) er
 	// A stage decision is recorded even when it starts nothing, so the query
 	// shows where the card is and the next event can be judged against it.
 	state.Stage = column
+	state.Events++
 
-	if policy.Stage.Action != factory.SquadActionAgent {
-		// leader and human stages arrive in later slices; none does nothing.
+	switch policy.Stage.Action {
+	case factory.SquadActionLeader:
+		// The leader stage is its own decision: one turn, validated before any
+		// write. Human stages arrive in a later slice; none does nothing.
+		return leaderStage(ctx, state, in, column, event)
+	case factory.SquadActionAgent:
+	default:
 		return nil
 	}
 	if _, started := state.Runs[column]; started {

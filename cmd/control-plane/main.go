@@ -38,6 +38,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/gitcred"
 	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
+	"github.com/agentarchdev/agentarch/internal/leaderturn"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
@@ -536,11 +537,29 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	deliveries := delivery.K8s{Client: factoryClient, Namespace: namespace}
+	// The leader turn calls the same gateway the run pods call, with a key it
+	// mints per turn and revokes when the turn ends. It has no board credential
+	// of its own: the turn's card read goes through the same adapter the mirror
+	// uses.
+	leaderGateway, err := config.GatewayURL()
+	if err != nil {
+		return err
+	}
+	leaderModel, err := leaderturn.NewModel(leaderturn.ModelConfig{BaseURL: leaderGateway})
+	if err != nil {
+		return err
+	}
 	cardActivities := &cardworkflow.Activities{
 		Creator:    creation,
 		Boards:     cardBoards,
 		Deliveries: deliveries,
-		Logger:     logger,
+		Turns: &leaderturn.Turn{
+			Model:  leaderModel,
+			Keys:   keys,
+			Boards: leaderturn.BoardFor(cardBoards),
+			Logger: logger,
+		},
+		Logger: logger,
 	}
 	gitTokens, err := buildGitTokens(logger, namespace, repositories)
 	if err != nil {

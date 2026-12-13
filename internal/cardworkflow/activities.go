@@ -11,6 +11,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/delivery"
+	"github.com/agentarchdev/agentarch/internal/leaderturn"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -27,12 +28,17 @@ type RunCreator interface {
 type BoardFor func(ctx context.Context, workspace string) (board.Board, error)
 
 // Activities are the card workflow's side effects: the delivery record, the
-// board mirror, and a run start. The workflow holds no credential itself.
+// board mirror, a run start and the leader turn. The workflow holds no
+// credential itself.
 type Activities struct {
 	Creator    RunCreator
 	Boards     BoardFor
 	Deliveries delivery.Recorder
-	Logger     *slog.Logger
+	// Turns is the leader turn: one card read, one paid model call, and the
+	// key's removal. It is nil when the control plane has no gateway, and a
+	// leader stage then records a failed turn instead of calling anything.
+	Turns  *leaderturn.Turn
+	Logger *slog.Logger
 }
 
 // StartRunRequest is what a stage needs to start one run.
@@ -127,6 +133,87 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		return StartRunResult{}, err
 	}
 	return StartRunResult{RunID: result.Creation.Run.ID}, nil
+}
+
+// MirrorPlanRequest asks for one plan version to be rendered on the card.
+type MirrorPlanRequest struct {
+	Card   CardRef
+	Plan   leaderturn.Plan
+	Marker string
+	Spend  leaderturn.Spend
+}
+
+// MirrorPlanResult reports what the mirror did.
+type MirrorPlanResult struct {
+	// Outcome is one of MirrorPosted, MirrorSkippedDraft or
+	// MirrorSkippedNoBoard.
+	Outcome string
+	// Detail says why, in a sentence the card's turn log keeps.
+	Detail string
+}
+
+// LeaderTurn runs one leader turn. It is the leader stage's only activity.
+func (a *Activities) LeaderTurn(ctx context.Context, req leaderturn.TurnRequest) (leaderturn.TurnResult, error) {
+	if a.Turns == nil {
+		return leaderturn.TurnResult{
+			Failure: leaderturn.FailureModel,
+			Detail:  "the control plane has no leader turn configured",
+		}, nil
+	}
+	return a.Turns.Run(ctx, req)
+}
+
+// MirrorPlan renders a validated plan as a card comment. The plan is already
+// the workflow's record by the time this runs, so every outcome here is
+// advisory: a draft card or a board without a comment path says so instead of
+// failing the turn.
+//
+// The comment carries the plan's version marker, and the board adapter refuses
+// to post a comment whose marker is already on the card. A retried activity
+// therefore posts the same version once, which is the guarantee the workflow
+// itself cannot give.
+func (a *Activities) MirrorPlan(ctx context.Context, req MirrorPlanRequest) (MirrorPlanResult, error) {
+	if req.Marker == "" {
+		return MirrorPlanResult{}, errors.New("cardworkflow: a plan mirror needs its version marker")
+	}
+	if a.Boards == nil {
+		return MirrorPlanResult{
+			Outcome: MirrorSkippedNoBoard,
+			Detail:  "the workspace has no board resolver, so the plan stays in workflow state",
+		}, nil
+	}
+	adapter, err := a.Boards(ctx, req.Card.Workspace)
+	if err != nil {
+		return MirrorPlanResult{}, err
+	}
+	if adapter == nil {
+		return MirrorPlanResult{
+			Outcome: MirrorSkippedNoBoard,
+			Detail:  "the workspace has no board, so the plan stays in workflow state",
+		}, nil
+	}
+	item, err := adapter.Read(ctx, itemRef(req.Card))
+	if err != nil {
+		return MirrorPlanResult{}, err
+	}
+	if item.Draft {
+		// A draft issue exists only on the project: GitHub has no issue to
+		// comment on. The plan is still the card's record, so this is a
+		// stated skip rather than a failure or a raw error.
+		return MirrorPlanResult{
+			Outcome: MirrorSkippedDraft,
+			Detail: "the card is a draft issue, which cannot be commented on; " +
+				"the plan is recorded in workflow state",
+		}, nil
+	}
+	body := leaderturn.RenderPlan(req.Plan, req.Card.Key(), req.Spend)
+	if err := adapter.Comment(ctx, itemRef(req.Card), body, req.Marker); err != nil {
+		return MirrorPlanResult{}, err
+	}
+	return MirrorPlanResult{
+		Outcome: MirrorPosted,
+		Detail:  fmt.Sprintf("plan v%d posted with marker %s", req.Plan.Version, req.Marker),
+	}, nil
 }
 
 // CommentNoStage posts one comment for an unconfigured column. The marker is

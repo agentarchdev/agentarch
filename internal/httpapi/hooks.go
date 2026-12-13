@@ -122,6 +122,13 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 		PolicyVersion: entry.PolicyVersion,
 		Squad:         *entry.Squad,
 		Columns:       columnsFor(*entry.Squad),
+		// The leader agent travels with the squad it was resolved with, so a
+		// leader stage calls the model and prompt this card was pinned to.
+		Leader: cardworkflow.LeaderSpec{
+			Agent:        entry.Leader.Name,
+			Model:        entry.Leader.Model,
+			Instructions: entry.Leader.Instructions,
+		},
 	}
 	if err := deps.CardStarter.SignalWithStart(r.Context(), input, result.Event); err != nil {
 		h.hookError(r, "signal card workflow failed", err)

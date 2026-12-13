@@ -23,8 +23,40 @@ func snapshot(workspace, project string, withSquad bool) factory.Snapshot {
 			Leader: "lead",
 			Stages: []factory.SquadStage{{Column: "development", Action: factory.SquadActionAgent, Role: "writer"}},
 		}
+		// A published snapshot always defines the agent its squad leads with:
+		// squad validation refuses a leader the workspace does not have.
+		out.Agents = map[string]factory.SnapshotAgent{
+			"lead": {Name: "lead", Model: "deepseek-flash", Instructions: "plan the card"},
+		}
 	}
 	return out
+}
+
+// The leader's model and instructions are pinned with the squad, so a publish
+// during a card's life cannot change who plans it.
+func TestBuildPinsTheLeaderAgent(t *testing.T) {
+	index, err := Build("github", []factory.Snapshot{snapshot("ws-a", "7", true)})
+	if err != nil {
+		t.Fatalf("Build() unexpected error: %v", err)
+	}
+	entry, ok := index.Lookup("github", "7")
+	if !ok {
+		t.Fatal("project 7 has no route")
+	}
+	if entry.Leader.Name != "lead" || entry.Leader.Model != "deepseek-flash" ||
+		entry.Leader.Instructions != "plan the card" {
+		t.Fatalf("entry.Leader = %+v, want the pinned leader agent", entry.Leader)
+	}
+}
+
+// A squad whose leader the snapshot does not define cannot plan a card, so the
+// route refuses rather than pinning an empty model.
+func TestBuildRefusesALeaderItsSnapshotDoesNotDefine(t *testing.T) {
+	broken := snapshot("ws-a", "7", true)
+	broken.Agents = nil
+	if _, err := Build("github", []factory.Snapshot{broken}); err == nil {
+		t.Fatal("Build() accepted a squad whose leader agent is not defined")
+	}
 }
 
 func TestBuildRoutesOneProjectToOneWorkspace(t *testing.T) {

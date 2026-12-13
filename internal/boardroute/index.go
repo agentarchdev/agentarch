@@ -31,6 +31,10 @@ type Entry struct {
 	Workspace     string
 	PolicyVersion string
 	Squad         *factory.Squad
+	// Leader is the resolved agent the squad's leader stages call, pinned with
+	// the squad. Its model and instructions travel to the card, so a publish
+	// mid-card cannot change who plans the card or with which prompt.
+	Leader factory.SnapshotAgent
 }
 
 // Index is a read model from a board to its workspace. It is safe for
@@ -88,12 +92,23 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 				project, provider, owner, snapshot.Workspace,
 			)
 		}
+		// The squad validator refuses a leader the workspace does not define,
+		// so a snapshot that reaches here with one is an inconsistent read
+		// rather than a policy a card could act on.
+		leader, ok := snapshot.Agent(snapshot.Squad.Leader)
+		if !ok {
+			return nil, fmt.Errorf(
+				"boardroute: workspace %q names leader agent %q, which its snapshot does not define",
+				snapshot.Workspace, snapshot.Squad.Leader,
+			)
+		}
 		owners[key] = snapshot.Workspace
 		squad := *snapshot.Squad
 		index.entries[key] = Entry{
 			Workspace:     snapshot.Workspace,
 			PolicyVersion: snapshot.Version,
 			Squad:         &squad,
+			Leader:        leader,
 		}
 	}
 	return index, nil
