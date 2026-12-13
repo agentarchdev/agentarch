@@ -149,7 +149,7 @@ func leaderInput() Input {
 
 // leaderActivities wires a real leader turn against a model that answers with
 // the given decision.
-func leaderActivities(t *testing.T, card *cardBoard, keys litellm.Client, decision string) *Activities {
+func leaderActivities(t *testing.T, card board.Board, keys litellm.Client, decision string) *Activities {
 	t.Helper()
 	return leaderActivitiesWithRequestID(t, card, keys, decision, "")
 }
@@ -157,7 +157,7 @@ func leaderActivities(t *testing.T, card *cardBoard, keys litellm.Client, decisi
 // leaderActivitiesWithRequestID makes the gateway answer with a request id,
 // which is what a real completion carries and what the spend log is keyed on.
 func leaderActivitiesWithRequestID(
-	t *testing.T, card *cardBoard, keys litellm.Client, decision, requestID string,
+	t *testing.T, card board.Board, keys litellm.Client, decision, requestID string,
 ) *Activities {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -208,7 +208,7 @@ func runQueryCard(t *testing.T, in Input, events []CardEvent, acts *Activities) 
 // stage that waits out the pricing settle delay can be read after it settles.
 func runQueryCardUntil(
 	t *testing.T, in Input, events []CardEvent, acts *Activities,
-	queryAt, cancelAt time.Duration,
+	queryAt, cancelAt time.Duration, options ...func(*testsuite.TestWorkflowEnvironment),
 ) CardState {
 	t.Helper()
 	var suite testsuite.WorkflowTestSuite
@@ -234,6 +234,9 @@ func runQueryCardUntil(
 		}
 		queryErr = value.Get(&queried)
 	}, queryAt)
+	for _, option := range options {
+		option(env)
+	}
 	env.RegisterDelayedCallback(func() {
 		env.CancelWorkflow()
 	}, cancelAt)
