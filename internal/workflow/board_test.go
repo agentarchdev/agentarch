@@ -251,6 +251,34 @@ func TestHandoffBoardMarksPermanentFailuresNonRetryable(t *testing.T) {
 	}
 }
 
+// outcomeRunner returns a fixed outcome from the handoff.
+type outcomeRunner struct{ outcome handoff.Outcome }
+
+func (r outcomeRunner) Handoff(context.Context, handoff.Request) (handoff.Outcome, error) {
+	return r.outcome, nil
+}
+
+// A handoff that kept a person's move has to say so on the way out: the
+// workflow log reports what the activity returned, and a caller that only saw
+// Moved=false could not tell "already in the target column" from "a person
+// moved the card and the run left it alone".
+func TestHandoffBoardReportsTheCardItKept(t *testing.T) {
+	activities := &Activities{Handoff: outcomeRunner{outcome: handoff.Outcome{
+		Column: "Review", Commented: true, Kept: true, Found: "Blocked",
+	}}}
+
+	got, err := activities.HandoffBoard(context.Background(), HandoffRequest{})
+	if err != nil {
+		t.Fatalf("activity error = %v", err)
+	}
+	if !got.Kept || got.Found != "Blocked" {
+		t.Fatalf("outcome = %+v, want the kept handoff and the column it found", got)
+	}
+	if got.Moved || !got.Commented || got.Column != "Review" {
+		t.Fatalf("outcome = %+v, want the comment and no move", got)
+	}
+}
+
 // A transient failure is left retryable, so the workflow's bounded policy can
 // try again.
 func TestHandoffBoardLeavesTransientFailuresRetryable(t *testing.T) {

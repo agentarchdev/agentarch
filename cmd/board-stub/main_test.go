@@ -64,6 +64,34 @@ func TestMoveWritesTheColumn(t *testing.T) {
 	}
 }
 
+// The stub counts the column writes it took: a delivery is a report of a move
+// that happened on the board, so a check that says a step wrote nothing reads
+// this rather than the column, which the person's own move already changed.
+func TestMoveCountsTheWritesAndResetClearsThem(t *testing.T) {
+	handler, st := newTestHandler(t)
+
+	// A move that is refused writes nothing and is not counted.
+	if rec := graphql(t, handler, moveQuery, moveVars("OPT_missing")); rec.Code == http.StatusOK {
+		t.Fatalf("unknown option HTTP = %d, want a refusal", rec.Code)
+	}
+	if got := card(t, st)["moves"]; got != 0 {
+		t.Fatalf("moves = %v after a refused move, want 0", got)
+	}
+	if rec := graphql(t, handler, moveQuery, moveVars("OPT_review")); rec.Code != http.StatusOK {
+		t.Fatalf("move HTTP = %d, want 200", rec.Code)
+	}
+	if got := card(t, st)["moves"]; got != 1 {
+		t.Fatalf("moves = %v, want 1", got)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/_reset", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if got := card(t, st)["moves"]; got != 0 {
+		t.Fatalf("moves = %v after reset, want 0", got)
+	}
+}
+
 func TestMoveRejectsAnUnknownOption(t *testing.T) {
 	handler, st := newTestHandler(t)
 

@@ -415,6 +415,7 @@ start_board_stub() {
   fi
   BOARD_STUB_PORT=$(free_port)
   BOARD_STUB_URL="http://127.0.0.1:$BOARD_STUB_PORT"
+  BOARD_STUB_ITEM="$BOARD_ITEM"
   PORT="$BOARD_STUB_PORT" PROJECT_NUMBER="$BOARD_PROJECT" ITEM_NODE_ID="$BOARD_ITEM" "$bin" \
     >"$ACCEPT_TMP/board-stub.log" 2>&1 &
   BOARD_STUB_PID=$!
@@ -2388,6 +2389,12 @@ PY
   # ws-acceptance, and signals the claim before it answers.
   code=$(post_board_delivery "$payload" "$signature" "$signed_id" "$ACCEPT_TMP/hook-accepted.json")
   assert_eq "$code" 202 "signed delivery HTTP"
+  # A delivery is the board's report of a move that already happened on it, and
+  # the stub is the board: move the stub to the column the payload names. A
+  # handoff only moves a card still in the column its run started in, so a stub
+  # left in Todo while the delivery says In Progress would rightly be left
+  # alone by the run's handoff.
+  stub_move "$BOARD_STAGE_COLUMN"
 
   # The claim is a workflow with a deterministic id, so its state is the
   # authoritative answer to "what did this delivery do".
@@ -2741,7 +2748,11 @@ check_human_gate() {
   start_card_stub "$BOARD_GATE_ITEM" gate || return 1
   assert_eq "$(board_field '.column')" "Todo" "the gate card starts in Todo"
 
-  # The move into the gate column parks the card and starts nothing.
+  # The move into the gate column parks the card and starts nothing. A person
+  # made that move on the board, so the stub records it; nothing the platform
+  # does afterwards writes another one.
+  stub_move "$BOARD_SUCCESS_COLUMN"
+  assert_eq "$(board_field '.moves')" 1 "the person's move is the one board write so far"
   code=$(deliver_move "$BOARD_GATE_ITEM" "Todo" "$BOARD_SUCCESS_COLUMN" "acceptance" "User" gate-park)
   assert_eq "$code" 202 "delivery into $BOARD_SUCCESS_COLUMN HTTP"
   if ! wait_card_state "$BOARD_GATE_ITEM" '.gate.column // empty'; then
@@ -2756,9 +2767,10 @@ check_human_gate() {
   assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a park starts"
   assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "approvals before anyone approves"
   # A delivery is the board's own report of a move. Nothing about the park
-  # writes to the board, so the stub still shows the card where the payload's
-  # own move started.
-  assert_eq "$(board_field '.column')" "Todo" "a park moves nothing on the board"
+  # writes to the board, so the stub still shows the card where the person put
+  # it and the one write is still theirs.
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "the board is where the person moved the card"
+  assert_eq "$(board_field '.moves')" 1 "a park moves nothing on the board"
   if ! wait_board_comment_text "$BOARD_APPROVER"; then
     fail "the park posted no comment naming the approver"
     return 1
@@ -2774,6 +2786,7 @@ check_human_gate() {
   fi
   pass "a non-approver's move was refused"
   state=$(card_state "$BOARD_GATE_ITEM")
+  assert_eq "$(board_field '.moves')" 1 "a refused move writes nothing to the board"
   assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SUCCESS_COLUMN" "still parked after a stranger's move"
   assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a refused move starts"
   assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "approvals after a stranger's move"
@@ -2881,6 +2894,8 @@ check_rework() {
   # A person moves the card into the gate, and the card records the park: this
   # is the stage the approver's move leaves, so every delivery in this check
   # names a column the card has.
+  stub_move "$BOARD_SUCCESS_COLUMN"
+  assert_eq "$(board_field '.moves')" 1 "the person's move into the gate is the one board write so far"
   code=$(deliver_move "$BOARD_REWORK_ITEM" "Todo" "$BOARD_SUCCESS_COLUMN" "acceptance" "User" rework-park)
   assert_eq "$code" 202 "delivery into $BOARD_SUCCESS_COLUMN HTTP"
   if ! wait_card_state "$BOARD_REWORK_ITEM" '.gate.column // empty'; then
@@ -2891,6 +2906,8 @@ check_rework() {
   # The approver lets it through, into the failure stage. That stage runs an
   # agent whose model the gateway does not have, so the run ends failed at once
   # instead of waiting out a timeout.
+  stub_move "$BOARD_FAILURE_COLUMN"
+  assert_eq "$(board_field '.moves')" 2 "the approver's move into the failure stage is the second board write"
   code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_FAILURE_COLUMN" "$BOARD_APPROVER" "User" rework-blocked)
   assert_eq "$code" 202 "delivery into $BOARD_FAILURE_COLUMN HTTP"
   if ! wait_card_state "$BOARD_REWORK_ITEM" ".runs[\"$BOARD_FAILURE_COLUMN\"] // empty"; then

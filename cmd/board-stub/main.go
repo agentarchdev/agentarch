@@ -63,6 +63,10 @@ type state struct {
 	// draft makes the card a project draft issue, which has no issue behind it
 	// and therefore no comment target.
 	draft bool
+	// moves counts the successful column writes the stub has taken. A delivery
+	// is a report of a move that happened on the board, so the acceptance reads
+	// this to prove a step that should write nothing wrote nothing.
+	moves int
 }
 
 type fault struct {
@@ -111,6 +115,7 @@ func (s *state) snapshot() map[string]any {
 		"project":  map[string]any{"id": projectID, "number": s.number},
 		"item":     s.item,
 		"column":   s.column,
+		"moves":    s.moves,
 		"comments": append([]string(nil), s.comments...),
 		"title":    s.title,
 		"body":     s.body,
@@ -206,6 +211,7 @@ func newHandler(logger *slog.Logger, st *state) http.Handler {
 	mux.HandleFunc("POST /_reset", func(w http.ResponseWriter, _ *http.Request) {
 		st.mu.Lock()
 		st.column = "Todo"
+		st.moves = 0
 		st.comments = nil
 		st.faults = map[string]fault{}
 		st.children = nil
@@ -381,6 +387,7 @@ func handleMove(logger *slog.Logger, st *state, w http.ResponseWriter, raw json.
 
 	st.mu.Lock()
 	st.column = column
+	st.moves++
 	item := st.item
 	st.mu.Unlock()
 

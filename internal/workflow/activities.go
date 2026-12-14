@@ -328,7 +328,16 @@ func (a *Activities) HandoffBoard(ctx context.Context, req HandoffRequest) (Hand
 		)
 	}
 	outcome, err := a.Handoff.Handoff(ctx, req.toHandoff())
-	result := HandoffOutcome{Column: outcome.Column, Moved: outcome.Moved, Commented: outcome.Commented}
+	result := HandoffOutcome{
+		Column:    outcome.Column,
+		Moved:     outcome.Moved,
+		Commented: outcome.Commented,
+		// Kept and Found are the whole answer when the card moved while the run
+		// was live: the workflow logs them and a reader of the log needs to
+		// see that the move was declined and where the card was found.
+		Kept:  outcome.Kept,
+		Found: outcome.Found,
+	}
 	if err != nil {
 		if errors.Is(err, handoff.ErrPermanent) {
 			a.Metrics.BoardHandoff("unconfirmed")
