@@ -713,8 +713,9 @@ func run(logger *slog.Logger) error {
 
 	// The board route index is a read model over the same published snapshots
 	// the API serves. It resolves an inbound delivery's project to the
-	// workspace whose squad owns it. It is built once at start: a workspace
-	// republished after boot takes effect on the next restart.
+	// workspace whose squad owns it. It is built at start and rebuilt on the
+	// factory sync cadence below, so a republished workspace reaches the next
+	// delivery without a restart.
 	factoryProvider, err := config.BoardProvider()
 	if err != nil {
 		return err
