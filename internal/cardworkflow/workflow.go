@@ -23,12 +23,92 @@ const (
 	// patchChildSettlement gates the charge-on-finish settlement and the start
 	// that reads the platform's facts instead of an error's type.
 	patchChildSettlement = "slice-3-child-settlement"
+	// patchGate gates parking at a human stage and judging the move out of it.
+	patchGate = "slice-4-gate"
+	// patchGateDelivery is the version question a card recorded before the gate
+	// existed asks for each of its deliveries, and its change id carries the
+	// delivery id. See gatedDelivery.
+	patchGateDelivery = "slice-4-gate-delivery:"
+	// patchRework gates the attempt keys and the failure-or-rejection rework.
+	patchRework = "slice-4-rework"
 )
+
+// The gate is gated like the others, and the reason is a recorded history: the
+// pre-slice workflow already accepted `action: human` and answered a delivery
+// into such a column by recording the stage and starting nothing. The gate
+// answers the same delivery with a park and a comment, and a comment is a
+// command the old history does not have, so replaying that history under an
+// ungated gate fails the way it should - the card wedges.
+//
+// A card recorded before the slice therefore takes the branch its history
+// recorded for every delivery already in it, and is gated on every delivery
+// that arrives now: see gatedDelivery. A card created after the slice carries
+// the answer in its state (state.GatePatch); the bit is written on the first
+// execution and carried across every handoff, where a fresh and empty history
+// cannot diverge.
 
 // getVersion is workflow.GetVersion. It is a variable so a test can drive the
 // branch a pre-slice history takes: the test environment records the markers on
 // a fresh execution, so it cannot produce a history that predates them.
 var getVersion = workflow.GetVersion
+
+// cardPatches says which behavior this card was recorded with. Every answer is
+// taken once, on the execution the card started with, and carried in the state:
+// a ContinueAsNew has an empty history, so GetVersion there would answer for the
+// fresh execution rather than for the card.
+type cardPatches struct {
+	childSettlement bool
+	gate            bool
+	rework          bool
+}
+
+// askVersion takes one version answer and records it as a bit in the state.
+func askVersion(ctx workflow.Context, id string) int {
+	if getVersion(ctx, id, workflow.DefaultVersion, 1) >= 1 {
+		return 1
+	}
+	return 0
+}
+
+// storedPatches reads the answers this card carries. Zero - the field absent -
+// is a history recorded before that change, which takes the pre-slice branch.
+func storedPatches(state *CardState) cardPatches {
+	return cardPatches{
+		childSettlement: settlementPatched(state),
+		gate:            state.GatePatch == 1,
+		rework:          state.ReworkPatch == 1,
+	}
+}
+
+// gatedDelivery reports whether the gate judges one delivery.
+//
+// A card created after the gate carries its answer (patches.gate). A card
+// recorded before it asks a version question per delivery, with the delivery id
+// in the change id:
+//
+//   - A delivery already in the card's history was answered by the old code,
+//     and during replay GetVersion answers DefaultVersion, so it keeps the
+//     branch that history recorded. No comment is posted the history cannot
+//     match.
+//   - A delivery that arrives now is new work: GetVersion records the marker
+//     for this delivery, and the gate judges it - a move out of a human column
+//     is checked against that column's approvers, and a move into one parks the
+//     card and names them. Every later replay finds the marker and judges it
+//     the same.
+//
+// The change id carries the delivery id because GetVersion remembers one answer
+// per change id for the whole workflow task: with a single id, a history that
+// replays one old move out of a human column would answer every later delivery
+// in that task with the old branch too.
+func gatedDelivery(ctx workflow.Context, state CardState, in Input, event CardEvent, patches cardPatches) bool {
+	if patches.gate {
+		return true
+	}
+	if !gateReaches(state, in, event) {
+		return false
+	}
+	return askVersion(ctx, patchGateDelivery+event.DeliveryID) >= 1
+}
 
 // settlementPatched reports whether this card uses the charge-on-finish
 // settlement.
@@ -42,19 +122,28 @@ func settlementPatched(state *CardState) bool {
 	return state.ChildSettlement == 1
 }
 
+// cardRetryPolicy is the retry policy every card activity runs under.
+func cardRetryPolicy() *temporal.RetryPolicy {
+	return &temporal.RetryPolicy{
+		InitialInterval:    time.Second,
+		BackoffCoefficient: 2,
+		MaximumAttempts:    activityRetries,
+	}
+}
+
 // CardWorkflow owns one card. It receives typed events, decides what the
 // target column means, and starts at most one run per stage. The claim is the
 // workflow id, so the same card never has two live executions.
 func CardWorkflow(ctx workflow.Context, in Input) error {
 	state := newState(in)
 	// A card the starter began is the only execution that asks the version
-	// question; every handoff carries the answer in the state it passes on.
+	// question; every handoff carries the answers in the state it passes on.
 	if in.State == nil {
-		if getVersion(ctx, patchChildSettlement, workflow.DefaultVersion, 1) >= 1 {
-			state.ChildSettlement = 1
-		}
+		state.ChildSettlement = askVersion(ctx, patchChildSettlement)
+		state.GatePatch = askVersion(ctx, patchGate)
+		state.ReworkPatch = askVersion(ctx, patchRework)
 	}
-	patched := settlementPatched(&state)
+	patches := storedPatches(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {
 		return state, nil
 	}); err != nil {
@@ -66,6 +155,9 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 	// status timer and the retry timer in one: nothing else wakes a card whose
 	// children are still running.
 	var childrenTimer workflow.Future
+	// gateTimer is the one reminder a parked card arms. It never advances the
+	// card: a gate waits for a person, and a timeout is not one.
+	var gateTimer workflow.Future
 	for {
 		// Arm the poll from the state, not from the event that created it: a
 		// handoff starts a new execution with live children and no new board
@@ -73,6 +165,12 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		// never settle them.
 		if childrenTimer == nil && childrenLive(state) {
 			childrenTimer = workflow.NewTimer(ctx, childPollInterval)
+		}
+		// reminderDue needs a park record, and no history recorded before the
+		// gate existed has one, so a gated card and a pre-slice card parked by a
+		// new delivery both remind once and nothing else arms a timer.
+		if gateTimer == nil && reminderDue(state, in) {
+			gateTimer = workflow.NewTimer(ctx, reminderWait(ctx, state, in))
 		}
 		// A selector on the workflow's own cancellation lets the card retire
 		// cleanly instead of being killed mid-activity when an operator
@@ -89,17 +187,34 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if childrenTimer != nil {
 			selector.AddFuture(childrenTimer, func(workflow.Future) { ticked = true })
 		}
+		reminded := false
+		if gateTimer != nil {
+			selector.AddFuture(gateTimer, func(workflow.Future) { reminded = true })
+		}
 		selector.Select(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
 		childrenTimer = nil
+		gateTimer = nil
+		if reminded {
+			// The reminder is a history step like an event, so a card parked
+			// for a long time still hands off instead of growing forever.
+			state.Events++
+			if err := remindGate(ctx, &state, in); err != nil {
+				return err
+			}
+			if state.Events >= ContinueAsNewTrigger {
+				return continueAsNew(ctx, in, state)
+			}
+			continue
+		}
 		if ticked {
 			// A tick is a history step like an event: it counts against the
 			// handoff trigger so a card with a long-running child still hands
 			// off instead of growing one execution forever.
 			state.Events++
-			if err := childrenStage(ctx, &state, in, patched); err != nil {
+			if err := childrenStage(ctx, &state, in, patches.childSettlement); err != nil {
 				return err
 			}
 			if state.Events >= ContinueAsNewTrigger {
@@ -112,7 +227,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if !received {
 			continue
 		}
-		if err := apply(ctx, &state, in, event, patched); err != nil {
+		if err := apply(ctx, &state, in, event, patches); err != nil {
 			return err
 		}
 		if state.Events >= ContinueAsNewTrigger {
@@ -123,7 +238,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 
 // apply handles one event. A duplicate and a stage already started are both
 // no-ops; the two guards fail in opposite directions, so both are checked.
-func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, patched bool) error {
+func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, patches cardPatches) error {
 	if event.DeliveryID == "" {
 		return nil
 	}
@@ -133,11 +248,7 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 
 	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: activityTimeout,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:    time.Second,
-			BackoffCoefficient: 2,
-			MaximumAttempts:    activityRetries,
-		},
+		RetryPolicy:         cardRetryPolicy(),
 	})
 
 	// The durable record is the second guard: it answers a redelivery that
@@ -152,6 +263,35 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	}
 
 	column := event.To
+
+	// A delivery that leaves a human stage is judged before anything else, and
+	// so is one that arrives while the card is parked: a refusal has to answer
+	// even when the target column has no stage, and an approval has to be
+	// recorded before the run it unlocks begins. The gate decides whether it
+	// applies from the card's own stage, not from a park record, so a park a
+	// dropped delivery never posted is still a gate.
+	//
+	// A card recorded before the gate existed takes its old branch for the
+	// deliveries its history already holds - the stage recorded, nothing
+	// started, nothing said - because that history has no comment in it and a
+	// comment would wedge the replay. A delivery that arrives now is judged
+	// (gatedDelivery), so such a card is gated from its next delivery, not from
+	// its next execution.
+	gated := gatedDelivery(ctx, *state, in, event, patches)
+	var approvedBy string
+	if gated {
+		approval, handled, err := gateMove(ctx, state, in, event)
+		if err != nil {
+			return err
+		}
+		if handled {
+			return nil
+		}
+		if approval != nil {
+			approvedBy = approval.By
+		}
+	}
+
 	policy, configured := in.Columns[column]
 	if !configured {
 		var ignored any
@@ -161,12 +301,54 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		}).Get(actx, &ignored)
 	}
 
+	// A rework is a round of work the card already had: it bumps the attempt
+	// before any key is read, so this round's run, turn and child markers do
+	// not collide with the ones it replaces. At the cap the card records the
+	// stop and starts nothing, because the run that asked for the rework has
+	// already been paid for.
+	verdict, trigger := verdictAdvance, ""
+	if patches.rework {
+		verdict, trigger = classify(*state, in, event)
+	}
+	if verdict == verdictNoop {
+		return nil
+	}
+	if verdict == verdictRework {
+		if state.ReworkStop != nil {
+			return nil
+		}
+		stopped, err := reworkStage(ctx, state, in, event, trigger)
+		if stopped || err != nil {
+			state.Stage = column
+			state.Events++
+			return err
+		}
+	}
+
 	// A stage decision is recorded even when it starts nothing, so the query
 	// shows where the card is and the next event can be judged against it.
 	state.Stage = column
 	state.Events++
+	// The card's first round of work is attempt 1, and it says so from the
+	// moment it enters a stage: a reader comparing the card's attempt with its
+	// run's should not have to know that a zero in the card means one.
+	if state.Attempt < 1 {
+		state.Attempt = 1
+	}
+	attempt := currentAttempt(*state)
 
 	switch policy.Stage.Action {
+	case factory.SquadActionHuman:
+		if !gated {
+			// A delivery already in a history recorded before the gate existed
+			// recorded the stage and did nothing, and that history says so.
+			// Parking would add a comment the replay cannot match.
+			return nil
+		}
+		// A gate parks the card and says who can let it through. It starts
+		// nothing itself: the person's move out is the approval, and the run
+		// the move starts records them.
+		return parkGate(ctx, state, in, column, event)
 	case factory.SquadActionLeader:
 		// The leader stage is its own decision: one turn, validated before any
 		// write. Human stages arrive in a later slice; none does nothing.
@@ -175,14 +357,15 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		}
 		// A plan with no children is an intention nobody carries out. The
 		// tasks become cards and runs here, bounded by the card's budget.
-		return childrenStage(ctx, state, in, patched)
+		return childrenStage(ctx, state, in, patches.childSettlement)
 	case factory.SquadActionAgent:
 	default:
 		return nil
 	}
-	if _, started := state.Runs[column]; started {
-		// One stage starts one run. A second event in the same stage is a
-		// duplicate move, not a request for a second run.
+	if _, started := attemptValue(state.Runs, column, attempt); started {
+		// One attempt starts one run per stage. A second event in the same
+		// stage and attempt is a duplicate move, not a request for a second
+		// run; a rework has its own attempt, so it really starts one.
 		return nil
 	}
 	agent, ok := memberAgent(in.Squad, policy.Stage.Role)
@@ -212,16 +395,23 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	// also its workflow id. Reading it from the state keeps it identical in a
 	// test, where the execution id is the harness's own.
 	claimID := state.ClaimID
+	// The card pins the failure column it will classify this run's outcome
+	// against, so the run lands where the card reads a failure even if the squad
+	// is published again while the run is live.
+	failure, _ := failureColumn(in, column)
 	if err := workflow.ExecuteActivity(actx, (*Activities).StartRun, StartRunRequest{
-		Card:       in.Card,
-		Stage:      column,
-		Role:       policy.Stage.Role,
-		Agent:      agent,
-		ClaimID:    claimID,
-		DeliveryID: event.DeliveryID,
+		Card:          in.Card,
+		Stage:         column,
+		Role:          policy.Stage.Role,
+		Agent:         agent,
+		ClaimID:       claimID,
+		DeliveryID:    event.DeliveryID,
+		Attempt:       attempt,
+		ApprovedBy:    approvedBy,
+		FailureColumn: failure,
 	}).Get(actx, &started); err != nil {
 		return err
 	}
-	state.Runs[column] = started.RunID
+	state.Runs[stageScope(column, attempt)] = started.RunID
 	return nil
 }

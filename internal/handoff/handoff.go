@@ -75,16 +75,64 @@ type Request struct {
 	// PullRequest is the draft pull request the run opened, when one exists.
 	// It is read back from the wrapper's marker by the workflow.
 	PullRequest *PullRequest
+	// StartedColumn is the column the card was in when the run started, which
+	// is the stage the run served. Empty for a run that does not serve a card
+	// stage, such as a public create or a child run.
+	//
+	// A card still there is the run's to move. A card somewhere else has been
+	// moved by a person while the run was live, and that move wins: the handoff
+	// records the intent and moves nothing, so a slow run cannot drag a card
+	// back out of the review a person put it in.
+	StartedColumn string
+	// HumanColumns are the squad's human stage columns pinned at create. A
+	// handoff never moves a card out of one, whatever the run was created with:
+	// a person decides when a card leaves a human stage, so the platform's own
+	// move can never be the delivery a gate reads as an approval. A public
+	// create and a child run carry no started column; this is what keeps them
+	// out of a gate column too.
+	HumanColumns []string
+	// KeptColumn is the column the handoff found the card in when it declined
+	// to move it. Handoff fills it; a caller does not set it.
+	KeptColumn string
+	// KeptAtHuman reports that the card was kept because it sits at a human
+	// stage column, not because a person moved it away from its started
+	// column. Handoff fills it.
+	KeptAtHuman bool
 }
 
 // Outcome records what the handoff did, for the workflow log and for tests.
 type Outcome struct {
-	// Column is the column the card should now be in.
+	// Column is the column the run asked the card to be in.
 	Column string
 	// Moved reports whether a move was attempted.
 	Moved bool
 	// Commented reports whether a comment was attempted.
 	Commented bool
+	// Kept reports that the handoff left the card where it found it: either a
+	// person moved it away from the column the run started in, or it sits at a
+	// human stage column the handoff never moves a card out of.
+	Kept bool
+	// KeptAtHuman reports that the card was kept because it sits at a human
+	// stage column.
+	KeptAtHuman bool
+	// Found is the column the card was in when the handoff read it.
+	Found string
+}
+
+// humanColumn reports whether column is one of the workspace's human stage
+// columns. Comparison is on the trimmed display name the board reports, which
+// is what the squad's stage list names and what the handoff read back.
+func humanColumn(columns []string, column string) bool {
+	column = strings.TrimSpace(column)
+	if column == "" {
+		return false
+	}
+	for _, candidate := range columns {
+		if strings.TrimSpace(candidate) == column {
+			return true
+		}
+	}
+	return false
 }
 
 // Tokens turns a workspace's credentials into a usable token.
@@ -204,7 +252,27 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 			req.Ref.Item,
 		)
 	}
-	if item.Column != column {
+	outcome.Found = item.Column
+	// A card sitting at a human stage column is never the platform's to move,
+	// whatever kind of run this is: the column is pinned at create, and a person
+	// decides when the card leaves it. Keeping it here is what stops the
+	// platform's own delivery from ever being the move a gate reads as an
+	// approval, including for a public create or a child run that carries no
+	// started column.
+	if item.Column != column && humanColumn(req.HumanColumns, item.Column) {
+		outcome.Kept = true
+		outcome.KeptAtHuman = true
+		req.KeptColumn = item.Column
+		req.KeptAtHuman = true
+	}
+	// A card that moved while the run was live belongs to the person who moved
+	// it. The run's own status still lands in the comment, so the board says
+	// what the work did; the column is not overwritten.
+	if started := strings.TrimSpace(req.StartedColumn); started != "" && item.Column != started && !outcome.Kept {
+		outcome.Kept = true
+		req.KeptColumn = item.Column
+	}
+	if item.Column != column && !outcome.Kept {
 		if err := adapter.Move(ctx, req.Ref, column); err != nil {
 			return outcome, classify(fmt.Errorf("move card %s to %q: %w", req.Ref.Item, column, err))
 		}
@@ -380,6 +448,19 @@ func Body(req Request) string {
 	fmt.Fprintf(&b, "- Workspace: `%s`\n", req.WorkspaceID)
 	if req.BudgetUSD > 0 {
 		fmt.Fprintf(&b, "- Budget: $%.4f\n", req.BudgetUSD)
+	}
+	switch {
+	case req.KeptAtHuman && req.KeptColumn != "":
+		fmt.Fprintf(&b,
+			"- The card is in `%s`, a human stage, so the run moved nothing: a person decides when a card leaves that stage.\n",
+			req.KeptColumn,
+		)
+	case req.KeptColumn != "":
+		fmt.Fprintf(&b,
+			"- The card is in `%s`, not the column this run started in, so the run moved nothing: "+
+				"a person moved it while the run was live, and their move wins.\n",
+			req.KeptColumn,
+		)
 	}
 	if req.PullRequest != nil && req.PullRequest.URL != "" {
 		fmt.Fprintf(&b, "- Pull request: <%s>\n", req.PullRequest.URL)

@@ -77,6 +77,17 @@ type Request struct {
 	Role    string
 	Parent  string
 	ClaimID string
+	// Attempt is the card attempt the run serves, and ApprovedBy is the person
+	// who let the card through the gate that unlocked it. Both travel on the
+	// run record; empty and zero mean "no gate was crossed".
+	Attempt    int
+	ApprovedBy string
+	// FailureColumn is the failure column the caller pinned for this run. A
+	// card passes the column it will classify the run's failure against, so the
+	// run and the card cannot read different values across a publish. Empty
+	// resolves the stage's on_failure from the current snapshot, which is what a
+	// public create gets.
+	FailureColumn string
 }
 
 // Result is a created or replayed run and the metric label for it.
@@ -339,13 +350,15 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		ModelSource:   resolved.modelSource,
 		Definition:    resolved.definition,
 		// The adapter names the Sandbox and its pod run-<id>.
-		PodName:   "run-" + id,
-		CreatedAt: now,
-		UpdatedAt: now,
-		Stage:     req.Stage,
-		Role:      req.Role,
-		Parent:    req.Parent,
-		ClaimID:   req.ClaimID,
+		PodName:    "run-" + id,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		Stage:      req.Stage,
+		Role:       req.Role,
+		Parent:     req.Parent,
+		ClaimID:    req.ClaimID,
+		Attempt:    req.Attempt,
+		ApprovedBy: req.ApprovedBy,
 	}
 
 	// The key is minted before the pod exists, so it gets the Sandbox lifetime
@@ -414,7 +427,8 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Namespace:       namespace,
 			Timeout:         plan.Timeout,
 			ApprovalTimeout: plan.ApprovalTimeout,
-			Board:           resolved.boardConfig(),
+			Board:           resolved.boardConfig(req.Stage, req.FailureColumn),
+			HumanColumns:    resolved.humanColumns(),
 			SkillsConfigMap: resolved.skillsConfigMap,
 			MCPServers:      resolved.mcpServers,
 			Repository:      resolved.repository,

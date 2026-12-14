@@ -362,14 +362,26 @@ components:
             commit:
               type: string
               description: The full commit hash the snapshot was published from.
+        attempt:
+          type: integer
+          readOnly: true
+          minimum: 1
+          description: |
+            The card attempt the run serves. The first round of work is 1, and
+            every accepted rework adds one, so a rework of a stage is a second
+            run rather than a replay of the one it replaces. Omitted for a run
+            that a public create started, because no card attempt owns it.
         approved_by:
           type: string
           readOnly: true
           description: |
-            The approver's identity. Always empty today: the user verifier is a
-            static bearer token with no subject, so any holder of the user
-            token can approve and the platform cannot say who did. Populated
-            when Keycloak supplies a subject.
+            The account whose move let a card through a human gate and started
+            this run, as the board reported it. Omitted for a run that crossed
+            no gate. Empty is not a claim that nobody approved: a workspace
+            gate that accepts any board writer records the mover here, and the
+            account is the board's answer, not a verified platform identity.
+            A run started by a public create never has one, because the user
+            verifier is a static bearer token with no subject.
         model_source:
           type: string
           readOnly: true

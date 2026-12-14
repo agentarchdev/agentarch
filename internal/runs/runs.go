@@ -162,10 +162,14 @@ type Run struct {
 	// started: the card that owns it, the stage it serves, the roster role
 	// that asked for it, and the claim that limits a card to one workflow.
 	// They stay empty on a public create, whose body does not carry them.
-	Parent  string  `json:"parent,omitempty"`
-	Stage   string  `json:"stage,omitempty"`
-	Role    string  `json:"role,omitempty"`
-	ClaimID string  `json:"claim_id,omitempty"`
+	Parent  string `json:"parent,omitempty"`
+	Stage   string `json:"stage,omitempty"`
+	Role    string `json:"role,omitempty"`
+	ClaimID string `json:"claim_id,omitempty"`
+	// Attempt is the card attempt that started the run: the first round of
+	// work is 1, and every rework adds one. It scopes the run's idempotency
+	// key, so a rework of a stage is a second run rather than a replay.
+	Attempt int     `json:"attempt,omitempty"`
 	Error   *string `json:"error,omitempty"`
 	// TimeoutSeconds is the execution window the run was created with, after
 	// the workspace policy's default applied. It is read-only and counts from
@@ -275,6 +279,12 @@ type StartRequest struct {
 	// the workspace declares none. The workflow carries it, so a merge during
 	// the run cannot change where the card lands.
 	Board *BoardConfig
+	// HumanColumns are the squad's human stage columns pinned at create. The
+	// handoff never moves a card out of one, whatever kind of run it is: a
+	// public create and a child run carry no started column, and a person
+	// still decides when a card leaves a human stage. A human stage column is
+	// named here whether or not it lists approvers.
+	HumanColumns []string
 	// ApprovalTimeout is how long the workflow waits for an approval decision
 	// before it cancels the run. Zero means the workspace has no approval
 	// gate. The window is a number, not the tree: a mid-run merge cannot

@@ -451,6 +451,20 @@ until a create-time board check exists.
 - **GitHub's filter escaping is unobserved.** This adapter reads by item id and
   does not filter, so the limit does not bite here; a future lookup that
   filters on a field value has to settle it first.
+- **A board is routed only when its workspace publishes a squad, and the route
+  table is built at boot.** The inbound route table maps (provider, project
+  number) to the workspace whose squad owns the board, and it is built once at
+  start (`cmd/control-plane`: "a workspace republished after boot takes effect
+  on the next restart"). Two consequences follow. A workspace whose factory
+  carries a `board:` block but no `squad.yaml` contributes no route at all, so
+  its deliveries are verified, recorded, and then ignored as unrouted — the
+  answer is a 202 and the log line is `webhook ignored an unrouted board`,
+  because a board this deployment does not manage is a normal answer. And a
+  workspace published or republished after the build is not routed until the
+  control plane restarts. Observed on 2026-12-14 while standing up a live card
+  against a real project: the delivery was accepted and ignored with those
+  words, and the snapshot the pointer named carried the board mapping with no
+  squad.
 - **A reused connection to GitHub can fail once.** The adapter uses Go's
   default transport, which keeps an idle connection for 90 seconds while
   GitHub's edge closes its own earlier, so a mutation can find the socket

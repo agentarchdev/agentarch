@@ -113,10 +113,13 @@ the run's current state, `404` for an unknown run, `409` when the run is
 terminal or already running, and `422` for a malformed body. The workflow
 ignores the signal when the workspace has no gate.
 
-`approved_by` is always empty: the user verifier is a static bearer token with
-no subject, so any holder of the user token can approve and the platform
-cannot name the approver. The audit claim is only "someone holding the user
-token"; Keycloak is the prerequisite for the gate to mean a person.
+A run approved through this endpoint records no approver: the user verifier is
+a static bearer token with no subject, so any holder of the user token can
+approve and the platform cannot name them. The audit claim is only "someone
+holding the user token"; Keycloak is the prerequisite for the run API's own
+approval to mean a person. This is separate from a card gate, which reads the
+account from the board's delivery and records it (see "Card attempt and
+approval").
 
 The key's lifetime includes the approval window because the key is minted
 before the run waits: `approval.timeout_seconds + RUN_STARTUP_TIMEOUT +
@@ -132,6 +135,23 @@ the pair answers "which repository and commit produced this run" for its whole
 life. A snapshot published before provenance existed has no annotations; the
 field is omitted rather than filled with invented values. Both fields are
 read-only and the create body never accepts them.
+
+## Card attempt and approval
+
+A run started by a card carries two read-only fields that say where in the
+card's life it sits:
+
+- `attempt` is the card attempt the run serves. The first round of work is 1 and
+  every accepted rework adds one, so two runs of the same stage are told apart by
+  their attempt rather than by their start time.
+- `approved_by` is the login the board reported for the move that took the card
+  out of a human gate, when a gate unlocked the run. It is the board's answer,
+  not a verified platform identity, and a gate whose `approvers` list is empty
+  records whoever the provider called a `User`. A run no gate unlocked omits it,
+  and so does a run created directly through the API.
+
+Both fields come from the card's own delivery and are never accepted on the
+create body. A run created directly through the API has neither.
 
 ## Workflow
 

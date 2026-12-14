@@ -63,6 +63,12 @@ type state struct {
 	// draft makes the card a project draft issue, which has no issue behind it
 	// and therefore no comment target.
 	draft bool
+	// moves counts the successful column writes the stub has taken. A delivery
+	// is the board's report of a move that already happened, not a move, so the
+	// acceptance reads this counter to prove that a step which must move no
+	// column moved none: a park and a refusal post a comment and leave the
+	// column where it is.
+	moves int
 }
 
 type fault struct {
@@ -75,6 +81,10 @@ var options = []option{
 	{ID: "OPT_progress", Name: "In Progress"},
 	{ID: "OPT_review", Name: "Review"},
 	{ID: "OPT_blocked", Name: "Blocked"},
+	// A gate nobody is named on. The acceptance uses it to prove an empty
+	// approvers list still refuses an account the provider does not call a
+	// person; a real project only needs the options its squad names.
+	{ID: "OPT_signoff", Name: "Sign-off"},
 }
 
 // newState starts the stub with one card. The item id is a parameter so the
@@ -107,6 +117,7 @@ func (s *state) snapshot() map[string]any {
 		"project":  map[string]any{"id": projectID, "number": s.number},
 		"item":     s.item,
 		"column":   s.column,
+		"moves":    s.moves,
 		"comments": append([]string(nil), s.comments...),
 		"title":    s.title,
 		"body":     s.body,
@@ -121,6 +132,42 @@ func (s *state) snapshot() map[string]any {
 			return out
 		}(),
 	}
+}
+
+// unknownItem reports whether a mutation names something this board does not
+// serve. The stub holds one card, so a name it does not know is a card that is
+// not on the board: a real board answers that with an error rather than writing
+// to whatever item it happens to hold. A workflow left over from an earlier run
+// names a card from that run, and without this it would write to the current
+// one. Reads are guarded the same way by requestedItem, which is what stops a
+// stale card workflow's comment: the adapter reads the card before it posts.
+func (s *state) unknownItem(nodeID string) (int, bool) {
+	if nodeID == "" || nodeID == s.item || nodeID == issueNodeID {
+		return 0, false
+	}
+	return http.StatusNotFound, true
+}
+
+// requestedItem decodes the item id a read names and reports whether this board
+// holds it. A read for another card answers a null item, the way GitHub answers
+// an id it does not know: a card workflow left over from an earlier acceptance
+// run reads its own old item, and before this check the stub handed it the card
+// this run holds, so its next gate reminder or comment landed on this run's
+// card.
+func requestedItem(st *state, raw json.RawMessage) (string, bool) {
+	var vars struct {
+		Item string `json:"item"`
+	}
+	if err := json.Unmarshal(raw, &vars); err != nil {
+		return "", false
+	}
+	st.mu.Lock()
+	held := st.item
+	st.mu.Unlock()
+	if vars.Item == "" || vars.Item != held {
+		return "", false
+	}
+	return vars.Item, true
 }
 
 // takeFault consumes one injected failure for op, if any is outstanding.
@@ -189,6 +236,7 @@ func newHandler(logger *slog.Logger, st *state) http.Handler {
 	mux.HandleFunc("POST /_reset", func(w http.ResponseWriter, _ *http.Request) {
 		st.mu.Lock()
 		st.column = "Todo"
+		st.moves = 0
 		st.comments = nil
 		st.faults = map[string]fault{}
 		st.children = nil
@@ -257,9 +305,9 @@ func serveGraphQL(logger *slog.Logger, st *state, w http.ResponseWriter, r *http
 	case strings.Contains(body.Query, "addComment"):
 		handleComment(st, w, body.Variables)
 	case strings.Contains(body.Query, "ItemComments"):
-		handleComments(st, w)
+		handleComments(st, w, body.Variables)
 	default:
-		handleItem(st, w)
+		handleItem(st, w, body.Variables)
 	}
 }
 
@@ -283,7 +331,11 @@ func (s *state) typename() string {
 	return "Issue"
 }
 
-func handleItem(st *state, w http.ResponseWriter) {
+func handleItem(st *state, w http.ResponseWriter, raw json.RawMessage) {
+	if _, known := requestedItem(st, raw); !known {
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"item": nil}})
+		return
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
@@ -307,7 +359,11 @@ func handleItem(st *state, w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
-func handleComments(st *state, w http.ResponseWriter) {
+func handleComments(st *state, w http.ResponseWriter, raw json.RawMessage) {
+	if _, known := requestedItem(st, raw); !known {
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"item": nil}})
+		return
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
@@ -352,6 +408,10 @@ func handleMove(logger *slog.Logger, st *state, w http.ResponseWriter, raw json.
 		writeGraphQLError(w, http.StatusBadRequest, "invalid variables")
 		return
 	}
+	if code, known := st.unknownItem(vars.Input.ItemID); known {
+		writeGraphQLError(w, code, "item not found")
+		return
+	}
 	column, ok := optionName(vars.Input.Value.SingleSelectOptionID)
 	if !ok {
 		writeGraphQLError(w, http.StatusUnprocessableEntity, "unknown option")
@@ -360,6 +420,7 @@ func handleMove(logger *slog.Logger, st *state, w http.ResponseWriter, raw json.
 
 	st.mu.Lock()
 	st.column = column
+	st.moves++
 	item := st.item
 	st.mu.Unlock()
 
@@ -376,11 +437,16 @@ func handleComment(st *state, w http.ResponseWriter, raw json.RawMessage) {
 
 	var vars struct {
 		Input struct {
-			Body string `json:"body"`
+			SubjectID string `json:"subjectId"`
+			Body      string `json:"body"`
 		} `json:"input"`
 	}
 	if err := json.Unmarshal(raw, &vars); err != nil {
 		writeGraphQLError(w, http.StatusBadRequest, "invalid variables")
+		return
+	}
+	if code, known := st.unknownItem(vars.Input.SubjectID); known {
+		writeGraphQLError(w, code, "item not found")
 		return
 	}
 	if strings.TrimSpace(vars.Input.Body) == "" {

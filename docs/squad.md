@@ -27,12 +27,23 @@ stages:
     action: agent
     role: writer
     priority: 20
+    on_failure: Blocked
+  - column: Blocked
+    action: agent
+    role: fixer
+    priority: 30
+    on_failure: In Progress
   - column: Review
-    action: none
+    action: human
+    approvers:
+      - octocat
+    priority: 40
 limits:
   max_concurrency: 2
   max_children: 4
   budget_usd: 1.00
+  max_attempts: 3
+  human_timeout_seconds: 86400
 children:
   enabled: true
 ```
@@ -52,15 +63,230 @@ Each column names exactly one actor:
 | `human` | parks the card until a person moves it |
 | `none` | does nothing with the column |
 
+A column name is the board's, with one rule: it must not contain `/`. Every
+per-attempt record is keyed `<column>/<attempt>`, so a column called
+`Review/2` would be read as the second attempt of `Review`, and one of the two
+would answer for the other's run. `squad.yaml` refuses such a name when it is
+published, rather than letting a card find it at its first rework. This refusal
+is new in this slice: a squad that published before with `/` in a column name
+fails to publish until the column is renamed.
+
+`approvers` names are compared without case, and a list that repeats a name
+(`alice`, `Alice`) is refused when the file is published: the file said the same
+thing twice, and the digest should say it once.
+
 `priority` orders the stages a card could move to; `on_failure` names the column
 a failed stage sends the card back to. Every edge must point at a configured
-column and the edges must not cycle.
+column, must name a stage that starts work (an `agent` or `leader` stage), and
+the edges must not cycle. A `human` or `none` column has no run to fail, so it
+cannot declare an edge of its own and an edge cannot point at one: the card
+would land somewhere with nothing to pick it up.
 
 ## Limits
 
 `limits` bounds one card: `max_concurrency` and `max_children` bound live work,
-`budget_usd` bounds the whole card (leader turns plus every child), and
-`max_depth` bounds nesting. A zero limit means the workspace declares none.
+`budget_usd` bounds the whole card (leader turns plus every child), `max_depth`
+bounds nesting, and `max_attempts` bounds rework. A zero limit means the
+workspace declares none, except `max_attempts`, which defaults to 3 and cannot
+exceed 8: a card that has been sent back twice needs a person to read it, not a
+third round trip.
+
+## Human gates
+
+A stage with `action: human` parks the card. Moving a card into that column
+starts nothing: the card records the park and posts one comment naming who can
+let it through. The move *out* is the approval.
+
+| Sender | Accepted when |
+|---|---|
+| a person on `approvers` | always |
+| a person, with `approvers` empty | always: an empty list means any person with write access to the board |
+| a person not listed | never; the card stays parked and says so |
+| a bot, an `Organization`, a `Mannequin` | only when `approvers` names it (for example `dependabot[bot]`) |
+| any of the above with no `approvers` | never, unless it is a person |
+| no sender, or a sender whose type the delivery omits | never: the platform cannot say who moved the card, so the card parks and asks |
+
+"Person" is the provider's own answer, `sender.type` = `User`; nothing else is
+read as one. A login is not evidence on its own: every automation that writes
+through a token has one, and so does this platform (see below). A login ending
+in `[bot]` is a bot whatever type arrived with it. An empty `approvers` list is
+deliberately not "any sender": an account that crosses a gate by default is not
+a gate.
+
+The gate judges the move, not the park. A delivery that leaves a human column is
+checked against that column's approvers whether or not the card recorded the
+park: a park delivery the hook dropped, and a card the platform first saw already
+sitting in a human column, are judged by the column the card itself records. A
+refused move on one of those records the park it found and asks, so the board and
+the card agree about where the card is waiting.
+
+A refused move posts one comment and changes nothing else. The card is not moved
+back, because a board write on an unverified decision is the thing the gate
+exists to prevent, and an unapproved move may be a mistake or a revert someone
+meant. A delivery whose `from` is not the parked column is refused the same way:
+the card is waiting for the gate column to be left, not for any delivery to
+arrive.
+
+### A card recorded before this slice
+
+A card whose history was recorded before the gate existed is gated from its
+next delivery. The version question is asked once per delivery: a delivery the
+history already holds was answered by the old code and keeps the branch that
+history recorded - a human column recorded the stage, started nothing and said
+nothing, and the move out was an ordinary delivery - while a delivery that
+arrives now gets the gate: a move out of a human column is checked against that
+column's approvers, and a move into one parks the card and names them.
+
+Why per delivery: the old history already holds a delivery into a human column
+with no comment after it, and a gate answering that same delivery would post a
+park comment the replay cannot find. The workflow would fail with a
+non-determinism error and the card would wedge with no way forward. The
+per-delivery version marker is what lets the recorded deliveries replay exactly
+as they were recorded while a delivery no history holds yet is judged.
+Replaying `internal/cardworkflow/testdata/pre-slice-human-history.json` - a
+pre-slice capture of a card that entered and left a human column - is part of
+the test suite for that reason.
+
+So a card sitting at a human column when the slice lands is gated on its next
+move out, which is the migration row: a card whose `Stage` is a human column but
+has no `Gate` is read as parked. Its next handoff also writes the decision into
+the carried state, and from that execution on the gate is the bit every new
+card carries. A card that never moves again is not judged by anything.
+
+`limits.human_timeout_seconds` arms one reminder. The reminder is a status line
+in the card's comment thread: it never advances the card, never records an
+approval, and never starts anything. A squad that declares no timeout waits
+quietly.
+
+When the approval is accepted, the person who made it is recorded as
+`approved_by` on the run the approval starts, and the card's `card` query keeps
+the decision log.
+
+### Telling the platform's move from a person's move
+
+The platform moves cards too, and it does it with the workspace's board
+credential. In a workspace using a static token that credential belongs to a
+person's account, so the board reports the platform's move as
+`actor_type: User` under that login: the board alone cannot tell a person's move
+from the platform's, and neither can the gate.
+
+What makes that safe is that the platform's own move never crosses a gate:
+
+- The only board writer in the platform is the run handoff. Nothing else calls
+  the board's move.
+- The handoff never moves a card out of a human stage column. Every run carries
+  the workspace's human columns, pinned at create - a run a card started, a
+  public create through the run API, and a child run - and a card sitting at a
+  human column is left where it is, whether or not the run carries a started
+  column. A run never starts in a human column either, because a human stage
+  parks the card instead of starting work.
+- For a run a card started, the handoff moves a card only while the card is
+  still in the column the run started in. A card a person moved is left where
+  the person put it, whatever column that is, and the comment says which column
+  that was. This holds in every workspace that serves a card stage, not only in
+  workspaces with human stages: before this slice the run's landing column won
+  a person's mid-run move, and now the person's column does.
+
+A person can read those facts off the card: the platform's move arrives with a
+comment on the card naming the run, its status and the column it moved the card
+to; a move the platform declined says "the run moved nothing" and says why -
+the column a person used, or the human stage the card sits at; and a card that
+left the column its run started in has a comment from that run saying so.
+Anything else that moves a card is someone's own action on the board.
+
+The limit that follows: where the workspace's board credential is a person's
+token, the account a gate records is that person. A gate is then only as strong
+as the distinctness of the credentials - anyone who can use that token can move
+a card out of a gate and be recorded as the token's owner. A workspace that owns
+human gates should give the platform its own App credential ("the App credential
+question" in `docs/board-integration.md`), so a person's approval and the
+platform's move are different accounts and both can be read off the board. The
+platform does not require it: a token workspace gets a gate that still refuses
+bots, unknown senders and unlisted people, and it records the token's owner.
+
+### What the gate does not do
+
+- It does not read approvals recorded on the run. The run API can report a
+  `waiting_for_approval` window with its own approver, and that is separate: a
+  card gate is decided only by the board move that leaves the gate column.
+- It does not reopen a closed claim. A card whose workflow has ended is not
+  restarted by a later move, and the gate does not change that.
+- It does not rework a child card. A child's run ending badly is reported to the
+  parent's children ledger; attempts and gates apply to the card the board
+  carries.
+
+## Rework and attempts
+
+A card's *attempt* is one round of work: 1 for the first, one more for every
+accepted rework. The card carries it in its state, so a rework starts fresh
+runs, leader turns and children without colliding with the work it replaces.
+Run keys and leader-turn keys become `<column>/<attempt>` from the second attempt
+on, and a child's marker becomes `<claim>/<attempt>/<key>` the same way. The
+first attempt keeps the bare `<column>` key and the `<claim>/<key>` marker, which
+is the shape every card and issue created before this existed already has, so
+those still resolve and a retried first start replays the run it made. A record
+written before attempts reads as attempt 1; nothing is rewritten.
+
+A run's failure lands the card on its stage's effective failure column: the
+stage's `on_failure` when it names one, and the workspace's `failure_column`
+otherwise. The card passes the column it will classify the run's outcome against
+in the request that starts the run, and the run pins that value instead of
+resolving it from the snapshot it is created with. So a squad published between
+the card's first delivery and the run's create cannot make the card and the run
+read different failure columns: they pin one value, at one moment, and both
+carry it. A create that no card asked for - the public run API - pins the stage's
+value from the snapshot it resolves.
+
+The delivery that follows a stage is classified as data, in this order:
+
+1. **The failure edge.** A move from a stage to that stage's failure column is a
+   failure rework, even when the target stage has not run this attempt.
+2. **A stage this attempt already ran.** A move back to a stage whose run or
+   leader turn this attempt already started is a rejection: a person sent the
+   work back.
+3. **Anything else** advances the card into the target stage.
+
+Either rework bumps the attempt and starts the target stage under the new one.
+At `limits.max_attempts` the card refuses before any side effect: nothing
+starts, the run that asked for the rework has already been paid for, one comment
+says which stage and cap stopped it, and the card records `ReworkStop`. A card
+that stopped does not rework again: a later delivery that would be a rework
+starts nothing and says nothing new. It can still advance: a person who moves
+the card on to a stage this attempt has not run gets that stage's run, because
+moving forward is a person's decision rather than another round trip.
+
+The cap is pinned on the card when it starts, with the squad it was started
+with, so raising `limits.max_attempts` in `squad.yaml` does not lift it for a
+card that is already running. The way out for a stopped card is the one above:
+a person moves it on.
+
+### The card reads its outcome from the board, not from the run store
+
+A child card's outcome is different: the card starts each child run, keeps its
+id in the children ledger, and reads that run's status from the run store
+(`children.go`, the ledger's `runs` entry). It knows how a child ended without
+asking the board.
+
+A card's own stage run is not like that. The card starts the run and stops
+watching; the run's handoff moves the card, and the delivery that move produces
+is the only thing the card ever reads. Nothing in the workflow polls the run it
+started, and no timer replaces that delivery.
+
+What follows, stated plainly, because it is a limit of the design as approved: a
+workspace whose webhook is down, misconfigured, or filtered to drop the
+platform's own actor leaves a finished run's card where it lies. The run record
+and the card comment both say what happened, the board shows the move, and the
+card still sits on the stage it ran — no rework, no failure classification, no
+`ReworkStop`, and no timer that would notice. It stays that way until a person
+moves the card, at which point the card classifies that move against the state it
+kept. The same is true of an approval: the move out of the gate column is the
+only evidence a gate accepts, and a filter that drops it leaves the card parked
+even though the board moved it.
+
+The delivery is also the board's *report* of a move, not the move itself: the
+card never writes the column a delivery names, so an arrival it has to record
+it records only in its own state. That is why an acceptance check asserts the
+board's column after a refusal, not the column the refused delivery named.
 
 ## Children
 

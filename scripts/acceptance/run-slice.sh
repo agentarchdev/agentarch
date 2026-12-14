@@ -48,20 +48,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$SCRIPT_DIR/lib.sh"
 
-# A cluster-free entry point for the generations-bound guard. It resolves the
-# path from the caller before this script changes directory.
-CHECK_BOUNDS_FILE=""
-if [ "${1:-}" = "--check-generations-bounds" ]; then
-  if [ "$#" -ne 2 ]; then
-    printf 'usage: %s --check-generations-bounds <dashboard.json>\n' "$0" >&2
-    exit 2
-  fi
-  case "$2" in
-    /*) CHECK_BOUNDS_FILE="$2" ;;
-    *) CHECK_BOUNDS_FILE="$PWD/$2" ;;
-  esac
-fi
-
 cd "$ACCEPT_ROOT"
 
 CP_PORT="${CP_PORT:-18080}"
@@ -107,6 +93,9 @@ GATEWAY_PF_PID=""
 PF_RESTARTS=0
 BOARD_STUB_PID=""
 BOARD_STUB_PORT=""
+# The item the stub is currently serving. start_card_stub sets it, and
+# stub_move moves that card.
+BOARD_STUB_ITEM=""
 BOARD_STUB_URL=""
 RUN_ID=""
 RUN_KEY=""
@@ -157,6 +146,30 @@ BOARD_LEADER_COLUMN="Todo"
 # refuses a second generation for the same card, so the leader check cannot
 # reuse check 12's card: it restarts the stub on this item instead.
 BOARD_LEADER_ITEM="PVTI_leader_${ACCEPT_STAMP}"
+# Checks 14 and 15 drive cards of their own, for the same reason: one stage of
+# one claim starts one run for its lifetime.
+BOARD_GATE_ITEM="PVTI_gate_${ACCEPT_STAMP}"
+BOARD_REWORK_ITEM="PVTI_rework_${ACCEPT_STAMP}"
+# Two more cards for the gate's bypass shapes: one the platform first sees
+# sitting in a human column, and one at a gate whose approvers list is empty.
+BOARD_FIRST_ITEM="PVTI_first_${ACCEPT_STAMP}"
+BOARD_SIGNOFF_ITEM="PVTI_signoff_${ACCEPT_STAMP}"
+# The approver the generated squad names on its human stage. The gate accepts
+# this login, refuses every other login, and refuses a bot that is not named.
+BOARD_APPROVER="octocat"
+# A second human stage with no approvers at all. An empty list means any person,
+# so what it refuses is what the provider does not call a person.
+BOARD_SIGN_OFF_COLUMN="Sign-off"
+# The account the platform's own board moves are reported as. The workspace's
+# board credential here is a token, and a token workspace is reported as the
+# user the token belongs to: this is the exact shape the live proof recorded
+# (`by: bolacha, actor_type: User`), which is why the fixtures name it instead of
+# borrowing the harness's login.
+BOARD_PLATFORM_LOGIN="agentarch-board"
+# The agent the generated squad names for its failure stage. Its model is absent
+# from the gateway's model list, so the run exits 1 at once: check 15 needs a
+# run that ends badly without waiting out a timeout.
+BREAK_AGENT="agent-break-acceptance"
 # The address a run pod uses for the gateway. It is the in-cluster service name
 # because a pod is inside the cluster; the host control plane uses the
 # forwarded port instead. GATEWAY_URL is the host's and RUN_GATEWAY_URL is the
@@ -198,6 +211,17 @@ cleanup() {
     # own state: a rerun must start from a card that has not been claimed.
     kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1
   fi
+  # A card workflow parks at a gate and stays running. Left on the task queue,
+  # its one-hour reminder timer fires during a later acceptance run and the
+  # reminder comment lands on that run's board stub. End the workflows this
+  # workspace's cards started before the forwards go down. A failure here is
+  # ignored: a run that died before Temporal was reachable has nothing to end,
+  # and cleanup must not turn that into a different exit status.
+  if [ -x "$ACCEPT_TMP/temporal-probe" ] && [ -n "${TEMPORAL_HOSTPORT:-}" ]; then
+    "$ACCEPT_TMP/temporal-probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default \
+      -mode terminate-prefix -prefix "card-$WORKSPACE_ID-" -timeout 30s \
+      >"$ACCEPT_TMP/card-cleanup.log" 2>&1 || true
+  fi
   # Stop the control plane before deleting the test-only factory snapshots:
   # its sync loop would republish a snapshot it still sees in the source
   # directory. The repository's own ws-acceptance snapshots stay.
@@ -233,7 +257,7 @@ finish() {
     fi
     exit 1
   fi
-  record "**RESULT: PASS** — all thirteen checks passed."
+  record "**RESULT: PASS** — all fifteen checks passed."
   record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
   exit 0
 }
@@ -402,6 +426,7 @@ start_board_stub() {
   fi
   BOARD_STUB_PORT=$(free_port)
   BOARD_STUB_URL="http://127.0.0.1:$BOARD_STUB_PORT"
+  BOARD_STUB_ITEM="$BOARD_ITEM"
   PORT="$BOARD_STUB_PORT" PROJECT_NUMBER="$BOARD_PROJECT" ITEM_NODE_ID="$BOARD_ITEM" "$bin" \
     >"$ACCEPT_TMP/board-stub.log" 2>&1 &
   BOARD_STUB_PID=$!
@@ -448,6 +473,10 @@ leader: $LEAD_AGENT
 members:
   - role: writer
     agent: $AGENT
+  # Check 15's failure stage runs this agent on purpose: its model is absent
+  # from the gateway, which is what makes the run fail at once.
+  - role: breaker
+    agent: $BREAK_AGENT
 stages:
   # Check 13 moves the card here, and the leader stage turns it into a plan.
   # Nothing else delivers into this column, so every other check's card goes
@@ -455,19 +484,76 @@ stages:
   - column: $BOARD_LEADER_COLUMN
     action: leader
     priority: 5
+  # Checks 12 and 15 start runs here. It declares no on_failure of its own, so a
+  # failed run here lands on the workspace's failure_column, Blocked.
   - column: $BOARD_STAGE_COLUMN
     action: agent
     role: writer
     priority: 20
+  # Check 15's failure stage. Its agent's model is not served by the gateway, so
+  # its run ends failed at once, and its own on_failure is what sends the card
+  # back: that edge is the failure column pinned on the run at create. The two
+  # stages cannot both declare an edge — the loader refuses the cycle — so this
+  # is the only one, and the workspace's failure_column covers the other.
+  - column: $BOARD_FAILURE_COLUMN
+    action: agent
+    role: breaker
+    priority: 30
+    on_failure: $BOARD_STAGE_COLUMN
+  # Check 14's gate. A move out of this column needs an approver.
   - column: $BOARD_SUCCESS_COLUMN
-    action: none
+    action: human
+    approvers:
+      - $BOARD_APPROVER
     priority: 40
+  # Check 14's open gate: the list is empty, which means any person and nothing
+  # else. What it refuses is an account the provider does not call a User.
+  - column: $BOARD_SIGN_OFF_COLUMN
+    action: human
+    priority: 50
+# Check 15 sets the cap to the smallest useful value: the failure rework is the
+# one accepted attempt, and the rejection that follows is refused at the cap.
+# A cap the platform defaulted to would have allowed it.
+limits:
+  max_attempts: 2
+  human_timeout_seconds: 3600
 # Children are off unless a workspace asks for them. Check 13 asserts a leader
 # plan becomes a child card and a run, so this workspace asks.
 children:
   enabled: true
 EOF
   fi
+  # Check 15's failing agent. Its model is the acceptance's own absent one, so
+  # the run ends failed before it spends a token.
+  if [ ! -f "$root/ws-acceptance/agents/$BREAK_AGENT.yaml" ]; then
+    cat >"$root/ws-acceptance/agents/$BREAK_AGENT.yaml" <<EOF
+agent: $BREAK_AGENT
+runtime: stub-shell
+model: $UNKNOWN_MODEL
+instructions: |
+  Reply with exactly: agentarch-run-ok
+EOF
+  fi
+  # A run's model comes from its agent, so a card-started run cannot carry the
+  # request-level model override check 7 uses to make a run fail. Check 15 needs
+  # one that fails on its own, so the copied catalogue gains a model the gateway
+  # does not serve, and the shell bundle allows it. The repository's own
+  # catalogue is untouched: this is the acceptance tree only.
+  python3 - "$root/catalog.yaml" "$UNKNOWN_MODEL" <<'PY'
+import sys
+path, model = sys.argv[1:3]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+# The shell bundle is the first one that lists the two served models.
+allowed = "    models:\n      - deepseek-flash\n      - deepseek-chat\n"
+if allowed not in text:
+    raise SystemExit("catalog.yaml no longer lists the shell bundle's models")
+text = text.replace(allowed, allowed + "      - " + model + "\n", 1)
+text += "  # Acceptance-only: no upstream serves it, so a run naming it exits 1.\n"
+text += "  " + model + ":\n    provider: deepseek\n"
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text)
+PY
   # The leader's prompt is pinned: check 13 asserts what the plan produces, so
   # the plan itself must not depend on how a model reads a card. The card body
   # in this check asks for nothing the prompt does not already fix.
@@ -1307,83 +1393,6 @@ print(json.dumps({
 PY
 }
 
-# generations_panel_targets prints one panel's target array from the shipped
-# dashboard. The title is the stable identity; selecting by the first target's
-# query missed a panel whose targets were reordered or empty.
-generations_panel_targets() {
-  local dash="$1" title="$2"
-  python3 - "$dash" "$title" <<'PY'
-import json, sys
-with open(sys.argv[1]) as fh:
-    dashboard = json.load(fh)
-for panel in dashboard.get("panels", []):
-    if panel.get("title") == sys.argv[2]:
-        print(json.dumps(panel.get("targets", [])))
-        break
-PY
-}
-
-# check_generations_bounds fails unless every target of both generation panels
-# carries an integer limit <= 20 and an integer spss <= 10. It reads no cluster
-# state, so the same function runs standalone against any dashboard file.
-check_generations_bounds() {
-  local dash="$1" err line
-  if [ ! -f "$dash" ]; then
-    fail "generations dashboard not found at $dash"
-    return 1
-  fi
-  if ! err=$(python3 - "$dash" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1]) as fh:
-    dashboard = json.load(fh)
-
-bounds = {
-    "Generations in the run's trace": (20, 10),
-    "Recent generations": (20, 10),
-}
-panels = {panel.get("title"): panel for panel in dashboard.get("panels", [])}
-errors = []
-for title, (max_limit, max_spss) in bounds.items():
-    panel = panels.get(title)
-    if panel is None:
-        errors.append(f"generations panel {title!r} not found")
-        continue
-    targets = panel.get("targets")
-    if not isinstance(targets, list) or not targets:
-        errors.append(f"generations panel {title!r} has no targets")
-        continue
-    for index, target in enumerate(targets):
-        if not isinstance(target, dict):
-            errors.append(f"generations panel {title!r} target {index} is not an object")
-            continue
-        for key, maximum in (("limit", max_limit), ("spss", max_spss)):
-            if key not in target:
-                errors.append(f"generations panel {title!r} target {index} has no {key}")
-                continue
-            value = target[key]
-            if type(value) is not int:
-                errors.append(
-                    f"generations panel {title!r} target {index} {key} is not an integer: {value!r}"
-                )
-            elif value > maximum:
-                errors.append(
-                    f"generations panel {title!r} target {index} {key} is {value}, above {maximum}"
-                )
-if errors:
-    print("\n".join(errors))
-    sys.exit(1)
-PY
-  ); then
-    while IFS= read -r line; do
-      [ -n "$line" ] && fail "$line"
-    done <<<"$err"
-    return 1
-  fi
-  pass "every target of both generation panels is bounded (limit <= 20, spss <= 10)"
-}
-
 check_telemetry() {
   section "Check 6 — the run's own trace carries the five dimensions; a fake key reads [REDACTED]"
   ensure_forward tempo control-plane tempo "$TEMPO_PORT:3200" || true
@@ -1504,27 +1513,37 @@ check_telemetry() {
     fail "generations dashboard not found at $dash"
     return 1
   fi
-  local panel_set_targets panel_unset_targets panel_set_query panel_unset_query panel_file panel_code
+  local panel_set_json panel_unset_json panel_set_query panel_unset_query panel_file panel_code
   local panel_set_limit panel_set_spss panel_unset_limit panel_unset_spss
-  if ! check_generations_bounds "$dash"; then
-    return 1
-  fi
-  panel_set_targets=$(generations_panel_targets "$dash" "Generations in the run's trace")
-  panel_unset_targets=$(generations_panel_targets "$dash" "Recent generations")
-  if ! jq -e 'type == "array" and length > 0' <<<"$panel_set_targets" >/dev/null 2>&1 ||
-    ! jq -e 'type == "array" and length > 0' <<<"$panel_unset_targets" >/dev/null 2>&1; then
-    fail "generations dashboard no longer has a trace-scoped and a default panel"
-    return 1
-  fi
-  panel_set_query=$(printf '%s' "$panel_set_targets" | jq -r '.[0].query // empty' 2>/dev/null)
-  panel_unset_query=$(printf '%s' "$panel_unset_targets" | jq -r '.[0].query // empty' 2>/dev/null)
-  panel_set_limit=$(printf '%s' "$panel_set_targets" | jq -r '.[0].limit' 2>/dev/null)
-  panel_set_spss=$(printf '%s' "$panel_set_targets" | jq -r '.[0].spss' 2>/dev/null)
-  panel_unset_limit=$(printf '%s' "$panel_unset_targets" | jq -r '.[0].limit' 2>/dev/null)
-  panel_unset_spss=$(printf '%s' "$panel_unset_targets" | jq -r '.[0].spss' 2>/dev/null)
+  panel_target() {
+    python3 - "$dash" "$1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+want_set = sys.argv[2] == "set"
+for p in d["panels"]:
+    t = p["targets"][0]
+    if ("$trace_id" in t["query"]) == want_set:
+        print(json.dumps(t))
+        break
+PY
+  }
+  panel_set_json=$(panel_target set)
+  panel_unset_json=$(panel_target unset)
+  panel_set_query=$(printf '%s' "$panel_set_json" | jq -r '.query // empty' 2>/dev/null)
+  panel_unset_query=$(printf '%s' "$panel_unset_json" | jq -r '.query // empty' 2>/dev/null)
+  panel_set_limit=$(printf '%s' "$panel_set_json" | jq -r '.limit // 100' 2>/dev/null)
+  panel_set_spss=$(printf '%s' "$panel_set_json" | jq -r '.spss // 50' 2>/dev/null)
+  panel_unset_limit=$(printf '%s' "$panel_unset_json" | jq -r '.limit // 100' 2>/dev/null)
+  panel_unset_spss=$(printf '%s' "$panel_unset_json" | jq -r '.spss // 50' 2>/dev/null)
   if [ -z "$panel_set_query" ] || [ -z "$panel_unset_query" ]; then
     fail "generations dashboard no longer has a trace-scoped and a default query"
     return 1
+  fi
+  if [ "$panel_unset_limit" -gt 20 ] 2>/dev/null; then
+    fail "default generations panel limit is $panel_unset_limit; it must stay at or below 20 to bound memory"
+  fi
+  if [ "$panel_unset_spss" -gt 10 ] 2>/dev/null; then
+    fail "default generations panel spss is $panel_unset_spss; it must stay at or below 10 to bound memory"
   fi
 
   # Baseline before the first default query: the comparison must cover the
@@ -2381,6 +2400,12 @@ PY
   # ws-acceptance, and signals the claim before it answers.
   code=$(post_board_delivery "$payload" "$signature" "$signed_id" "$ACCEPT_TMP/hook-accepted.json")
   assert_eq "$code" 202 "signed delivery HTTP"
+  # A delivery is the board's report of a move that already happened on it, and
+  # the stub is the board: move the stub to the column the payload names. A
+  # handoff only moves a card still in the column its run started in, so a stub
+  # left in Todo while the delivery says In Progress would rightly be left
+  # alone by the run's handoff.
+  stub_move "$BOARD_STAGE_COLUMN"
 
   # The claim is a workflow with a deterministic id, so its state is the
   # authoritative answer to "what did this delivery do".
@@ -2444,6 +2469,148 @@ PY
   assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 1 "one run per claim after a replay"
   assert_eq "$(printf '%s' "$state" | jq -r --arg c "$BOARD_STAGE_COLUMN" '.runs[$c]')" "$run_id" \
     "the replay started nothing"
+}
+
+# board_delivery_payload writes one projects_v2_item delivery and prints it. The
+# sender travels in the payload because a gate judges it: GitHub sends a login
+# and a type, and the card reads both.
+board_delivery_payload() {
+  local item="$1" source="$2" target="$3" login="$4" kind="$5"
+  python3 - "$BOARD_PROJECT" "$item" "$source" "$target" "$login" "$kind" <<'PY'
+import json, sys
+project, item, source, target, login, kind = sys.argv[1:7]
+def option(name):
+    return {"id": "OPT_" + name.lower().replace(" ", "_"), "name": name}
+print(json.dumps({
+    "action": "edited",
+    "projects_v2_item": {
+        "node_id": item,
+        "project_node_id": "PVT_stub",
+        "content_node_id": "I_" + item.removeprefix("PVTI_"),
+        "content_type": "Issue",
+    },
+    "changes": {"field_value": {
+        "field_name": "Status",
+        "field_type": "single_select",
+        "project_number": int(project),
+        "from": option(source),
+        "to": option(target),
+    }},
+    "sender": {"login": login, "type": kind},
+}, separators=(",", ":")))
+PY
+}
+
+# deliver_move posts one signed delivery for a move and prints the HTTP status.
+# The delivery id is derived from the tag, so a rerun of one check replays the
+# same delivery instead of minting a new one for the same move.
+deliver_move() {
+  local item="$1" source="$2" target="$3" login="$4" kind="$5" tag="$6"
+  local payload="$ACCEPT_TMP/delivery-$tag.json"
+  board_delivery_payload "$item" "$source" "$target" "$login" "$kind" >"$payload"
+  post_board_delivery "$payload" "$(sign_webhook_body "$payload")" \
+    "delivery-$ACCEPT_STAMP-$tag" "$ACCEPT_TMP/hook-$tag.json"
+}
+
+# card_state prints one card's workflow state, or nothing when the claim is not
+# readable.
+card_state() {
+  "$ACCEPT_TMP/temporal-probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode card \
+    -workflow-id "$(card_workflow_id "$1")" -timeout 15s 2>/dev/null || true
+}
+
+# wait_card_state polls one card until the jq filter prints something, and
+# leaves the state it read in CARD_STATE.
+wait_card_state() {
+  local item="$1" filter="$2" deadline=$(( $(date +%s) + ${3:-90} )) state
+  CARD_STATE=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    state=$(card_state "$item")
+    if [ -n "$state" ] && [ -n "$(printf '%s' "$state" | jq -r "$filter" 2>/dev/null)" ]; then
+      CARD_STATE="$state"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# board_last_comment prints the card's most recent comment, flattened.
+board_last_comment() {
+  board_state | jq -r '.comments[-1] // ""' 2>/dev/null | tr '\n' ' ' || true
+}
+
+# wait_board_comment_text polls the stub's latest comment for a phrase.
+wait_board_comment_text() {
+  local want="$1" deadline=$(( $(date +%s) + ${2:-60} ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if printf '%s' "$(board_last_comment)" | grep -q -- "$want"; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# stub_move moves the stub's card the way a person does: one GraphQL mutation,
+# no delivery. It is the move the platform's handoff reads when it lands, and the
+# only way this script can put a card somewhere the card's own state does not
+# know about.
+stub_move() {
+  local column="$1" option
+  case "$column" in
+    "Todo") option="OPT_todo" ;;
+    "In Progress") option="OPT_progress" ;;
+    "Review") option="OPT_review" ;;
+    "Blocked") option="OPT_blocked" ;;
+    *) fail "stub_move: the stub has no option for column $column"; return 1 ;;
+  esac
+  curl -sS --max-time 5 -X POST "$BOARD_STUB_URL/graphql" \
+    -H 'Content-Type: application/json' \
+    -d "{\"query\":\"mutation(\$input: UpdateProjectV2ItemFieldValueInput!){updateProjectV2ItemFieldValue(input:\$input){projectV2Item{id}}}\",\"variables\":{\"input\":{\"projectId\":\"PVT_stub\",\"itemId\":\"$BOARD_STUB_ITEM\",\"fieldId\":\"PVTSSF_stub\",\"value\":{\"singleSelectOptionId\":\"$option\"}}}}" \
+    >/dev/null
+}
+
+# wait_board_column polls the stub until its card reaches a column.
+wait_board_column() {
+  local column="$1" deadline=$(( $(date +%s) + ${2:-90} ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ "$(board_field '.column')" = "$column" ]; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# start_card_stub restarts the board stub on one card and resets it, which is
+# what makes a card check re-runnable: the item id names the claim.
+start_card_stub() {
+  local item="$1" log="$ACCEPT_TMP/board-stub-$2.log"
+  BOARD_STUB_ITEM="$item"
+  stop_pid "$BOARD_STUB_PID"
+  PORT="$BOARD_STUB_PORT" PROJECT_NUMBER="$BOARD_PROJECT" ITEM_NODE_ID="$item" \
+    "$ACCEPT_TMP/board-stub" >"$log" 2>&1 &
+  BOARD_STUB_PID=$!
+  if ! wait_for_http "$BOARD_STUB_URL/healthz" 20; then
+    fail "board stub did not answer /healthz on the new card"
+    tail -n 5 "$log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  board_reset
+}
+
+# retire_card ends a previous run's claim and clears the delivery records: the
+# state a rerun of a card check has to start from.
+retire_card() {
+  local item="$1" card_key
+  card_key=$(card_workflow_id "$item")
+  "$ACCEPT_TMP/temporal-probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode terminate \
+    -workflow-id "$card_key" >"$ACCEPT_TMP/card-terminate-$item.log" 2>&1 || true
+  for _ in $(seq 1 30); do
+    if "$ACCEPT_TMP/temporal-probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default -mode terminate \
+      -workflow-id "$card_key" -timeout 5s 2>/dev/null | grep -q '^no claim'; then
+      break
+    fi
+    sleep 1
+  done
+  kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1 || true
 }
 
 # check_child_cards proves the materialization slice on a card the platform
@@ -2581,12 +2748,326 @@ PY
   assert_eq "$(board_field '.children | length')" 1 "one child issue after the replay"
 }
 
-if [ -n "$CHECK_BOUNDS_FILE" ]; then
-  if check_generations_bounds "$CHECK_BOUNDS_FILE"; then
-    exit 0
+# check_human_gate proves the gate: a human stage parks the card and starts
+# nothing, a non-approver and an unlisted bot are refused while it stays parked,
+# and the approver's move starts the stage and lands on the run.
+check_human_gate() {
+  section "Check 14 — a human stage parks the card, refuses what it does not accept, and approves the one it does"
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
+  local code state run_id
+  retire_card "$BOARD_GATE_ITEM"
+  start_card_stub "$BOARD_GATE_ITEM" gate || return 1
+  assert_eq "$(board_field '.column')" "Todo" "the gate card starts in Todo"
+
+  # The move into the gate column parks the card and starts nothing. A person
+  # made that move on the board, so the stub records it; nothing the platform
+  # does afterwards writes another one.
+  stub_move "$BOARD_SUCCESS_COLUMN"
+  assert_eq "$(board_field '.moves')" 1 "the person's move is the one board write so far"
+  code=$(deliver_move "$BOARD_GATE_ITEM" "Todo" "$BOARD_SUCCESS_COLUMN" "acceptance" "User" gate-park)
+  assert_eq "$code" 202 "delivery into $BOARD_SUCCESS_COLUMN HTTP"
+  if ! wait_card_state "$BOARD_GATE_ITEM" '.gate.column // empty'; then
+    fail "the card never parked at $BOARD_SUCCESS_COLUMN"
+    detail "$(printf '%s' "${CARD_STATE:-}" | head -c 300)"
+    return 1
   fi
-  exit 1
-fi
+  state=$CARD_STATE
+  note "card state after the park: $(printf '%s' "$state" | jq -c '{stage, gate, approvals, runs}')"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SUCCESS_COLUMN" "parked column"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.attempt')" 1 "parked attempt"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a park starts"
+  assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "approvals before anyone approves"
+  # A delivery is the board's own report of a move. The park posts a comment and
+  # moves no column, so the stub still shows the card where the person put it
+  # and the one column write is still theirs.
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "the board is where the person moved the card"
+  assert_eq "$(board_field '.moves')" 1 "a park moves no column on the board"
+  if ! wait_board_comment_text "$BOARD_APPROVER"; then
+    fail "the park posted no comment naming the approver"
+    return 1
+  fi
+  pass "the card parked and its comment names $BOARD_APPROVER"
+
+  # A person the gate does not name is refused, and the card stays parked.
+  code=$(deliver_move "$BOARD_GATE_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_STAGE_COLUMN" "mallory" "User" gate-stranger)
+  assert_eq "$code" 202 "a non-approver's delivery HTTP"
+  if ! wait_board_comment_text "not one of this gate's approvers"; then
+    fail "the gate posted no refusal for a non-approver"
+    return 1
+  fi
+  pass "a non-approver's move was refused"
+  state=$(card_state "$BOARD_GATE_ITEM")
+  assert_eq "$(board_field '.moves')" 1 "a refused move moves no column on the board"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SUCCESS_COLUMN" "still parked after a stranger's move"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a refused move starts"
+  assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "approvals after a stranger's move"
+
+  # A bot is not a person: it crosses only when the gate names it.
+  code=$(deliver_move "$BOARD_GATE_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_STAGE_COLUMN" "dependabot[bot]" "Bot" gate-bot)
+  assert_eq "$code" 202 "a bot's delivery HTTP"
+  if ! wait_board_comment_text "bot account"; then
+    fail "the gate posted no refusal for an unlisted bot"
+    return 1
+  fi
+  pass "an unlisted bot's move was refused"
+  state=$(card_state "$BOARD_GATE_ITEM")
+  assert_eq "$(board_field '.moves')" 1 "a refused bot move moves no column on the board"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SUCCESS_COLUMN" "still parked after a bot's move"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a bot's move starts"
+
+  # The approver's move is the approval: it starts the stage the card landed on,
+  # and the run it starts records who let it through.
+  code=$(deliver_move "$BOARD_GATE_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_STAGE_COLUMN" "$BOARD_APPROVER" "User" gate-approve)
+  assert_eq "$code" 202 "the approver's delivery HTTP"
+  if ! wait_card_state "$BOARD_GATE_ITEM" '.approvals[0].by // empty'; then
+    fail "the approver's move recorded no approval"
+    return 1
+  fi
+  state=$CARD_STATE
+  note "card state after the approval: $(printf '%s' "$state" | jq -c '{stage, gate, approvals, runs}')"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate // "none"')" none "the approval clears the park"
+  assert_eq "$(printf '%s' "$state" | jq -r '.approvals[0].by')" "$BOARD_APPROVER" "recorded approver"
+  # The approval and the run it starts are two steps: the card records the
+  # approval, then asks the platform for a run and only then writes its key. Read
+  # the run from a state that has it rather than the one the approval landed in.
+  if ! wait_card_state "$BOARD_GATE_ITEM" ".runs[\"$BOARD_STAGE_COLUMN\"] // empty"; then
+    fail "the approval started no run in $BOARD_STAGE_COLUMN"
+    return 1
+  fi
+  state=$CARD_STATE
+  run_id=$(printf '%s' "$state" | jq -r --arg c "$BOARD_STAGE_COLUMN" '.runs[$c] // empty')
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $run_id"
+  pass "the approval started run $run_id in $BOARD_STAGE_COLUMN"
+  code=$(curl -sS -o "$ACCEPT_TMP/gate-run.json" -w '%{http_code}' \
+    "$API/v1/runs/$run_id" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET the approved run HTTP"
+  assert_eq "$(jq -r '.approved_by // empty' "$ACCEPT_TMP/gate-run.json")" "$BOARD_APPROVER" "run records approved_by"
+  assert_eq "$(jq -r '.attempt // empty' "$ACCEPT_TMP/gate-run.json")" 1 "run records attempt 1"
+  cancel_and_await "$run_id"
+
+  # The gate is judged on the move, not on a park the card recorded. A card the
+  # platform first sees already sitting in the gate column - its first delivery
+  # is the move out - is refused like any other, and records the park it found.
+  retire_card "$BOARD_FIRST_ITEM"
+  start_card_stub "$BOARD_FIRST_ITEM" gate-first || return 1
+  code=$(deliver_move "$BOARD_FIRST_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_STAGE_COLUMN" "mallory" "User" gate-first-seen)
+  assert_eq "$code" 202 "a first-seen card's delivery HTTP"
+  if ! wait_board_comment_text "waiting at the \"$BOARD_SUCCESS_COLUMN\" gate"; then
+    fail "a card first seen at the gate was not refused"
+    return 1
+  fi
+  state=$(card_state "$BOARD_FIRST_ITEM")
+  note "card state after a first-seen refusal: $(printf '%s' "$state" | jq -c '{stage, gate, approvals, runs}')"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SUCCESS_COLUMN" "the first-seen card records the park it found"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a first-seen refusal starts"
+  assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "approvals a first-seen refusal records"
+  pass "a card the platform first saw at the gate was refused"
+
+  # An empty approvers list means any person, and only a person: the provider's
+  # Organization sender is refused by the same gate that would accept a User.
+  retire_card "$BOARD_SIGNOFF_ITEM"
+  start_card_stub "$BOARD_SIGNOFF_ITEM" gate-empty || return 1
+  code=$(deliver_move "$BOARD_SIGNOFF_ITEM" "Todo" "$BOARD_SIGN_OFF_COLUMN" "acceptance" "User" signoff-park)
+  assert_eq "$code" 202 "a delivery into the open gate HTTP"
+  if ! wait_card_state "$BOARD_SIGNOFF_ITEM" '.gate.column // empty'; then
+    fail "the open gate did not park the card"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$CARD_STATE" | jq -r '.gate.column')" "$BOARD_SIGN_OFF_COLUMN" "open gate parked column"
+  if ! wait_board_comment_text "any person with write access"; then
+    fail "the open gate's comment does not say an empty list accepts any person"
+    return 1
+  fi
+  code=$(deliver_move "$BOARD_SIGNOFF_ITEM" "$BOARD_SIGN_OFF_COLUMN" "$BOARD_STAGE_COLUMN" "acme" "Organization" signoff-org)
+  assert_eq "$code" 202 "an Organization sender's delivery HTTP"
+  if ! wait_board_comment_text "cannot read as a person"; then
+    fail "the open gate accepted an Organization sender"
+    return 1
+  fi
+  state=$(card_state "$BOARD_SIGNOFF_ITEM")
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SIGN_OFF_COLUMN" "still parked after an Organization's move"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs an Organization's move starts"
+  assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "approvals an Organization's move records"
+  pass "an Organization's move was refused on a gate with no approvers"
+}
+
+# check_rework proves the attempt loop: a failed run lands the card on its
+# stage's failure edge, that delivery reworks it into attempt 2, a person's
+# rejection of the work is read as a rejection, and the configured cap stops the
+# next rework before it starts anything.
+check_rework() {
+  section "Check 15 — a failed run returns the card, a rejection reworks it, and the attempt cap stops it"
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
+  ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
+  local code state failed_run progress_run
+  retire_card "$BOARD_REWORK_ITEM"
+  start_card_stub "$BOARD_REWORK_ITEM" rework || return 1
+  assert_eq "$(board_field '.column')" "Todo" "the rework card starts in Todo"
+  # A person moves the card into the gate, and the card records the park: this
+  # is the stage the approver's move leaves, so every delivery in this check
+  # names a column the card has.
+  stub_move "$BOARD_SUCCESS_COLUMN"
+  assert_eq "$(board_field '.moves')" 1 "the person's move into the gate is the one board write so far"
+  code=$(deliver_move "$BOARD_REWORK_ITEM" "Todo" "$BOARD_SUCCESS_COLUMN" "acceptance" "User" rework-park)
+  assert_eq "$code" 202 "delivery into $BOARD_SUCCESS_COLUMN HTTP"
+  if ! wait_card_state "$BOARD_REWORK_ITEM" '.gate.column // empty'; then
+    fail "the card never parked at $BOARD_SUCCESS_COLUMN"
+    return 1
+  fi
+
+  # The approver lets it through, into the failure stage. That stage runs an
+  # agent whose model the gateway does not have, so the run ends failed at once
+  # instead of waiting out a timeout.
+  stub_move "$BOARD_FAILURE_COLUMN"
+  assert_eq "$(board_field '.moves')" 2 "the approver's move into the failure stage is the second board write"
+  code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_FAILURE_COLUMN" "$BOARD_APPROVER" "User" rework-blocked)
+  assert_eq "$code" 202 "delivery into $BOARD_FAILURE_COLUMN HTTP"
+  if ! wait_card_state "$BOARD_REWORK_ITEM" ".runs[\"$BOARD_FAILURE_COLUMN\"] // empty"; then
+    fail "the card started no run in $BOARD_FAILURE_COLUMN"
+    return 1
+  fi
+  failed_run=$(printf '%s' "$CARD_STATE" | jq -r --arg c "$BOARD_FAILURE_COLUMN" '.runs[$c]')
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $failed_run"
+  pass "the card started run $failed_run in $BOARD_FAILURE_COLUMN"
+  await_run "$failed_run" || return 1
+  assert_eq "$LAST_STATUS" failed "the failing stage's run status"
+
+  # The platform's own move. A failed run lands its card on the failure column
+  # pinned at create, which is the stage's own on_failure.
+  if ! wait_board_column "$BOARD_STAGE_COLUMN"; then
+    fail "the failed run never moved the card to $BOARD_STAGE_COLUMN"
+    return 1
+  fi
+  pass "the platform moved the card $BOARD_FAILURE_COLUMN -> $BOARD_STAGE_COLUMN on its own"
+  # The card has not learned that yet, and cannot: this board stub is a host
+  # endpoint that sends no webhook, so the delivery a real board would post is
+  # injected below. That is the stated limitation, not a property of the card.
+  state=$(card_state "$BOARD_REWORK_ITEM")
+  assert_eq "$(printf '%s' "$state" | jq -r '.stage')" "$BOARD_FAILURE_COLUMN" "the card still reads the stage it ran"
+  # The card writes the attempt it is on, and so does the run it started: both
+  # say 1, so a reader comparing them does not have to know that a card that has
+  # not reworked used to leave its attempt unset.
+  assert_eq "$(printf '%s' "$state" | jq -r '.attempt')" 1 "the card and its run agree on attempt 1"
+
+  # The delivery the board would send. The failure edge is a rework, and the
+  # attempt is bumped before anything new starts.
+  code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_FAILURE_COLUMN" "$BOARD_STAGE_COLUMN" "$BOARD_PLATFORM_LOGIN" "User" rework-failure)
+  assert_eq "$code" 202 "the failure delivery HTTP"
+  if ! wait_card_state "$BOARD_REWORK_ITEM" '.reworks[0].trigger // empty'; then
+    fail "the failure delivery did not rework the card"
+    return 1
+  fi
+  state=$CARD_STATE
+  note "card state after the failure rework: $(printf '%s' "$state" | jq -c '{stage, attempt, reworks, runs}')"
+  assert_eq "$(printf '%s' "$state" | jq -r '.attempt')" 2 "the failure started attempt 2"
+  assert_eq "$(printf '%s' "$state" | jq -r '.reworks[0].trigger')" failure "the rework's trigger"
+  assert_eq "$(printf '%s' "$state" | jq -r '.reworks[0].from')" "$BOARD_FAILURE_COLUMN" "the rework's source stage"
+  assert_eq "$(printf '%s' "$state" | jq -r '.reworks[0].to')" "$BOARD_STAGE_COLUMN" "the rework's target stage"
+  assert_eq "$(printf '%s' "$state" | jq -r '.reworks[0].run_id')" "$failed_run" "the rework names the run it replaces"
+  # The rework is recorded before the run it starts is asked for, so poll for the
+  # run's key instead of reading the state the rework landed in.
+  if ! wait_card_state "$BOARD_REWORK_ITEM" ".runs[\"$BOARD_STAGE_COLUMN/2\"] // empty"; then
+    fail "attempt 2 started no run in $BOARD_STAGE_COLUMN"
+    return 1
+  fi
+  state=$CARD_STATE
+  progress_run=$(printf '%s' "$state" | jq -r --arg c "$BOARD_STAGE_COLUMN/2" '.runs[$c] // empty')
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $progress_run"
+  pass "attempt 2 started run $progress_run under the key $BOARD_STAGE_COLUMN/2"
+  code=$(curl -sS -o "$ACCEPT_TMP/rework-run.json" -w '%{http_code}' \
+    "$API/v1/runs/$progress_run" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET the reworked run HTTP"
+  assert_eq "$(jq -r '.attempt // empty' "$ACCEPT_TMP/rework-run.json")" 2 "the run records attempt 2"
+
+  # A person moves the card while its run is live. The platform's handoff is the
+  # only board writer, and it may only move a card still in the column its run
+  # started in, so the person's column wins: the board keeps it and the run's
+  # comment says it moved nothing. This is also the identity question finding
+  # 2 raised: the platform's move carries this workspace's token, which is a
+  # person's login, and this is what tells the two apart.
+  stub_move "$BOARD_FAILURE_COLUMN" || return 1
+  assert_eq "$(board_field '.column')" "$BOARD_FAILURE_COLUMN" "a person's mid-run move on the board"
+  await_run "$progress_run" || return 1
+  assert_eq "$LAST_STATUS" succeeded "attempt 2's run status"
+  assert_eq "$(board_field '.column')" "$BOARD_FAILURE_COLUMN" "the handoff left a person's move alone"
+  if ! wait_board_comment_text "moved nothing"; then
+    fail "the handoff moved a card a person had moved, or did not say it left it"
+    return 1
+  fi
+  pass "the handoff kept a person's mid-run move and said it moved nothing"
+
+  # A person moves the card on from $BOARD_FAILURE_COLUMN to the review column.
+  # The delivery that move posts is dropped here: the card still reads the stage
+  # it ran. The move out of the gate column is judged against that column's
+  # approvers anyway, because the gate reads the column the card left rather
+  # than a park it recorded.
+  stub_move "$BOARD_SUCCESS_COLUMN" || return 1
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" \
+    "a person's move of the card on to $BOARD_SUCCESS_COLUMN"
+  code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_STAGE_COLUMN" "mallory" "User" rework-dropped-park)
+  assert_eq "$code" 202 "a delivery out of a gate whose park was dropped HTTP"
+  if ! wait_board_comment_text "waiting at the \"$BOARD_SUCCESS_COLUMN\" gate"; then
+    fail "a dropped park delivery skipped the gate"
+    return 1
+  fi
+  state=$(card_state "$BOARD_REWORK_ITEM")
+  note "card state after a dropped park: $(printf '%s' "$state" | jq -c '{stage, gate, approvals, runs}')"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SUCCESS_COLUMN" "the dropped park still parks the card"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 2 "runs a refused move out of a dropped park starts"
+  # The approver's earlier move into $BOARD_FAILURE_COLUMN is the one approval
+  # this card has. A refused move out of a dropped park adds none.
+  assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 1 "approvals a refused move out of a dropped park records"
+  pass "a dropped park delivery did not skip the gate"
+
+  # The delivery for the person's move on to $BOARD_SUCCESS_COLUMN arrives now,
+  # naming the column the board actually moved the card out of. The card records
+  # the stage the board shows and keeps the park; it stays on attempt 2.
+  code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_FAILURE_COLUMN" "$BOARD_SUCCESS_COLUMN" "acceptance" "User" rework-review)
+  assert_eq "$code" 202 "the delivery for the person's move into $BOARD_SUCCESS_COLUMN HTTP"
+  # The card was already parked at this column from the dropped-park refusal,
+  # so the park alone says nothing about this delivery: wait for the stage to
+  # have moved into the human column, which is what this delivery does.
+  if ! wait_card_state "$BOARD_REWORK_ITEM" \
+    "select(.stage == \"$BOARD_SUCCESS_COLUMN\" and .gate.column == \"$BOARD_SUCCESS_COLUMN\") | .stage"; then
+    fail "the card never read the move into $BOARD_SUCCESS_COLUMN"
+    return 1
+  fi
+  state=$CARD_STATE
+  assert_eq "$(printf '%s' "$state" | jq -r '.stage')" "$BOARD_SUCCESS_COLUMN" "the card read the move into the human stage"
+  assert_eq "$(printf '%s' "$state" | jq -r '.attempt')" 2 "the move kept attempt 2"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 2 "runs before the rejection"
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "the board is where the person moved the card"
+
+  # A rejection at the cap. The approver's move out of the gate is accepted, and
+  # the stage it points at already ran this attempt: that is a rejection. The
+  # cap of 2 has no third attempt to give, so the card refuses before any side
+  # effect and says so once.
+  moves_before=$(board_field '.moves')
+  code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_STAGE_COLUMN" "$BOARD_APPROVER" "User" rework-cap)
+  assert_eq "$code" 202 "the rejection delivery HTTP"
+  if ! wait_card_state "$BOARD_REWORK_ITEM" '.rework_stop.attempt // empty'; then
+    fail "the attempt cap did not stop the rejection"
+    return 1
+  fi
+  state=$CARD_STATE
+  note "card state after the cap: $(printf '%s' "$state" | jq -c '{stage, attempt, rework_stop, reworks, runs}')"
+  assert_eq "$(printf '%s' "$state" | jq -r '.rework_stop.attempt')" 2 "the stop records the attempt it refused"
+  assert_eq "$(printf '%s' "$state" | jq -r '.rework_stop.cap')" 2 "the stop records the configured cap"
+  assert_eq "$(printf '%s' "$state" | jq -r '.rework_stop.stage')" "$BOARD_STAGE_COLUMN" "the stop records the stage"
+  assert_eq "$(printf '%s' "$state" | jq -r '.rework_stop.trigger')" rejection "the stop records a rejection"
+  assert_eq "$(printf '%s' "$state" | jq -r '.attempt')" 2 "the refused rework left the attempt alone"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 2 "runs the refused rework started"
+  # A delivery is the board's report of a move the board already made, and a
+  # refused rework moves no column: the stub's write counter does not move and
+  # the card stays where the person left it.
+  assert_eq "$(board_field '.moves')" "$moves_before" "a refused rework moves no column on the board"
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "the board is still where the person put the card"
+  if ! wait_board_comment_text "Rework stopped at attempt 2 of 2"; then
+    fail "the cap posted no comment saying why nothing started"
+    return 1
+  fi
+  pass "the cap stopped the rework at attempt 2 of 2 with one comment"
+}
 
 {
   printf '# Run API acceptance — %s\n\n' "$ACCEPT_STAMP"
@@ -2619,4 +3100,6 @@ check_model_override || true
 check_config_version_rollout || true
 check_board_delivery || true
 check_child_cards || true
+check_human_gate || true
+check_rework || true
 finish

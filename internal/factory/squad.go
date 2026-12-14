@@ -56,6 +56,7 @@ type limitsFile struct {
 	MaxDepth            int     `yaml:"max_depth"`
 	BudgetUSD           float64 `yaml:"budget_usd"`
 	HumanTimeoutSeconds int     `yaml:"human_timeout_seconds"`
+	MaxAttempts         int     `yaml:"max_attempts"`
 }
 
 // Squad is one workspace's validated roster, stages and limits. It travels in
@@ -117,6 +118,32 @@ type SquadLimits struct {
 	MaxDepth            int     `json:"max_depth,omitempty"`
 	BudgetUSD           float64 `json:"budget_usd,omitempty"`
 	HumanTimeoutSeconds int     `json:"human_timeout_seconds,omitempty"`
+	MaxAttempts         int     `json:"max_attempts,omitempty"`
+}
+
+// Rework attempts per card. A card's attempt is the number of times its work
+// has been started: 1 is the first pass, so a cap of 3 allows two reworks.
+const (
+	// MaxAttemptsDefault is the cap a squad that declares none gets. It is
+	// low on purpose: a card that has been sent back twice needs a person to
+	// read it, not a third round trip.
+	MaxAttemptsDefault = 3
+	// MaxAttemptsCeiling is the platform ceiling. A squad may lower the cap
+	// but not raise it past this, so one card can never loop unbounded.
+	MaxAttemptsCeiling = 8
+)
+
+// AttemptCap is the effective rework cap: the declared limit, the platform
+// default when none is declared, and never more than the ceiling.
+func (l SquadLimits) AttemptCap() int {
+	capAttempts := l.MaxAttempts
+	if capAttempts <= 0 {
+		capAttempts = MaxAttemptsDefault
+	}
+	if capAttempts > MaxAttemptsCeiling {
+		capAttempts = MaxAttemptsCeiling
+	}
+	return capAttempts
 }
 
 // validateSquad resolves one squad.yaml against the workspace's agents. It
@@ -201,9 +228,15 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 	}
 
 	columns := make(map[string]bool, len(raw))
+	actions := make(map[string]string, len(raw))
 	for _, stage := range raw {
-		if column := strings.TrimSpace(stage.Column); column != "" {
-			columns[column] = true
+		column := strings.TrimSpace(stage.Column)
+		if column == "" {
+			continue
+		}
+		columns[column] = true
+		if _, seen := actions[column]; !seen {
+			actions[column] = strings.TrimSpace(stage.Action)
 		}
 	}
 
@@ -219,9 +252,27 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 		case column == "":
 			errs = append(errs, fieldError(file, field+".column", "is required"))
 			valid = false
+		case strings.Contains(column, "/"):
+			// Every per-attempt record is keyed "<column>/<attempt>", so a
+			// column that itself contains a slash is read as another column's
+			// attempt: stage "Review/2" at attempt 1 and stage "Review" at
+			// attempt 2 would share one key, and one of them would read the
+			// other's run as its own.
+			errs = append(errs, fieldError(file, field+".column",
+				"must not contain %q: attempt keys are written \"<column>/<attempt>\"", "/"))
+			valid = false
 		case stage.Priority < 0:
 			errs = append(errs, fieldError(file, field+".priority",
 				"must be zero or positive, got %d", stage.Priority))
+			valid = false
+		}
+
+		// An approvers list on anything but a human stage is a list nobody
+		// reads. Refusing it keeps a gate from being configured in a place that
+		// silently has none.
+		if len(stage.Approvers) > 0 && action != SquadActionHuman {
+			errs = append(errs, fieldError(file, field+".approvers",
+				"is only for a human stage; action %q starts work instead of waiting for a person", action))
 			valid = false
 		}
 
@@ -244,12 +295,26 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 				valid = false
 			}
 		case SquadActionHuman:
+			names := make(map[string]int, len(stage.Approvers))
 			for approverIndex, approver := range stage.Approvers {
-				if strings.TrimSpace(approver) == "" {
+				name := strings.TrimSpace(approver)
+				if name == "" {
 					errs = append(errs, fieldError(file,
 						fmt.Sprintf("%s.approvers[%d]", field, approverIndex), "must not be empty"))
 					valid = false
+					continue
 				}
+				// Two entries that differ only in case are one approver. Refuse
+				// the duplicate rather than keeping one of them: the file said
+				// the same thing twice, and the digest should say it once.
+				if first, ok := names[strings.ToLower(name)]; ok {
+					errs = append(errs, fieldError(file,
+						fmt.Sprintf("%s.approvers[%d]", field, approverIndex),
+						"repeats approvers[%d] (%q); names are compared without case", first, name))
+					valid = false
+					continue
+				}
+				names[strings.ToLower(name)] = approverIndex
 			}
 		case "":
 			errs = append(errs, fieldError(file, field+".action",
@@ -264,9 +329,32 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 		}
 
 		if stage.OnFailure != "" {
-			if !columns[stage.OnFailure] {
+			edge := strings.TrimSpace(stage.OnFailure)
+			switch {
+			case !columns[edge]:
 				errs = append(errs, fieldError(file, field+".on_failure",
-					"column %q is not a configured stage", stage.OnFailure))
+					"column %q is not a configured stage", edge))
+				valid = false
+			case action != SquadActionAgent && action != SquadActionLeader:
+				// A gate or a none column has no run to fail, so an edge from
+				// it describes nothing. A gate's rejection is a person moving
+				// the card, which the card classifies on its own.
+				errs = append(errs, fieldError(file, field+".on_failure",
+					"is only for an agent or leader stage; action %q cannot fail", action))
+				valid = false
+			case edge == column:
+				// A stage that fails into itself moves nothing: the card is
+				// already there, so no delivery follows and the rework never
+				// starts.
+				errs = append(errs, fieldError(file, field+".on_failure",
+					"names this stage's own column %q, which moves nothing", edge))
+				valid = false
+			case actions[edge] != SquadActionAgent && actions[edge] != SquadActionLeader:
+				// A failure lands the card on the target column, and only a
+				// run can pick it up again. Anything else parks the card with
+				// nothing to do and no explanation.
+				errs = append(errs, fieldError(file, field+".on_failure",
+					"column %q does not start work (action %q)", edge, actions[edge]))
 				valid = false
 			}
 		}
@@ -374,12 +462,20 @@ func validateSquadLimits(file string, raw limitsFile) (SquadLimits, []error) {
 	if raw.HumanTimeoutSeconds < 0 {
 		errs = append(errs, fieldError(file, "limits.human_timeout_seconds", "must be zero or positive"))
 	}
+	if raw.MaxAttempts < 0 {
+		errs = append(errs, fieldError(file, "limits.max_attempts", "must be zero or positive"))
+	}
+	if raw.MaxAttempts > MaxAttemptsCeiling {
+		errs = append(errs, fieldError(file, "limits.max_attempts",
+			"must be at most %d, the platform ceiling", MaxAttemptsCeiling))
+	}
 	return SquadLimits{
 		MaxConcurrency:      raw.MaxConcurrency,
 		MaxChildren:         raw.MaxChildren,
 		MaxDepth:            raw.MaxDepth,
 		BudgetUSD:           raw.BudgetUSD,
 		HumanTimeoutSeconds: raw.HumanTimeoutSeconds,
+		MaxAttempts:         raw.MaxAttempts,
 	}, errs
 }
 

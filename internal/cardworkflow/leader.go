@@ -37,7 +37,8 @@ const (
 func leaderStage(
 	ctx workflow.Context, state *CardState, in Input, column string, event CardEvent,
 ) error {
-	if _, ran := state.LeaderTurns[column]; ran {
+	attempt := currentAttempt(*state)
+	if _, ran := attemptCount(state.LeaderTurns, column, attempt); ran {
 		// One stage runs one leader turn, the same way one stage starts one
 		// run. A second event in the same column is a duplicate move.
 		return nil
@@ -150,14 +151,14 @@ func leaderStage(
 		turn.Outcome = TurnRefused
 		turn.Reason = cutText(strings.Join(findings, "; "), leaderturn.MaxReasonChars)
 		appendTurn(state, turn)
-		state.LeaderTurns[column] = 0
+		state.LeaderTurns[stageScope(column, attempt)] = 0
 		return nil
 	}
 	if result.Decision.Kind != leaderturn.KindPlan {
 		turn.Outcome = TurnNoop
 		turn.Reason = cutText(result.Decision.Reason, leaderturn.MaxReasonChars)
 		appendTurn(state, turn)
-		state.LeaderTurns[column] = 0
+		state.LeaderTurns[stageScope(column, attempt)] = 0
 		return nil
 	}
 
@@ -167,7 +168,7 @@ func leaderStage(
 	plan.SourceTurn = fmt.Sprintf("%s/turn-%d", state.ClaimID, turn.Version)
 	state.Plan = &plan
 	state.PlanVersion = version
-	state.LeaderTurns[column] = version
+	state.LeaderTurns[stageScope(column, attempt)] = version
 	turn.Outcome = TurnApplied
 	turn.PlanVersion = version
 	turn.Reason = cutText(result.Decision.Reason, leaderturn.MaxReasonChars)

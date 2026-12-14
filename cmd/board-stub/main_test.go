@@ -64,6 +64,34 @@ func TestMoveWritesTheColumn(t *testing.T) {
 	}
 }
 
+// The stub counts the column writes it took: a delivery is a report of a move
+// that happened on the board, so a check that says a step wrote nothing reads
+// this rather than the column, which the person's own move already changed.
+func TestMoveCountsTheWritesAndResetClearsThem(t *testing.T) {
+	handler, st := newTestHandler(t)
+
+	// A move that is refused writes nothing and is not counted.
+	if rec := graphql(t, handler, moveQuery, moveVars("OPT_missing")); rec.Code == http.StatusOK {
+		t.Fatalf("unknown option HTTP = %d, want a refusal", rec.Code)
+	}
+	if got := card(t, st)["moves"]; got != 0 {
+		t.Fatalf("moves = %v after a refused move, want 0", got)
+	}
+	if rec := graphql(t, handler, moveQuery, moveVars("OPT_review")); rec.Code != http.StatusOK {
+		t.Fatalf("move HTTP = %d, want 200", rec.Code)
+	}
+	if got := card(t, st)["moves"]; got != 1 {
+		t.Fatalf("moves = %v, want 1", got)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/_reset", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if got := card(t, st)["moves"]; got != 0 {
+		t.Fatalf("moves = %v after reset, want 0", got)
+	}
+}
+
 func TestMoveRejectsAnUnknownOption(t *testing.T) {
 	handler, st := newTestHandler(t)
 
@@ -73,6 +101,74 @@ func TestMoveRejectsAnUnknownOption(t *testing.T) {
 	}
 	if got := card(t, st)["column"]; got != "Todo" {
 		t.Fatalf("column = %v, want Todo unchanged", got)
+	}
+}
+
+// The stub serves one card, so a mutation that names another card is refused.
+// Without this a workflow left over from an earlier run writes to whatever card
+// the board happens to hold now, which is how a stale run's handoff once
+// commented on a check's card and broke the comment count it asserts.
+func TestMutationsForAnotherCardAreRefused(t *testing.T) {
+	handler, st := newTestHandler(t)
+
+	stale := strings.Replace(moveVars("OPT_review"), `"PVTI_stub"`, `"PVTI_other"`, 1)
+	if rec := graphql(t, handler, moveQuery, stale); rec.Code != http.StatusNotFound {
+		t.Fatalf("stale move HTTP = %d, want 404", rec.Code)
+	}
+	if got := card(t, st)["column"]; got != "Todo" {
+		t.Fatalf("column = %v, want Todo; a move for another card must write nothing", got)
+	}
+
+	staleComment := `{"input":{"subjectId":"ISSUE_other","body":"a stale run's handoff"}}`
+	if rec := graphql(t, handler, commentQuery, staleComment); rec.Code != http.StatusNotFound {
+		t.Fatalf("stale comment HTTP = %d, want 404", rec.Code)
+	}
+	if comments, _ := card(t, st)["comments"].([]string); len(comments) != 0 {
+		t.Fatalf("comments = %v, want none; a comment for another card must write nothing", comments)
+	}
+}
+
+// The adapter reads a card before it comments on it, so a read for another
+// card must answer the null item GitHub answers for an id it does not know.
+// A card workflow left over from an earlier acceptance run reads its own old
+// item and, without this, was handed the card the new run holds: its reminder
+// then landed in the new run's comment count. The reads are the first half of
+// the guard; the mutation refusals above are the second.
+func TestReadsForAnotherCardAnswerANullItem(t *testing.T) {
+	handler, st := newTestHandler(t)
+	st.mu.Lock()
+	st.title = "This run's card"
+	st.mu.Unlock()
+
+	for _, query := range []string{
+		`query ProjectItem($item: ID!) { item: node(id: $item) { ... on ProjectV2Item { id } } }`,
+		`query ItemComments($item: ID!) { item: node(id: $item) { ... on ProjectV2Item { id } } }`,
+	} {
+		rec := graphql(t, handler, query, `{"item":"PVTI_older"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("stale read HTTP = %d, want 200", rec.Code)
+		}
+		var response struct {
+			Data struct {
+				Item any `json:"item"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatalf("decode stale read: %v", err)
+		}
+		if response.Data.Item != nil {
+			t.Fatalf("stale read answered %s, want a null item", rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "This run's card") {
+			t.Fatalf("stale read carries the card: %s", rec.Body.String())
+		}
+	}
+
+	// The card's own read still answers.
+	rec := graphql(t, handler, `query ProjectItem($item: ID!) { item: node(id: $item) { ... on ProjectV2Item { id } } }`,
+		`{"item":"PVTI_stub"}`)
+	if !strings.Contains(rec.Body.String(), "This run's card") {
+		t.Fatalf("the card's own read answered %s, want the card", rec.Body.String())
 	}
 }
 

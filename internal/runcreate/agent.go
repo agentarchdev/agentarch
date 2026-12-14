@@ -35,20 +35,69 @@ type resolvedAgent struct {
 	resources           *runs.Resources
 	// repository is the platform-owned clone target for a coding run.
 	repository string
+	// squad is the same snapshot's stage policy. A stage's on_failure is read
+	// from it at create, so the failure target is pinned with everything else.
+	squad *factory.Squad
 }
 
 // boardConfig copies the workspace's board mapping into the run's start
 // request. Nil when the workspace declares no board.
-func (r resolvedAgent) boardConfig() *runs.BoardConfig {
+//
+// The failure column is the one the caller pinned when it has one, and the
+// stage's own on_failure or the workspace's failure column otherwise. A card
+// pins the value it will classify the run's failure against, so a squad
+// published between the card's first delivery and this create cannot make the
+// run land where the card does not read a failure. A public create pins nothing
+// and resolves the stage here, from the snapshot it is being created with.
+func (r resolvedAgent) boardConfig(stage, pinned string) *runs.BoardConfig {
 	if r.board == nil {
 		return nil
+	}
+	failure := strings.TrimSpace(pinned)
+	if failure == "" {
+		failure = r.board.FailureColumn
+		if target := r.failureColumn(stage); target != "" {
+			failure = target
+		}
 	}
 	return &runs.BoardConfig{
 		Provider:      r.board.Provider,
 		ProjectNumber: r.board.ProjectNumber,
 		SuccessColumn: r.board.SuccessColumn,
-		FailureColumn: r.board.FailureColumn,
+		FailureColumn: failure,
 	}
+}
+
+// humanColumns lists the squad's human stage columns from the snapshot pinned
+// at create. The handoff is given them so that no run, including a public
+// create or a child run with no started column, moves a card out of a human
+// stage. The list does not depend on approvers: a gate with an empty list
+// still waits for a person.
+func (r resolvedAgent) humanColumns() []string {
+	if r.squad == nil {
+		return nil
+	}
+	var columns []string
+	for _, stage := range r.squad.Stages {
+		if stage.Action == factory.SquadActionHuman && strings.TrimSpace(stage.Column) != "" {
+			columns = append(columns, stage.Column)
+		}
+	}
+	return columns
+}
+
+// failureColumn is the stage's own failure column, or empty when the stage is
+// unknown or names none.
+func (r resolvedAgent) failureColumn(stage string) string {
+	if r.squad == nil || strings.TrimSpace(stage) == "" {
+		return ""
+	}
+	for _, spec := range r.squad.Stages {
+		if spec.Column == stage {
+			return strings.TrimSpace(spec.OnFailure)
+		}
+	}
+	return ""
 }
 
 // rejection marks a create the platform refuses before any work, with a
@@ -94,6 +143,7 @@ func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent,
 		modelSource:         "agent",
 		version:             snapshot.Version,
 		board:               snapshot.Settings.Board,
+		squad:               snapshot.Squad,
 		policy:              snapshot.Settings.Policy,
 		provenance:          snapshot.Provenance,
 		skillsConfigMap:     snapshot.SkillsConfigMap,

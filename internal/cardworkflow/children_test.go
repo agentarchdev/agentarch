@@ -651,7 +651,7 @@ func TestReleaseReturnsUnusedCapacity(t *testing.T) {
 }
 
 func TestChildMarkerNamesTheParentAndTask(t *testing.T) {
-	marker := ChildMarker("card-ws-7-PVTI_1", "impl")
+	marker := ChildMarker("card-ws-7-PVTI_1", 1, "impl")
 	if marker != "Child-Key: card-ws-7-PVTI_1/impl" {
 		t.Fatalf("marker = %q", marker)
 	}

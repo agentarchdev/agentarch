@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,6 +72,19 @@ type StartRunRequest struct {
 	// BudgetUSD is the reservation a child run may spend. Zero uses the
 	// workspace policy.
 	BudgetUSD float64
+	// Attempt is the card's attempt this run serves. It scopes the run's
+	// idempotency key, so a rework of the same stage starts a second run
+	// instead of replaying the one it replaces.
+	Attempt int
+	// ApprovedBy names the person who let the card through the gate that
+	// unlocked this run. Empty when no gate was crossed.
+	ApprovedBy string
+	// FailureColumn is the column the card will read this run's failure
+	// against, pinned on the card with the squad it was started with. The run
+	// pins the same value, so a squad published between the card's first
+	// delivery and this create cannot make the run land somewhere the card does
+	// not recognize as failure.
+	FailureColumn string
 }
 
 // Start states. A start reports what exists, not what an error suggests.
@@ -172,25 +186,28 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 	// A child run and the card's own run for the same column are different
 	// runs, so the task key is part of the idempotency key. A retried start for
 	// one task replays its run instead of starting a second one.
-	key := claimStageKey(req.ClaimID, req.Stage)
+	key := claimStageKey(req.ClaimID, stageScope(req.Stage, req.Attempt))
 	if req.TaskKey != "" {
-		key = claimStageKey(req.ClaimID, "child-"+req.TaskKey)
+		key = claimStageKey(req.ClaimID, "child-"+stageScope(req.TaskKey, req.Attempt))
 	}
 	var budget *float64
 	if req.BudgetUSD > 0 {
 		budget = &req.BudgetUSD
 	}
 	request := runcreate.Request{
-		WorkspaceID: req.Card.Workspace,
-		ProjectID:   req.Card.Project,
-		SpecID:      req.Card.Item,
-		Agent:       req.Agent,
-		BudgetUSD:   budget,
-		ExternalRef: reference,
-		Stage:       req.Stage,
-		Role:        req.Role,
-		Parent:      req.Parent,
-		ClaimID:     req.ClaimID,
+		WorkspaceID:   req.Card.Workspace,
+		ProjectID:     req.Card.Project,
+		SpecID:        req.Card.Item,
+		Agent:         req.Agent,
+		BudgetUSD:     budget,
+		ExternalRef:   reference,
+		Stage:         req.Stage,
+		Role:          req.Role,
+		Parent:        req.Parent,
+		ClaimID:       req.ClaimID,
+		Attempt:       req.Attempt,
+		ApprovedBy:    req.ApprovedBy,
+		FailureColumn: req.FailureColumn,
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {
@@ -488,11 +505,43 @@ func (a *Activities) CommentNoStage(ctx context.Context, req UnconfiguredStageRe
 	if adapter == nil {
 		return nil
 	}
+	marker := "stage-unconfigured:" + req.Column
 	body := fmt.Sprintf(
-		"No stage is configured for column %q, so this move started nothing. A workspace configures stages in squad.yaml.",
-		req.Column,
+		"No stage is configured for column %q, so this move started nothing. A workspace configures stages in squad.yaml."+
+			"\n\n<!-- %s -->",
+		req.Column, marker,
 	)
-	return adapter.Comment(ctx, itemRef(req.Card), body, "stage-unconfigured:"+req.Column)
+	return adapter.Comment(ctx, itemRef(req.Card), body, marker)
+}
+
+// GateCommentRequest posts one line of gate or rework commentary. The marker
+// makes it idempotent: a retried activity, a redelivered event, or a handoff
+// that re-reads the state posts it once.
+type GateCommentRequest struct {
+	Card   CardRef
+	Marker string
+	Body   string
+}
+
+// CommentGate posts one comment with a marker the board de-duplicates on.
+//
+// The marker is part of the body it posts: a board confirms a comment by
+// finding the marker in the thread it read back, so a marker that travels only
+// as an argument is a comment the board accepts and then reports unconfirmed.
+// An HTML comment keeps it invisible to a reader.
+func (a *Activities) CommentGate(ctx context.Context, req GateCommentRequest) error {
+	if a.Boards == nil {
+		return nil
+	}
+	adapter, err := a.Boards(ctx, req.Card.Workspace)
+	if err != nil {
+		return err
+	}
+	if adapter == nil {
+		return nil
+	}
+	body := req.Body + "\n\n<!-- " + req.Marker + " -->"
+	return adapter.Comment(ctx, itemRef(req.Card), body, req.Marker)
 }
 
 func itemRef(card CardRef) board.ItemRef {
@@ -515,6 +564,7 @@ func requestHash(req runcreate.Request) string {
 		req.Stage,
 		req.Role,
 		req.ClaimID,
+		strconv.Itoa(req.Attempt),
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])

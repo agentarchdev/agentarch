@@ -23,6 +23,13 @@ func continueAsNew(ctx workflow.Context, in Input, state CardState) error {
 func carryInput(in Input, state CardState) Input {
 	carried := state
 	carried.Events = 0
+	// A handoff is where a card recorded before the gate existed acquires it.
+	// The version answer cannot be taken here - this execution's history is
+	// empty, so GetVersion would answer for the fresh execution and not for the
+	// card - but it does not need to be: the new execution's history starts
+	// empty, so writing the decision into the state cannot diverge from it. The
+	// card is gated from this execution on.
+	carried.GatePatch = 1
 	next := in
 	next.State = &carried
 	return next
