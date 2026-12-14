@@ -112,6 +112,8 @@ type Input struct {
 	Role    string `json:"role,omitempty"`
 	ClaimID string `json:"claim_id,omitempty"`
 	Parent  string `json:"parent,omitempty"`
+	// Attempt is the card attempt the run serves. The first round of work is 1.
+	Attempt int `json:"attempt,omitempty"`
 	// CardTitle, CardBody and CardURL are the card read after approval. The
 	// body is untrusted run input; it is never part of the public run read.
 	CardTitle string `json:"card_title,omitempty"`
@@ -151,6 +153,7 @@ func InputFromRequest(req runs.StartRequest) Input {
 		Role:            req.Run.Role,
 		ClaimID:         req.Run.ClaimID,
 		Parent:          req.Run.Parent,
+		Attempt:         req.Run.Attempt,
 	}
 }
 

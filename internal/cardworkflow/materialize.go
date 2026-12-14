@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,8 +49,17 @@ const adoptionPoll = 5 * time.Second
 // and the search query it feeds is well formed. A retry searches for this line
 // before it creates anything, which is the only duplicate protection a tracker
 // without idempotency keys offers.
-func ChildMarker(claimID, key string) string {
-	return MarkerPrefix + claimID + "/" + key
+// ChildMarker is the line a child issue carries and nothing else does.
+//
+// The first attempt keeps the original form, so every issue created before this
+// slice still resolves and an installed card adopts it. A later attempt adds its
+// number: a re-entered leader stage repeats its task keys, and attempt 2 must
+// create its own child rather than adopt attempt 1's.
+func ChildMarker(claimID string, attempt int, key string) string {
+	if attempt <= 1 {
+		return MarkerPrefix + claimID + "/" + key
+	}
+	return MarkerPrefix + claimID + "/" + strconv.Itoa(attempt) + "/" + key
 }
 
 // childBody is what a child issue carries: the task's own text, its acceptance
@@ -98,6 +108,10 @@ func stripMarkerLines(text string) string {
 type MaterializeTaskRequest struct {
 	Card    CardRef
 	ClaimID string
+	// Attempt is the card attempt that asked for the child. It is part of the
+	// marker, so a reworked card's second attempt does not adopt the child its
+	// first attempt already ran.
+	Attempt int
 	Task    leaderturn.Task
 	// KnownIssue is the issue the card already recorded for this task. When it
 	// is set the activity does not touch the tracker: the id is the record.
@@ -133,7 +147,7 @@ type MaterializeTaskResult struct {
 // (adoptionWait) before it reports the ambiguity, which is the residual window
 // in which a duplicate is possible.
 func (a *Activities) MaterializeTask(ctx context.Context, req MaterializeTaskRequest) (MaterializeTaskResult, error) {
-	marker := ChildMarker(req.ClaimID, req.Task.Key)
+	marker := ChildMarker(req.ClaimID, req.Attempt, req.Task.Key)
 	if strings.TrimSpace(req.KnownIssue.ID) != "" {
 		return MaterializeTaskResult{
 			Issue:   req.KnownIssue.ID,

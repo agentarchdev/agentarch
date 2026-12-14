@@ -162,10 +162,14 @@ type Run struct {
 	// started: the card that owns it, the stage it serves, the roster role
 	// that asked for it, and the claim that limits a card to one workflow.
 	// They stay empty on a public create, whose body does not carry them.
-	Parent  string  `json:"parent,omitempty"`
-	Stage   string  `json:"stage,omitempty"`
-	Role    string  `json:"role,omitempty"`
-	ClaimID string  `json:"claim_id,omitempty"`
+	Parent  string `json:"parent,omitempty"`
+	Stage   string `json:"stage,omitempty"`
+	Role    string `json:"role,omitempty"`
+	ClaimID string `json:"claim_id,omitempty"`
+	// Attempt is the card attempt that started the run: the first round of
+	// work is 1, and every rework adds one. It scopes the run's idempotency
+	// key, so a rework of a stage is a second run rather than a replay.
+	Attempt int     `json:"attempt,omitempty"`
 	Error   *string `json:"error,omitempty"`
 	// TimeoutSeconds is the execution window the run was created with, after
 	// the workspace policy's default applied. It is read-only and counts from

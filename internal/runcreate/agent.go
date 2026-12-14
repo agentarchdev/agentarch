@@ -35,20 +35,46 @@ type resolvedAgent struct {
 	resources           *runs.Resources
 	// repository is the platform-owned clone target for a coding run.
 	repository string
+	// squad is the same snapshot's stage policy. A stage's on_failure is read
+	// from it at create, so the failure target is pinned with everything else.
+	squad *factory.Squad
 }
 
 // boardConfig copies the workspace's board mapping into the run's start
 // request. Nil when the workspace declares no board.
-func (r resolvedAgent) boardConfig() *runs.BoardConfig {
+//
+// The failure column is the stage's own on_failure when it names one, and the
+// workspace's failure column otherwise. Pinning it here is what makes a failure
+// land where the stage said: the card reads the same two values when it
+// classifies the delivery that follows, so the two cannot disagree.
+func (r resolvedAgent) boardConfig(stage string) *runs.BoardConfig {
 	if r.board == nil {
 		return nil
+	}
+	failure := r.board.FailureColumn
+	if target := r.failureColumn(stage); target != "" {
+		failure = target
 	}
 	return &runs.BoardConfig{
 		Provider:      r.board.Provider,
 		ProjectNumber: r.board.ProjectNumber,
 		SuccessColumn: r.board.SuccessColumn,
-		FailureColumn: r.board.FailureColumn,
+		FailureColumn: failure,
 	}
+}
+
+// failureColumn is the stage's own failure column, or empty when the stage is
+// unknown or names none.
+func (r resolvedAgent) failureColumn(stage string) string {
+	if r.squad == nil || strings.TrimSpace(stage) == "" {
+		return ""
+	}
+	for _, spec := range r.squad.Stages {
+		if spec.Column == stage {
+			return strings.TrimSpace(spec.OnFailure)
+		}
+	}
+	return ""
 }
 
 // rejection marks a create the platform refuses before any work, with a
@@ -94,6 +120,7 @@ func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent,
 		modelSource:         "agent",
 		version:             snapshot.Version,
 		board:               snapshot.Settings.Board,
+		squad:               snapshot.Squad,
 		policy:              snapshot.Settings.Policy,
 		provenance:          snapshot.Provenance,
 		skillsConfigMap:     snapshot.SkillsConfigMap,

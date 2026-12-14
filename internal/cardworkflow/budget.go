@@ -79,6 +79,11 @@ var childPollInterval = 15 * time.Second
 type ChildRecord struct {
 	// Key is the plan task key, stable within the parent card.
 	Key string `json:"key"`
+	// Attempt is the card attempt that produced this child. A re-entered leader
+	// stage repeats its task keys, so the key alone would adopt the child a
+	// previous attempt already ran. An old record carries zero and reads as the
+	// first attempt.
+	Attempt int `json:"attempt,omitempty"`
 	// Title and Role are what the task asked for, kept so a query reader does
 	// not have to join against the plan.
 	Title string `json:"title,omitempty"`
@@ -198,13 +203,24 @@ func remainingUSD(state CardState, in Input) float64 {
 }
 
 // childByKey returns the child record for a task key, or nil.
+// childByKey finds the child a plan task names on the card's current attempt.
 func childByKey(state CardState, key string) *ChildRecord {
+	attempt := currentAttempt(state)
 	for i := range state.Children {
-		if state.Children[i].Key == key {
+		if state.Children[i].Key == key && childAttempt(state.Children[i]) == attempt {
 			return &state.Children[i]
 		}
 	}
 	return nil
+}
+
+// childAttempt reads a child record's attempt, treating an old record's zero as
+// the first attempt.
+func childAttempt(record ChildRecord) int {
+	if record.Attempt < 1 {
+		return 1
+	}
+	return record.Attempt
 }
 
 // setChild updates one child record, creating it when it is new, and keeps the
@@ -215,7 +231,12 @@ func setChild(state *CardState, key string, now time.Time, apply func(*ChildReco
 		child.UpdatedAt = now
 		return *child
 	}
-	record := ChildRecord{Key: key, Status: ChildPlanned, UpdatedAt: now}
+	record := ChildRecord{
+		Key:       key,
+		Attempt:   currentAttempt(*state),
+		Status:    ChildPlanned,
+		UpdatedAt: now,
+	}
 	apply(&record)
 	record.UpdatedAt = now
 	state.Children = append(state.Children, record)

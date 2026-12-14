@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,6 +72,13 @@ type StartRunRequest struct {
 	// BudgetUSD is the reservation a child run may spend. Zero uses the
 	// workspace policy.
 	BudgetUSD float64
+	// Attempt is the card's attempt this run serves. It scopes the run's
+	// idempotency key, so a rework of the same stage starts a second run
+	// instead of replaying the one it replaces.
+	Attempt int
+	// ApprovedBy names the person who let the card through the gate that
+	// unlocked this run. Empty when no gate was crossed.
+	ApprovedBy string
 }
 
 // Start states. A start reports what exists, not what an error suggests.
@@ -172,9 +180,9 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 	// A child run and the card's own run for the same column are different
 	// runs, so the task key is part of the idempotency key. A retried start for
 	// one task replays its run instead of starting a second one.
-	key := claimStageKey(req.ClaimID, req.Stage)
+	key := claimStageKey(req.ClaimID, stageScope(req.Stage, req.Attempt))
 	if req.TaskKey != "" {
-		key = claimStageKey(req.ClaimID, "child-"+req.TaskKey)
+		key = claimStageKey(req.ClaimID, "child-"+stageScope(req.TaskKey, req.Attempt))
 	}
 	var budget *float64
 	if req.BudgetUSD > 0 {
@@ -191,6 +199,8 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		Role:        req.Role,
 		Parent:      req.Parent,
 		ClaimID:     req.ClaimID,
+		Attempt:     req.Attempt,
+		ApprovedBy:  req.ApprovedBy,
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {
@@ -495,6 +505,30 @@ func (a *Activities) CommentNoStage(ctx context.Context, req UnconfiguredStageRe
 	return adapter.Comment(ctx, itemRef(req.Card), body, "stage-unconfigured:"+req.Column)
 }
 
+// GateCommentRequest posts one line of gate or rework commentary. The marker
+// makes it idempotent: a retried activity, a redelivered event, or a handoff
+// that re-reads the state posts it once.
+type GateCommentRequest struct {
+	Card   CardRef
+	Marker string
+	Body   string
+}
+
+// CommentGate posts one comment with a marker the board de-duplicates on.
+func (a *Activities) CommentGate(ctx context.Context, req GateCommentRequest) error {
+	if a.Boards == nil {
+		return nil
+	}
+	adapter, err := a.Boards(ctx, req.Card.Workspace)
+	if err != nil {
+		return err
+	}
+	if adapter == nil {
+		return nil
+	}
+	return adapter.Comment(ctx, itemRef(req.Card), req.Body, req.Marker)
+}
+
 func itemRef(card CardRef) board.ItemRef {
 	return board.ItemRef{Board: card.Project, Item: card.Item}
 }
@@ -515,6 +549,7 @@ func requestHash(req runcreate.Request) string {
 		req.Stage,
 		req.Role,
 		req.ClaimID,
+		strconv.Itoa(req.Attempt),
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])

@@ -325,6 +325,7 @@ func startChild(
 	err := workflow.ExecuteActivity(actx, (*Activities).MaterializeTask, MaterializeTaskRequest{
 		Card:       in.Card,
 		ClaimID:    state.ClaimID,
+		Attempt:    currentAttempt(*state),
 		Task:       task,
 		KnownIssue: board.IssueRef{ID: record.Issue, URL: record.URL},
 	}).Get(actx, &materialized)
@@ -358,7 +359,7 @@ func startChild(
 		// not be added again, and with no item the activity searches the
 		// marker before it adds.
 		KnownItem: firstNonEmpty(record.Item, materialized.Item),
-		Marker:    ChildMarker(state.ClaimID, task.Key),
+		Marker:    ChildMarker(state.ClaimID, currentAttempt(*state), task.Key),
 	}).Get(actx, &attached)
 	if err != nil {
 		failStart(state, task.Key, "the child's project item", err, now)
@@ -397,6 +398,7 @@ func startChild(
 		Parent:    state.ClaimID,
 		TaskKey:   task.Key,
 		BudgetUSD: amount,
+		Attempt:   currentAttempt(*state),
 	}).Get(actx, &outcome)
 	if err != nil {
 		// Nothing is known: not a refusal, not a fact about what exists. The

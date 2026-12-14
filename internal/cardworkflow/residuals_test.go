@@ -82,7 +82,7 @@ func TestChildrenStageAdoptsAnIssueAlreadyOnTheProject(t *testing.T) {
 	card.seedIssue(fakeIssue{
 		ID:    "I_seeded",
 		Title: "Implement it",
-		Body:  ChildMarker("card-ws-7-PVTI_1", "impl"),
+		Body:  ChildMarker("card-ws-7-PVTI_1", 1, "impl"),
 		Item:  "PVTI_I_seeded",
 	})
 	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})

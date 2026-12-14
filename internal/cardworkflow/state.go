@@ -61,6 +61,11 @@ type Input struct {
 	Squad         factory.Squad
 	Columns       map[string]Column
 	Generation    int
+	// FailureColumn is the workspace's board failure column, pinned with the
+	// squad. A stage's own on_failure wins; this is the fallback the run's
+	// handoff also uses, so a card that classifies a failed move reads the same
+	// column the run landed on.
+	FailureColumn string
 	// Leader is the pinned leader agent a leader stage calls. It comes from the
 	// same snapshot as the squad, so the model that plans a card cannot change
 	// under it.
@@ -81,11 +86,16 @@ type LeaderSpec struct {
 // CardEvent is one verified board event, already typed. A provider payload is
 // decoded into this before it reaches the workflow.
 type CardEvent struct {
-	DeliveryID string    `json:"delivery_id"`
-	Kind       string    `json:"kind"`
-	From       string    `json:"from,omitempty"`
-	To         string    `json:"to,omitempty"`
-	Actor      string    `json:"actor,omitempty"`
+	DeliveryID string `json:"delivery_id"`
+	Kind       string `json:"kind"`
+	From       string `json:"from,omitempty"`
+	To         string `json:"to,omitempty"`
+	Actor      string `json:"actor,omitempty"`
+	// ActorType is what the provider says the sender is: User, Bot, or
+	// Organization. A gate needs it, because a login alone cannot tell a
+	// person from a GitHub App's bot user, and a bot that can cross a gate by
+	// default is not a gate.
+	ActorType  string    `json:"actor_type,omitempty"`
 	OccurredAt time.Time `json:"occurred_at"`
 }
 
@@ -145,6 +155,79 @@ type CardState struct {
 	// history recorded before the change and means the pre-slice settlement;
 	// 1 is charge-on-finish. There is no third value.
 	ChildSettlement int `json:"child_settlement,omitempty"`
+	// GatePatch and ReworkPatch are the slice-4 behavior decisions, taken the
+	// same way and at the same time: zero, the field absent, is a card recorded
+	// before that change, which keeps the behavior it had.
+	GatePatch   int `json:"gate_patch,omitempty"`
+	ReworkPatch int `json:"rework_patch,omitempty"`
+	// Attempt is how many times the card has entered its current round of
+	// work: 1 for the first, one more for every accepted rework. An old record
+	// carries zero and reads as one. Runs, leader turns and child markers are
+	// keyed by it, so a rework never collides with the work it replaces.
+	Attempt int `json:"attempt,omitempty"`
+	// Gate is the human stage the card is parked at, and since when. Nil means
+	// the card is not waiting on a person.
+	Gate *GateState `json:"gate,omitempty"`
+	// Approvals is the bounded log of gate decisions: who let the card
+	// through, on which attempt, and with which delivery.
+	Approvals []Approval `json:"approvals,omitempty"`
+	// Reworks is the bounded log of reworks: what moved the card back, from
+	// which stage and to which, and the attempt it started.
+	Reworks []ReworkRecord `json:"reworks,omitempty"`
+	// ReworkStop records that the card refused a rework because the attempt cap
+	// was reached. It is terminal for rework: a card that stopped does not
+	// start reworking again, whatever the board does next.
+	ReworkStop *ReworkStop `json:"rework_stop,omitempty"`
+}
+
+// GateState is a card parked at a human stage.
+type GateState struct {
+	Column  string    `json:"column"`
+	Attempt int       `json:"attempt"`
+	Since   time.Time `json:"since"`
+	// DeliveryID is the delivery that parked the card, so a redelivery of it
+	// posts no second park comment.
+	DeliveryID string `json:"delivery_id,omitempty"`
+}
+
+// Approval is one person letting a card through a gate.
+type Approval struct {
+	Column     string    `json:"column"`
+	Attempt    int       `json:"attempt"`
+	By         string    `json:"by,omitempty"`
+	ActorType  string    `json:"actor_type,omitempty"`
+	DeliveryID string    `json:"delivery_id,omitempty"`
+	At         time.Time `json:"at"`
+}
+
+// Rework triggers. A failure is the stage's own failure column; a rejection is
+// a person moving the card back to a stage this attempt already ran.
+const (
+	TriggerFailure   = "failure"
+	TriggerRejection = "rejection"
+)
+
+// ReworkRecord is one rework: the delivery that caused it, where it moved the
+// card, and the attempt it started.
+type ReworkRecord struct {
+	Attempt   int       `json:"attempt"`
+	From      string    `json:"from,omitempty"`
+	To        string    `json:"to"`
+	Trigger   string    `json:"trigger"`
+	RunID     string    `json:"run_id,omitempty"`
+	By        string    `json:"by,omitempty"`
+	ActorType string    `json:"actor_type,omitempty"`
+	At        time.Time `json:"at"`
+}
+
+// ReworkStop is why a card stopped reworking: the attempt it had reached and
+// the cap it hit.
+type ReworkStop struct {
+	Attempt int       `json:"attempt"`
+	Cap     int       `json:"cap"`
+	Stage   string    `json:"stage,omitempty"`
+	Trigger string    `json:"trigger"`
+	At      time.Time `json:"at"`
 }
 
 // Turn outcomes. A refused decision and a failed model call are both turns the
@@ -216,6 +299,11 @@ const (
 	// and its refusals readable, and it is carried by ContinueAsNew like every
 	// other growing field.
 	MaxTurns = 16
+	// MaxApprovals and MaxReworks bound the two decision logs. A card's attempt
+	// cap is at most MaxAttemptsCeiling, so a bounded log never loses a record
+	// a later attempt could read.
+	MaxApprovals = 8
+	MaxReworks   = 8
 	// ContinueAsNewTrigger is how many events one execution applies before it
 	// hands off to a fresh run. It is deliberately conservative: workflow
 	// history growth per card event is unmeasured, and experiment 8 tunes this

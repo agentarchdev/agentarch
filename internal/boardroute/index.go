@@ -35,6 +35,10 @@ type Entry struct {
 	// the squad. Its model and instructions travel to the card, so a publish
 	// mid-card cannot change who plans the card or with which prompt.
 	Leader factory.SnapshotAgent
+	// FailureColumn is the board's failure column from the same snapshot. A
+	// card needs it to read a failed move: a stage's own on_failure wins, and
+	// this is the column the run's own handoff falls back to.
+	FailureColumn string
 }
 
 // Index is a read model from a board to its workspace. It is safe for
@@ -109,6 +113,7 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 			PolicyVersion: snapshot.Version,
 			Squad:         &squad,
 			Leader:        leader,
+			FailureColumn: board.FailureColumn,
 		}
 	}
 	return index, nil

@@ -228,9 +228,15 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 	}
 
 	columns := make(map[string]bool, len(raw))
+	actions := make(map[string]string, len(raw))
 	for _, stage := range raw {
-		if column := strings.TrimSpace(stage.Column); column != "" {
-			columns[column] = true
+		column := strings.TrimSpace(stage.Column)
+		if column == "" {
+			continue
+		}
+		columns[column] = true
+		if _, seen := actions[column]; !seen {
+			actions[column] = strings.TrimSpace(stage.Action)
 		}
 	}
 
@@ -291,9 +297,32 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 		}
 
 		if stage.OnFailure != "" {
-			if !columns[stage.OnFailure] {
+			edge := strings.TrimSpace(stage.OnFailure)
+			switch {
+			case !columns[edge]:
 				errs = append(errs, fieldError(file, field+".on_failure",
-					"column %q is not a configured stage", stage.OnFailure))
+					"column %q is not a configured stage", edge))
+				valid = false
+			case action != SquadActionAgent && action != SquadActionLeader:
+				// A gate or a none column has no run to fail, so an edge from
+				// it describes nothing. A gate's rejection is a person moving
+				// the card, which the card classifies on its own.
+				errs = append(errs, fieldError(file, field+".on_failure",
+					"is only for an agent or leader stage; action %q cannot fail", action))
+				valid = false
+			case edge == column:
+				// A stage that fails into itself moves nothing: the card is
+				// already there, so no delivery follows and the rework never
+				// starts.
+				errs = append(errs, fieldError(file, field+".on_failure",
+					"names this stage's own column %q, which moves nothing", edge))
+				valid = false
+			case actions[edge] != SquadActionAgent && actions[edge] != SquadActionLeader:
+				// A failure lands the card on the target column, and only a
+				// run can pick it up again. Anything else parks the card with
+				// nothing to do and no explanation.
+				errs = append(errs, fieldError(file, field+".on_failure",
+					"column %q does not start work (action %q)", edge, actions[edge]))
 				valid = false
 			}
 		}
@@ -401,12 +430,20 @@ func validateSquadLimits(file string, raw limitsFile) (SquadLimits, []error) {
 	if raw.HumanTimeoutSeconds < 0 {
 		errs = append(errs, fieldError(file, "limits.human_timeout_seconds", "must be zero or positive"))
 	}
+	if raw.MaxAttempts < 0 {
+		errs = append(errs, fieldError(file, "limits.max_attempts", "must be zero or positive"))
+	}
+	if raw.MaxAttempts > MaxAttemptsCeiling {
+		errs = append(errs, fieldError(file, "limits.max_attempts",
+			"must be at most %d, the platform ceiling", MaxAttemptsCeiling))
+	}
 	return SquadLimits{
 		MaxConcurrency:      raw.MaxConcurrency,
 		MaxChildren:         raw.MaxChildren,
 		MaxDepth:            raw.MaxDepth,
 		BudgetUSD:           raw.BudgetUSD,
 		HumanTimeoutSeconds: raw.HumanTimeoutSeconds,
+		MaxAttempts:         raw.MaxAttempts,
 	}, errs
 }
 

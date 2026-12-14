@@ -46,6 +46,11 @@ type Payload struct {
 	} `json:"changes"`
 	Sender struct {
 		Login string `json:"login"`
+		// Type says what the sender is: User, Bot, Organization or Mannequin.
+		// A gate needs it, because a login cannot tell a person from a GitHub
+		// App's bot user, and a bot that crosses a gate by default is not a
+		// gate.
+		Type string `json:"type"`
 	} `json:"sender"`
 }
 
@@ -188,6 +193,7 @@ func (GitHub) Decode(deliveryID string, body []byte, now time.Time) (Result, err
 			From:       change.From.Name,
 			To:         change.To.Name,
 			Actor:      strings.TrimSpace(payload.Sender.Login),
+			ActorType:  strings.TrimSpace(payload.Sender.Type),
 			OccurredAt: now.UTC(),
 		},
 	}, nil

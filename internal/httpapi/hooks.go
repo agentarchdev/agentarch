@@ -122,6 +122,9 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 		PolicyVersion: entry.PolicyVersion,
 		Squad:         *entry.Squad,
 		Columns:       columnsFor(*entry.Squad),
+		// The board's failure column travels with the squad: a card reads a
+		// failed move against it when the stage names no on_failure.
+		FailureColumn: entry.FailureColumn,
 		// The leader agent travels with the squad it was resolved with, so a
 		// leader stage calls the model and prompt this card was pinned to.
 		Leader: cardworkflow.LeaderSpec{

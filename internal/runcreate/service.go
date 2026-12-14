@@ -77,6 +77,11 @@ type Request struct {
 	Role    string
 	Parent  string
 	ClaimID string
+	// Attempt is the card attempt the run serves, and ApprovedBy is the person
+	// who let the card through the gate that unlocked it. Both travel on the
+	// run record; empty and zero mean "no gate was crossed".
+	Attempt    int
+	ApprovedBy string
 }
 
 // Result is a created or replayed run and the metric label for it.
@@ -339,13 +344,15 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		ModelSource:   resolved.modelSource,
 		Definition:    resolved.definition,
 		// The adapter names the Sandbox and its pod run-<id>.
-		PodName:   "run-" + id,
-		CreatedAt: now,
-		UpdatedAt: now,
-		Stage:     req.Stage,
-		Role:      req.Role,
-		Parent:    req.Parent,
-		ClaimID:   req.ClaimID,
+		PodName:    "run-" + id,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		Stage:      req.Stage,
+		Role:       req.Role,
+		Parent:     req.Parent,
+		ClaimID:    req.ClaimID,
+		Attempt:    req.Attempt,
+		ApprovedBy: req.ApprovedBy,
 	}
 
 	// The key is minted before the pod exists, so it gets the Sandbox lifetime
@@ -414,7 +421,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Namespace:       namespace,
 			Timeout:         plan.Timeout,
 			ApprovalTimeout: plan.ApprovalTimeout,
-			Board:           resolved.boardConfig(),
+			Board:           resolved.boardConfig(req.Stage),
 			SkillsConfigMap: resolved.skillsConfigMap,
 			MCPServers:      resolved.mcpServers,
 			Repository:      resolved.repository,
