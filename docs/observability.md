@@ -435,7 +435,7 @@ ingesting, Alloy replaying log files):
 | Prometheus | 429Mi | 1Gi |
 | Loki | 269Mi, plus 70Mi for the rules sidecar | 512Mi |
 | Alloy | 191Mi while replaying logs, 102Mi steady | 192Mi |
-| Tempo (platform release) | 137Mi after five default Generations queries in acceptance; a separate run read 225Mi | 1Gi |
+| Tempo (platform release) | 448Mi peak across two five-query acceptance runs; 137–225Mi on quieter runs | 1Gi |
 | kube-state-metrics | 18Mi | 256Mi |
 | Prometheus operator | 18Mi | 256Mi |
 | node-exporter | 10Mi | 128Mi |
@@ -457,13 +457,13 @@ removed. Tempo's claim goes with the platform release's namespace or its PVC.
 
 The Tempo figure is from `kubectl top` on a fresh pod at the current limits
 (`500m`/`1Gi`), with five runs of the dashboard's exact default query (limit 20
-traces, 10 spans per trace) and zero restarts; one acceptance run read `137Mi`
-and a separate five-query run read `225Mi`. The earlier `512Mi` limit was too
-small: the same dashboard's then-default 100-trace page with full prompt and
-completion text OOM-killed the container (exit 137) after five restarts. The
-panel is bounded and the limit is doubled; acceptance check 6 reruns that
-default query five times and fails if the restart count moves or the last
-termination says `OOMKilled`.
+traces, 10 spans per trace) and zero restarts. The two final acceptance passes
+peaked at `215Mi` and `448Mi`; earlier quiet five-query runs read `137Mi` and
+`225Mi`. The earlier `512Mi` limit was too small: the same dashboard's
+then-default 100-trace page with full prompt and completion text OOM-killed the
+container (exit 137) after five restarts. The panel is bounded and the limit is
+doubled; acceptance check 6 reruns that default query five times and fails if
+the restart count moves or the last termination says `OOMKilled`.
 
 ## Limits
 
@@ -471,6 +471,11 @@ termination says `OOMKilled`.
   looking at the local platform, not for paging anyone.
 - Prometheus keeps 72h or 3GiB, whichever comes first; Loki keeps 72h. Older
   data is compacted away.
+- Tempo cuts a block every minute (`tempo.tempo.ingester.max_block_duration:
+  1m` in the local values). Search reads complete blocks, so the default 30m
+  block could hide a fresh run from a TraceQL search while its trace-by-id read
+  already worked; one minute keeps acceptance and dashboard searches timely.
+  Retention stays `72h`, and compaction merges the small blocks.
 - The API server, controller manager, scheduler, etcd, kube-proxy, and CoreDNS
   scrapers are off to keep node memory and the series count down. Cluster
   control-plane health comes from `up` and node-exporter only.

@@ -1372,13 +1372,13 @@ check_telemetry() {
   # is used as a real TraceQL filter against Tempo's search API. A passing
   # filter must select this trace; the promise's "sliceable" claim is only the
   # query Tempo executes, not an unconditional pass. Search is retried because
-  # the ingester can answer 200 before the freshly written trace reaches the
-  # search index, and each filter is combined with the run's unique key alias so
-  # the 100-trace page cannot hide the run.
+  # the ingester only exposes a trace to search after its block completes; the
+  # local profile cuts a block every minute, and the poll adds a few seconds.
+  # Each filter carries the run's unique key alias so the page cannot hide it.
   SEARCH_LAST_CODE=""
   search_finds_trace() {
     local query="$1" body="$2" want="$3" limit="${4:-100}" spss="${5:-50}" deadline
-    deadline=$(( $(date +%s) + 90 ))
+    deadline=$(( $(date +%s) + 300 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
       SEARCH_LAST_CODE=$(tempo_search "$query" "$body" "$limit" "$spss")
       if [ "$SEARCH_LAST_CODE" = 200 ] && search_names_trace "$body" "$want"; then

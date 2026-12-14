@@ -459,6 +459,12 @@ tempo:
     # The chart's default ballast is 1 GiB, which the local proof does not need.
     memBallastSizeMbs: 0
     retention: 72h
+    ingester:
+      # Search reads complete blocks, so the default 30m block can hide a
+      # fresh run's trace from TraceQL searches long after the trace-by-id
+      # read returns it. A local profile does not need large blocks; one
+      # minute keeps acceptance and dashboard searches timely.
+      max_block_duration: 1m
     # Local filesystem storage: one workload, no Kafka and no object store.
     storage:
       trace:
