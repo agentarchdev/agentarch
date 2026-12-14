@@ -467,31 +467,11 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		}
 	}
 
-	switch final {
-	case sandbox.RunSucceeded:
-		setStatus(runs.StatusSucceeded)
-	case sandbox.RunCanceled:
-		setStatus(runs.StatusCanceled)
-	case sandbox.RunFailed:
-		// Classify before writing the terminal status so a client never sees
-		// a transient "failed" for a run that exhausted its budget.
-		exhausted := classifyBudget(ctx, in.RunID, in.BudgetUSD)
-		if exhausted {
-			setStatus(runs.StatusBudgetExhausted)
-			view.Run.Error = errorPtr("run exhausted its budget")
-		} else {
-			setStatus(runs.StatusFailed)
-			view.Run.Error = errorPtr("agent pod exited unsuccessfully")
-		}
-	default:
-		setStatus(runs.StatusFailed)
-		view.Run.Error = errorPtr("agent sandbox ended in an unknown state")
-	}
-
 	// The wrapper's markers are the only source of the pull request and the
-	// result. Reading them here, before the deferred handoff, means the run
-	// record and the card comment carry the same link. A failed run that
-	// still opened a pull request keeps it: the PR is the evidence. The same
+	// result. Reading them before the terminal status means a client that sees
+	// a terminal run already has the trace id and any pull request; the
+	// deferred handoff reuses the same read for the card comment. A failed run
+	// that still opened a pull request keeps it: the PR is the evidence. The
 	// read supplies the trace id on the run response, so a reader without the
 	// card still has a route to the trace; a coding harness prints no trace
 	// line and gets no id.
@@ -519,6 +499,27 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 				BaseCommit: artifact.PullRequest.BaseCommit,
 			}
 		}
+	}
+
+	switch final {
+	case sandbox.RunSucceeded:
+		setStatus(runs.StatusSucceeded)
+	case sandbox.RunCanceled:
+		setStatus(runs.StatusCanceled)
+	case sandbox.RunFailed:
+		// Classify before writing the terminal status so a client never sees
+		// a transient "failed" for a run that exhausted its budget.
+		exhausted := classifyBudget(ctx, in.RunID, in.BudgetUSD)
+		if exhausted {
+			setStatus(runs.StatusBudgetExhausted)
+			view.Run.Error = errorPtr("run exhausted its budget")
+		} else {
+			setStatus(runs.StatusFailed)
+			view.Run.Error = errorPtr("agent pod exited unsuccessfully")
+		}
+	default:
+		setStatus(runs.StatusFailed)
+		view.Run.Error = errorPtr("agent sandbox ended in an unknown state")
 	}
 
 	return view, nil

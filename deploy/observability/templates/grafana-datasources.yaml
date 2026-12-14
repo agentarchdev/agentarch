@@ -39,8 +39,10 @@ data:
           # run's logs. A custom query avoids a trace-id field the log lines do
           # not carry: the run span names its own namespace and pod, the pod is
           # unique to the run, and Alloy labels the streams with both. The tag
-          # mapping covers all three attributes; ${__tags} turns the ones
-          # present on the span into the LogQL selector.
+          # mapping covers all three attributes; the Grafana placeholder turns
+          # the ones present on the span into the LogQL selector. Grafana's
+          # provisioner expands ${...} in this file, so the placeholder is
+          # escaped with $$ to reach Grafana literally.
           tracesToLogsV2:
             datasourceUid: loki
             spanStartTimeShift: "-5m"
@@ -53,7 +55,7 @@ data:
               - key: k8s.pod.name
                 value: pod
             customQuery: true
-            query: '{${__tags}}'
+            query: '{$${__tags}}'
             filterByTraceID: false
             filterBySpanID: false
         editable: false

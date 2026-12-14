@@ -1178,6 +1178,17 @@ search_names_trace() {
   jq -e --arg t "$trace_id" '(.traces // []) | any(.traceID == $t)' "$body" >/dev/null 2>&1
 }
 
+# search_has_panel_attributes checks that a search response carries the
+# attributes the generations panel selects. Tempo returns the selected span
+# attributes in spanSet, so a query that returns bare trace ids fails here.
+search_has_panel_attributes() {
+  local body="$1"
+  jq -e '[.traces[]?.spanSet.spans[]?.attributes[]?.key] as $keys
+    | ($keys | index("gen_ai.prompt")) != null
+      and ($keys | index("gen_ai.completion")) != null
+      and ($keys | index("gen_ai.request.model")) != null' "$body" >/dev/null 2>&1
+}
+
 # tempo_summary reduces one Tempo trace to the attributes the contract names.
 # Tempo returns OTLP JSON in `batches`; `resourceSpans` is accepted too so a
 # future response shape does not silently pass. It prints one JSON object for
@@ -1341,7 +1352,7 @@ check_telemetry() {
   assert_sliceable workspace "resource.org.workspace_id = \"$WORKSPACE_ID\""
   assert_sliceable project "resource.app.project_id = \"$PROJECT_ID\""
   assert_sliceable agent "resource.gen_ai.agent.name = \"$AGENT\""
-  assert_sliceable model "span.gen_ai.request.model = \"$MODEL\""
+  assert_sliceable model "span.gen_ai.request.model = \"$MODEL\" && resource.user_api_key_alias = \"$RUN_ALIAS\""
   assert_sliceable alias "resource.user_api_key_alias = \"$RUN_ALIAS\""
   note "spec is recorded above, not part of the promise's five"
 
@@ -1390,9 +1401,16 @@ PY
   else
     fail "generations panel query with trace_id set returned HTTP ${panel_code:-none} without trace $trace"
   fi
+  if search_has_panel_attributes "$panel_file"; then
+    pass "panel query with trace_id set returns prompt, completion, and model attributes"
+  else
+    fail "panel query with trace_id set returned no generation attributes"
+  fi
 
   # Unset: the default view. The dashboard must render with no variable, so its
-  # query filters on the generation span itself and returns recent traces.
+  # query filters on the generation span itself and returns recent traces. The
+  # limit is 100, so the run's own trace is not required to be in that page;
+  # the attributes on the returned rows are what prove the panel renders.
   panel_file="$ACCEPT_TMP/tempo-panel-unset.json"
   panel_code=$(tempo_search "$panel_unset_query" "$panel_file")
   if [ "$panel_code" = 200 ] && jq -e '(.traces // []) | length > 0' "$panel_file" >/dev/null 2>&1; then
@@ -1400,18 +1418,10 @@ PY
   else
     fail "generations panel query with trace_id unset returned HTTP ${panel_code:-none} or no traces"
   fi
-  if search_names_trace "$panel_file" "$trace"; then
-    pass "the unset panel query still covers the run's trace"
+  if search_has_panel_attributes "$panel_file"; then
+    pass "panel query with trace_id unset returns prompt, completion, and model attributes"
   else
-    fail "the unset panel query did not return the run's trace inside the 72h range"
-  fi
-  # Attributes: the panel's SELECT names these, and the trace read above proves
-  # they are stored. Requiring them here keeps a query that returns bare trace
-  # ids from passing as a rendering panel.
-  if [ -n "$prompt" ] && [ -n "$completion" ] && [ -n "$model" ]; then
-    pass "panel rows carry prompt, completion, and model attributes"
-  else
-    fail "panel query attributes are missing from the run span"
+    fail "panel query with trace_id unset returned no generation attributes"
   fi
 
   # The join: the LiteLLM spans for this call must be in the same trace, which
