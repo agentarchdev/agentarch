@@ -276,11 +276,26 @@ func (c *Client) maxItems() int {
 	return DefaultMaxItems
 }
 
+// ErrRedirect reports that GitHub answered with a redirect. The read token is
+// scoped to one repository and origin, so the client never follows a redirect
+// (which could change host or port and forward the Authorization header).
+var ErrRedirect = errors.New("prread: redirect refused")
+
 func (c *Client) httpClient() *http.Client {
+	var base *http.Client
 	if c != nil && c.HTTPClient != nil {
-		return c.HTTPClient
+		base = c.HTTPClient
+	} else {
+		base = &http.Client{Timeout: c.timeout()}
 	}
-	return &http.Client{Timeout: c.timeout()}
+	clone := *base
+	clone.CheckRedirect = func(_ *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("%w: too many redirects", ErrRedirect)
+		}
+		return ErrRedirect
+	}
+	return &clone
 }
 
 func (c *Client) token(ctx context.Context, workspace, repository string) (string, error) {

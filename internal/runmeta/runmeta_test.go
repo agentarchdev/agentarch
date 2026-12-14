@@ -151,6 +151,19 @@ func TestRecordValidatesAndBounds(t *testing.T) {
 		{name: "title too long", mutate: func(r *Record) {
 			r.TaskTitles = []string{strings.Repeat("x", MaxTaskTitleChars+1)}
 		}, want: "task_titles[0]"},
+		{name: "plan summary credential", mutate: func(r *Record) {
+			r.PlanSummary = "use token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		}, want: "plan_summary"},
+		{name: "turn reason credential", mutate: func(r *Record) {
+			r.TurnReason = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789"
+		}, want: "turn_reason"},
+		{name: "task title credential", mutate: func(r *Record) {
+			r.TaskTitles = []string{"rotate sk-aaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+		}, want: "task_titles[0]"},
+		{name: "card url userinfo", mutate: func(r *Record) {
+			r.CardURL = "https://user:secret@github.com/agentarchdev/agentarch/issues/1"
+		}, want: "card_url"},
+		{name: "card url token", mutate: func(r *Record) { r.CardURL = "https://ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@github.com/x" }, want: "card_url"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

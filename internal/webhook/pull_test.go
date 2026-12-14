@@ -17,7 +17,7 @@ func readPullFixture(t *testing.T, name string) []byte {
 	return body
 }
 
-func TestDecodePullReadsRecordedReviewFixtures(t *testing.T) {
+func TestDecodePullReadsSyntheticReviewFixtures(t *testing.T) {
 	now := time.Date(2026, 12, 13, 15, 1, 0, 0, time.UTC)
 	body := readPullFixture(t, "pull_request_review.submitted.json")
 	result, err := DecodePull(EventPullRequestReview, "delivery-review", body, now)
@@ -32,7 +32,7 @@ func TestDecodePullReadsRecordedReviewFixtures(t *testing.T) {
 		result.Review.CommitID != result.PullRequest.Head.SHA ||
 		result.Review.Body != "The loader test only covers the happy path; add the unknown-key case." ||
 		result.Review.HTMLURL != "https://github.com/agentarchdev/agentarch/pull/123#pullrequestreview-456" {
-		t.Fatalf("review = %+v, want the recorded changes-requested review", result.Review)
+		t.Fatalf("review = %+v, want the synthetic changes-requested review", result.Review)
 	}
 	if result.PullRequest.Number != 123 || result.Repository != "agentarchdev/agentarch" ||
 		result.PullRequest.Head.Ref != "agentarch/run-11111111-1111-4111-8111-111111111111" {
@@ -51,7 +51,7 @@ func TestDecodePullReadsRecordedReviewFixtures(t *testing.T) {
 	}
 }
 
-func TestDecodePullReadsRecordedDismissedFixture(t *testing.T) {
+func TestDecodePullReadsSyntheticDismissedFixture(t *testing.T) {
 	result, err := DecodePull(EventPullRequestReview, "delivery-dismiss",
 		readPullFixture(t, "pull_request_review.dismissed.json"), time.Now())
 	if err != nil {
@@ -68,7 +68,7 @@ func TestDecodePullReadsRecordedDismissedFixture(t *testing.T) {
 	}
 }
 
-func TestDecodePullReadsRecordedClosedFixture(t *testing.T) {
+func TestDecodePullReadsSyntheticClosedFixture(t *testing.T) {
 	result, err := DecodePull(EventPullRequest, "delivery-close",
 		readPullFixture(t, "pull_request.closed.json"), time.Now())
 	if err != nil {
@@ -82,6 +82,62 @@ func TestDecodePullReadsRecordedClosedFixture(t *testing.T) {
 	if !class.Eligible() || class.Kind != PullClosedUnmerged ||
 		class.Disposition != DispositionPRClosedUnmerged {
 		t.Fatalf("classification = %+v, want eligible closed-unmerged", class)
+	}
+}
+
+func TestDecodePullDismissalReviewerIsTheDismissingSender(t *testing.T) {
+	body := strings.Replace(
+		string(readPullFixture(t, "pull_request_review.dismissed.json")),
+		`"sender": {
+    "login": "alice"`, `"sender": {
+    "login": "bob"`, 1)
+	result, err := DecodePull(EventPullRequestReview, "delivery-dismiss", []byte(body), time.Now())
+	if err != nil {
+		t.Fatalf("DecodePull() unexpected error: %v", err)
+	}
+	if result.Review == nil || result.Review.User.Login != "alice" {
+		t.Fatalf("review author = %+v, want alice", result.Review)
+	}
+	if result.Reviewer.Login != "bob" {
+		t.Fatalf("dismissal reviewer = %q, want the dismissing sender bob", result.Reviewer.Login)
+	}
+}
+
+func TestClassifyPullExcludesPlatformBoardLogins(t *testing.T) {
+	submitted, err := DecodePull(EventPullRequestReview, "d",
+		readPullFixture(t, "pull_request_review.submitted.json"), time.Now())
+	if err != nil {
+		t.Fatalf("DecodePull(submitted) unexpected error: %v", err)
+	}
+	submitted.Review.User = Actor{Login: "agentarch-board", Type: "User"}
+	class := ClassifyPull(submitted, "agentarch-board")
+	if class.Eligible() || class.Ignored != "bot_actor" {
+		t.Fatalf("excluded review author classification = %+v, want ignored board login", class)
+	}
+	if class := ClassifyPull(submitted); !class.Eligible() {
+		t.Fatalf("unconfigured board login classification = %+v, want actor-type behavior", class)
+	}
+
+	dismissed, err := DecodePull(EventPullRequestReview, "d",
+		readPullFixture(t, "pull_request_review.dismissed.json"), time.Now())
+	if err != nil {
+		t.Fatalf("DecodePull(dismissed) unexpected error: %v", err)
+	}
+	dismissed.Sender = Actor{Login: "agentarch-board", Type: "User"}
+	class = ClassifyPull(dismissed, "agentarch-board")
+	if class.Eligible() || class.Ignored != "bot_actor" {
+		t.Fatalf("excluded dismissal sender classification = %+v, want ignored board login", class)
+	}
+
+	closed, err := DecodePull(EventPullRequest, "d",
+		readPullFixture(t, "pull_request.closed.json"), time.Now())
+	if err != nil {
+		t.Fatalf("DecodePull(closed) unexpected error: %v", err)
+	}
+	closed.Sender = Actor{Login: "agentarch-board", Type: "User"}
+	class = ClassifyPull(closed, "agentarch-board")
+	if class.Eligible() || class.Ignored != "bot_actor" {
+		t.Fatalf("excluded close sender classification = %+v, want ignored board login", class)
 	}
 }
 

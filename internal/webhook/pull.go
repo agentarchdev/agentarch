@@ -259,7 +259,12 @@ func DecodePull(event, deliveryID string, body []byte, now time.Time) (PullResul
 			return PullResult{}, errors.New("webhook: review has no state")
 		}
 		result.Review = &review
-		result.Reviewer = review.User
+		// A submitted review is attributed to its author. A dismissal is
+		// attributed to the human sender who dismissed it, which may be a
+		// different person from the review author.
+		if action == PullActionSubmitted {
+			result.Reviewer = review.User
+		}
 	}
 	return result, nil
 }

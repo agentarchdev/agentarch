@@ -133,8 +133,11 @@ type Failure struct {
 	RunID string
 	// Recorded reports that the store wrote the run record.
 	Recorded bool
-	// Kept reports that a recorded run was kept. It is false when a failed
-	// start was cleaned up: the key was revoked and the record discarded.
+	// Kept reports that a recorded run or its durable join metadata was kept.
+	// It is false when a failed start was fully cleaned up: the key was
+	// revoked, the record discarded and any run metadata deleted. If metadata
+	// deletion fails the run record is gone but the orphaned metadata remains
+	// joinable, so Kept stays true.
 	Kept bool
 	// Refused reports a decision taken before anything was written.
 	Refused bool
@@ -540,7 +543,10 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 // cleanupFailedStart revokes the key of a stored run whose start could not
 // finish. Only when the key is gone is the record discarded, so an
 // unrecoverable key stays discoverable. The returned kept fact tells the
-// caller whether a run remains that it must settle.
+// caller whether a run or its durable join metadata remains that it must
+// settle: if the coding run's metadata cannot be deleted, kept stays true even
+// after the store record and key are gone, because a later pull delivery could
+// still join the orphaned metadata.
 func (s *Service) cleanupFailedStart(ctx context.Context, creation runs.Creation, idempotencyKey string) bool {
 	// The failure is the response; a cleanup failure cannot be reported on
 	// top of it, so the key's audit trail and the logs are the record.
@@ -549,10 +555,17 @@ func (s *Service) cleanupFailedStart(ctx context.Context, creation runs.Creation
 	if revokeErr := s.deps.Keys.Delete(cleanupCtx, creation.Key); revokeErr == nil {
 		if discardErr := s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey); discardErr == nil {
 			kept = false
-			if deleter, ok := s.deps.RunMeta.(runMetaDeleter); ok {
-				if deleteErr := deleter.Delete(cleanupCtx, creation.Run.ID); deleteErr != nil {
+			if creation.Run.Definition.Coding() {
+				if deleter, ok := s.deps.RunMeta.(runMetaDeleter); ok {
+					if deleteErr := deleter.Delete(cleanupCtx, creation.Run.ID); deleteErr != nil {
+						kept = true
+						s.logErrorArgs("delete run metadata after a failed start failed",
+							deleteErr, "run_id", creation.Run.ID)
+					}
+				} else if s.deps.RunMeta != nil {
+					kept = true
 					s.logErrorArgs("delete run metadata after a failed start failed",
-						deleteErr, "run_id", creation.Run.ID)
+						errors.New("run metadata recorder does not support Delete"), "run_id", creation.Run.ID)
 				}
 			}
 		} else {
@@ -607,6 +620,9 @@ func runMetaRecord(run runs.Run, repository string) runmeta.Record {
 		CreatedAt:     run.CreatedAt,
 	}
 	if run.ExternalRef != nil {
+		// CardURL is intentionally not written here: create happens before
+		// the card is read. P4 resolves URL/title/body through CardReader from
+		// these refs and records them on its rejection/evidence records.
 		record.CardProvider = run.ExternalRef.Provider
 		record.CardProject = run.ExternalRef.Board
 		record.CardItem = run.ExternalRef.Item

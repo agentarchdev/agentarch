@@ -646,6 +646,13 @@ func run(logger *slog.Logger) error {
 	if pullHookSecret == "" {
 		logger.Info("github pull webhook disabled: GITHUB_PULL_WEBHOOK_SECRET is unset")
 	}
+	boardLogins, err := config.GitHubBoardLogins()
+	if err != nil {
+		return err
+	}
+	if len(boardLogins) == 0 {
+		logger.Info("no platform board logins excluded from pull reviewers: GITHUB_BOARD_LOGINS is unset")
+	}
 
 	mux := httpapi.New(httpapi.Deps{
 		Store:                   store,
@@ -672,6 +679,7 @@ func run(logger *slog.Logger) error {
 		RunMeta:                 runMeta,
 		Rejections:              rejections,
 		LessonStarter:           runworkflow.NewLessonStarter(temporalClient, taskQueue),
+		BoardLogins:             boardLogins,
 	})
 
 	// The public half of the claims key, for any workload that verifies a

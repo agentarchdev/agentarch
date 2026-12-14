@@ -4,10 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"path"
-	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/agentarchdev/agentarch/internal/credscan"
 )
 
 // MaxDiffSummaryBytes bounds the whole redacted diff summary, including the
@@ -19,7 +20,7 @@ const DiffTruncatedMarker = "[diff summary truncated at 32 KiB]"
 
 // RedactedMarker replaces every credential-shaped substring in included
 // patches.
-const RedactedMarker = "[redacted]"
+const RedactedMarker = credscan.RedactedMarker
 
 // File is the subset of a GitHub pull-request file entry the platform reads.
 type File struct {
@@ -39,42 +40,9 @@ type File struct {
 // PullFile is an alias for File.
 type PullFile = File
 
-var credentialPatterns = []*regexp.Regexp{
-	// Full private-key blocks first, so the body disappears with the header.
-	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`),
-	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),
-	regexp.MustCompile(`(?s)-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----`),
-	// JWTs (three base64url segments).
-	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
-	// The shapes the coding wrapper already refuses to push.
-	regexp.MustCompile(`ghp_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
-	regexp.MustCompile(`sk-[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`AGENTARCH_CLAIMS_JWT`),
-	// Common provider prefixes. Each is a complete token shape, not a word, so
-	// ordinary prose is not rewritten.
-	regexp.MustCompile(`gh[ousra]_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
-	regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{20,}`),
-	regexp.MustCompile(`sk-proj-[A-Za-z0-9_-]{20,}`),
-	regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`),
-	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),
-	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
-	regexp.MustCompile(`ASIA[0-9A-Z]{16}`),
-	regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`),
-	regexp.MustCompile(`npm_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`pypi-[A-Za-z0-9_-]{20,}`),
-	regexp.MustCompile(`hf_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/=-]{20,}`),
-}
-
 // RedactPatch replaces every credential-shaped substring with [redacted].
 func RedactPatch(patch string) string {
-	out := patch
-	for _, pattern := range credentialPatterns {
-		out = pattern.ReplaceAllString(out, RedactedMarker)
-	}
-	return out
+	return credscan.Redact(patch)
 }
 
 // Redact is an alias for RedactPatch.
@@ -150,11 +118,33 @@ var credentialNames = map[string]bool{
 	"secret.yaml": true, "secret.yml": true, "auth.json": true,
 }
 
+// sensitiveDirNames are directories whose whole contents are credential
+// material regardless of a source-file extension. The singular source
+// directory exception (for example pkg/secret/secret.py) is deliberately not
+// listed here; ordinary source files under such directories are redacted.
+var sensitiveDirNames = map[string]bool{
+	"secrets": true, "credentials": true, "tokens": true, "passwords": true,
+	".kube": true,
+}
+
 // ExcludePath reports whether a path's content must never enter the evidence
-// bundle. Workflows, GitHub actions, env files, private keys/certificates and
-// credential-named paths are listed by path only.
+// bundle. Absolute paths, paths with a traversal component, workflows, GitHub
+// actions, env files, private keys/certificates and credential-shaped
+// directories or names are listed by path only. Ordinary source files whose
+// basename merely contains a word such as key or token stay included and are
+// redacted instead.
 func ExcludePath(filename string) bool {
-	p := strings.ToLower(normalizePath(filename))
+	raw := strings.ReplaceAll(strings.TrimSpace(filename), "\\", "/")
+	if raw == "" || strings.HasPrefix(raw, "/") || path.IsAbs(raw) || windowsAbsolute(raw) {
+		return true
+	}
+	rawSegments := strings.Split(raw, "/")
+	for _, segment := range rawSegments {
+		if segment == ".." {
+			return true
+		}
+	}
+	p := strings.ToLower(normalizePath(raw))
 	if p == "" {
 		return true
 	}
@@ -162,45 +152,54 @@ func ExcludePath(filename string) bool {
 		return true
 	}
 	segments := strings.Split(p, "/")
-	for i, segment := range segments {
+	last := segments[len(segments)-1]
+	sourceFile := sourceExt[path.Ext(last)]
+	for _, segment := range segments {
 		if segment == "" || segment == "." {
 			continue
 		}
 		if strings.HasPrefix(segment, ".env") {
 			return true
 		}
-		if segment == ".ssh" || segment == ".aws" || segment == ".gnupg" {
+		if segment == ".ssh" || segment == ".aws" || segment == ".gnupg" || sensitiveDirNames[segment] {
 			return true
 		}
-		if i == len(segments)-1 {
-			if excludedExt[path.Ext(segment)] {
+		if excludedExt[path.Ext(segment)] {
+			return true
+		}
+		if credentialNames[segment] || strings.HasPrefix(segment, "id_rsa") ||
+			strings.HasPrefix(segment, "id_dsa") || strings.HasPrefix(segment, "id_ecdsa") ||
+			strings.HasPrefix(segment, "id_ed25519") || strings.HasPrefix(segment, "kubeconfig") {
+			return true
+		}
+		if strings.Contains(segment, "service-account") || strings.Contains(segment, "service_account") ||
+			strings.Contains(segment, "private-key") || strings.Contains(segment, "private_key") ||
+			strings.Contains(segment, "api-key") || strings.Contains(segment, "api_key") {
+			return true
+		}
+	}
+	if sourceFile {
+		return false
+	}
+	for _, segment := range segments {
+		words := strings.FieldsFunc(segment, func(r rune) bool {
+			return r == '.' || r == '-' || r == '_' || r == ' '
+		})
+		for _, word := range words {
+			if credentialWords[word] {
 				return true
-			}
-			if credentialNames[segment] || strings.HasPrefix(segment, "id_rsa") ||
-				strings.HasPrefix(segment, "id_dsa") || strings.HasPrefix(segment, "id_ecdsa") ||
-				strings.HasPrefix(segment, "id_ed25519") || strings.HasPrefix(segment, "kubeconfig") {
-				return true
-			}
-			if strings.Contains(segment, "service-account") || strings.Contains(segment, "service_account") ||
-				strings.Contains(segment, "private-key") || strings.Contains(segment, "private_key") ||
-				strings.Contains(segment, "api-key") || strings.Contains(segment, "api_key") {
-				return true
-			}
-			// A source file named keys.go or token_test.go is ordinary code
-			// whose patch is redacted, not a credential-shaped file path.
-			if !sourceExt[path.Ext(segment)] {
-				words := strings.FieldsFunc(segment, func(r rune) bool {
-					return r == '.' || r == '-' || r == '_' || r == ' '
-				})
-				for _, word := range words {
-					if credentialWords[word] {
-						return true
-					}
-				}
 			}
 		}
 	}
 	return false
+}
+
+func windowsAbsolute(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 var binaryExt = map[string]bool{

@@ -114,6 +114,11 @@ control-plane:
   board:
     provider: ""
     apiURL: https://api.github.com
+  # Platform-owned GitHub login excluded from the human pull-reviewer check
+  # even though GitHub types it as User. The local acceptance board stub moves
+  # cards as agentarch-board; set the deployment's real board login in shared
+  # environments.
+  githubBoardLogins: "agentarch-board"
   # Grafana web base for the trace link in a card comment. The link opens the
   # provisioned Tempo datasource (uid `tempo`). Empty omits the link.
   grafanaURL: ""

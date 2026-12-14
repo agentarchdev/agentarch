@@ -131,6 +131,48 @@ func TestRedactPatchReplacesEveryCredentialShape(t *testing.T) {
 	}
 }
 
+func TestRedactPatchRemovesPartialKeysAndCertificates(t *testing.T) {
+	tests := []struct {
+		name    string
+		patch   string
+		secrets []string
+	}{
+		{
+			name:    "partial private key",
+			patch:   "@@ -0,0 +1,3 @@\n+-----BEGIN PRIVATE KEY-----\n+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n+secretbodyline2\n",
+			secrets: []string{"BEGIN PRIVATE KEY", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7", "secretbodyline2"},
+		},
+		{
+			name:    "partial certificate",
+			patch:   "@@ -0,0 +1,3 @@\n+-----BEGIN CERTIFICATE-----\n+MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBa\n+bodyline2\n",
+			secrets: []string{"BEGIN CERTIFICATE", "MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBa", "bodyline2"},
+		},
+		{
+			name:    "header alone",
+			patch:   "@@ -0,0 +1 @@\n+-----BEGIN OPENSSH PRIVATE KEY-----\n",
+			secrets: []string{"BEGIN OPENSSH PRIVATE KEY"},
+		},
+		{
+			name:    "body fragment",
+			patch:   "@@ -1 +1 @@\n+MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBa\n",
+			secrets: []string{"MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBa"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := RedactPatch(tt.patch)
+			if !strings.Contains(got, RedactedMarker) {
+				t.Fatalf("RedactPatch() = %q, want redaction marker", got)
+			}
+			for _, secret := range tt.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("RedactPatch() left %q in %q", secret, got)
+				}
+			}
+		})
+	}
+}
+
 func TestBuildDiffSummaryTruncatesAt32KiBWithMarker(t *testing.T) {
 	files := []File{
 		{Filename: "a/huge.txt", Status: "modified", Additions: 10000, Deletions: 0, Patch: strings.Repeat("+line of text\n", 5000)},
@@ -200,6 +242,32 @@ func TestExcludePathKeepsOrdinarySourceFilesWithKeyOrTokenInTheirName(t *testing
 		}
 	}
 	for _, name := range []string{"secrets.yaml", "config/token.json", ".github/workflows/ci.yml", ".env.local", "certs/server.pem", ".aws/credentials"} {
+		if !ExcludePath(name) {
+			t.Fatalf("ExcludePath(%q) = false, want excluded", name)
+		}
+	}
+}
+
+func TestExcludePathCredentialDirectoriesAndTraversal(t *testing.T) {
+	for _, name := range []string{
+		"secrets/prod.yaml",
+		"credentials/aws.json",
+		"config/tokens/app.yml",
+		"../.github/workflows/ci.yml",
+		"a/../secrets/prod.yaml",
+		"/etc/passwd",
+		"C:/Users/me/.ssh/config",
+		"docs/secrets.md",
+		"config/credentials/app.conf",
+		"secrets/config.go",
+	} {
+		if !ExcludePath(name) {
+			t.Fatalf("ExcludePath(%q) = false, want excluded", name)
+		}
+	}
+	// Traversal and absolute paths never enter evidence even when they would
+	// otherwise normalize to an ordinary source file.
+	for _, name := range []string{"a/../src/main.go", "../src/main.go", "/src/main.go", ""} {
 		if !ExcludePath(name) {
 			t.Fatalf("ExcludePath(%q) = false, want excluded", name)
 		}

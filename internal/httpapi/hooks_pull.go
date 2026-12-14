@@ -43,8 +43,10 @@ func LessonRetireWorkflowID(rejectionID string) string {
 }
 
 // RejectionSignalRecorder stores the create-only rejection signal. The
-// handler needs no reader here; the lesson workflow reads the signal by
-// rejection id later.
+// handler optionally reads an existing dismissal signal through GetSignal to
+// enforce dismissal-before-submission ordering; a signal-only test double that
+// omits GetSignal still exercises the normal path. The lesson workflow reads
+// the signal by rejection key or id later.
 type RejectionSignalRecorder interface {
 	RecordSignal(ctx context.Context, signal rejection.Signal) (bool, error)
 }
@@ -115,7 +117,7 @@ func (h *handlers) githubPullHook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	class := webhook.ClassifyPull(result)
+	class := webhook.ClassifyPull(result, deps.BoardLogins...)
 	if class.Ignored != "" {
 		if deps.Logger != nil {
 			deps.Logger.Info("pull webhook ignored delivery",
@@ -217,6 +219,27 @@ func (h *handlers) githubPullHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A dismissal that arrived before its submitted review is durable under
+	// its own action-scoped signal key. It must never let the later submitted
+	// delivery create a lesson; the retirement workflow owns this review.
+	if class.Kind == webhook.PullReviewChangesRequested {
+		dismissed, err := dismissalRecorded(r.Context(), deps.Rejections, signal)
+		if err != nil {
+			h.hookError(r, "read dismissal signal failed", err)
+			writeProblem(w, r, http.StatusInternalServerError, "could not check the dismissal signal")
+			return
+		}
+		if dismissed {
+			if deps.Logger != nil {
+				deps.Logger.Info("review was dismissed before submission; no lesson",
+					"delivery", deliveryID, "pull_request", result.PullRequest.Number,
+					"rejection_id", signal.RejectionID)
+			}
+			writeAccepted(w)
+			return
+		}
+	}
+
 	if resolveRole(meta, snapshot) == "" {
 		if writer, ok := deps.Rejections.(rejectionRecordWriter); ok {
 			record := buildRoleUnresolvedRecord(result, class, meta, signal)
@@ -262,19 +285,48 @@ func (h *handlers) logPRNotLinked(result webhook.PullResult, deliveryID, reason 
 		"reason", reason)
 }
 
+// dismissalRecorded reports whether this review already has a durable
+// review-dismissed signal. The reader is optional on the seam so a signal-only
+// test double still exercises the normal path; rejection.K8s implements it in
+// production.
+func dismissalRecorded(ctx context.Context, store RejectionSignalRecorder, signal rejection.Signal) (bool, error) {
+	reader, ok := store.(interface {
+		GetSignal(ctx context.Context, identifier string) (rejection.Signal, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	key := rejection.SignalKey(signal.EventKey(), rejection.SignalActionDismissed)
+	existing, err := reader.GetSignal(ctx, key)
+	if errors.Is(err, rejection.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if existing.RejectionID != signal.RejectionID ||
+		existing.Disposition != rejection.DispositionReviewDismissed {
+		return false, fmt.Errorf("rejection: dismissal signal %q has a conflicting identity", key)
+	}
+	return true, nil
+}
+
 // buildPullSignal turns a joined delivery into the create-only signal the
-// lesson loop reads. The provider event key is the review id for review events
-// (so a dismissal shares its submitted review's rejection id) and the pull
-// request number for a closed event.
+// lesson loop reads. The provider event key includes the canonical repository
+// full name and the review id or pull request number, so the same numeric id
+// in two repositories cannot collide. Submitted and dismissed review events
+// share that event key (and therefore the rejection id); their signal keys
+// differ by action.
 func buildPullSignal(result webhook.PullResult, class webhook.PullClassification, meta runmeta.Record, runID string) rejection.Signal {
 	source := rejection.SourcePullRequest
-	providerKey := strconv.Itoa(result.PullRequest.Number)
+	repository := strings.ToLower(strings.TrimSpace(result.Repository))
+	providerKey := repository + "#pr-" + strconv.Itoa(result.PullRequest.Number)
 	var reviewID int64
 	if result.Event == webhook.EventPullRequestReview {
 		source = rejection.SourcePullRequestReview
 		if result.Review != nil {
 			reviewID = result.Review.ID
-			providerKey = strconv.FormatInt(result.Review.ID, 10)
+			providerKey = repository + "#review-" + strconv.FormatInt(result.Review.ID, 10)
 		}
 	}
 	disposition := class.Disposition
@@ -373,17 +425,12 @@ func buildRoleUnresolvedRecord(
 	return record
 }
 
+// cardString returns only a resolved card URL. Card references
+// (card_provider/card_project/card_item) are not URLs and are never fabricated
+// into one: P4 resolves the URL through CardReader from the run metadata refs
+// and records it on its rejection record/evidence.
 func cardString(meta runmeta.Record) string {
-	if strings.TrimSpace(meta.CardURL) != "" {
-		return strings.TrimSpace(meta.CardURL)
-	}
-	parts := make([]string, 0, 3)
-	for _, part := range []string{meta.CardProvider, meta.CardProject, meta.CardItem} {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			parts = append(parts, trimmed)
-		}
-	}
-	return strings.Join(parts, "/")
+	return strings.TrimSpace(meta.CardURL)
 }
 
 func pullURL(result webhook.PullResult) string {

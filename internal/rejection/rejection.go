@@ -25,6 +25,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/agentarchdev/agentarch/internal/credscan"
 )
 
 // Object naming. Every kind has its own prefix; the suffix is the first 16
@@ -63,6 +65,9 @@ const Retention = 90 * 24 * time.Hour
 // MaxReasonChars bounds a rejection reason.
 const MaxReasonChars = 4000
 
+// MaxCandidateJSONBytes bounds the encoded candidate object on a turn outcome.
+const MaxCandidateJSONBytes = 16 * 1024
+
 // ErrNotFound reports a missing signal, record or outcome.
 var ErrNotFound = errors.New("rejection: record not found")
 
@@ -85,6 +90,15 @@ const (
 	DispositionStale                  = "stale"
 )
 
+// Signal actions scope the create-only signal key. A submitted and a dismissed
+// review of the same repository review share the rejection id but get distinct
+// signal keys, so both events can be stored without one blocking the other.
+const (
+	SignalActionSubmitted = "submitted"
+	SignalActionDismissed = "dismissed"
+	SignalActionClosed    = "closed"
+)
+
 // Rejection record statuses.
 const (
 	StatusRecorded       = "recorded"
@@ -104,9 +118,12 @@ const (
 )
 
 // EventKey is the canonical identity string hashed for a rejection: the
-// provider event source plus the stable provider event key. A submitted and
-// dismissed review of the same review id share it, which is what lets a
-// dismissal locate the candidate a review created.
+// provider event source plus the stable provider event key. The provider event
+// key includes the canonical repository full name (for example
+// "owner/repo#review-456" or "owner/repo#pr-123") so the same review id or PR
+// number in two repositories cannot collide. A submitted and dismissed review
+// of the same repository review share it, which is what lets a dismissal
+// locate the candidate a review created.
 func EventKey(source, providerEventKey string) string {
 	return strings.TrimSpace(source) + ":" + strings.TrimSpace(providerEventKey)
 }
@@ -123,9 +140,37 @@ func ID(source, providerEventKey string) string {
 // RejectionID is an alias for ID.
 func RejectionID(source, providerEventKey string) string { return ID(source, providerEventKey) }
 
-// SignalName is the ConfigMap name for a signal keyed by EventKey(source, key).
-func SignalName(source, providerEventKey string) string {
-	return SignalNameFromKey(EventKey(source, providerEventKey))
+// SignalKey returns the action-scoped key hashed for a signal ConfigMap. The
+// event key remains the rejection identity shared by actions; the action keeps
+// a submitted and a dismissed signal for the same review distinct.
+func SignalKey(eventKey, action string) string {
+	action = strings.TrimSpace(action)
+	if action == "" {
+		return strings.TrimSpace(eventKey)
+	}
+	return strings.TrimSpace(eventKey) + ":" + action
+}
+
+// ActionForDisposition maps a signal disposition to its action scope.
+func ActionForDisposition(disposition string) string {
+	switch disposition {
+	case DispositionReviewDismissed:
+		return SignalActionDismissed
+	case DispositionPRClosedUnmerged:
+		return SignalActionClosed
+	default:
+		return SignalActionSubmitted
+	}
+}
+
+// SignalName is the ConfigMap name for a signal keyed by EventKey(source, key)
+// and, when given, its action scope.
+func SignalName(source, providerEventKey string, action ...string) string {
+	key := EventKey(source, providerEventKey)
+	if len(action) > 0 {
+		key = SignalKey(key, action[0])
+	}
+	return SignalNameFromKey(key)
 }
 
 // SignalNameFromKey is the ConfigMap name for an already-composed event key.
@@ -177,8 +222,18 @@ type Signal struct {
 	Disposition      string    `json:"disposition"`
 }
 
-// EventKey is the identity the signal name hashes.
+// EventKey is the shared rejection identity (source plus repository-scoped
+// provider event key).
 func (s Signal) EventKey() string { return EventKey(s.Source, s.ProviderEventKey) }
+
+// Action returns the signal's action scope derived from its disposition.
+func (s Signal) Action() string { return ActionForDisposition(s.Disposition) }
+
+// SignalKey is the action-scoped identity the signal ConfigMap name hashes.
+func (s Signal) SignalKey() string { return SignalKey(s.EventKey(), s.Action()) }
+
+// ConfigMapName is the deterministic ConfigMap name for this signal.
+func (s Signal) ConfigMapName() string { return SignalNameFromKey(s.SignalKey()) }
 
 // Validate rejects a signal that cannot name its run or event.
 func (s Signal) Validate() error {
@@ -190,6 +245,12 @@ func (s Signal) Validate() error {
 	}
 	if err := required("provider_event_key", s.ProviderEventKey); err != nil {
 		return err
+	}
+	if !validSource(s.Source) {
+		return fmt.Errorf("rejection: invalid source %q", s.Source)
+	}
+	if s.RejectionID != ID(s.Source, s.ProviderEventKey) {
+		return fmt.Errorf("rejection: rejection_id %q does not match its event identity", s.RejectionID)
 	}
 	if err := required("delivery_id", s.DeliveryID); err != nil {
 		return err
@@ -216,10 +277,20 @@ func (s Signal) Validate() error {
 		return fmt.Errorf("rejection: invalid disposition %q", s.Disposition)
 	}
 	for _, f := range []struct{ name, value string }{
+		{"rejection_id", s.RejectionID}, {"source", s.Source},
+		{"provider_event_key", s.ProviderEventKey},
 		{"run_id", s.RunID}, {"workspace", s.Workspace}, {"repository", s.Repository},
 		{"reviewer", s.Reviewer}, {"delivery_id", s.DeliveryID}, {"pull_request_url", s.PullRequestURL},
 	} {
-		if err := boundedLine(f.name, f.value, 1024); err != nil {
+		max := 1024
+		if f.name == "rejection_id" {
+			max = 128
+		} else if f.name == "source" {
+			max = 64
+		} else if f.name == "provider_event_key" {
+			max = 512
+		}
+		if err := boundedLine(f.name, f.value, max); err != nil {
 			return err
 		}
 	}
@@ -267,8 +338,14 @@ func (r Record) Validate() error {
 	if err := required("source", r.Source); err != nil {
 		return err
 	}
+	if !validSource(r.Source) {
+		return fmt.Errorf("rejection: invalid source %q", r.Source)
+	}
 	if err := required("trigger", r.Trigger); err != nil {
 		return err
+	}
+	if !validTrigger(r.Trigger) {
+		return fmt.Errorf("rejection: invalid trigger %q", r.Trigger)
 	}
 	if !validStatus(r.Status) {
 		return fmt.Errorf("rejection: invalid status %q", r.Status)
@@ -285,11 +362,17 @@ func (r Record) Validate() error {
 	if strings.ContainsRune(r.Reason, 0) {
 		return errors.New("rejection: reason contains a control character")
 	}
+	if credscan.Contains(r.Reason) {
+		return errors.New("rejection: reason contains credential-shaped text")
+	}
 	for _, f := range []struct {
 		name  string
 		value string
 		max   int
 	}{
+		{"id", r.ID, 128},
+		{"workspace", r.Workspace, 128},
+		{"run_id", r.RunID, 256},
 		{"claim_id", r.ClaimID, 256},
 		{"stage", r.Stage, 128},
 		{"role", r.Role, 128},
@@ -335,6 +418,9 @@ func (o Outcome) Validate() error {
 	if err := required("rejection_id", o.RejectionID); err != nil {
 		return err
 	}
+	if err := boundedLine("rejection_id", o.RejectionID, 128); err != nil {
+		return err
+	}
 	switch o.Status {
 	case OutcomeNoop, OutcomeCandidate, OutcomeRejected, OutcomeFailed:
 	default:
@@ -355,6 +441,9 @@ func (o Outcome) Validate() error {
 	if utf8.RuneCountInString(o.Reason) > MaxReasonChars {
 		return fmt.Errorf("rejection: outcome reason is longer than %d characters", MaxReasonChars)
 	}
+	if credscan.Contains(o.Reason) {
+		return errors.New("rejection: outcome reason contains credential-shaped text")
+	}
 	if len(o.Findings) > 64 {
 		return errors.New("rejection: too many findings")
 	}
@@ -365,6 +454,12 @@ func (o Outcome) Validate() error {
 		if utf8.RuneCountInString(finding) > 500 {
 			return fmt.Errorf("rejection: findings[%d] is longer than 500 characters", i)
 		}
+		if credscan.Contains(finding) {
+			return fmt.Errorf("rejection: findings[%d] contains credential-shaped text", i)
+		}
+	}
+	if err := validateCandidate(o.Candidate); err != nil {
+		return err
 	}
 	for _, f := range []struct {
 		name  string
@@ -395,7 +490,96 @@ func boundedLine(name, value string, max int) error {
 	if utf8.RuneCountInString(value) > max {
 		return fmt.Errorf("rejection: %s is longer than %d characters", name, max)
 	}
+	if credscan.Contains(value) {
+		return fmt.Errorf("rejection: %s contains credential-shaped text", name)
+	}
 	return nil
+}
+
+// validateCandidate bounds and type-checks the JSON-shaped candidate carried by
+// a turn outcome. It rejects non-JSON values, oversized payloads, excessive
+// nesting/node counts and credential-shaped strings or keys.
+func validateCandidate(candidate any) error {
+	if candidate == nil {
+		return nil
+	}
+	raw, err := json.Marshal(candidate)
+	if err != nil {
+		return fmt.Errorf("rejection: candidate is not JSON-encodable: %w", err)
+	}
+	if len(raw) > MaxCandidateJSONBytes {
+		return fmt.Errorf("rejection: candidate is larger than %d bytes", MaxCandidateJSONBytes)
+	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return fmt.Errorf("rejection: candidate is not a JSON value: %w", err)
+	}
+	nodes := 0
+	var walk func(value any, depth int) error
+	walk = func(value any, depth int) error {
+		if depth > 8 {
+			return errors.New("rejection: candidate is nested too deeply")
+		}
+		nodes++
+		if nodes > 512 {
+			return errors.New("rejection: candidate has too many values")
+		}
+		switch v := value.(type) {
+		case nil, bool, float64:
+			return nil
+		case string:
+			if utf8.RuneCountInString(v) > 2000 {
+				return errors.New("rejection: candidate string is too long")
+			}
+			if credscan.Contains(v) {
+				return errors.New("rejection: candidate contains credential-shaped text")
+			}
+			return nil
+		case []any:
+			if len(v) > 128 {
+				return errors.New("rejection: candidate list is too long")
+			}
+			for _, item := range v {
+				if err := walk(item, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		case map[string]any:
+			if len(v) > 128 {
+				return errors.New("rejection: candidate object has too many keys")
+			}
+			for key, item := range v {
+				if utf8.RuneCountInString(key) > 128 || credscan.Contains(key) {
+					return errors.New("rejection: candidate key is invalid")
+				}
+				if err := walk(item, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		default:
+			return fmt.Errorf("rejection: candidate has unsupported type %T", value)
+		}
+	}
+	return walk(decoded, 0)
+}
+
+func validSource(source string) bool {
+	switch source {
+	case SourcePullRequestReview, SourcePullRequest:
+		return true
+	}
+	return false
+}
+
+func validTrigger(trigger string) bool {
+	switch trigger {
+	case TriggerPRChangesRequested, TriggerPRClosedUnmerged,
+		TriggerApprovalRejected, TriggerBoardRework:
+		return true
+	}
+	return false
 }
 
 func validDisposition(disposition string) bool {
@@ -435,8 +619,10 @@ type SignalRecorder interface {
 
 var _ SignalRecorder = K8s{}
 
-// RecordSignal creates the signal's ConfigMap. An existing object means the
-// event was already handled, which is a duplicate and not an error.
+// RecordSignal creates the signal's ConfigMap. An existing object with the
+// same event identity is a duplicate and not an error. An existing object
+// whose stored data belongs to a different event is an error rather than a
+// silently ignored write.
 func (k K8s) RecordSignal(ctx context.Context, signal Signal) (bool, error) {
 	if err := signal.Validate(); err != nil {
 		return false, err
@@ -445,7 +631,58 @@ func (k K8s) RecordSignal(ctx context.Context, signal Signal) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return k.create(ctx, object)
+	if k.Client == nil {
+		return false, errors.New("rejection: recorder has no Kubernetes client")
+	}
+	if _, err := k.Client.CoreV1().ConfigMaps(k.Namespace).
+		Create(ctx, object, metav1.CreateOptions{}); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return false, fmt.Errorf("rejection: create %s/%s: %w", k.Namespace, object.Name, err)
+		}
+		existing, getErr := k.readSignalConfigMap(ctx, object.Name)
+		if getErr != nil {
+			return false, fmt.Errorf("rejection: signal %q conflicts with an unreadable existing signal: %w", object.Name, getErr)
+		}
+		if !sameSignalIdentity(existing, signal) {
+			return false, fmt.Errorf("rejection: signal %q already holds a different event id or identity", object.Name)
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+func (k K8s) readSignalConfigMap(ctx context.Context, name string) (Signal, error) {
+	object, err := k.Client.CoreV1().ConfigMaps(k.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return Signal{}, err
+	}
+	raw := strings.TrimSpace(object.Data[DataRecord])
+	if raw == "" {
+		return Signal{}, fmt.Errorf("signal %q has no %s key", name, DataRecord)
+	}
+	var signal Signal
+	if err := json.Unmarshal([]byte(raw), &signal); err != nil {
+		return Signal{}, fmt.Errorf("decode signal %q: %w", name, err)
+	}
+	return signal, nil
+}
+
+// sameSignalIdentity compares the immutable event identity of two signals.
+// Delivery id and receive time are per-delivery facts and may differ on a
+// legitimate redelivery; everything that identifies the event, run and
+// disposition must agree.
+func sameSignalIdentity(a, b Signal) bool {
+	return a.RejectionID == b.RejectionID &&
+		a.Source == b.Source &&
+		a.ProviderEventKey == b.ProviderEventKey &&
+		a.Disposition == b.Disposition &&
+		a.Workspace == b.Workspace &&
+		a.RunID == b.RunID &&
+		strings.EqualFold(strings.TrimSpace(a.Repository), strings.TrimSpace(b.Repository)) &&
+		a.PullRequest == b.PullRequest &&
+		a.ReviewID == b.ReviewID &&
+		a.CommentID == b.CommentID &&
+		strings.EqualFold(strings.TrimSpace(a.Reviewer), strings.TrimSpace(b.Reviewer))
 }
 
 func signalConfigMap(k K8s, signal Signal) (*corev1.ConfigMap, error) {
@@ -455,7 +692,7 @@ func signalConfigMap(k K8s, signal Signal) (*corev1.ConfigMap, error) {
 	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      SignalName(signal.Source, signal.ProviderEventKey),
+			Name:      signal.ConfigMapName(),
 			Namespace: k.Namespace,
 			Labels:    map[string]string{LabelKind: LabelSignal},
 			Annotations: map[string]string{
@@ -468,8 +705,11 @@ func signalConfigMap(k K8s, signal Signal) (*corev1.ConfigMap, error) {
 	}, nil
 }
 
-// GetSignal reads a signal by its event key ("source:provider-key") or by its
-// deterministic rejection id.
+// GetSignal reads a signal by its action-scoped signal key
+// ("source:repository#event:action"), its shared event key, or its
+// deterministic rejection id. When two action-scoped signals share a rejection
+// id, the most recently received signal is returned; a caller that needs one
+// action asks for the action-scoped signal key.
 func (k K8s) GetSignal(ctx context.Context, identifier string) (Signal, error) {
 	if k.Client == nil {
 		return Signal{}, errors.New("rejection: recorder has no Kubernetes client")
@@ -478,47 +718,53 @@ func (k K8s) GetSignal(ctx context.Context, identifier string) (Signal, error) {
 	if id == "" {
 		return Signal{}, errors.New("rejection: signal identifier is required")
 	}
-	// A composed event key is the direct object name. An id starts with R-
-	// and needs a label-scoped search because the name hashes the event key.
-	object, err := k.Client.CoreV1().ConfigMaps(k.Namespace).Get(ctx, SignalNameFromKey(id), metav1.GetOptions{})
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
+	if strings.HasPrefix(id, SignalPrefix) {
+		if signal, err := k.readSignalConfigMap(ctx, id); err == nil {
+			return signal, nil
+		} else if !apierrors.IsNotFound(err) {
 			return Signal{}, fmt.Errorf("rejection: read signal %q: %w", id, err)
 		}
-		list, listErr := k.Client.CoreV1().ConfigMaps(k.Namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: LabelKind + "=" + LabelSignal,
-		})
-		if listErr != nil {
-			return Signal{}, fmt.Errorf("rejection: list signals: %w", listErr)
+	}
+	// A composed signal key is the direct object name. An id starts with R-,
+	// an actionless event key may have several action-scoped objects, and
+	// need a label-scoped search because the name hashes the key.
+	signal, directErr := k.readSignalConfigMap(ctx, SignalNameFromKey(id))
+	if directErr == nil {
+		return signal, nil
+	}
+	if !apierrors.IsNotFound(directErr) {
+		return Signal{}, fmt.Errorf("rejection: read signal %q: %w", id, directErr)
+	}
+	list, listErr := k.Client.CoreV1().ConfigMaps(k.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: LabelKind + "=" + LabelSignal,
+	})
+	if listErr != nil {
+		return Signal{}, fmt.Errorf("rejection: list signals: %w", listErr)
+	}
+	var best Signal
+	found := false
+	for i := range list.Items {
+		item := &list.Items[i]
+		var candidate Signal
+		raw := strings.TrimSpace(item.Data[DataRecord])
+		if raw == "" || json.Unmarshal([]byte(raw), &candidate) != nil {
+			continue
 		}
-		for i := range list.Items {
-			item := &list.Items[i]
-			if item.Annotations[AnnotationID] == id {
-				object = item
-				err = nil
-				break
-			}
-			var candidate Signal
-			if raw := strings.TrimSpace(item.Data[DataRecord]); raw != "" &&
-				json.Unmarshal([]byte(raw), &candidate) == nil && candidate.EventKey() == id {
-				object = item
-				err = nil
-				break
-			}
+		matches := item.Annotations[AnnotationID] == id || candidate.RejectionID == id ||
+			candidate.EventKey() == id || candidate.SignalKey() == id || item.Name == id
+		if !matches {
+			continue
 		}
-		if err != nil || object == nil {
-			return Signal{}, fmt.Errorf("%w: signal %q", ErrNotFound, id)
+		if !found || candidate.ReceivedAt.After(best.ReceivedAt) ||
+			(candidate.ReceivedAt.Equal(best.ReceivedAt) && candidate.SignalKey() > best.SignalKey()) {
+			best = candidate
+			found = true
 		}
 	}
-	var signal Signal
-	raw := strings.TrimSpace(object.Data[DataRecord])
-	if raw == "" {
-		return Signal{}, fmt.Errorf("rejection: signal %q has no %s key", id, DataRecord)
+	if !found {
+		return Signal{}, fmt.Errorf("%w: signal %q", ErrNotFound, id)
 	}
-	if err := json.Unmarshal([]byte(raw), &signal); err != nil {
-		return Signal{}, fmt.Errorf("rejection: decode signal %q: %w", id, err)
-	}
-	return signal, nil
+	return best, nil
 }
 
 // RecordRejection creates the immutable rejection record. AlreadyExists is a

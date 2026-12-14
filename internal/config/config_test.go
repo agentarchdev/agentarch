@@ -441,6 +441,36 @@ func TestServiceTokens(t *testing.T) {
 	})
 }
 
+func TestGitHubBoardLogins(t *testing.T) {
+	t.Run("unset is empty", func(t *testing.T) {
+		t.Setenv("GITHUB_BOARD_LOGINS", "")
+		got, err := GitHubBoardLogins()
+		if err != nil || len(got) != 0 {
+			t.Fatalf("GitHubBoardLogins() = %v, %v; want empty, nil", got, err)
+		}
+	})
+	t.Run("comma separated values are trimmed and deduplicated", func(t *testing.T) {
+		t.Setenv("GITHUB_BOARD_LOGINS", " agentarch-board , Another-Board, agentarch-board, ")
+		got, err := GitHubBoardLogins()
+		if err != nil {
+			t.Fatalf("GitHubBoardLogins() unexpected error: %v", err)
+		}
+		if len(got) != 2 || got[0] != "agentarch-board" || got[1] != "Another-Board" {
+			t.Fatalf("GitHubBoardLogins() = %v, want [agentarch-board Another-Board]", got)
+		}
+	})
+	t.Run("internal whitespace is rejected without echoing", func(t *testing.T) {
+		t.Setenv("GITHUB_BOARD_LOGINS", "board login")
+		_, err := GitHubBoardLogins()
+		if err == nil || !strings.Contains(err.Error(), "GITHUB_BOARD_LOGINS") {
+			t.Fatalf("GitHubBoardLogins() = %v, want an error naming GITHUB_BOARD_LOGINS", err)
+		}
+		if strings.Contains(err.Error(), "board login") {
+			t.Fatalf("error echoed the value: %v", err)
+		}
+	})
+}
+
 func TestTemporalHostPort(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -253,6 +253,54 @@ func TestClientBoundsRequestTimeAndPaginationHost(t *testing.T) {
 	}
 }
 
+func TestClientRefusesRedirectsAndDoesNotForwardBearerToken(t *testing.T) {
+	var targetCalls int
+	var gotAuth string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCalls++
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"number":123}`)
+	}))
+	defer target.Close()
+
+	redirector := func(location func(r *http.Request) string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, location(r), http.StatusFound)
+		}))
+	}
+	sameHostDifferentPort := redirector(func(*http.Request) string { return target.URL + "/steal" })
+	defer sameHostDifferentPort.Close()
+	crossHost := redirector(func(*http.Request) string {
+		return strings.Replace(target.URL, "127.0.0.1", "localhost", 1) + "/steal"
+	})
+	defer crossHost.Close()
+
+	for _, tc := range []struct {
+		name   string
+		source string
+	}{
+		{name: "same host different port", source: sameHostDifferentPort.URL},
+		{name: "cross host", source: crossHost.URL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetCalls = 0
+			gotAuth = ""
+			client := NewWithEndpoint(tc.source, &recordingTokenSource{token: "read-token"}, http.DefaultClient)
+			_, err := client.PullRequest(context.Background(), "ws", "o/r", 1)
+			if err == nil {
+				t.Fatal("PullRequest() followed a redirect, want refusal")
+			}
+			if !errors.Is(err, ErrRedirect) {
+				t.Fatalf("PullRequest() error = %v, want ErrRedirect", err)
+			}
+			if targetCalls != 0 || gotAuth != "" {
+				t.Fatalf("redirect target called=%d auth=%q, want no request or token", targetCalls, gotAuth)
+			}
+		})
+	}
+}
+
 func TestClientValidatesInputsAndTokenFailure(t *testing.T) {
 	client := New(nil)
 	if _, err := client.PullRequest(context.Background(), "ws", "o/r", 1); err == nil {

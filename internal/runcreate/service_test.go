@@ -168,12 +168,13 @@ func newService(store runs.Store, keys litellm.Client, starter *fakeStarter, sna
 // fakeRunMeta is an in-memory runmeta.Recorder that records the order of
 // writes and can fail the first write.
 type fakeRunMeta struct {
-	mu       sync.Mutex
-	records  map[string]runmeta.Record
-	calls    int
-	err      error
-	deleted  []string
-	onRecord func()
+	mu        sync.Mutex
+	records   map[string]runmeta.Record
+	calls     int
+	err       error
+	deleteErr error
+	deleted   []string
+	onRecord  func()
 }
 
 func newFakeRunMeta() *fakeRunMeta {
@@ -211,6 +212,9 @@ func (f *fakeRunMeta) Delete(_ context.Context, runID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, runID)
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
 	delete(f.records, runID)
 	return nil
 }
@@ -630,6 +634,9 @@ func TestCodingRunWritesDurableMetadataBeforeStart(t *testing.T) {
 		!record.CreatedAt.Equal(result.Creation.Run.CreatedAt) {
 		t.Fatalf("metadata record = %+v, want the run's join fields", record)
 	}
+	if record.CardURL != "" {
+		t.Fatalf("metadata card_url = %q, want empty at create (P4 resolves it by card refs)", record.CardURL)
+	}
 	if len([]rune(record.PlanSummary)) > runmeta.MaxPlanSummaryChars ||
 		len([]rune(record.TurnReason)) > runmeta.MaxTurnReasonChars ||
 		len([]rune(record.BriefDigest)) > runmeta.MaxBriefDigestChars ||
@@ -780,5 +787,19 @@ func TestStartFailureDeletesTheMetadataWhenTheRunIsDiscarded(t *testing.T) {
 	assertFacts(t, err, facts{recorded: true, kept: false, runID: true, mayHaveStarted: true})
 	if rm.count() != 0 || len(rm.deleted) != 1 {
 		t.Fatalf("metadata after discarded start: records=%d deleted=%v", rm.count(), rm.deleted)
+	}
+}
+
+func TestFailedStartReportsMetadataRetainedWhenDeleteFails(t *testing.T) {
+	store := runs.NewMemoryStore()
+	rm := newFakeRunMeta()
+	rm.deleteErr = errors.New("apiserver unavailable")
+	starter := &fakeStarter{err: errors.New("temporal unavailable")}
+	svc := newService(store, &fakeKeys{}, starter, codingSnapshot())
+	svc.deps.RunMeta = rm
+	_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-start-fail-meta-delete", "h")
+	assertFacts(t, err, facts{recorded: true, kept: true, runID: true, mayHaveStarted: true})
+	if rm.count() != 1 || len(rm.deleted) != 1 {
+		t.Fatalf("metadata after failed delete: records=%d deleted=%v, want one retained record and one delete attempt", rm.count(), rm.deleted)
 	}
 }

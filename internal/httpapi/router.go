@@ -96,6 +96,10 @@ type Deps struct {
 	// LessonStarter starts the lesson or retirement workflow by its
 	// deterministic rejection-id-derived workflow id.
 	LessonStarter LessonStarter
+	// BoardLogins are platform-owned GitHub logins (typically the board
+	// account) that must never count as human reviewers, even when GitHub
+	// types them as User. Configured from GITHUB_BOARD_LOGINS.
+	BoardLogins []string
 }
 
 // New builds the run API router. Register /healthz and /version on the

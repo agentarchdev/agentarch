@@ -14,11 +14,13 @@ import (
 
 const testNamespace = "control-plane"
 
+const testReviewKey = "agentarchdev/agentarch#review-456"
+
 func testSignal() Signal {
 	return Signal{
-		RejectionID:      ID(SourcePullRequestReview, "456"),
+		RejectionID:      ID(SourcePullRequestReview, testReviewKey),
 		Source:           SourcePullRequestReview,
-		ProviderEventKey: "456",
+		ProviderEventKey: testReviewKey,
 		DeliveryID:       "delivery-review",
 		Workspace:        "agentarch",
 		RunID:            "11111111-1111-4111-8111-111111111111",
@@ -34,9 +36,9 @@ func testSignal() Signal {
 
 func testRecord() Record {
 	return Record{
-		ID:            ID(SourcePullRequestReview, "456"),
+		ID:            ID(SourcePullRequestReview, testReviewKey),
 		Workspace:     "agentarch",
-		Source:        TriggerPRChangesRequested,
+		Source:        SourcePullRequestReview,
 		Trigger:       TriggerPRChangesRequested,
 		Status:        StatusRecorded,
 		RunID:         "11111111-1111-4111-8111-111111111111",
@@ -105,6 +107,13 @@ func TestSignalRecordGetAndDuplicate(t *testing.T) {
 		got.Disposition != signal.Disposition || got.ReviewID != signal.ReviewID {
 		t.Fatalf("GetSignal = %+v, want %+v", got, signal)
 	}
+	gotByKey, err := recorder.GetSignal(ctx, signal.SignalKey())
+	if err != nil {
+		t.Fatalf("GetSignal(signal key) unexpected error: %v", err)
+	}
+	if gotByKey.RejectionID != signal.RejectionID || gotByKey.Disposition != signal.Disposition {
+		t.Fatalf("GetSignal(signal key) = %+v", gotByKey)
+	}
 	gotByID, err := recorder.GetSignal(ctx, signal.RejectionID)
 	if err != nil {
 		t.Fatalf("GetSignal(rejection id) unexpected error: %v", err)
@@ -113,7 +122,7 @@ func TestSignalRecordGetAndDuplicate(t *testing.T) {
 		t.Fatalf("GetSignal(rejection id) = %+v", gotByID)
 	}
 	object, err := client.CoreV1().ConfigMaps(testNamespace).
-		Get(ctx, SignalName(SourcePullRequestReview, "456"), metav1.GetOptions{})
+		Get(ctx, signal.ConfigMapName(), metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("read signal ConfigMap: %v", err)
 	}
@@ -207,12 +216,12 @@ func TestPruneDeletesOldRejectionObjectsOnly(t *testing.T) {
 
 	oldSignal := testSignal()
 	oldSignal.ReceivedAt = old
-	oldSignal.ProviderEventKey = "1"
-	oldSignal.RejectionID = ID(SourcePullRequestReview, "1")
+	oldSignal.ProviderEventKey = "agentarchdev/agentarch#review-1"
+	oldSignal.RejectionID = ID(SourcePullRequestReview, oldSignal.ProviderEventKey)
 	freshSignal := testSignal()
 	freshSignal.ReceivedAt = fresh
-	freshSignal.ProviderEventKey = "2"
-	freshSignal.RejectionID = ID(SourcePullRequestReview, "2")
+	freshSignal.ProviderEventKey = "agentarchdev/agentarch#review-2"
+	freshSignal.RejectionID = ID(SourcePullRequestReview, freshSignal.ProviderEventKey)
 	if _, err := recorder.RecordSignal(ctx, oldSignal); err != nil {
 		t.Fatalf("RecordSignal(old): %v", err)
 	}
@@ -221,11 +230,11 @@ func TestPruneDeletesOldRejectionObjectsOnly(t *testing.T) {
 	}
 	oldRecord := testRecord()
 	oldRecord.CreatedAt = old
-	oldRecord.ID = ID(SourcePullRequestReview, "1")
+	oldRecord.ID = ID(SourcePullRequestReview, "agentarchdev/agentarch#review-1")
 	if _, err := recorder.RecordRejection(ctx, oldRecord); err != nil {
 		t.Fatalf("RecordRejection(old): %v", err)
 	}
-	oldOutcome := Outcome{RejectionID: ID(SourcePullRequestReview, "1"), Status: OutcomeNoop, At: old}
+	oldOutcome := Outcome{RejectionID: ID(SourcePullRequestReview, "agentarchdev/agentarch#review-1"), Status: OutcomeNoop, At: old}
 	if _, err := recorder.RecordOutcome(ctx, oldOutcome); err != nil {
 		t.Fatalf("RecordOutcome(old): %v", err)
 	}
@@ -260,13 +269,100 @@ func TestPruneDeletesOldRejectionObjectsOnly(t *testing.T) {
 
 	// The explicit time overrides the injected clock.
 	oldOutcome2 := oldOutcome
-	oldOutcome2.RejectionID = ID(SourcePullRequestReview, "3")
+	oldOutcome2.RejectionID = ID(SourcePullRequestReview, "agentarchdev/agentarch#review-3")
 	if _, err := recorder.RecordOutcome(ctx, oldOutcome2); err != nil {
 		t.Fatalf("RecordOutcome(old2): %v", err)
 	}
 	deleted, err = recorder.Prune(ctx, now.Add(time.Hour))
 	if err != nil || deleted != 1 {
 		t.Fatalf("Prune(now+1h) = %d, %v; want 1, nil", deleted, err)
+	}
+}
+
+func TestSignalIdentityIsScopedByRepositoryAndAction(t *testing.T) {
+	repoA := testSignal()
+	repoA.Repository = "org/repo-a"
+	repoA.ProviderEventKey = "org/repo-a#review-456"
+	repoA.RejectionID = ID(SourcePullRequestReview, repoA.ProviderEventKey)
+	repoA.PullRequestURL = "https://github.com/org/repo-a/pull/123"
+
+	repoB := repoA
+	repoB.Repository = "org/repo-b"
+	repoB.ProviderEventKey = "org/repo-b#review-456"
+	repoB.RejectionID = ID(SourcePullRequestReview, repoB.ProviderEventKey)
+	repoB.PullRequestURL = "https://github.com/org/repo-b/pull/123"
+
+	dismissedA := repoA
+	dismissedA.Disposition = DispositionReviewDismissed
+	dismissedA.DeliveryID = "delivery-dismiss"
+	dismissedA.Reviewer = "bob"
+
+	if repoA.RejectionID == repoB.RejectionID {
+		t.Fatalf("two repositories share rejection id %q", repoA.RejectionID)
+	}
+	if repoA.ConfigMapName() == repoB.ConfigMapName() {
+		t.Fatalf("two repositories share signal name %q", repoA.ConfigMapName())
+	}
+	if repoA.RejectionID != dismissedA.RejectionID {
+		t.Fatalf("submitted and dismissed review share rejection id: %q vs %q", repoA.RejectionID, dismissedA.RejectionID)
+	}
+	if repoA.ConfigMapName() == dismissedA.ConfigMapName() {
+		t.Fatalf("submitted and dismissed review share signal key name %q", repoA.ConfigMapName())
+	}
+	if SignalName(SourcePullRequestReview, repoA.ProviderEventKey, SignalActionDismissed) != dismissedA.ConfigMapName() {
+		t.Fatal("SignalName with action does not match Signal.ConfigMapName")
+	}
+
+	recorder := K8s{Client: fake.NewSimpleClientset(), Namespace: testNamespace}
+	ctx := context.Background()
+	for _, signal := range []Signal{repoA, repoB, dismissedA} {
+		if first, err := recorder.RecordSignal(ctx, signal); err != nil || !first {
+			t.Fatalf("RecordSignal(%s) = %v, %v; want first", signal.SignalKey(), first, err)
+		}
+		got, err := recorder.GetSignal(ctx, signal.SignalKey())
+		if err != nil {
+			t.Fatalf("GetSignal(%s) unexpected error: %v", signal.SignalKey(), err)
+		}
+		if got.RejectionID != signal.RejectionID || got.Repository != signal.Repository ||
+			got.Disposition != signal.Disposition {
+			t.Fatalf("GetSignal(%s) = %+v, want %+v", signal.SignalKey(), got, signal)
+		}
+	}
+	list, err := recorder.Client.CoreV1().ConfigMaps(testNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: LabelKind + "=" + LabelSignal,
+	})
+	if err != nil {
+		t.Fatalf("list signals: %v", err)
+	}
+	if len(list.Items) != 3 {
+		t.Fatalf("signal ConfigMaps = %d, want 3 distinct repository/action signals", len(list.Items))
+	}
+}
+
+func TestSignalDuplicateWithConflictingIdentityIsAnError(t *testing.T) {
+	recorder := K8s{Client: fake.NewSimpleClientset(), Namespace: testNamespace}
+	ctx := context.Background()
+	signal := testSignal()
+	if first, err := recorder.RecordSignal(ctx, signal); err != nil || !first {
+		t.Fatalf("first RecordSignal() = %v, %v; want first", first, err)
+	}
+	// A different delivery id/receive time for the same identity is a safe
+	// duplicate, not a conflict.
+	redelivered := signal
+	redelivered.DeliveryID = "delivery-redelivery"
+	redelivered.ReceivedAt = signal.ReceivedAt.Add(time.Minute)
+	if first, err := recorder.RecordSignal(ctx, redelivered); err != nil || first {
+		t.Fatalf("redelivered RecordSignal() = %v, %v; want duplicate, nil", first, err)
+	}
+	// Same key but different run data must not be silently accepted.
+	conflict := signal
+	conflict.RunID = "22222222-2222-4222-8222-222222222222"
+	if _, err := recorder.RecordSignal(ctx, conflict); err == nil || !strings.Contains(err.Error(), "different") {
+		t.Fatalf("RecordSignal(conflict) = %v, want a conflict error", err)
+	}
+	got, err := recorder.GetSignal(ctx, signal.SignalKey())
+	if err != nil || got.RunID != signal.RunID {
+		t.Fatalf("stored signal after conflict = %+v, %v; want original", got, err)
 	}
 }
 
@@ -286,6 +382,9 @@ func TestValidationRejectsMissingFieldsAndUnknownEnums(t *testing.T) {
 		{"missing pr", func(s *Signal) { s.PullRequest = 0 }},
 		{"missing received_at", func(s *Signal) { s.ReceivedAt = time.Time{} }},
 		{"bad disposition", func(s *Signal) { s.Disposition = "approved" }},
+		{"bad source", func(s *Signal) { s.Source = "issues" }},
+		{"mismatched rejection id", func(s *Signal) { s.RejectionID = ID(SourcePullRequestReview, "other") }},
+		{"credential in reviewer", func(s *Signal) { s.Reviewer = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -307,6 +406,9 @@ func TestValidationRejectsMissingFieldsAndUnknownEnums(t *testing.T) {
 		{"bad status", func(r *Record) { r.Status = "pending" }},
 		{"missing run", func(r *Record) { r.RunID = "" }},
 		{"missing created_at", func(r *Record) { r.CreatedAt = time.Time{} }},
+		{"bad source", func(r *Record) { r.Source = "issues" }},
+		{"bad trigger", func(r *Record) { r.Trigger = "opened" }},
+		{"credential in reason", func(r *Record) { r.Reason = "token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }},
 	}
 	for _, tt := range recordCases {
 		t.Run("record "+tt.name, func(t *testing.T) {
@@ -319,6 +421,28 @@ func TestValidationRejectsMissingFieldsAndUnknownEnums(t *testing.T) {
 	}
 	if err := (Outcome{RejectionID: "R-1", Status: "done", At: time.Now()}).Validate(); err == nil {
 		t.Fatal("Outcome.Validate() accepted an unknown status")
+	}
+	outcomeCases := []struct {
+		name   string
+		mutate func(*Outcome)
+	}{
+		{"credential candidate", func(o *Outcome) {
+			o.Candidate = map[string]any{"text": "use ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+		}},
+		{"oversized candidate", func(o *Outcome) {
+			o.Candidate = map[string]any{"text": strings.Repeat("x", MaxCandidateJSONBytes)}
+		}},
+		{"non-json candidate", func(o *Outcome) { o.Candidate = map[string]any{"chan": make(chan int)} }},
+		{"credential finding", func(o *Outcome) { o.Findings = []string{"Bearer abcdefghijklmnopqrstuvwxyz0123456789"} }},
+	}
+	for _, tt := range outcomeCases {
+		t.Run("outcome "+tt.name, func(t *testing.T) {
+			outcome := Outcome{RejectionID: "R-1", Status: OutcomeCandidate, At: time.Now()}
+			tt.mutate(&outcome)
+			if err := outcome.Validate(); err == nil {
+				t.Fatal("Outcome.Validate() accepted an invalid outcome")
+			}
+		})
 	}
 }
 

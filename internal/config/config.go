@@ -214,6 +214,38 @@ func GitHubPullWebhookSecret() (string, error) {
 	return serviceToken("GITHUB_PULL_WEBHOOK_SECRET")
 }
 
+// GitHubBoardLogins returns GITHUB_BOARD_LOGINS, a comma-separated list of
+// platform-owned GitHub logins (normally the board account) that must never be
+// accepted as human reviewers, even when GitHub labels them type User. An
+// empty value configures no exclusions; the pull hook then relies on actor
+// type and the [bot]/-bot login suffix alone, so a token-board account typed
+// User can be accepted. Values are trimmed, deduplicated case-insensitively
+// and kept in first-seen order.
+func GitHubBoardLogins() ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv("GITHUB_BOARD_LOGINS"))
+	if raw == "" {
+		return nil, nil
+	}
+	var logins []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		login := strings.TrimSpace(part)
+		if login == "" {
+			continue
+		}
+		if len(login) > 100 || strings.ContainsAny(login, " \t\r\n\x00") {
+			return nil, fmt.Errorf("invalid GITHUB_BOARD_LOGINS: each login must be a single token up to 100 characters")
+		}
+		key := strings.ToLower(login)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		logins = append(logins, login)
+	}
+	return logins, nil
+}
+
 // BoardProvider returns BOARD_PROVIDER. Empty means the deployment lands no
 // handoffs, which is what a stack without a board runs.
 func BoardProvider() (string, error) {

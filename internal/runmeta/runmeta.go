@@ -25,6 +25,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/agentarchdev/agentarch/internal/credscan"
 )
 
 // Object naming and labels. The name is derived from the run id, so the only
@@ -59,9 +61,11 @@ const (
 // ErrNotFound reports a run id with no metadata record.
 var ErrNotFound = errors.New("runmeta: record not found")
 
-// CardRef names the card a run serves. CardURL is optional: a public create
-// has no card, and a card record's URL is left empty when the platform was not
-// given one.
+// CardRef names the card a run serves. Provider/Project/Item are the durable
+// reference stored at create. URL is optional because run creation happens
+// before the card is read: P4 resolves the card URL, title and body through
+// CardReader using these refs and records them on its rejection/evidence
+// records; the create path never invents a URL from the refs.
 type CardRef struct {
 	Provider string `json:"provider,omitempty"`
 	Project  string `json:"project,omitempty"`
@@ -183,6 +187,9 @@ func checkText(name, value string, max int) error {
 	if utf8.RuneCountInString(value) > max {
 		return fmt.Errorf("runmeta: %s is longer than %d characters", name, max)
 	}
+	if credscan.Contains(value) {
+		return fmt.Errorf("runmeta: %s contains credential-shaped text", name)
+	}
 	return nil
 }
 
@@ -192,6 +199,9 @@ func checkRunes(name, value string, max int) error {
 	}
 	if utf8.RuneCountInString(value) > max {
 		return fmt.Errorf("runmeta: %s is longer than %d characters", name, max)
+	}
+	if credscan.Contains(value) {
+		return fmt.Errorf("runmeta: %s contains credential-shaped text", name)
 	}
 	return nil
 }

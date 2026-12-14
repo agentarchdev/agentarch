@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,11 +20,13 @@ import (
 )
 
 const (
-	pullSecret   = "pull-hook-secret"
-	pullRunID    = "11111111-1111-4111-8111-111111111111"
-	pullRepo     = "agentarchdev/agentarch"
-	pullHeadSHA  = "abcdef0123456789abcdef0123456789abcdef01"
-	pullPRNumber = 123
+	pullSecret    = "pull-hook-secret"
+	pullRunID     = "11111111-1111-4111-8111-111111111111"
+	pullRepo      = "agentarchdev/agentarch"
+	pullHeadSHA   = "abcdef0123456789abcdef0123456789abcdef01"
+	pullPRNumber  = 123
+	pullReviewKey = pullRepo + "#review-456"
+	pullPRKey     = pullRepo + "#pr-123"
 )
 
 type fakePullRejections struct {
@@ -52,8 +55,12 @@ func (f *fakePullRejections) RecordSignal(_ context.Context, signal rejection.Si
 	if err := signal.Validate(); err != nil {
 		return false, err
 	}
-	key := signal.EventKey()
-	if _, exists := f.signals[key]; exists {
+	key := signal.SignalKey()
+	if existing, exists := f.signals[key]; exists {
+		if existing.RejectionID != signal.RejectionID || existing.Disposition != signal.Disposition ||
+			existing.ProviderEventKey != signal.ProviderEventKey || existing.RunID != signal.RunID {
+			return false, fmt.Errorf("rejection: signal %q conflicts with existing event data", key)
+		}
 		return false, nil
 	}
 	f.signals[key] = signal
@@ -82,11 +89,26 @@ func (f *fakePullRejections) GetSignal(_ context.Context, identifier string) (re
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for key, signal := range f.signals {
-		if key == identifier || signal.RejectionID == identifier {
+		if key == identifier || signal.ConfigMapName() == identifier {
 			return signal, nil
 		}
 	}
-	return rejection.Signal{}, rejection.ErrNotFound
+	var best rejection.Signal
+	found := false
+	for key, signal := range f.signals {
+		if signal.RejectionID != identifier && signal.EventKey() != identifier && key != identifier {
+			continue
+		}
+		if !found || signal.ReceivedAt.After(best.ReceivedAt) ||
+			(signal.ReceivedAt.Equal(best.ReceivedAt) && signal.SignalKey() > best.SignalKey()) {
+			best = signal
+			found = true
+		}
+	}
+	if !found {
+		return rejection.Signal{}, rejection.ErrNotFound
+	}
+	return best, nil
 }
 
 func (f *fakePullRejections) signalCount() int {
@@ -180,7 +202,6 @@ func defaultRunMeta() runmeta.Record {
 		CardProvider:  "github",
 		CardProject:   "7",
 		CardItem:      "PVTI_1",
-		CardURL:       "https://github.com/agentarchdev/agentarch/issues/1",
 		ConfigVersion: "abc123",
 		CreatedAt:     time.Date(2026, 12, 13, 15, 1, 0, 0, time.UTC),
 	}
@@ -450,9 +471,9 @@ func TestPullHookChangesRequestedRecordsSignalAndStartsLesson(t *testing.T) {
 		t.Fatalf("signals = %+v, want one", signals)
 	}
 	signal := signals[0]
-	wantID := rejection.ID(rejection.SourcePullRequestReview, "456")
+	wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
 	if signal.RejectionID != wantID || signal.Source != rejection.SourcePullRequestReview ||
-		signal.ProviderEventKey != "456" || signal.DeliveryID != "delivery-review" ||
+		signal.ProviderEventKey != pullReviewKey || signal.DeliveryID != "delivery-review" ||
 		signal.Workspace != "ws-1" || signal.RunID != pullRunID || signal.Repository != pullRepo ||
 		signal.PullRequest != pullPRNumber ||
 		signal.PullRequestURL != "https://github.com/agentarchdev/agentarch/pull/123" ||
@@ -484,9 +505,9 @@ func TestPullHookClosedUnmergedRecordsSignalAndStartsLesson(t *testing.T) {
 		t.Fatalf("signals = %+v, want one", signals)
 	}
 	signal := signals[0]
-	wantID := rejection.ID(rejection.SourcePullRequest, "123")
+	wantID := rejection.ID(rejection.SourcePullRequest, pullPRKey)
 	if signal.RejectionID != wantID || signal.Source != rejection.SourcePullRequest ||
-		signal.ProviderEventKey != "123" || signal.ReviewID != 0 ||
+		signal.ProviderEventKey != pullPRKey || signal.ReviewID != 0 ||
 		signal.Reviewer != "alice" || signal.Disposition != rejection.DispositionPRClosedUnmerged {
 		t.Fatalf("signal = %+v, want closed-unmerged signal with id %s", signal, wantID)
 	}
@@ -507,12 +528,27 @@ func TestPullHookDismissedReviewStartsRetireWithSharedRejectionID(t *testing.T) 
 		t.Fatalf("dismissed status = %d: %s", response.Code, response.Body.String())
 	}
 	signals := rejections.recordedSignals()
-	wantID := rejection.ID(rejection.SourcePullRequestReview, "456")
-	if len(signals) != 1 || signals[0].RejectionID != wantID {
-		t.Fatalf("signals = %+v, want the one submitted signal with id %s", signals, wantID)
+	wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
+	if len(signals) != 2 {
+		t.Fatalf("signals = %+v, want submitted and dismissed signals sharing id %s", signals, wantID)
 	}
-	if signals[0].Disposition != rejection.DispositionReviewChangesRequested || signals[0].DeliveryID != "delivery-submit" {
-		t.Fatalf("first signal = %+v, want the submitted disposition preserved by the create-only guard", signals[0])
+	byAction := map[string]rejection.Signal{}
+	for _, signal := range signals {
+		if signal.RejectionID != wantID {
+			t.Fatalf("signal = %+v, want shared rejection id %s", signal, wantID)
+		}
+		byAction[signal.Action()] = signal
+	}
+	if byAction[rejection.SignalActionSubmitted].Disposition != rejection.DispositionReviewChangesRequested ||
+		byAction[rejection.SignalActionSubmitted].DeliveryID != "delivery-submit" {
+		t.Fatalf("submitted signal = %+v, want the submitted delivery", byAction[rejection.SignalActionSubmitted])
+	}
+	if byAction[rejection.SignalActionDismissed].Disposition != rejection.DispositionReviewDismissed ||
+		byAction[rejection.SignalActionDismissed].DeliveryID != "delivery-dismiss" {
+		t.Fatalf("dismissed signal = %+v, want the dismissed delivery", byAction[rejection.SignalActionDismissed])
+	}
+	if signals[0].SignalKey() == signals[1].SignalKey() || signals[0].ConfigMapName() == signals[1].ConfigMapName() {
+		t.Fatalf("signals share an action-scoped key: %+v", signals)
 	}
 	if records := rejections.recordedRecords(); len(records) != 0 {
 		t.Fatalf("dismissal wrote rejection records = %+v, want none", records)
@@ -533,14 +569,155 @@ func TestPullHookDismissalAloneRecordsReviewDismissedSignal(t *testing.T) {
 		t.Fatalf("status = %d, want 202: %s", response.Code, response.Body.String())
 	}
 	signals := rejections.recordedSignals()
-	wantID := rejection.ID(rejection.SourcePullRequestReview, "456")
+	wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
 	if len(signals) != 1 || signals[0].RejectionID != wantID ||
+		signals[0].ProviderEventKey != pullReviewKey ||
 		signals[0].Disposition != rejection.DispositionReviewDismissed ||
 		signals[0].DeliveryID != "delivery-dismiss-alone" {
 		t.Fatalf("dismissal signals = %+v, want one review_dismissed signal %s", signals, wantID)
 	}
 	if len(starter.lesson()) != 0 || len(starter.retire()) != 1 || starter.retire()[0] != "lesson-retire-"+wantID {
 		t.Fatalf("lesson=%v retire=%v, want only retire for %s", starter.lesson(), starter.retire(), wantID)
+	}
+}
+
+func TestPullHookDismissalBeforeSubmissionDoesNotStartLesson(t *testing.T) {
+	h, rejections, starter := pullHarness(t, nil)
+	dismissed := readPullJSON(t, "pull_request_review.dismissed.json")
+	submitted := readPullJSON(t, "pull_request_review.submitted.json")
+	if response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-dismiss-first", dismissed); response.Code != http.StatusAccepted {
+		t.Fatalf("dismissed status = %d: %s", response.Code, response.Body.String())
+	}
+	if response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-submit-second", submitted); response.Code != http.StatusAccepted {
+		t.Fatalf("submitted status = %d: %s", response.Code, response.Body.String())
+	}
+	wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
+	signals := rejections.recordedSignals()
+	if len(signals) != 2 {
+		t.Fatalf("signals = %+v, want dismissed and submitted action-scoped signals", signals)
+	}
+	for _, signal := range signals {
+		if signal.RejectionID != wantID {
+			t.Fatalf("signal = %+v, want shared rejection id %s", signal, wantID)
+		}
+	}
+	if got := starter.lesson(); len(got) != 0 {
+		t.Fatalf("dismissal-first started lesson workflows: %v", got)
+	}
+	if got := starter.retire(); len(got) != 1 || got[0] != "lesson-retire-"+wantID {
+		t.Fatalf("retire starts = %v, want only [lesson-retire-%s]", got, wantID)
+	}
+}
+
+func TestPullHookDismissalRecordsSenderAsReviewer(t *testing.T) {
+	h, rejections, starter := pullHarness(t, nil)
+	body := strings.Replace(
+		minimalReview(map[string]string{
+			"STATE": "DISMISSED", "REVIEW_LOGIN": "alice", "REVIEW_TYPE": "User",
+			"SENDER_LOGIN": "bob", "SENDER_TYPE": "User",
+		}),
+		`"action": "submitted"`, `"action": "dismissed"`, 1)
+	response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-dismiss-bob", body)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", response.Code, response.Body.String())
+	}
+	signals := rejections.recordedSignals()
+	if len(signals) != 1 || signals[0].Reviewer != "bob" ||
+		signals[0].Disposition != rejection.DispositionReviewDismissed {
+		t.Fatalf("dismissal signals = %+v, want reviewer bob on the dismissal signal", signals)
+	}
+	wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
+	if got := starter.retire(); len(got) != 1 || got[0] != "lesson-retire-"+wantID {
+		t.Fatalf("retire starts = %v, want [lesson-retire-%s]", got, wantID)
+	}
+}
+
+func TestPullHookConfiguredBoardLoginIsNotAReviewer(t *testing.T) {
+	h, rejections, starter := pullHarness(t, func(d *httpapi.Deps) {
+		d.BoardLogins = []string{"agentarch-board"}
+	})
+	boardBody := minimalReview(map[string]string{
+		"REVIEW_LOGIN": "agentarch-board", "REVIEW_TYPE": "User",
+		"SENDER_LOGIN": "alice", "SENDER_TYPE": "User",
+	})
+	response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-board-review", boardBody)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("board review status = %d, want 202: %s", response.Code, response.Body.String())
+	}
+	if rejections.signalCount() != 0 || len(starter.lesson()) != 0 || len(starter.retire()) != 0 {
+		t.Fatalf("board login review wrote state: signals=%d lessons=%v retires=%v",
+			rejections.signalCount(), starter.lesson(), starter.retire())
+	}
+	// An ordinary User is still accepted.
+	userBody := minimalReview(map[string]string{
+		"REVIEW_LOGIN": "alice", "REVIEW_TYPE": "User",
+		"SENDER_LOGIN": "alice", "SENDER_TYPE": "User",
+	})
+	response = pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-human-review", userBody)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("human review status = %d, want 202: %s", response.Code, response.Body.String())
+	}
+	if rejections.signalCount() != 1 || len(starter.lesson()) != 1 {
+		t.Fatalf("human review signals=%d lessons=%v, want one each", rejections.signalCount(), starter.lesson())
+	}
+}
+
+func TestPullHookSeparatesSamePRNumberAcrossRepositories(t *testing.T) {
+	const (
+		runB   = "22222222-2222-4222-8222-222222222222"
+		repoB  = "org/repo-b"
+		repoA  = "org/repo-a"
+		keyAID = "org/repo-a#pr-123"
+		keyBID = "org/repo-b#pr-123"
+	)
+	h, rejections, starter := pullHarness(t, nil)
+	metaA := defaultRunMeta()
+	metaA.RunID = pullRunID
+	metaA.Repository = repoA
+	h.runMeta.set(metaA)
+	metaB := defaultRunMeta()
+	metaB.RunID = runB
+	metaB.Repository = repoB
+	h.runMeta.set(metaB)
+
+	bodyA := strings.ReplaceAll(strings.ReplaceAll(readPullJSON(t, "pull_request.closed.json"), pullRepo, repoA), "agentarchdev/agentarch", repoA)
+	bodyB := strings.ReplaceAll(minimalClosed(map[string]string{"REPO": repoB}), pullRunID, runB)
+	bodyB = strings.ReplaceAll(bodyB, pullRepo, repoB)
+
+	if response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequest, "delivery-a", bodyA); response.Code != http.StatusAccepted {
+		t.Fatalf("repo A status = %d: %s", response.Code, response.Body.String())
+	}
+	if response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequest, "delivery-b", bodyB); response.Code != http.StatusAccepted {
+		t.Fatalf("repo B status = %d: %s", response.Code, response.Body.String())
+	}
+	signals := rejections.recordedSignals()
+	if len(signals) != 2 {
+		t.Fatalf("signals = %+v, want one per repository", signals)
+	}
+	idA := rejection.ID(rejection.SourcePullRequest, keyAID)
+	idB := rejection.ID(rejection.SourcePullRequest, keyBID)
+	if idA == idB {
+		t.Fatalf("repositories share rejection id %s", idA)
+	}
+	seenIDs := map[string]string{}
+	seenNames := map[string]bool{}
+	for _, signal := range signals {
+		seenIDs[signal.RejectionID] = signal.Repository
+		if seenNames[signal.ConfigMapName()] {
+			t.Fatalf("repositories share signal ConfigMap name %q", signal.ConfigMapName())
+		}
+		seenNames[signal.ConfigMapName()] = true
+	}
+	if seenIDs[idA] != repoA || seenIDs[idB] != repoB {
+		t.Fatalf("signal ids = %v, want repo A id %s and repo B id %s", seenIDs, idA, idB)
+	}
+	starts := starter.lesson()
+	if len(starts) != 2 || starts[0] == starts[1] ||
+		starts[0] != "lesson-"+idA || starts[1] != "lesson-"+idB {
+		t.Fatalf("lesson starts = %v, want lesson-%s and lesson-%s", starts, idA, idB)
+	}
+	if starter.executed("lesson-"+idA) != 1 || starter.executed("lesson-"+idB) != 1 {
+		t.Fatalf("executions = %v, want one execution for each repository workflow", starter.executions)
 	}
 }
 
@@ -636,7 +813,7 @@ func TestPullHookStaleReviewRecordsStaleSignalAndNoLesson(t *testing.T) {
 	if len(signals) != 1 || signals[0].Disposition != rejection.DispositionStale {
 		t.Fatalf("stale signals = %+v, want one stale signal", signals)
 	}
-	if signals[0].RejectionID != rejection.ID(rejection.SourcePullRequestReview, "456") {
+	if signals[0].RejectionID != rejection.ID(rejection.SourcePullRequestReview, pullReviewKey) {
 		t.Fatalf("stale signal id = %q, want the review-derived id", signals[0].RejectionID)
 	}
 	if len(starter.lesson()) != 0 || len(starter.retire()) != 0 {
@@ -737,7 +914,7 @@ func TestPullHookUnresolvedRoleRecordsRejectionAndStartsNoLesson(t *testing.T) {
 				t.Fatalf("rejection records = %+v, want one role_unresolved record", records)
 			}
 			record := records[0]
-			wantID := rejection.ID(rejection.SourcePullRequestReview, "456")
+			wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
 			if record.ID != wantID || record.Status != rejection.StatusRoleUnresolved ||
 				record.Source != rejection.SourcePullRequestReview || record.Trigger != rejection.TriggerPRChangesRequested ||
 				record.Workspace != "ws-1" || record.RunID != pullRunID ||
@@ -745,7 +922,7 @@ func TestPullHookUnresolvedRoleRecordsRejectionAndStartsNoLesson(t *testing.T) {
 				record.PullRequest != "https://github.com/agentarchdev/agentarch/pull/123" ||
 				record.ReviewID != 456 || record.ReviewedBy != "alice" ||
 				record.DeliveryID != "delivery-role-unresolved" || record.ReasonPresent ||
-				record.Card != "https://github.com/agentarchdev/agentarch/issues/1" {
+				record.Card != "" {
 				t.Fatalf("role_unresolved record = %+v", record)
 			}
 			assertLogContains(t, h.logs.String(), "role_unresolved", wantID)
@@ -765,7 +942,7 @@ func TestPullHookDuplicateReplayKeepsOneSignalAndOneExecution(t *testing.T) {
 	if rejections.signalCount() != 1 {
 		t.Fatalf("signals after replay = %d, want 1", rejections.signalCount())
 	}
-	wantID := rejection.ID(rejection.SourcePullRequestReview, "456")
+	wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
 	if calls := starter.lesson(); len(calls) != 2 || calls[0] != "lesson-"+wantID || calls[1] != "lesson-"+wantID {
 		t.Fatalf("lesson calls = %v, want two idempotent starts with lesson-%s", calls, wantID)
 	}
@@ -794,7 +971,7 @@ func TestPullHookStartFailureIsRetryableAndHeals(t *testing.T) {
 		if response.Code != http.StatusAccepted {
 			t.Fatalf("retry status = %d, want 202: %s", response.Code, response.Body.String())
 		}
-		wantID := rejection.ID(rejection.SourcePullRequestReview, "456")
+		wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
 		if rejections.signalCount() != 1 {
 			t.Fatalf("signals after retry = %d, want still one", rejections.signalCount())
 		}
@@ -821,7 +998,7 @@ func TestPullHookStartFailureIsRetryableAndHeals(t *testing.T) {
 		if response.Code != http.StatusAccepted {
 			t.Fatalf("retry status = %d, want 202", response.Code)
 		}
-		wantID := rejection.ID(rejection.SourcePullRequestReview, "456")
+		wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
 		if rejections.signalCount() != 1 || len(starter.retire()) != 1 || starter.retire()[0] != "lesson-retire-"+wantID {
 			t.Fatalf("after retry: signals=%d retires=%v", rejections.signalCount(), starter.retire())
 		}
