@@ -30,6 +30,7 @@ const (
 	DefaultSandboxNamespace  = "control-plane"
 	DefaultSandboxTemplate   = "agent-run"
 	DefaultGatewayURL        = "http://agentgateway.agentgateway-system.svc/v1"
+	DefaultLessonModel       = "deepseek-flash"
 	DefaultAgentOTLPEndpoint = "http://agentarch-otel-collector.control-plane.svc:4318"
 	DefaultClaimsIssuer      = "agentarch-control-plane"
 	DefaultClaimsAudience    = "agentarch-agent"
@@ -303,6 +304,22 @@ func SandboxTemplateName() (string, error) {
 // calls.
 func GatewayURL() (string, error) {
 	return httpURL("GATEWAY_URL", DefaultGatewayURL)
+}
+
+// LessonGatewayURL returns LESSON_GATEWAY_URL when set, otherwise GATEWAY_URL.
+// The lesson turn may use a separate gateway endpoint without changing the
+// agent pods' endpoint.
+func LessonGatewayURL() (string, error) {
+	if raw := strings.TrimSpace(os.Getenv("LESSON_GATEWAY_URL")); raw != "" {
+		return httpURL("LESSON_GATEWAY_URL", "")
+	}
+	return GatewayURL()
+}
+
+// LessonModel returns LESSON_MODEL, the model the tool-free lesson turn calls,
+// or DefaultLessonModel when unset.
+func LessonModel() (string, error) {
+	return nonEmptyDefault("LESSON_MODEL", DefaultLessonModel)
 }
 
 // RunGatewayURL returns RUN_GATEWAY_URL, the endpoint injected into the agent

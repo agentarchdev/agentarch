@@ -1,6 +1,7 @@
-// Package lessonturn holds the pre-turn stages of the lesson loop: resolving
-// a rejection's reason, assembling its bounded evidence bundle and posting the
-// one reasonless card comment. None of these activities calls a model.
+// Package lessonturn holds the lesson loop's rejection resolution, bounded
+// evidence assembly, reasonless card comment, one-call lesson turn and
+// create-only turn outcome record. The pre-turn activities make no model call;
+// the tool-free Turn activity makes exactly one.
 package lessonturn
 
 import (
@@ -83,10 +84,12 @@ type BoardFor func(ctx context.Context, workspace string) (board.Board, error)
 // CardFor resolves one workspace's read-only card reader.
 type CardFor func(ctx context.Context, workspace string) (board.CardReader, error)
 
-// Activities are the lesson loop's pre-turn side effects. The turn (P5) and
-// publisher (P6) are separate activities and are deliberately absent here.
+// Activities are the lesson loop's pre-turn side effects and create-only
+// outcome record. The tool-free turn is the separate *Turn activity and the
+// publisher (P6) is deliberately absent here.
 type Activities struct {
 	Rejections  RejectionStore
+	Outcomes    OutcomeStore
 	RunMeta     RunMetaReader
 	Factory     PinnedConfigReader
 	PRRead      PRReader

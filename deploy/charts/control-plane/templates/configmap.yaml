@@ -31,6 +31,11 @@ data:
   SANDBOX_NAMESPACE: {{ $global.namespace | default .Release.Namespace | quote }}
   SANDBOX_TEMPLATE: {{ .Values.sandboxTemplate | default "agent-run" | quote }}
   GATEWAY_URL: {{ .Values.gatewayURL | default "http://agentgateway.agentgateway-system.svc/v1" | quote }}
+  # The tool-free lesson turn's model and optional separate gateway endpoint.
+  # An empty LESSON_GATEWAY_URL falls back to GATEWAY_URL; no key is stored
+  # here, because each turn mints and deletes an ephemeral LiteLLM key.
+  LESSON_MODEL: {{ .Values.lessonModel | default "deepseek-flash" | quote }}
+  LESSON_GATEWAY_URL: {{ .Values.lessonGatewayURL | default "" | quote }}
   AGENT_OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.agentOtelEndpoint | default "http://agentarch-otel-collector.control-plane.svc:4318" | quote }}
   # The run pod's only internet path. The adapter injects this as
   # HTTP_PROXY/HTTPS_PROXY; NO_PROXY keeps the gateway, the Collector and other

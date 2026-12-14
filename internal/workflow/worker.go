@@ -19,10 +19,12 @@ type WorkerConfig struct {
 	// activities on the same task queue. A deployment without a board leaves
 	// it nil and runs only the coding workflow.
 	CardActivities *cardworkflow.Activities
-	// LessonActivities, when set, registers the lesson loop's pre-turn
-	// workflow and activities on the same task queue. P5 adds the turn and
-	// publisher registration here.
+	// LessonActivities, when set, registers the lesson loop workflow and its
+	// pre-turn and outcome activities on the same task queue.
 	LessonActivities *lessonturn.Activities
+	// LessonTurn, when set, registers the tool-free lesson turn activity.
+	// Its receiver carries only the model, key client, clock and logger.
+	LessonTurn *lessonturn.Turn
 }
 
 // NewWorker registers RunWorkflow and its activities on the task queue. The
@@ -49,6 +51,9 @@ func NewWorker(cfg WorkerConfig) (worker.Worker, error) {
 	if lesson := cfg.LessonActivities; lesson != nil {
 		w.RegisterWorkflow(lessonturn.LessonWorkflow)
 		w.RegisterActivity(lesson)
+	}
+	if turn := cfg.LessonTurn; turn != nil {
+		w.RegisterActivity(turn)
 	}
 	return w, nil
 }

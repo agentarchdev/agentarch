@@ -135,9 +135,10 @@ that profile is `deploy/values-local.yaml`.
 
 The board handoff is outbound; board and pull-request webhook ingress exist.
 The pull hook excludes configured platform board logins (`GITHUB_BOARD_LOGINS`,
-chart value `githubBoardLogins`) from human-reviewer checks. The lesson turn and
-publisher, card-initiated runs, claims or leases on a card, and more than one
-project per workspace are not built.
+chart value `githubBoardLogins`) from human-reviewer checks. The lesson turn
+and its outcome record are built; the lesson publisher, retirement workflow,
+card-initiated runs, claims or leases on a card, and more than one project per
+workspace are not built.
 
 ## Repository layout
 

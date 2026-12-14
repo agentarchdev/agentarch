@@ -11,11 +11,11 @@ import (
 	"go.temporal.io/sdk/client"
 )
 
-// Workflow types and id prefixes for the lesson loop. The lesson turn and
-// retirement workflows are registered by the worker in a later slice; starting
-// one before it is registered leaves the execution waiting for a worker, which
-// is why the pull webhook stays disabled (503) until GITHUB_PULL_WEBHOOK_SECRET
-// is configured for an enabled installation.
+// Workflow types and id prefixes for the lesson loop. LessonWorkflow is
+// registered by the worker; LessonRetireWorkflow arrives with the retirement
+// slice, so starting it before registration leaves the execution waiting for a
+// worker. The pull webhook stays disabled (503) until
+// GITHUB_PULL_WEBHOOK_SECRET is configured for an enabled installation.
 const (
 	LessonWorkflowType       = "LessonWorkflow"
 	LessonRetireWorkflowType = "LessonRetireWorkflow"

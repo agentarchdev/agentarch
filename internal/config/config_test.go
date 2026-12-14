@@ -345,6 +345,56 @@ func TestRuntimeSettings(t *testing.T) {
 	})
 }
 
+func TestLessonSettings(t *testing.T) {
+	t.Run("lesson gateway falls back to gateway URL", func(t *testing.T) {
+		t.Setenv("LESSON_GATEWAY_URL", "")
+		t.Setenv("GATEWAY_URL", "http://gateway.example.test/v1/")
+		got, err := LessonGatewayURL()
+		if err != nil || got != "http://gateway.example.test/v1" {
+			t.Fatalf("LessonGatewayURL() = %q, %v; want the gateway URL", got, err)
+		}
+	})
+	t.Run("lesson gateway defaults to platform gateway", func(t *testing.T) {
+		t.Setenv("LESSON_GATEWAY_URL", "")
+		t.Setenv("GATEWAY_URL", "")
+		got, err := LessonGatewayURL()
+		if err != nil || got != DefaultGatewayURL {
+			t.Fatalf("LessonGatewayURL() = %q, %v; want %q", got, err, DefaultGatewayURL)
+		}
+	})
+	t.Run("lesson gateway override", func(t *testing.T) {
+		t.Setenv("LESSON_GATEWAY_URL", "http://lesson-gateway.example.test/v1/")
+		got, err := LessonGatewayURL()
+		if err != nil || got != "http://lesson-gateway.example.test/v1" {
+			t.Fatalf("LessonGatewayURL() = %q, %v; want trimmed override", got, err)
+		}
+	})
+	t.Run("lesson gateway must be absolute", func(t *testing.T) {
+		t.Setenv("LESSON_GATEWAY_URL", "lesson-gateway:8080")
+		if _, err := LessonGatewayURL(); err == nil || !strings.Contains(err.Error(), "LESSON_GATEWAY_URL") {
+			t.Fatalf("LessonGatewayURL() error = %v, want one naming LESSON_GATEWAY_URL", err)
+		}
+	})
+	t.Run("lesson model defaults", func(t *testing.T) {
+		t.Setenv("LESSON_MODEL", "")
+		if got, err := LessonModel(); err != nil || got != DefaultLessonModel {
+			t.Fatalf("LessonModel() = %q, %v; want %q", got, err, DefaultLessonModel)
+		}
+	})
+	t.Run("lesson model override", func(t *testing.T) {
+		t.Setenv("LESSON_MODEL", "lesson-model")
+		if got, err := LessonModel(); err != nil || got != "lesson-model" {
+			t.Fatalf("LessonModel() = %q, %v; want lesson-model", got, err)
+		}
+	})
+	t.Run("lesson model must not contain whitespace", func(t *testing.T) {
+		t.Setenv("LESSON_MODEL", "bad model")
+		if _, err := LessonModel(); err == nil || !strings.Contains(err.Error(), "LESSON_MODEL") {
+			t.Fatalf("LessonModel() error = %v, want one naming LESSON_MODEL", err)
+		}
+	})
+}
+
 func TestClaimsSettings(t *testing.T) {
 	t.Run("issuer and audience default", func(t *testing.T) {
 		t.Setenv("AGENTARCH_CLAIMS_ISSUER", "")

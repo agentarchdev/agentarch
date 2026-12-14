@@ -16,15 +16,19 @@ import (
 )
 
 type workflowFixture struct {
-	store  *memRejections
-	meta   *fakeRunMeta
-	fac    *fakeFactory
-	pr     *fakePR
-	cards  *fakeCards
-	board  *fakeBoard
-	acts   *Activities
-	signal rejection.Signal
-	card   runmeta.CardRef
+	store    *memRejections
+	outcomes *memOutcomes
+	meta     *fakeRunMeta
+	fac      *fakeFactory
+	pr       *fakePR
+	cards    *fakeCards
+	board    *fakeBoard
+	acts     *Activities
+	turn     *Turn
+	keys     *fakeLessonKeys
+	capture  *lessonCapture
+	signal   rejection.Signal
+	card     runmeta.CardRef
 }
 
 func newWorkflowFixture(t *testing.T, signal rejection.Signal, meta runmeta.Record, snap *factory.Snapshot) *workflowFixture {
@@ -44,8 +48,10 @@ func newWorkflowFixture(t *testing.T, signal rejection.Signal, meta runmeta.Reco
 	if card.Project != "" && card.Item != "" {
 		boardAdapter.items[ref] = board.Item{Ref: ref, Column: "review"}
 	}
+	outcomes := newMemOutcomes()
 	acts := &Activities{
 		Rejections:  store,
+		Outcomes:    outcomes,
 		RunMeta:     metaStore,
 		Factory:     factoryStore,
 		PRRead:      pr,
@@ -54,18 +60,24 @@ func newWorkflowFixture(t *testing.T, signal rejection.Signal, meta runmeta.Reco
 		BoardLogins: []string{"agentarch-board"},
 		Now:         func() time.Time { return testNow },
 	}
+	keys := &fakeLessonKeys{spend: 0.0123}
+	turn, capture := newTurnForTest(t, validNoopAnswer, keys, func() time.Time { return testNow })
 	return &workflowFixture{
-		store: store, meta: metaStore, fac: factoryStore, pr: pr,
-		cards: cards, board: boardAdapter, acts: acts, signal: signal, card: card,
+		store: store, outcomes: outcomes, meta: metaStore, fac: factoryStore, pr: pr,
+		cards: cards, board: boardAdapter, acts: acts, turn: turn, keys: keys,
+		capture: capture, signal: signal, card: card,
 	}
 }
 
-func executeLessonWorkflow(t *testing.T, acts *Activities, rejectionID string) (LessonWorkflowResult, error) {
+func executeLessonWorkflow(t *testing.T, f *workflowFixture, rejectionID string) (LessonWorkflowResult, error) {
 	t.Helper()
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(LessonWorkflow)
-	env.RegisterActivity(acts)
+	env.RegisterActivity(f.acts)
+	if f.turn != nil {
+		env.RegisterActivity(f.turn)
+	}
 	env.ExecuteWorkflow(LessonWorkflow, LessonWorkflowInput{RejectionID: rejectionID})
 	workflowErr := env.GetWorkflowError()
 	var result LessonWorkflowResult
@@ -92,12 +104,12 @@ func TestLessonWorkflowRecordsRejectionWithEvidenceDigest(t *testing.T) {
 		URL:   "https://github.com/agentarchdev/agentarch/issues/42",
 	}
 
-	result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	result, err := executeLessonWorkflow(t, f, signal.RejectionID)
 	if err != nil {
 		t.Fatalf("LessonWorkflow() error: %v", err)
 	}
-	if result.RejectionID != signal.RejectionID || result.Status != rejection.StatusRecorded {
-		t.Fatalf("result = %+v, want recorded for %s", result, signal.RejectionID)
+	if result.RejectionID != signal.RejectionID || result.Status != rejection.OutcomeNoop {
+		t.Fatalf("result = %+v, want noop for %s", result, signal.RejectionID)
 	}
 	if !strings.HasPrefix(result.EvidenceDigest, "sha256:") {
 		t.Fatalf("evidence digest = %q, want sha256:", result.EvidenceDigest)
@@ -122,18 +134,28 @@ func TestLessonWorkflowRecordsRejectionWithEvidenceDigest(t *testing.T) {
 	if !f.pr.called("DiffSummary") {
 		t.Fatal("recorded rejection never assembled the diff evidence")
 	}
+	outcome, ok := f.outcomes.outcome(signal.RejectionID)
+	if !ok || outcome.Status != rejection.OutcomeNoop || outcome.EvidenceDigest != result.EvidenceDigest {
+		t.Fatalf("outcome = %+v, want recorded noop with digest %q", outcome, result.EvidenceDigest)
+	}
 
-	// Replaying the workflow leaves the create-only record untouched and
-	// produces the same digest.
-	replay, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	// Replaying the workflow leaves the create-only record and outcome
+	// untouched, produces the same digest and does not call the model again.
+	replay, err := executeLessonWorkflow(t, f, signal.RejectionID)
 	if err != nil {
 		t.Fatalf("LessonWorkflow(replay) error: %v", err)
 	}
-	if replay.EvidenceDigest != result.EvidenceDigest {
-		t.Fatalf("replay digest = %q, want %q", replay.EvidenceDigest, result.EvidenceDigest)
+	if replay.EvidenceDigest != result.EvidenceDigest || replay.Status != result.Status {
+		t.Fatalf("replay = %+v, want digest %q status %q", replay, result.EvidenceDigest, result.Status)
 	}
 	if records := f.store.recordsSnapshot(); len(records) != 1 {
 		t.Fatalf("records after replay = %d, want 1", len(records))
+	}
+	if f.outcomes.count() != 1 {
+		t.Fatalf("outcomes after replay = %d, want 1", f.outcomes.count())
+	}
+	if got := f.capture.snapshot().calls; got != 1 {
+		t.Fatalf("model calls after replay = %d, want 1", got)
 	}
 }
 
@@ -146,7 +168,7 @@ func TestLessonWorkflowReasonlessPostsExactlyOneCommentOnReplay(t *testing.T) {
 	review.Body = ""
 	f.pr.reviews = []prread.Review{review}
 
-	result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	result, err := executeLessonWorkflow(t, f, signal.RejectionID)
 	if err != nil {
 		t.Fatalf("LessonWorkflow() error: %v", err)
 	}
@@ -173,7 +195,7 @@ func TestLessonWorkflowReasonlessPostsExactlyOneCommentOnReplay(t *testing.T) {
 		t.Fatal("reasonless rejection assembled diff evidence")
 	}
 
-	replay, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	replay, err := executeLessonWorkflow(t, f, signal.RejectionID)
 	if err != nil {
 		t.Fatalf("LessonWorkflow(replay) error: %v", err)
 	}
@@ -251,7 +273,7 @@ func TestLessonWorkflowTerminalResolveStatusesWriteRecordsWithoutComment(t *test
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			f, signal := tt.setup(t)
-			result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+			result, err := executeLessonWorkflow(t, f, signal.RejectionID)
 			if err != nil {
 				t.Fatalf("LessonWorkflow() error: %v", err)
 			}
@@ -281,7 +303,7 @@ func TestLessonWorkflowPinnedConfigMissingStopsBeforeEvidenceTurn(t *testing.T) 
 	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
 	f.fac.snapshots = map[string]factory.Snapshot{}
 
-	result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	result, err := executeLessonWorkflow(t, f, signal.RejectionID)
 	if err != nil {
 		t.Fatalf("LessonWorkflow() error: %v", err)
 	}
@@ -308,7 +330,7 @@ func TestLessonWorkflowActivityRetriesAreBounded(t *testing.T) {
 	snap := testSnapshot(testConfigVer)
 	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
 	f.store.signalErr = errors.New("apiserver down")
-	if _, err := executeLessonWorkflow(t, f.acts, signal.RejectionID); err == nil {
+	if _, err := executeLessonWorkflow(t, f, signal.RejectionID); err == nil {
 		t.Fatal("LessonWorkflow() succeeded despite an unreadable signal")
 	}
 	f.store.mu.Lock()
@@ -324,7 +346,7 @@ func TestLessonWorkflowActivityRetriesAreBounded(t *testing.T) {
 
 func TestLessonWorkflowRequiresARejectionID(t *testing.T) {
 	f := newWorkflowFixture(t, testReviewSignal(), testMeta(testConfigVer), nil)
-	if _, err := executeLessonWorkflow(t, f.acts, " "); err == nil {
+	if _, err := executeLessonWorkflow(t, f, " "); err == nil {
 		t.Fatal("LessonWorkflow() accepted an empty rejection id")
 	}
 }
@@ -332,10 +354,11 @@ func TestLessonWorkflowRequiresARejectionID(t *testing.T) {
 func TestLessonWorkflowResolvesCardURLOnEveryRecordPath(t *testing.T) {
 	cardURL := "https://github.com/agentarchdev/agentarch/issues/77"
 	cases := []struct {
-		name      string
-		setup     func(t *testing.T) (*workflowFixture, rejection.Signal)
-		want      string
-		commented bool
+		name       string
+		setup      func(t *testing.T) (*workflowFixture, rejection.Signal)
+		want       string
+		wantResult string
+		commented  bool
 	}{
 		{
 			name: "recorded",
@@ -346,7 +369,8 @@ func TestLessonWorkflowResolvesCardURLOnEveryRecordPath(t *testing.T) {
 				snap := testSnapshot(testConfigVer)
 				return newWorkflowFixture(t, signal, meta, &snap), signal
 			},
-			want: rejection.StatusRecorded,
+			want:       rejection.StatusRecorded,
+			wantResult: rejection.OutcomeNoop,
 		},
 		{
 			name: "reasonless",
@@ -443,12 +467,16 @@ func TestLessonWorkflowResolvesCardURLOnEveryRecordPath(t *testing.T) {
 			f, signal := tt.setup(t)
 			f.cards.card = board.Card{Title: "Card", Body: "Card body", URL: cardURL}
 
-			result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+			result, err := executeLessonWorkflow(t, f, signal.RejectionID)
 			if err != nil {
 				t.Fatalf("LessonWorkflow() error: %v", err)
 			}
-			if result.Status != tt.want {
-				t.Fatalf("result status = %q, want %q", result.Status, tt.want)
+			wantResult := tt.wantResult
+			if wantResult == "" {
+				wantResult = tt.want
+			}
+			if result.Status != wantResult {
+				t.Fatalf("result status = %q, want %q", result.Status, wantResult)
 			}
 			record, ok := f.store.record(signal.RejectionID)
 			if !ok {
@@ -489,7 +517,7 @@ func TestLessonWorkflowCardReadFailureStillRecordsAndComments(t *testing.T) {
 		review.Body = ""
 		f.pr.reviews = []prread.Review{review}
 
-		result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+		result, err := executeLessonWorkflow(t, f, signal.RejectionID)
 		if err != nil {
 			t.Fatalf("LessonWorkflow() error: %v", err)
 		}
@@ -521,7 +549,7 @@ func TestLessonWorkflowCardReadFailureStillRecordsAndComments(t *testing.T) {
 		f := newWorkflowFixture(t, signal, meta, &snap)
 		f.cards.err = errors.New("card reader unavailable")
 
-		result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+		result, err := executeLessonWorkflow(t, f, signal.RejectionID)
 		if err != nil {
 			t.Fatalf("LessonWorkflow() error: %v", err)
 		}

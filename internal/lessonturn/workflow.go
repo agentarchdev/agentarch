@@ -1,7 +1,9 @@
 package lessonturn
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -13,8 +15,9 @@ import (
 	"github.com/agentarchdev/agentarch/internal/rejection"
 )
 
-// Activity timeouts and retry bound. Reads may retry a small bounded number of
-// times; no activity here calls a model.
+// Activity timeouts and retry bound. Pre-turn reads and create-only writes may
+// retry a small bounded number of times; the lesson turn itself is always one
+// attempt, so a failed turn cannot mint a second key and pay twice.
 const (
 	activityStartToClose    = 2 * time.Minute
 	activityScheduleToClose = 10 * time.Minute
@@ -34,23 +37,34 @@ type LessonWorkflowInput struct {
 	RejectionID string `json:"rejection_id"`
 }
 
-// LessonWorkflowResult is the pre-turn outcome. P5 extends this workflow after
-// a recorded rejection with a complete evidence digest; until then a recorded
-// result is the clean seam where the lesson turn begins.
-type LessonWorkflowResult struct {
-	RejectionID    string `json:"rejection_id"`
-	Status         string `json:"status"`
-	EvidenceDigest string `json:"evidence_digest,omitempty"`
-	CommentOutcome string `json:"comment_outcome,omitempty"`
+// PublishRequest is the clean P6 publisher seam: a validated candidate and its
+// evidence digest, ready for the separate publisher activity. P5 stops here;
+// it has no publisher credential and opens no PR.
+type PublishRequest struct {
+	RejectionID    string    `json:"rejection_id"`
+	EvidenceDigest string    `json:"evidence_digest"`
+	Candidate      Candidate `json:"candidate"`
 }
 
-// LessonWorkflow is the lesson loop's pre-turn workflow: resolve the
-// rejection, assemble bounded evidence for a recorded reason, write the
-// create-only rejection record, and post exactly one reasonless card comment.
-// Terminal statuses end the workflow without a model or a lesson.
-//
-// Later slices insert the lesson turn after a recorded record with an
-// evidence digest. This workflow performs no publish, merge or retirement.
+// LessonWorkflowResult reports the rejection's resolved status or the lesson
+// turn outcome. A valid candidate carries the publisher seam request.
+type LessonWorkflowResult struct {
+	RejectionID    string          `json:"rejection_id"`
+	Status         string          `json:"status"`
+	EvidenceDigest string          `json:"evidence_digest,omitempty"`
+	CommentOutcome string          `json:"comment_outcome,omitempty"`
+	Reason         string          `json:"reason,omitempty"`
+	Findings       []string        `json:"findings,omitempty"`
+	Candidate      *Candidate      `json:"candidate,omitempty"`
+	Publish        *PublishRequest `json:"publish,omitempty"`
+}
+
+// LessonWorkflow is the lesson loop's workflow: resolve the rejection,
+// assemble bounded evidence for a recorded reason, write the create-only
+// rejection record, make one tool-free lesson turn, record its create-only
+// outcome, and post exactly one reasonless card comment. Noop, rejected and
+// failed outcomes end the workflow; a valid candidate ends at the P6
+// publisher seam. Terminal pre-turn statuses end without a model call.
 func LessonWorkflow(ctx workflow.Context, input LessonWorkflowInput) (LessonWorkflowResult, error) {
 	id := strings.TrimSpace(input.RejectionID)
 	if id == "" {
@@ -83,6 +97,16 @@ func LessonWorkflow(ctx workflow.Context, input LessonWorkflowInput) (LessonWork
 
 	switch resolved.Status {
 	case rejection.StatusRecorded:
+		// A re-executed workflow returns the first outcome instead of calling
+		// the model and minting a second key.
+		var existing ReadOutcomeResult
+		if err := workflow.ExecuteActivity(ctx, acts.GetLessonOutcome, ReadOutcomeRequest{RejectionID: id}).Get(ctx, &existing); err != nil {
+			return LessonWorkflowResult{}, fmt.Errorf("lessonturn: read outcome for %q: %w", id, err)
+		}
+		if existing.Found {
+			return resultFromOutcome(id, existing.Outcome)
+		}
+
 		var evidence EvidenceResult
 		if err := workflow.ExecuteActivity(ctx, acts.AssembleEvidence, EvidenceRequest{
 			RejectionID: id,
@@ -107,11 +131,57 @@ func LessonWorkflow(ctx workflow.Context, input LessonWorkflowInput) (LessonWork
 			record.Status = evidence.Status
 			record.EvidenceDigest = ""
 			result.Status = evidence.Status
+			if err := writeRejectionRecord(ctx, acts, record); err != nil {
+				return LessonWorkflowResult{}, err
+			}
+			return result, nil
 		default:
 			return LessonWorkflowResult{}, fmt.Errorf("lessonturn: unexpected evidence status %q", evidence.Status)
 		}
 		if err := writeRejectionRecord(ctx, acts, record); err != nil {
 			return LessonWorkflowResult{}, err
+		}
+
+		// One model call, one attempt: never let Temporal retry the turn and
+		// mint a second key for one rejection.
+		turnCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			StartToCloseTimeout:    activityStartToClose,
+			ScheduleToCloseTimeout: activityScheduleToClose,
+			RetryPolicy:            &temporal.RetryPolicy{MaximumAttempts: 1},
+		})
+		var turn *Turn
+		var turnResult TurnResult
+		if err := workflow.ExecuteActivity(turnCtx, turn.LessonTurn, TurnRequest{
+			RejectionID:    id,
+			EvidenceDigest: evidence.Digest,
+			Bundle:         evidence.Bundle,
+			Context:        evidence.Context,
+		}).Get(turnCtx, &turnResult); err != nil {
+			return LessonWorkflowResult{}, fmt.Errorf("lessonturn: lesson turn for %q: %w", id, err)
+		}
+
+		outcome, err := outcomeFromTurn(id, evidence.Digest, turnResult, workflow.Now(ctx).UTC())
+		if err != nil {
+			return LessonWorkflowResult{}, err
+		}
+		if err := writeLessonOutcome(ctx, acts, outcome); err != nil {
+			return LessonWorkflowResult{}, err
+		}
+		result.Status = outcome.Status
+		result.EvidenceDigest = outcome.EvidenceDigest
+		result.Reason = outcome.Reason
+		result.Findings = append([]string(nil), outcome.Findings...)
+		if outcome.Status == rejection.OutcomeCandidate {
+			candidate, candidateErr := decodeOutcomeCandidate(outcome.Candidate)
+			if candidateErr != nil {
+				return LessonWorkflowResult{}, candidateErr
+			}
+			result.Candidate = candidate
+			result.Publish = &PublishRequest{
+				RejectionID:    id,
+				EvidenceDigest: outcome.EvidenceDigest,
+				Candidate:      *candidate,
+			}
 		}
 		return result, nil
 
@@ -137,6 +207,107 @@ func LessonWorkflow(ctx workflow.Context, input LessonWorkflowInput) (LessonWork
 	default:
 		return LessonWorkflowResult{}, fmt.Errorf("lessonturn: unexpected resolve status %q", resolved.Status)
 	}
+}
+
+func outcomeFromTurn(
+	id, digest string, turn TurnResult, workflowNow time.Time,
+) (rejection.Outcome, error) {
+	switch turn.Status {
+	case rejection.OutcomeNoop, rejection.OutcomeCandidate,
+		rejection.OutcomeRejected, rejection.OutcomeFailed:
+	default:
+		return rejection.Outcome{}, fmt.Errorf("lessonturn: unexpected turn status %q", turn.Status)
+	}
+	at := turn.At
+	if at.IsZero() {
+		at = workflowNow
+	}
+	outcome := rejection.Outcome{
+		RejectionID:      id,
+		Status:           turn.Status,
+		Reason:           turn.Reason,
+		Findings:         append([]string(nil), turn.Findings...),
+		Model:            turn.Model,
+		KeyAlias:         turn.KeyAlias,
+		KeyRevoked:       turn.KeyRevoked,
+		SpendUSD:         turn.SpendUSD,
+		SpendKnown:       turn.SpendKnown,
+		PromptTokens:     turn.PromptTokens,
+		CompletionTokens: turn.CompletionTokens,
+		EvidenceDigest:   digest,
+		At:               at,
+	}
+	if turn.Status == rejection.OutcomeCandidate {
+		if turn.Candidate == nil {
+			return rejection.Outcome{}, errors.New("lessonturn: candidate outcome carried no candidate")
+		}
+		candidate := *turn.Candidate
+		if candidate.EvidenceDigest == "" {
+			candidate.EvidenceDigest = digest
+		}
+		outcome.Candidate = &candidate
+	}
+	if err := outcome.Validate(); err != nil {
+		return rejection.Outcome{}, fmt.Errorf("lessonturn: turn outcome %q is invalid: %w", id, err)
+	}
+	return outcome, nil
+}
+
+func resultFromOutcome(id string, outcome rejection.Outcome) (LessonWorkflowResult, error) {
+	if outcome.RejectionID != id {
+		return LessonWorkflowResult{}, fmt.Errorf("lessonturn: outcome returned rejection %q for %q",
+			outcome.RejectionID, id)
+	}
+	result := LessonWorkflowResult{
+		RejectionID:    id,
+		Status:         outcome.Status,
+		EvidenceDigest: outcome.EvidenceDigest,
+		Reason:         outcome.Reason,
+		Findings:       append([]string(nil), outcome.Findings...),
+	}
+	if outcome.Status == rejection.OutcomeCandidate {
+		candidate, err := decodeOutcomeCandidate(outcome.Candidate)
+		if err != nil {
+			return LessonWorkflowResult{}, err
+		}
+		result.Candidate = candidate
+		result.Publish = &PublishRequest{
+			RejectionID:    id,
+			EvidenceDigest: outcome.EvidenceDigest,
+			Candidate:      *candidate,
+		}
+	}
+	return result, nil
+}
+
+func decodeOutcomeCandidate(value any) (*Candidate, error) {
+	if value == nil {
+		return nil, errors.New("lessonturn: candidate outcome has no candidate")
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("lessonturn: encode recorded candidate: %w", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var candidate Candidate
+	if err := decoder.Decode(&candidate); err != nil {
+		return nil, fmt.Errorf("lessonturn: decode recorded candidate: %w", err)
+	}
+	if err := ensureNoTrailing(decoder); err != nil {
+		return nil, fmt.Errorf("lessonturn: decode recorded candidate: %w", err)
+	}
+	return &candidate, nil
+}
+
+func writeLessonOutcome(ctx workflow.Context, acts *Activities, outcome rejection.Outcome) error {
+	if err := outcome.Validate(); err != nil {
+		return fmt.Errorf("lessonturn: turn outcome %q is invalid: %w", outcome.RejectionID, err)
+	}
+	if err := workflow.ExecuteActivity(ctx, acts.RecordLessonOutcome, WriteOutcomeRequest{Outcome: outcome}).Get(ctx, nil); err != nil {
+		return fmt.Errorf("lessonturn: write outcome %q: %w", outcome.RejectionID, err)
+	}
+	return nil
 }
 
 // WriteRejectionRequest is the create-only record write.

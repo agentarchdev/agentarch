@@ -589,7 +589,7 @@ func run(logger *slog.Logger) error {
 	if lessonAPIURL == "" {
 		lessonAPIURL = prread.DefaultBaseURL
 	}
-	// The lesson pre-turn reads public GitHub metadata with the workspace's
+	// The lesson loop reads public GitHub metadata with the workspace's
 	// existing coding App credentials narrowed to one repository read-only.
 	lessonPRRead := prread.NewWithEndpoint(lessonAPIURL, prread.AppTokenSource{
 		Credentials: gitcred.K8s{Client: factoryClient, Namespace: namespace},
@@ -613,8 +613,24 @@ func run(logger *slog.Logger) error {
 	if cardBoards != nil {
 		lessonBoards = lessonturn.BoardFor(cardBoards)
 	}
+	lessonGateway, err := config.LessonGatewayURL()
+	if err != nil {
+		return err
+	}
+	lessonModelName, err := config.LessonModel()
+	if err != nil {
+		return err
+	}
+	lessonTurnModel, err := lessonturn.NewModel(lessonturn.ModelConfig{
+		BaseURL: lessonGateway,
+		Name:    lessonModelName,
+	})
+	if err != nil {
+		return err
+	}
 	lessonActivities := &lessonturn.Activities{
 		Rejections:  rejections,
+		Outcomes:    rejections,
 		RunMeta:     runMeta,
 		Factory:     factoryReader,
 		PRRead:      lessonPRRead,
@@ -622,6 +638,11 @@ func run(logger *slog.Logger) error {
 		Cards:       lessonCards,
 		BoardLogins: boardLogins,
 		Logger:      logger,
+	}
+	lessonTurn := &lessonturn.Turn{
+		Model:  lessonTurnModel,
+		Keys:   keys,
+		Logger: logger,
 	}
 	gitTokens, err := buildGitTokens(logger, namespace, repositories)
 	if err != nil {
@@ -655,6 +676,7 @@ func run(logger *slog.Logger) error {
 			Activities:       activities,
 			CardActivities:   cardActivities,
 			LessonActivities: lessonActivities,
+			LessonTurn:       lessonTurn,
 		})
 		if err != nil {
 			return err

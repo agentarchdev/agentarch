@@ -128,6 +128,10 @@ func testSnapshot(version string) factory.Snapshot {
 				{Role: "writer", Agent: "coder"},
 				{Role: "reviewer", Agent: "reviewer"},
 			},
+			Stages: []factory.SquadStage{
+				{Column: "development", Action: factory.SquadActionAgent, Role: "writer"},
+				{Column: "review", Action: factory.SquadActionHuman},
+			},
 		},
 		Agents: map[string]factory.SnapshotAgent{
 			"coder": {

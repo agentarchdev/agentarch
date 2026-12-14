@@ -49,6 +49,11 @@ temporal:
 sandboxTemplate: agent-run
 # OpenAI-compatible endpoint the agent pod calls (agentgateway in Phase 6).
 gatewayURL: http://agentgateway.agentgateway-system.svc/v1
+# The tool-free lesson turn calls this model with an ephemeral per-turn key.
+lessonModel: deepseek-flash
+# Optional separate endpoint for the lesson turn. Empty falls back to
+# gatewayURL; no credential is stored in the chart.
+lessonGatewayURL: ""
 # OTLP/HTTP endpoint injected into the agent pod as
 # OTEL_EXPORTER_OTLP_ENDPOINT. The Collector's Service name is
 # agentarch-otel-collector (its chart fullnameOverride).
