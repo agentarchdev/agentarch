@@ -107,7 +107,7 @@ type candidateLesson struct {
 	Trigger       string           `json:"trigger"`
 	AppliesTo     lesson.AppliesTo `json:"applies_to"`
 	Text          string           `json:"text"`
-	ExpiresInDays *int             `json:"expires_in_days"`
+	ExpiresInDays json.RawMessage  `json:"expires_in_days"`
 	Supersedes    string           `json:"supersedes"`
 }
 
@@ -256,8 +256,19 @@ func validateCandidateLesson(
 	}
 
 	expiry := lesson.DefaultExpiryDays
-	if input.ExpiresInDays != nil {
-		expiry = *input.ExpiresInDays
+	if raw := bytes.TrimSpace(input.ExpiresInDays); len(raw) > 0 {
+		// Omitted defaults to 90; an explicit null is a wrong type, not an
+		// omission, so the model cannot silently reset expiry with null.
+		if bytes.Equal(raw, []byte("null")) {
+			add("lesson.expires_in_days", "has the wrong type: must be an integer")
+		} else {
+			var parsed int
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				add("lesson.expires_in_days", "has the wrong type: must be an integer")
+			} else {
+				expiry = parsed
+			}
+		}
 	}
 	if expiry < 1 || expiry > lesson.MaxExpiryDays {
 		add("lesson.expires_in_days", fmt.Sprintf("must be between 1 and %d, got %d",

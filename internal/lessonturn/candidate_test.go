@@ -155,6 +155,13 @@ func TestValidateAnswerRejectsStrictSchemaProblems(t *testing.T) {
 			}),
 			want: "wrong type",
 		},
+		{
+			name: "null expiry is not an omission",
+			raw: lessonAnswer(t, func(answer map[string]any) {
+				mutateLesson(answer, func(lesson map[string]any) { lesson["expires_in_days"] = nil })
+			}),
+			want: "wrong type",
+		},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {

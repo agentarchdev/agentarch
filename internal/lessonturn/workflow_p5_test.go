@@ -2,6 +2,7 @@ package lessonturn
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,9 +10,22 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/lessonpublish"
 	"github.com/agentarchdev/agentarch/internal/prread"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 )
+
+func TestTurnActivityStartToCloseCoversWorstCaseTurnBudget(t *testing.T) {
+	// Worst case: 15s mint + 90s model + 15s key Info + 5s spend read + 15s
+	// delete = 140s. The turn must still return its failed outcome under the
+	// timeout so the workflow can record the spend and revoke state.
+	if turnActivityStartToClose < 140*time.Second {
+		t.Fatalf("turnActivityStartToClose = %v, want at least the 140s worst case", turnActivityStartToClose)
+	}
+	if activityStartToClose != 2*time.Minute {
+		t.Fatalf("activityStartToClose = %v, want single reads unchanged at 2m", activityStartToClose)
+	}
+}
 
 func TestLessonWorkflowNoopRecordsOutcomeAndWritesNothing(t *testing.T) {
 	signal := testReviewSignal()
@@ -58,7 +72,7 @@ func TestLessonWorkflowNoopRecordsOutcomeAndWritesNothing(t *testing.T) {
 	}
 }
 
-func TestLessonWorkflowValidCandidateRecordsOutcomeAndStopsAtPublisherSeam(t *testing.T) {
+func TestLessonWorkflowValidCandidateRecordsOutcomePublishesAndRecordsOutcome(t *testing.T) {
 	signal := testReviewSignal()
 	snap := testSnapshot(testConfigVer)
 	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
@@ -69,7 +83,14 @@ func TestLessonWorkflowValidCandidateRecordsOutcomeAndStopsAtPublisherSeam(t *te
 		t.Fatalf("LessonWorkflow() error: %v", err)
 	}
 	if result.Status != rejection.OutcomeCandidate || result.Candidate == nil || result.Publish == nil {
-		t.Fatalf("result = %+v, want candidate at the publisher seam", result)
+		t.Fatalf("result = %+v, want candidate with publisher request", result)
+	}
+	if result.PublishOutcome == nil || result.PublishOutcome.Status != rejection.PublishStatusPublished ||
+		result.PublishOutcome.Mode != rejection.PublishModeCreated ||
+		result.PublishOutcome.PRNumber != 1 ||
+		result.PublishOutcome.PRURL == "" ||
+		!result.PublishOutcome.At.Equal(testNow) {
+		t.Fatalf("publish outcome = %+v, want recorded created publication", result.PublishOutcome)
 	}
 	if result.Candidate.EvidenceDigest != result.EvidenceDigest {
 		t.Fatalf("candidate digest = %q, result digest = %q", result.Candidate.EvidenceDigest, result.EvidenceDigest)
@@ -96,6 +117,32 @@ func TestLessonWorkflowValidCandidateRecordsOutcomeAndStopsAtPublisherSeam(t *te
 		recorded.Lesson.ExpiresInDays != 90 || recorded.Lesson.Role != "writer" {
 		t.Fatalf("recorded candidate = %#v, want normalized candidate with echoed digest", outcome.Candidate)
 	}
+	record, ok := f.store.record(signal.RejectionID)
+	if !ok {
+		t.Fatal("candidate did not write a rejection record")
+	}
+	calls := f.publisher.publishCalls()
+	if len(calls) != 1 {
+		t.Fatalf("publish calls = %d, want 1", len(calls))
+	}
+	input := calls[0]
+	if input.RejectionID != signal.RejectionID || input.Workspace != testWorkspace ||
+		input.Role != "writer" || input.Trigger != "pr_changes_requested" ||
+		input.EvidenceDigest != result.EvidenceDigest ||
+		input.Model != DefaultModel || input.KeyAlias != "lesson-"+signal.RejectionID ||
+		input.RunID != testRunID || input.ClaimID != "claim-1" ||
+		input.ReviewID != "456" || input.Reviewer != "alice" ||
+		input.Reason != record.Reason || input.Text != recorded.Lesson.Text ||
+		input.ExpiresInDays != 90 || input.DeliveryID != "delivery-1" ||
+		!input.ReviewedAt.Equal(record.ReviewedAt) || !input.Now.Equal(testNow) {
+		t.Fatalf("publish input = %+v, want trusted provenance from record and turn outcome", input)
+	}
+	published, ok := f.publishes.outcome(signal.RejectionID)
+	if !ok || published.Status != rejection.PublishStatusPublished ||
+		published.Mode != rejection.PublishModeCreated ||
+		published.PRNumber != 1 || !published.At.Equal(testNow) {
+		t.Fatalf("stored publish outcome = %+v, want created publication", published)
+	}
 	encoded, err := json.Marshal(outcome)
 	if err != nil {
 		t.Fatalf("marshal outcome: %v", err)
@@ -120,6 +167,93 @@ func TestLessonWorkflowValidCandidateRecordsOutcomeAndStopsAtPublisherSeam(t *te
 	}
 	if comments := f.board.commentsFor(board.ItemRef{Board: "7", Item: "PVTI_1"}); len(comments) != 0 {
 		t.Fatalf("candidate posted comments: %v", comments)
+	}
+
+	// Replaying the workflow returns the recorded outcome and never calls the
+	// publisher or model again.
+	replay, err := executeLessonWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow(replay) error: %v", err)
+	}
+	if replay.PublishOutcome == nil || replay.PublishOutcome.PRURL != result.PublishOutcome.PRURL ||
+		replay.PublishOutcome.PRNumber != result.PublishOutcome.PRNumber {
+		t.Fatalf("replay publish outcome = %+v, want %+v", replay.PublishOutcome, result.PublishOutcome)
+	}
+	if got := len(f.publisher.publishCalls()); got != 1 {
+		t.Fatalf("publish calls after replay = %d, want 1", got)
+	}
+	if got := f.capture.snapshot().calls; got != 1 {
+		t.Fatalf("model calls after replay = %d, want 1", got)
+	}
+	if f.outcomes.count() != 1 || f.publishes.count() != 1 {
+		t.Fatalf("outcomes/publish outcomes after replay = %d/%d, want 1/1",
+			f.outcomes.count(), f.publishes.count())
+	}
+}
+
+func TestLessonWorkflowPublishFailureRecordsFailedOutcomeWithoutRetry(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.useTurn(t, validLessonAnswer, &fakeLessonKeys{spend: 0.0123})
+	f.publisher.publishResult = lessonpublish.Result{
+		Status:   lessonpublish.StatusFailed,
+		LessonID: "L-0123456789ABCDEF",
+		Message:  "lesson candidate L-0123456789ABCDEF was not published: the configuration repository token is not configured",
+	}
+
+	result, err := executeLessonWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow() error: %v", err)
+	}
+	if result.Status != rejection.OutcomeCandidate {
+		t.Fatalf("result status = %q, want candidate turn outcome preserved", result.Status)
+	}
+	if result.PublishOutcome == nil || result.PublishOutcome.Status != rejection.PublishStatusFailed ||
+		!strings.Contains(result.PublishOutcome.Message, "token is not configured") ||
+		!strings.HasSuffix(result.PublishOutcome.LessonID, "ABCDEF") {
+		t.Fatalf("publish outcome = %+v, want recorded failed outcome naming the lesson", result.PublishOutcome)
+	}
+	if calls := f.publisher.publishCalls(); len(calls) != 1 {
+		t.Fatalf("publish calls = %d, want one attempt", len(calls))
+	}
+	stored, ok := f.publishes.outcome(signal.RejectionID)
+	if !ok || stored.Status != rejection.PublishStatusFailed ||
+		!strings.Contains(stored.Message, "token is not configured") {
+		t.Fatalf("stored publish outcome = %+v, want failed", stored)
+	}
+	if f.outcomes.count() != 1 || f.publishes.count() != 1 {
+		t.Fatalf("outcomes/publish outcomes = %d/%d, want 1/1", f.outcomes.count(), f.publishes.count())
+	}
+	replay, err := executeLessonWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow(replay) error: %v", err)
+	}
+	if replay.PublishOutcome == nil || replay.PublishOutcome.Status != rejection.PublishStatusFailed {
+		t.Fatalf("replay publish outcome = %+v, want failed", replay.PublishOutcome)
+	}
+	if calls := f.publisher.publishCalls(); len(calls) != 1 {
+		t.Fatalf("publish calls after replay = %d, want no retry", len(calls))
+	}
+}
+
+func TestLessonWorkflowPublisherErrorBecomesFailedOutcome(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.useTurn(t, validLessonAnswer, &fakeLessonKeys{spend: 0.0123})
+	f.publisher.publishErr = errors.New("github unavailable")
+
+	result, err := executeLessonWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow() error: %v", err)
+	}
+	if result.PublishOutcome == nil || result.PublishOutcome.Status != rejection.PublishStatusFailed ||
+		!strings.Contains(result.PublishOutcome.Message, "github unavailable") {
+		t.Fatalf("publish outcome = %+v, want failed outcome from publisher error", result.PublishOutcome)
+	}
+	if calls := f.publisher.publishCalls(); len(calls) != 1 {
+		t.Fatalf("publish calls = %d, want one", len(calls))
 	}
 }
 

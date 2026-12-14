@@ -42,6 +42,7 @@ would.
 | `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey`, `githubWebhookSecret`, and `githubPullWebhookSecret` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true`. `githubWebhookSecret` signs board deliveries and `githubPullWebhookSecret` signs pull-request rejection deliveries; both are absent in local development, where acceptance supplies them directly. The two webhook secrets are separate so one route can be rotated or disabled without the other. |
 | `agentarch-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
+| `agentarch-lessons` | `app_id`, `installation_id`, `private_key` | Platform-owned lesson publisher App. Absent in local development; the publisher then records a `failed` publish outcome naming the missing credential, and no draft PR is opened. Shared environments create it before P7 publishing. |
 
 The provider Secret is created only when missing, so re-running the install keeps
 the running deployment's credentials stable. The first run needs
@@ -65,6 +66,39 @@ handoff reads it at handoff time. The board mapping itself comes from
 ConfigMap of the same name is a one-release fallback for a run created before
 pinning: it carries `project_number`, `success_column`, and `failure_column`
 and holds no secret material. A current run does not read it.
+
+### Lesson publisher credential
+
+`agentarch-lessons` is deliberately separate from the coding App and every
+workspace board Secret. It lives in the `control-plane` namespace and carries
+`app_id`, `installation_id` and `private_key` for an App installed only on
+`agentarchdev/agentarch-config`. The control plane reads the Secret lazily in
+the publish and retire activities, not during startup; the lesson turn never
+sees it.
+
+Each token is minted through `githubapp.Source.ScopedToken`, scoped to the
+single repository `agentarch-config` with exactly `contents: write`,
+`pull_requests: write` and `metadata: read`. It has no `issues`, `workflows`,
+`actions`, `secrets`, `administration` or organization permission, so pull
+request labels are omitted and the App cannot mark a lesson PR ready, approve
+it, merge it or bypass the `protect main` ruleset. The writer path only creates
+a branch, puts one lesson file and opens a draft pull request; dismissal only
+closes an open unmerged draft with `Review dismissed; lesson candidate
+withdrawn.` There is no merge or delete path in the platform.
+
+A missing Secret or key fails the publish with a message naming the Secret and
+the missing key, never a value: `lesson publisher credential is not configured:
+Secret control-plane/agentarch-lessons has no "private_key"`. The failure is
+recorded in the create-only publish outcome and is not retried automatically.
+
+**Rotation.** Create the replacement private key in the lesson GitHub App and
+update `private_key` in `agentarch-lessons` (and `app_id`/`installation_id` if
+the App was recreated). Each publish and retire activity reads the Secret
+through the Kubernetes API and mints a fresh scoped token, so the next call
+uses the new key without a pod restart. Revoke the old App key in GitHub after
+the rollout. The platform owner owns this procedure; the App must remain
+installed only on `agentarch-config` and must not be granted administrator or
+ruleset-bypass access.
 
 MCP credentials follow the same rule. The tree names a slot, never a Secret, and
 the platform reads the token from the Secret

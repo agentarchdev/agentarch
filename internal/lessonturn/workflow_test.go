@@ -16,19 +16,22 @@ import (
 )
 
 type workflowFixture struct {
-	store    *memRejections
-	outcomes *memOutcomes
-	meta     *fakeRunMeta
-	fac      *fakeFactory
-	pr       *fakePR
-	cards    *fakeCards
-	board    *fakeBoard
-	acts     *Activities
-	turn     *Turn
-	keys     *fakeLessonKeys
-	capture  *lessonCapture
-	signal   rejection.Signal
-	card     runmeta.CardRef
+	store     *memRejections
+	outcomes  *memOutcomes
+	publishes *memPublishOutcomes
+	retires   *memRetires
+	publisher *fakePublisher
+	meta      *fakeRunMeta
+	fac       *fakeFactory
+	pr        *fakePR
+	cards     *fakeCards
+	board     *fakeBoard
+	acts      *Activities
+	turn      *Turn
+	keys      *fakeLessonKeys
+	capture   *lessonCapture
+	signal    rejection.Signal
+	card      runmeta.CardRef
 }
 
 func newWorkflowFixture(t *testing.T, signal rejection.Signal, meta runmeta.Record, snap *factory.Snapshot) *workflowFixture {
@@ -49,21 +52,28 @@ func newWorkflowFixture(t *testing.T, signal rejection.Signal, meta runmeta.Reco
 		boardAdapter.items[ref] = board.Item{Ref: ref, Column: "review"}
 	}
 	outcomes := newMemOutcomes()
+	publishes := newMemPublishOutcomes()
+	retires := newMemRetires()
+	publisher := newFakePublisher()
 	acts := &Activities{
-		Rejections:  store,
-		Outcomes:    outcomes,
-		RunMeta:     metaStore,
-		Factory:     factoryStore,
-		PRRead:      pr,
-		Boards:      boardResolverFor(boardAdapter, nil),
-		Cards:       cardResolverFor(cards, nil),
-		BoardLogins: []string{"agentarch-board"},
-		Now:         func() time.Time { return testNow },
+		Rejections:      store,
+		Outcomes:        outcomes,
+		RunMeta:         metaStore,
+		Factory:         factoryStore,
+		PRRead:          pr,
+		Boards:          boardResolverFor(boardAdapter, nil),
+		Cards:           cardResolverFor(cards, nil),
+		BoardLogins:     []string{"agentarch-board"},
+		Publisher:       publisher,
+		PublishOutcomes: publishes,
+		RetireOutcomes:  retires,
+		Now:             func() time.Time { return testNow },
 	}
 	keys := &fakeLessonKeys{spend: 0.0123}
 	turn, capture := newTurnForTest(t, validNoopAnswer, keys, func() time.Time { return testNow })
 	return &workflowFixture{
-		store: store, outcomes: outcomes, meta: metaStore, fac: factoryStore, pr: pr,
+		store: store, outcomes: outcomes, publishes: publishes, retires: retires,
+		publisher: publisher, meta: metaStore, fac: factoryStore, pr: pr,
 		cards: cards, board: boardAdapter, acts: acts, turn: turn, keys: keys,
 		capture: capture, signal: signal, card: card,
 	}
