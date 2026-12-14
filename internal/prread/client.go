@@ -567,6 +567,40 @@ func (c *Client) ListReviewComments(ctx context.Context, workspace, repository s
 	return c.ReviewComments(ctx, workspace, repository, number, reviewID)
 }
 
+// PullRequestReviewComments fetches every inline review comment on a pull
+// request, bounded and paginated. Review comments are returned by their own
+// timestamps across all reviews, not only the most recently submitted review,
+// so a close-reason resolver can pick the latest human text without missing a
+// reply on an older review thread.
+func (c *Client) PullRequestReviewComments(ctx context.Context, workspace, repository string, number int) ([]ReviewComment, error) {
+	token, err := c.token(ctx, workspace, repository)
+	if err != nil {
+		return nil, err
+	}
+	p, err := repoPath(repository, number)
+	if err != nil {
+		return nil, err
+	}
+	var out []ReviewComment
+	err = c.listJSON(ctx, token, c.baseURL()+p+"/comments", func(raw []byte) (int, error) {
+		var page []ReviewComment
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return 0, fmt.Errorf("prread: decode review comments: %w", err)
+		}
+		out = append(out, page...)
+		return len(page), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListPullRequestReviewComments is an alias for PullRequestReviewComments.
+func (c *Client) ListPullRequestReviewComments(ctx context.Context, workspace, repository string, number int) ([]ReviewComment, error) {
+	return c.PullRequestReviewComments(ctx, workspace, repository, number)
+}
+
 // IssueComments fetches a pull request's conversation comments (GitHub stores
 // them as issue comments), bounded and paginated.
 func (c *Client) IssueComments(ctx context.Context, workspace, repository string, number int) ([]IssueComment, error) {

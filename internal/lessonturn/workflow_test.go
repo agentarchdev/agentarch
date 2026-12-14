@@ -328,3 +328,212 @@ func TestLessonWorkflowRequiresARejectionID(t *testing.T) {
 		t.Fatal("LessonWorkflow() accepted an empty rejection id")
 	}
 }
+
+func TestLessonWorkflowResolvesCardURLOnEveryRecordPath(t *testing.T) {
+	cardURL := "https://github.com/agentarchdev/agentarch/issues/77"
+	cases := []struct {
+		name      string
+		setup     func(t *testing.T) (*workflowFixture, rejection.Signal)
+		want      string
+		commented bool
+	}{
+		{
+			name: "recorded",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				meta := testMeta(testConfigVer)
+				meta.CardURL = ""
+				snap := testSnapshot(testConfigVer)
+				return newWorkflowFixture(t, signal, meta, &snap), signal
+			},
+			want: rejection.StatusRecorded,
+		},
+		{
+			name: "reasonless",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				meta := testMeta(testConfigVer)
+				meta.CardURL = ""
+				snap := testSnapshot(testConfigVer)
+				f := newWorkflowFixture(t, signal, meta, &snap)
+				review := testReview()
+				review.Body = ""
+				f.pr.reviews = []prread.Review{review}
+				return f, signal
+			},
+			want:      rejection.StatusReasonless,
+			commented: true,
+		},
+		{
+			name: "stale",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				signal.Disposition = rejection.DispositionStale
+				meta := testMeta(testConfigVer)
+				meta.CardURL = ""
+				snap := testSnapshot(testConfigVer)
+				return newWorkflowFixture(t, signal, meta, &snap), signal
+			},
+			want: rejection.StatusStale,
+		},
+		{
+			name: "dismissed",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				signal.Disposition = rejection.DispositionReviewDismissed
+				meta := testMeta(testConfigVer)
+				meta.CardURL = ""
+				snap := testSnapshot(testConfigVer)
+				return newWorkflowFixture(t, signal, meta, &snap), signal
+			},
+			want: rejection.StatusDismissed,
+		},
+		{
+			name: "role_unresolved",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				meta := testMeta(testConfigVer)
+				meta.CardURL = ""
+				meta.Role = ""
+				meta.Agent = "unknown-agent"
+				snap := testSnapshot(testConfigVer)
+				return newWorkflowFixture(t, signal, meta, &snap), signal
+			},
+			want: rejection.StatusRoleUnresolved,
+		},
+		{
+			name: "reason_unavailable",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				meta := testMeta(testConfigVer)
+				meta.CardURL = ""
+				snap := testSnapshot(testConfigVer)
+				f := newWorkflowFixture(t, signal, meta, &snap)
+				f.pr.pullErr = &prread.APIError{StatusCode: 403, Path: "/repos/agentarchdev/agentarch/pulls/123"}
+				return f, signal
+			},
+			want: rejection.StatusReasonUnavailable,
+		},
+		{
+			name: "pinned_config_missing",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				meta := testMeta(testConfigVer)
+				meta.CardURL = ""
+				meta.Role = ""
+				return newWorkflowFixture(t, signal, meta, nil), signal
+			},
+			want: rejection.StatusPinnedConfigMissing,
+		},
+		{
+			name: "evidence_unavailable",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				meta := testMeta(testConfigVer)
+				meta.CardURL = ""
+				snap := testSnapshot(testConfigVer)
+				snap.Agents = map[string]factory.SnapshotAgent{}
+				return newWorkflowFixture(t, signal, meta, &snap), signal
+			},
+			want: rejection.StatusEvidenceUnavailable,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			f, signal := tt.setup(t)
+			f.cards.card = board.Card{Title: "Card", Body: "Card body", URL: cardURL}
+
+			result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+			if err != nil {
+				t.Fatalf("LessonWorkflow() error: %v", err)
+			}
+			if result.Status != tt.want {
+				t.Fatalf("result status = %q, want %q", result.Status, tt.want)
+			}
+			record, ok := f.store.record(signal.RejectionID)
+			if !ok {
+				t.Fatalf("no rejection record was written for %s", signal.RejectionID)
+			}
+			if record.Status != tt.want {
+				t.Fatalf("record status = %q, want %q", record.Status, tt.want)
+			}
+			if record.Card != cardURL {
+				t.Fatalf("record card = %q, want resolved URL %q", record.Card, cardURL)
+			}
+			if len(f.cards.refs) == 0 {
+				t.Fatal("CardReader was never called for a rejection record with card refs")
+			}
+			if err := record.Validate(); err != nil {
+				t.Fatalf("record.Validate() = %v", err)
+			}
+			comments := f.board.commentsFor(board.ItemRef{Board: "7", Item: "PVTI_1"})
+			if tt.commented && len(comments) != 1 {
+				t.Fatalf("reasonless comments = %d, want exactly one", len(comments))
+			}
+			if !tt.commented && len(comments) != 0 {
+				t.Fatalf("non-reasonless terminal path posted comments: %v", comments)
+			}
+		})
+	}
+}
+
+func TestLessonWorkflowCardReadFailureStillRecordsAndComments(t *testing.T) {
+	t.Run("reasonless record and comment still happen", func(t *testing.T) {
+		signal := testReviewSignal()
+		meta := testMeta(testConfigVer)
+		meta.CardURL = ""
+		snap := testSnapshot(testConfigVer)
+		f := newWorkflowFixture(t, signal, meta, &snap)
+		f.cards.err = errors.New("card reader unavailable")
+		review := testReview()
+		review.Body = ""
+		f.pr.reviews = []prread.Review{review}
+
+		result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+		if err != nil {
+			t.Fatalf("LessonWorkflow() error: %v", err)
+		}
+		if result.Status != rejection.StatusReasonless || result.CommentOutcome != NotifyPosted {
+			t.Fatalf("result = %+v, want reasonless with posted comment", result)
+		}
+		record, ok := f.store.record(signal.RejectionID)
+		if !ok {
+			t.Fatal("reasonless rejection record was not written after a card read failure")
+		}
+		if record.Status != rejection.StatusReasonless || record.Card != "" {
+			t.Fatalf("record = %+v, want reasonless with no fabricated card URL", record)
+		}
+		if err := record.Validate(); err != nil {
+			t.Fatalf("record.Validate() = %v", err)
+		}
+		ref := board.ItemRef{Board: "7", Item: "PVTI_1"}
+		if comments := f.board.commentsFor(ref); len(comments) != 1 {
+			t.Fatalf("comments = %d, want exactly one reasonless comment", len(comments))
+		}
+	})
+
+	t.Run("stale terminal record still written", func(t *testing.T) {
+		signal := testReviewSignal()
+		signal.Disposition = rejection.DispositionStale
+		meta := testMeta(testConfigVer)
+		meta.CardURL = ""
+		snap := testSnapshot(testConfigVer)
+		f := newWorkflowFixture(t, signal, meta, &snap)
+		f.cards.err = errors.New("card reader unavailable")
+
+		result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+		if err != nil {
+			t.Fatalf("LessonWorkflow() error: %v", err)
+		}
+		if result.Status != rejection.StatusStale {
+			t.Fatalf("result status = %q, want stale", result.Status)
+		}
+		record, ok := f.store.record(signal.RejectionID)
+		if !ok {
+			t.Fatal("stale rejection record was not written after a card read failure")
+		}
+		if record.Status != rejection.StatusStale || record.Card != "" {
+			t.Fatalf("record = %+v, want stale with no fabricated card URL", record)
+		}
+	})
+}

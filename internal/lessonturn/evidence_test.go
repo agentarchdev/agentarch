@@ -653,3 +653,193 @@ func TestAssembleEvidenceReadFailuresAreConservative(t *testing.T) {
 		}
 	})
 }
+
+func TestAssembleEvidenceMarksTruncatedFromRealPrreadSummary(t *testing.T) {
+	f := newEvidenceFixture(t)
+	files := []prread.File{
+		{
+			Filename:  "internal/big.go",
+			Status:    "modified",
+			Additions: 5000,
+			Patch:     strings.Repeat("+line of code\n", 5000),
+		},
+	}
+	summary := prread.BuildDiffSummary(files)
+	if len(summary) > prread.MaxDiffSummaryBytes || !strings.HasSuffix(summary, prread.DiffTruncatedMarker) {
+		t.Fatalf("prread.BuildDiffSummary did not produce a bounded marked summary: len=%d tail=%q",
+			len(summary), summary[max(0, len(summary)-80):])
+	}
+	f.pr.diff = summary
+
+	result, err := f.acts.AssembleEvidence(context.Background(), EvidenceRequest{
+		RejectionID: f.record.ID, Record: f.record,
+	})
+	if err != nil {
+		t.Fatalf("AssembleEvidence() error: %v", err)
+	}
+	if result.Status != rejection.StatusRecorded {
+		t.Fatalf("status = %q, want recorded", result.Status)
+	}
+	if !result.Bundle.Change.Truncated {
+		t.Fatalf("bundle change truncated = false, want true for a marked prread summary")
+	}
+	if !strings.HasSuffix(result.Bundle.Change.Summary, prread.DiffTruncatedMarker) {
+		t.Fatalf("summary lost the truncation marker: %q",
+			result.Bundle.Change.Summary[max(0, len(result.Bundle.Change.Summary)-80):])
+	}
+	if len(result.Bundle.Change.Summary) > prread.MaxDiffSummaryBytes {
+		t.Fatalf("summary length = %d, want <= %d", len(result.Bundle.Change.Summary), prread.MaxDiffSummaryBytes)
+	}
+}
+
+func TestAssembleEvidenceRedactsAndBoundsCardURL(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("a", 36)
+
+	t.Run("credential-shaped card URL", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		meta := testMeta(testConfigVer)
+		meta.CardURL = ""
+		f.meta.records[testRunID] = meta
+		f.cards.card = board.Card{
+			Title: "Card", Body: "Body",
+			URL: "https://github.com/agentarchdev/agentarch/issues/1?token=" + secret,
+		}
+		result, err := f.acts.AssembleEvidence(context.Background(), EvidenceRequest{
+			RejectionID: f.record.ID, Record: f.record,
+		})
+		if err != nil {
+			t.Fatalf("AssembleEvidence() error: %v", err)
+		}
+		if result.Status != rejection.StatusRecorded {
+			t.Fatalf("status = %q, want recorded", result.Status)
+		}
+		canonical, err := CanonicalBundle(result.Bundle)
+		if err != nil {
+			t.Fatalf("CanonicalBundle() error: %v", err)
+		}
+		raw := string(canonical)
+		if strings.Contains(raw, secret) || strings.Contains(result.CardURL, secret) {
+			t.Fatalf("card URL credential leaked: result=%q canonical=%s", result.CardURL, raw)
+		}
+		if !strings.Contains(result.Bundle.Card.URL, "[redacted]") || result.Bundle.Card.URL != result.CardURL {
+			t.Fatalf("card URL = %q / result %q, want redacted and consistent", result.Bundle.Card.URL, result.CardURL)
+		}
+		if result.Bundle.Rejection.Card != result.CardURL {
+			t.Fatalf("bundle rejection card = %q, want %q", result.Bundle.Rejection.Card, result.CardURL)
+		}
+		record := f.record
+		record.Card = result.Bundle.Rejection.Card
+		if err := record.Validate(); err != nil {
+			t.Fatalf("record with resolved card URL is invalid: %v", err)
+		}
+	})
+
+	t.Run("oversized card URL is bounded to the record URL limit", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		meta := testMeta(testConfigVer)
+		meta.CardURL = ""
+		f.meta.records[testRunID] = meta
+		f.cards.card = board.Card{
+			Title: "Card", Body: "Body",
+			URL: "https://example.invalid/cards/" + strings.Repeat("x", 2000),
+		}
+		result, err := f.acts.AssembleEvidence(context.Background(), EvidenceRequest{
+			RejectionID: f.record.ID, Record: f.record,
+		})
+		if err != nil {
+			t.Fatalf("AssembleEvidence() error: %v", err)
+		}
+		if result.Status != rejection.StatusRecorded {
+			t.Fatalf("status = %q, want recorded", result.Status)
+		}
+		if got := utf8.RuneCountInString(result.Bundle.Card.URL); got > maxRecordURLChars {
+			t.Fatalf("card URL length = %d, want <= %d", got, maxRecordURLChars)
+		}
+		if result.Bundle.Card.URL != result.CardURL || result.Bundle.Rejection.Card != result.CardURL {
+			t.Fatalf("card URL inconsistent: card=%q result=%q rejection=%q",
+				result.Bundle.Card.URL, result.CardURL, result.Bundle.Rejection.Card)
+		}
+		record := f.record
+		record.Card = result.Bundle.Rejection.Card
+		if err := record.Validate(); err != nil {
+			t.Fatalf("record with bounded card URL is invalid: %v", err)
+		}
+	})
+
+	t.Run("metadata card URL is redacted when no card reader is available", func(t *testing.T) {
+		f := newEvidenceFixture(t)
+		meta := testMeta(testConfigVer)
+		meta.CardProvider = ""
+		meta.CardProject = ""
+		meta.CardItem = ""
+		meta.CardURL = "https://github.com/agentarchdev/agentarch/issues/1?token=" + secret
+		f.meta.records[testRunID] = meta
+		f.acts.Cards = nil
+		result, err := f.acts.AssembleEvidence(context.Background(), EvidenceRequest{
+			RejectionID: f.record.ID, Record: f.record,
+		})
+		if err != nil {
+			t.Fatalf("AssembleEvidence() error: %v", err)
+		}
+		if result.Status != rejection.StatusRecorded {
+			t.Fatalf("status = %q, want recorded", result.Status)
+		}
+		canonical, err := CanonicalBundle(result.Bundle)
+		if err != nil {
+			t.Fatalf("CanonicalBundle() error: %v", err)
+		}
+		if strings.Contains(string(canonical), secret) || strings.Contains(result.CardURL, secret) {
+			t.Fatalf("metadata card URL credential leaked: result=%q canonical=%s", result.CardURL, canonical)
+		}
+		if !strings.Contains(result.Bundle.Card.URL, "[redacted]") {
+			t.Fatalf("metadata card URL was not redacted: %q", result.Bundle.Card.URL)
+		}
+	})
+}
+
+func TestAssembleEvidencePartialCardReferenceIsConservative(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*runmeta.Record)
+	}{
+		{"project without item", func(r *runmeta.Record) {
+			r.CardProvider = "github"
+			r.CardProject = "7"
+			r.CardItem = ""
+		}},
+		{"item without project", func(r *runmeta.Record) {
+			r.CardProvider = "github"
+			r.CardProject = ""
+			r.CardItem = "PVTI_1"
+		}},
+		{"provider without refs", func(r *runmeta.Record) {
+			r.CardProvider = "github"
+			r.CardProject = ""
+			r.CardItem = ""
+		}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newEvidenceFixture(t)
+			meta := testMeta(testConfigVer)
+			meta.CardURL = ""
+			tt.mutate(&meta)
+			f.meta.records[testRunID] = meta
+			result, err := f.acts.AssembleEvidence(context.Background(), EvidenceRequest{
+				RejectionID: f.record.ID, Record: f.record,
+			})
+			if err != nil {
+				t.Fatalf("AssembleEvidence() error: %v", err)
+			}
+			if result.Status != rejection.StatusEvidenceUnavailable || result.Digest != "" {
+				t.Fatalf("result = %+v, want evidence_unavailable without digest", result)
+			}
+			if len(f.cards.refs) != 0 {
+				t.Fatalf("malformed card reference called CardReader: %+v", f.cards.refs)
+			}
+			if f.pr.called("DiffSummary") {
+				t.Fatal("malformed card reference continued to the diff")
+			}
+		})
+	}
+}

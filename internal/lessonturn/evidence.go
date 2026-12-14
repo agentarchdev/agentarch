@@ -188,15 +188,19 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 
 	// Card evidence. A card reference is resolved through the existing board
 	// CardReader seam; a missing reference is not an error, but a configured
-	// reference that cannot be read is (no lesson without complete evidence).
+	// reference that is malformed or cannot be read is (no lesson without
+	// complete evidence).
+	metaCardURL := sanitizeBoundedURL(meta.CardURL)
 	cardEvidence := CardEvidence{
 		Untrusted:     true,
 		UntrustedNote: CardBodyUntrustedNotice,
-		URL:           strings.TrimSpace(meta.CardURL),
+		URL:           metaCardURL,
 	}
-	cardURL := strings.TrimSpace(meta.CardURL)
-	hasCardRef := strings.TrimSpace(meta.CardProject) != "" && strings.TrimSpace(meta.CardItem) != ""
-	if hasCardRef {
+	cardURL := metaCardURL
+	switch cardReferenceState(meta) {
+	case cardRefMalformed:
+		return a.evidenceUnavailable(record, "card reference is incomplete", nil), nil
+	case cardRefComplete:
 		if provider := strings.TrimSpace(meta.CardProvider); provider != "" && !strings.EqualFold(provider, "github") {
 			return a.evidenceUnavailable(record,
 				fmt.Sprintf("card provider %q is not supported", provider), nil), nil
@@ -221,8 +225,8 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 		cardEvidence.Present = true
 		cardEvidence.Title, cardEvidence.TitleTruncated = clipRunes(credscan.Redact(card.Title), MaxCardTitleChars)
 		cardEvidence.Body, cardEvidence.BodyTruncated = clipRunes(credscan.Redact(card.Body), MaxCardBodyChars)
-		if strings.TrimSpace(card.URL) != "" {
-			cardEvidence.URL = strings.TrimSpace(card.URL)
+		if resolvedURL := sanitizeBoundedURL(card.URL); resolvedURL != "" {
+			cardEvidence.URL = resolvedURL
 		}
 		cardURL = cardEvidence.URL
 	}
@@ -292,7 +296,7 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 		sort.Strings(squadRoles)
 	}
 
-	recordForBundle := record
+	recordForBundle := sanitizeRecordURLs(record)
 	recordForBundle.EvidenceDigest = ""
 	if cardURL != "" {
 		// The resolved URL is part of the rejection context the turn sees;
@@ -323,6 +327,7 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 			BudgetUSD: meta.BudgetUSD,
 		},
 	}
+	bundle = redactBundle(bundle)
 	canonical, err := CanonicalBundle(bundle)
 	if err != nil {
 		return EvidenceResult{}, fmt.Errorf("lessonturn: canonicalise evidence bundle: %w", err)
@@ -423,8 +428,12 @@ func activeLessons(lessons []lesson.Lesson, now time.Time, maxChars int) ([]Less
 }
 
 func boundDiffSummary(summary string) (string, bool) {
+	// prread.BuildDiffSummary already truncates at 32 KiB and appends the
+	// marker. Detect that production truncation as well as any cut performed
+	// here so Change.Truncated is truthful on the real reader path.
+	alreadyTruncated := strings.Contains(summary, prread.DiffTruncatedMarker)
 	if len(summary) <= prread.MaxDiffSummaryBytes {
-		return summary, false
+		return summary, alreadyTruncated
 	}
 	marker := prread.DiffTruncatedMarker
 	maxBody := prread.MaxDiffSummaryBytes - len(marker)
@@ -433,6 +442,77 @@ func boundDiffSummary(summary string) (string, bool) {
 	}
 	body := truncateUTF8Bytes(summary, maxBody)
 	return body + marker, true
+}
+
+type cardRefState int
+
+const (
+	cardRefAbsent cardRefState = iota
+	cardRefComplete
+	cardRefMalformed
+)
+
+// cardReferenceState classifies the durable run card reference. Only a
+// completely absent reference means "no card"; a half-populated reference is
+// malformed and must not silently look like an absent card.
+func cardReferenceState(meta runmeta.Record) cardRefState {
+	provider := strings.TrimSpace(meta.CardProvider)
+	project := strings.TrimSpace(meta.CardProject)
+	item := strings.TrimSpace(meta.CardItem)
+	if provider == "" && project == "" && item == "" {
+		return cardRefAbsent
+	}
+	if project == "" || item == "" {
+		return cardRefMalformed
+	}
+	return cardRefComplete
+}
+
+// redactBundle defensively redacts every free-text and URL field in the bundle
+// immediately before canonical JSON, so no external reader or metadata value
+// can leak a credential shape or exceed the URL bound into the hashed bundle.
+func redactBundle(bundle EvidenceBundle) EvidenceBundle {
+	redact := func(value string) string { return credscan.Redact(value) }
+	bundle.Rejection.Card = sanitizeBoundedURL(bundle.Rejection.Card)
+	bundle.Rejection.PullRequest = sanitizeBoundedURL(bundle.Rejection.PullRequest)
+	bundle.Rejection.ReviewURL = sanitizeBoundedURL(bundle.Rejection.ReviewURL)
+	bundle.Rejection.CommentURL = sanitizeBoundedURL(bundle.Rejection.CommentURL)
+	bundle.Rejection.Reason = redact(bundle.Rejection.Reason)
+	bundle.Rejection.ReviewedBy = redact(bundle.Rejection.ReviewedBy)
+	bundle.Rejection.Stage = redact(bundle.Rejection.Stage)
+	bundle.Rejection.Role = redact(bundle.Rejection.Role)
+
+	bundle.Card.Title = redact(bundle.Card.Title)
+	bundle.Card.Body = redact(bundle.Card.Body)
+	bundle.Card.URL = sanitizeBoundedURL(bundle.Card.URL)
+
+	bundle.Config.Workspace = redact(bundle.Config.Workspace)
+	bundle.Config.Agent = redact(bundle.Config.Agent)
+	bundle.Config.Role = redact(bundle.Config.Role)
+	bundle.Config.Stage = redact(bundle.Config.Stage)
+	bundle.Config.Model = redact(bundle.Config.Model)
+	bundle.Config.ConfigVersion = redact(bundle.Config.ConfigVersion)
+	bundle.Config.Instructions = redact(bundle.Config.Instructions)
+	bundle.Config.SquadLeader = redact(bundle.Config.SquadLeader)
+	for i := range bundle.Config.SquadRoles {
+		bundle.Config.SquadRoles[i] = redact(bundle.Config.SquadRoles[i])
+	}
+
+	bundle.Plan.PlanSummary = redact(bundle.Plan.PlanSummary)
+	bundle.Plan.BriefDigest = redact(bundle.Plan.BriefDigest)
+	bundle.Plan.TurnReason = redact(bundle.Plan.TurnReason)
+	for i := range bundle.Plan.TaskTitles {
+		bundle.Plan.TaskTitles[i] = redact(bundle.Plan.TaskTitles[i])
+	}
+
+	bundle.Change.Summary = redact(bundle.Change.Summary)
+	for i := range bundle.ExistingLessons {
+		bundle.ExistingLessons[i].Role = redact(bundle.ExistingLessons[i].Role)
+		bundle.ExistingLessons[i].Trigger = redact(bundle.ExistingLessons[i].Trigger)
+		bundle.ExistingLessons[i].Text = redact(bundle.ExistingLessons[i].Text)
+	}
+	bundle.Spend.Model = redact(bundle.Spend.Model)
+	return bundle
 }
 
 func truncateUTF8Bytes(value string, max int) string {

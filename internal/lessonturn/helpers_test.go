@@ -3,6 +3,7 @@ package lessonturn
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -338,18 +339,20 @@ func (f *fakeFactory) versions() []string {
 }
 
 type fakePR struct {
-	pr                prread.PullRequest
-	reviews           []prread.Review
-	reviewComments    map[int64][]prread.ReviewComment
-	issueComments     map[int][]prread.IssueComment
-	diff              string
-	diffDigest        string
-	pullErr           error
-	reviewsErr        error
-	reviewCommentsErr error
-	issueCommentsErr  error
-	diffErr           error
-	calls             []string
+	pr                    prread.PullRequest
+	reviews               []prread.Review
+	reviewComments        map[int64][]prread.ReviewComment
+	pullReviewComments    []prread.ReviewComment
+	issueComments         map[int][]prread.IssueComment
+	diff                  string
+	diffDigest            string
+	pullErr               error
+	reviewsErr            error
+	reviewCommentsErr     error
+	pullReviewCommentsErr error
+	issueCommentsErr      error
+	diffErr               error
+	calls                 []string
 }
 
 func newFakePR() *fakePR {
@@ -383,6 +386,28 @@ func (f *fakePR) ReviewComments(_ context.Context, _, _ string, _ int, reviewID 
 		return nil, f.reviewCommentsErr
 	}
 	return append([]prread.ReviewComment(nil), f.reviewComments[reviewID]...), nil
+}
+
+func (f *fakePR) PullRequestReviewComments(_ context.Context, _, _ string, _ int) ([]prread.ReviewComment, error) {
+	f.calls = append(f.calls, "PullRequestReviewComments")
+	if f.pullReviewCommentsErr != nil {
+		return nil, f.pullReviewCommentsErr
+	}
+	if f.pullReviewComments != nil {
+		return append([]prread.ReviewComment(nil), f.pullReviewComments...), nil
+	}
+	// Fixtures that populate only the per-review map still expose all their
+	// review comments through the pull-request-wide endpoint.
+	ids := make([]int64, 0, len(f.reviewComments))
+	for id := range f.reviewComments {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var out []prread.ReviewComment
+	for _, id := range ids {
+		out = append(out, f.reviewComments[id]...)
+	}
+	return out, nil
 }
 
 func (f *fakePR) IssueComments(_ context.Context, _, _ string, number int) ([]prread.IssueComment, error) {
@@ -434,7 +459,7 @@ func (f *fakeCards) ReadCard(_ context.Context, ref board.ItemRef) (board.Card, 
 		return board.Card{}, f.err
 	}
 	card := f.card
-	if card.Title == "" && card.Body == "" {
+	if card.Title == "" && card.Body == "" && card.URL == "" {
 		card = board.Card{
 			Title: "Implement evidence bundle",
 			Body:  "Add resolve, evidence and notify.",

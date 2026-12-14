@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,15 +30,17 @@ const (
 	// ReasonTruncatedMarker is appended when a reason had to be cut. It is
 	// counted inside the 4,000-character cap.
 	ReasonTruncatedMarker = "[reason truncated at 4000 characters]"
-	// maxCloseReviewLookups bounds the review comment requests one close
-	// reason resolution makes.
-	maxCloseReviewLookups = 20
+	// maxRecordURLChars matches the rejection record's URL bound. External
+	// URLs are redacted and clipped to this length before they reach a record
+	// or evidence bundle.
+	maxRecordURLChars = 1024
 )
 
 // RejectionStore is the durable signal and rejection record seam. The K8s
 // implementation satisfies it; tests use fakes.
 type RejectionStore interface {
 	GetSignal(ctx context.Context, identifier string) (rejection.Signal, error)
+	GetSignalForAction(ctx context.Context, eventKey, action string) (rejection.Signal, error)
 	RecordRejection(ctx context.Context, record rejection.Record) (bool, error)
 }
 
@@ -70,6 +71,7 @@ type PRReader interface {
 	PullRequest(ctx context.Context, workspace, repository string, number int) (prread.PullRequest, error)
 	Reviews(ctx context.Context, workspace, repository string, number int) ([]prread.Review, error)
 	ReviewComments(ctx context.Context, workspace, repository string, number int, reviewID int64) ([]prread.ReviewComment, error)
+	PullRequestReviewComments(ctx context.Context, workspace, repository string, number int) ([]prread.ReviewComment, error)
 	IssueComments(ctx context.Context, workspace, repository string, number int) ([]prread.IssueComment, error)
 	DiffSummary(ctx context.Context, workspace, repository string, number int) (string, string, error)
 }
@@ -145,6 +147,28 @@ func (a *Activities) ResolveRejection(ctx context.Context, req ResolveRequest) (
 	if signal.RejectionID != id {
 		return ResolveResult{}, fmt.Errorf("lessonturn: signal %q holds rejection %q", id, signal.RejectionID)
 	}
+	// A submitted and a dismissed review share the rejection id. The shared
+	// id lookup returns whichever signal was received latest, so a dismissal
+	// that arrived first would otherwise be ignored when the submission is
+	// latest. Read the dismissal action explicitly before resolving a reason;
+	// a dismissal always wins and never produces a lesson.
+	if signal.Source == rejection.SourcePullRequestReview {
+		dismissed, dismissErr := a.Rejections.GetSignalForAction(
+			ctx, signal.EventKey(), rejection.SignalActionDismissed)
+		switch {
+		case dismissErr == nil:
+			if err := dismissed.Validate(); err != nil {
+				return ResolveResult{}, fmt.Errorf("lessonturn: dismissal signal for %q is invalid: %w", id, err)
+			}
+			if dismissed.RejectionID != id {
+				return ResolveResult{}, fmt.Errorf("lessonturn: dismissal signal for %q holds rejection %q", id, dismissed.RejectionID)
+			}
+			signal = dismissed
+		case errors.Is(dismissErr, rejection.ErrNotFound):
+		default:
+			return ResolveResult{}, fmt.Errorf("lessonturn: read dismissal signal for %q: %w", id, dismissErr)
+		}
+	}
 
 	var meta runmeta.Record
 	metaAvailable := true
@@ -178,6 +202,19 @@ func (a *Activities) ResolveRejection(ctx context.Context, req ResolveRequest) (
 	}
 	if metaAvailable {
 		result.Card = meta.Card()
+		result.Card.URL = sanitizeBoundedURL(result.Card.URL)
+	}
+
+	// Resolve the card URL through CardReader from the durable run references
+	// on every path that writes a rejection record, not only on the
+	// evidence-bearing path. Production run metadata deliberately stores an
+	// empty CardURL. A read failure is logged and never prevents the terminal
+	// record or the reasonless comment; the URL is never fabricated from refs.
+	if metaAvailable && metaValid {
+		if cardURL, ok := a.resolveCardURL(ctx, meta, id); ok {
+			record.Card = cardURL
+			result.Record = record
+		}
 	}
 
 	// The signal itself can already be terminal. These branches do not call
@@ -251,10 +288,65 @@ func (a *Activities) ResolveRejection(ctx context.Context, req ResolveRequest) (
 }
 
 func (a *Activities) finishResolve(result ResolveResult, record rejection.Record) ResolveResult {
+	record = sanitizeRecordURLs(record)
 	result.Status = record.Status
 	result.Record = record
 	result.Workspace = record.Workspace
+	result.Card.URL = record.Card
 	return result
+}
+
+// resolveCardURL reads the card through the existing CardReader seam using the
+// durable references and returns its redacted, bounded URL. Any missing
+// reader, malformed reference or read failure returns ok=false so terminal
+// paths can still record conservatively and never invent a URL from refs.
+func (a *Activities) resolveCardURL(ctx context.Context, meta runmeta.Record, rejectionID string) (string, bool) {
+	switch cardReferenceState(meta) {
+	case cardRefAbsent:
+		return "", false
+	case cardRefMalformed:
+		a.logWarn("lessonturn: card reference is incomplete; card URL not resolved",
+			"rejection_id", rejectionID, "workspace", meta.Workspace)
+		return "", false
+	}
+	if provider := strings.TrimSpace(meta.CardProvider); provider != "" &&
+		!strings.EqualFold(provider, "github") {
+		a.logInfo("lessonturn: card provider has no reader; card URL not resolved",
+			"rejection_id", rejectionID, "provider", provider)
+		return "", false
+	}
+	if a == nil || a.Cards == nil {
+		a.logInfo("lessonturn: card reader is not configured; card URL not resolved",
+			"rejection_id", rejectionID)
+		return "", false
+	}
+	reader, err := a.Cards(ctx, meta.Workspace)
+	if err != nil {
+		a.logWarn("lessonturn: card reader could not be resolved",
+			"rejection_id", rejectionID, "workspace", meta.Workspace, "error", err)
+		return "", false
+	}
+	if reader == nil {
+		a.logWarn("lessonturn: workspace has no card reader",
+			"rejection_id", rejectionID, "workspace", meta.Workspace)
+		return "", false
+	}
+	card, err := reader.ReadCard(ctx, board.ItemRef{
+		Board: strings.TrimSpace(meta.CardProject),
+		Item:  strings.TrimSpace(meta.CardItem),
+	})
+	if err != nil {
+		a.logWarn("lessonturn: card could not be read; card URL not resolved",
+			"rejection_id", rejectionID, "workspace", meta.Workspace, "error", err)
+		return "", false
+	}
+	cardURL := sanitizeBoundedURL(card.URL)
+	if cardURL == "" {
+		a.logInfo("lessonturn: the resolved card has no URL; card URL not set",
+			"rejection_id", rejectionID, "workspace", meta.Workspace)
+		return "", false
+	}
+	return cardURL, true
 }
 
 func metadataMatchesSignal(meta runmeta.Record, signal rejection.Signal) bool {
@@ -306,8 +398,8 @@ func baseRecord(signal rejection.Signal, meta runmeta.Record, now time.Time) rej
 		ClaimID:     meta.ClaimID,
 		Stage:       meta.Stage,
 		Role:        strings.TrimSpace(meta.Role),
-		Card:        strings.TrimSpace(meta.CardURL),
-		PullRequest: pullURL,
+		Card:        sanitizeBoundedURL(meta.CardURL),
+		PullRequest: sanitizeBoundedURL(pullURL),
 		ReviewID:    signal.ReviewID,
 		CommentID:   signal.CommentID,
 		DeliveryID:  signal.DeliveryID,
@@ -480,46 +572,49 @@ func (a *Activities) resolveCloseReason(
 		if body == "" {
 			continue
 		}
+		reviewURLValue := firstNonEmpty(strings.TrimSpace(review.HTMLURL), reviewURL(record.PullRequest, review.ID))
 		consider(reasonCandidate{
-			at:       parsedTimeOr(review.SubmittedAt, time.Time{}),
-			author:   strings.TrimSpace(review.User.Login),
-			body:     body,
-			url:      strings.TrimSpace(review.HTMLURL),
-			id:       review.ID,
-			reviewID: review.ID,
-			order:    2,
+			at:        parsedTimeOr(review.SubmittedAt, time.Time{}),
+			author:    strings.TrimSpace(review.User.Login),
+			body:      body,
+			url:       reviewURLValue,
+			id:        review.ID,
+			reviewID:  review.ID,
+			reviewURL: reviewURLValue,
+			order:     2,
 		})
 	}
-	for _, reviewID := range recentReviewIDs(reviews, maxCloseReviewLookups) {
-		comments, err := a.PRRead.ReviewComments(ctx, signal.Workspace, signal.Repository, signal.PullRequest, reviewID)
-		if err != nil {
-			return a.reasonUnavailable(record, "read review comments", err)
+	// Review comments are fetched across the whole pull request, not only per
+	// recent review id: a reply on an older review thread can be the latest
+	// human text. The client bounds the fetch by pages, items and bytes.
+	comments, err := a.PRRead.PullRequestReviewComments(ctx, signal.Workspace, signal.Repository, signal.PullRequest)
+	if err != nil {
+		return a.reasonUnavailable(record, "read review comments", err)
+	}
+	for _, comment := range comments {
+		if !a.isHuman(comment.User) {
+			continue
 		}
-		for _, comment := range comments {
-			if !a.isHuman(comment.User) {
-				continue
-			}
-			body := sanitizeReasonText(comment.Body)
-			if body == "" {
-				continue
-			}
-			review := reviewsByID[comment.PullRequestReviewID]
-			reviewURLValue := firstNonEmpty(strings.TrimSpace(review.HTMLURL), reviewURL(record.PullRequest, comment.PullRequestReviewID))
-			consider(reasonCandidate{
-				at:        parsedTimeOr(comment.CreatedAt, time.Time{}),
-				author:    strings.TrimSpace(comment.User.Login),
-				body:      body,
-				url:       strings.TrimSpace(comment.HTMLURL),
-				id:        comment.ID,
-				commentID: comment.ID,
-				reviewID:  comment.PullRequestReviewID,
-				reviewURL: reviewURLValue,
-				order:     3,
-			})
+		body := sanitizeReasonText(comment.Body)
+		if body == "" {
+			continue
 		}
+		review := reviewsByID[comment.PullRequestReviewID]
+		reviewURLValue := firstNonEmpty(strings.TrimSpace(review.HTMLURL), reviewURL(record.PullRequest, comment.PullRequestReviewID))
+		consider(reasonCandidate{
+			at:        parsedTimeOr(comment.CreatedAt, time.Time{}),
+			author:    strings.TrimSpace(comment.User.Login),
+			body:      body,
+			url:       strings.TrimSpace(comment.HTMLURL),
+			id:        comment.ID,
+			commentID: comment.ID,
+			reviewID:  comment.PullRequestReviewID,
+			reviewURL: reviewURLValue,
+			order:     3,
+		})
 	}
 
-	if issueNumber, ok := linkedCardIssue(pr.Body, signal.Repository); ok {
+	if issueNumber, ok := linkedCardIssue(pr.Body, signal.Repository, record.Card); ok {
 		linked, err := a.PRRead.IssueComments(ctx, signal.Workspace, signal.Repository, issueNumber)
 		if err != nil {
 			return a.reasonUnavailable(record, "read linked card comments", err)
@@ -594,31 +689,6 @@ func newerReason(candidate, best reasonCandidate) bool {
 	return candidate.order > best.order
 }
 
-func recentReviewIDs(reviews []prread.Review, limit int) []int64 {
-	if limit <= 0 || len(reviews) == 0 {
-		return nil
-	}
-	ordered := append([]prread.Review(nil), reviews...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		ti := parsedTimeOr(ordered[i].SubmittedAt, time.Time{})
-		tj := parsedTimeOr(ordered[j].SubmittedAt, time.Time{})
-		if !ti.Equal(tj) {
-			return ti.After(tj)
-		}
-		return ordered[i].ID > ordered[j].ID
-	})
-	if len(ordered) > limit {
-		ordered = ordered[:limit]
-	}
-	ids := make([]int64, 0, len(ordered))
-	for _, review := range ordered {
-		if review.ID > 0 {
-			ids = append(ids, review.ID)
-		}
-	}
-	return ids
-}
-
 func (a *Activities) reviewReason(review prread.Review, comments []prread.ReviewComment) string {
 	parts := make([]string, 0, MaxReviewComments+1)
 	if body := sanitizeReasonText(review.Body); body != "" {
@@ -648,6 +718,28 @@ func (a *Activities) reviewReason(review prread.Review, comments []prread.Review
 func sanitizeReasonText(value string) string {
 	value = strings.ReplaceAll(value, "\x00", "")
 	return credscan.Redact(strings.TrimSpace(value))
+}
+
+// sanitizeBoundedURL removes control characters, redacts credential-shaped
+// substrings and clips an external URL to the rejection record's URL bound.
+// External readers and metadata must pass through it before a URL reaches a
+// record or the canonical evidence bundle.
+func sanitizeBoundedURL(value string) string {
+	value = strings.TrimSpace(value)
+	value = strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(value)
+	value = credscan.Redact(value)
+	if value == "" {
+		return ""
+	}
+	return clipString(value, maxRecordURLChars)
+}
+
+func sanitizeRecordURLs(record rejection.Record) rejection.Record {
+	record.Card = sanitizeBoundedURL(record.Card)
+	record.PullRequest = sanitizeBoundedURL(record.PullRequest)
+	record.ReviewURL = sanitizeBoundedURL(record.ReviewURL)
+	record.CommentURL = sanitizeBoundedURL(record.CommentURL)
+	return record
 }
 
 func formatCommentReason(author, url, body string) string {
@@ -796,31 +888,82 @@ func truncateRunes(value string, max int) string {
 	return string(runes[:max])
 }
 
-var githubIssueURLPattern = regexp.MustCompile(`https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([0-9]+)`)
+var (
+	githubIssueURLPattern = regexp.MustCompile(`https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([0-9]+)`)
+	// wrapperIssueLinkPattern matches the wrapper's generated PR sentence
+	// "Implements <card URL> for AgentArch run ...".
+	wrapperIssueLinkPattern = regexp.MustCompile(`(?i)\bimplements\s+(https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)`)
+)
 
-// linkedCardIssue extracts a same-repository issue number from a pull-request
-// body. The body is the only place the PR links its card; the card body itself
-// is never read as a reason.
-func linkedCardIssue(body, repository string) (int, bool) {
+// linkedCardIssue extracts the card's same-repository issue number from a
+// pull-request body. The card reference resolved from run metadata wins when
+// it appears in the body; otherwise the wrapper's "Implements <card URL>"
+// phrasing identifies it. A single link is unambiguous; several unrelated
+// links without either signal are deliberately treated as no linked card so
+// an unrelated issue's comment cannot become the reason.
+func linkedCardIssue(body, repository string, preferredCardURL string) (int, bool) {
 	parts := strings.Split(strings.TrimSpace(repository), "/")
 	if len(parts) != 2 {
 		return 0, false
 	}
 	owner, name := strings.ToLower(parts[0]), strings.ToLower(parts[1])
-	for _, match := range githubIssueURLPattern.FindAllStringSubmatch(body, -1) {
-		if len(match) != 4 {
+	type issueLink struct {
+		number int
+	}
+	candidates := make([]issueLink, 0)
+	for _, loc := range githubIssueURLPattern.FindAllStringSubmatchIndex(body, -1) {
+		if len(loc) < 8 {
 			continue
 		}
-		if strings.ToLower(match[1]) != owner || strings.ToLower(match[2]) != name {
+		if strings.ToLower(body[loc[2]:loc[3]]) != owner ||
+			strings.ToLower(body[loc[4]:loc[5]]) != name {
 			continue
 		}
-		number, err := strconv.Atoi(match[3])
+		number, err := strconv.Atoi(body[loc[6]:loc[7]])
 		if err != nil || number <= 0 {
 			continue
 		}
-		return number, true
+		candidates = append(candidates, issueLink{number: number})
+	}
+	if preferred, ok := issueNumberForRepository(preferredCardURL, repository); ok {
+		for _, candidate := range candidates {
+			if candidate.number == preferred {
+				return preferred, true
+			}
+		}
+	}
+	for _, loc := range wrapperIssueLinkPattern.FindAllStringSubmatchIndex(body, -1) {
+		if len(loc) < 4 {
+			continue
+		}
+		if number, ok := issueNumberForRepository(body[loc[2]:loc[3]], repository); ok {
+			return number, true
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0].number, true
 	}
 	return 0, false
+}
+
+func issueNumberForRepository(raw, repository string) (int, bool) {
+	parts := strings.Split(strings.TrimSpace(repository), "/")
+	if len(parts) != 2 {
+		return 0, false
+	}
+	owner, name := strings.ToLower(parts[0]), strings.ToLower(parts[1])
+	match := githubIssueURLPattern.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(match) != 4 {
+		return 0, false
+	}
+	if strings.ToLower(match[1]) != owner || strings.ToLower(match[2]) != name {
+		return 0, false
+	}
+	number, err := strconv.Atoi(match[3])
+	if err != nil || number <= 0 {
+		return 0, false
+	}
+	return number, true
 }
 
 func (a *Activities) logInfo(msg string, args ...any) {

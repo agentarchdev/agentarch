@@ -99,8 +99,8 @@ func LessonWorkflow(ctx workflow.Context, input LessonWorkflowInput) (LessonWork
 				return LessonWorkflowResult{}, fmt.Errorf("lessonturn: evidence for %q has no digest", id)
 			}
 			record.EvidenceDigest = evidence.Digest
-			if strings.TrimSpace(evidence.CardURL) != "" {
-				record.Card = strings.TrimSpace(evidence.CardURL)
+			if cardURL := sanitizeBoundedURL(evidence.CardURL); cardURL != "" {
+				record.Card = cardURL
 			}
 			result.EvidenceDigest = evidence.Digest
 		case rejection.StatusPinnedConfigMissing, rejection.StatusEvidenceUnavailable:

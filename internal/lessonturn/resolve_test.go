@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/prread"
 	"github.com/agentarchdev/agentarch/internal/rejection"
@@ -608,4 +609,272 @@ func TestResolveMetadataMissingOrMismatchedIsConservative(t *testing.T) {
 			t.Fatal("ResolveRejection() swallowed a transient metadata read failure")
 		}
 	})
+}
+
+func TestResolveRejectionDismissalWinsOverLatestSubmittedSignal(t *testing.T) {
+	submittedAt := time.Date(2026, 12, 13, 15, 20, 0, 0, time.UTC)
+	dismissedAt := time.Date(2026, 12, 13, 15, 30, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		putSubmit   bool
+		putDismiss  bool
+		submitAt    time.Time
+		dismissedAt time.Time
+		want        string
+	}{
+		{
+			name: "dismissal only", putDismiss: true, dismissedAt: dismissedAt,
+			want: rejection.StatusDismissed,
+		},
+		{
+			name: "dismissal first then submitted latest", putSubmit: true, putDismiss: true,
+			submitAt: submittedAt.Add(10 * time.Minute), dismissedAt: submittedAt,
+			want: rejection.StatusDismissed,
+		},
+		{
+			name: "submitted then dismissal latest", putSubmit: true, putDismiss: true,
+			submitAt: submittedAt.Add(-10 * time.Minute), dismissedAt: dismissedAt,
+			want: rejection.StatusDismissed,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			submitted := testReviewSignal()
+			submitted.ReceivedAt = tt.submitAt
+			dismissed := submitted
+			dismissed.Disposition = rejection.DispositionReviewDismissed
+			dismissed.DeliveryID = "delivery-dismissed"
+			dismissed.ReceivedAt = tt.dismissedAt
+
+			store := newMemRejections()
+			if tt.putSubmit {
+				store.putSignal(submitted)
+			}
+			if tt.putDismiss {
+				store.putSignal(dismissed)
+			}
+			pr := newFakePR()
+			acts := &Activities{
+				Rejections: store,
+				RunMeta:    newFakeRunMeta(testMeta(testConfigVer)),
+				Factory:    newFakeFactory(testSnapshot(testConfigVer)),
+				PRRead:     pr,
+				Now:        func() time.Time { return testNow },
+			}
+			rejectionID := submitted.RejectionID
+			if !tt.putSubmit {
+				rejectionID = dismissed.RejectionID
+			}
+			result, err := acts.ResolveRejection(context.Background(), ResolveRequest{RejectionID: rejectionID})
+			if err != nil {
+				t.Fatalf("ResolveRejection() error: %v", err)
+			}
+			if result.Status != tt.want {
+				t.Fatalf("status = %q, want %q; record=%+v", result.Status, tt.want, result.Record)
+			}
+			if result.Record.ReasonPresent || result.Record.Reason != "" {
+				t.Fatalf("dismissed result carries a reason: %+v", result.Record)
+			}
+			if len(pr.calls) != 0 {
+				t.Fatalf("dismissed result called GitHub: %v", pr.calls)
+			}
+			if tt.putDismiss && result.Record.DeliveryID != "delivery-dismissed" {
+				t.Fatalf("dismissed record delivery = %q, want the dismissal signal", result.Record.DeliveryID)
+			}
+		})
+	}
+}
+
+func TestResolveCloseReasonFindsLatestCommentOnOlderReview(t *testing.T) {
+	signal := testCloseSignal()
+	acts, pr := resolveHarness(t, signal, testMeta(testConfigVer), snapshotFor(testConfigVer))
+	pr.pr.State = "closed"
+	pr.pr.Body = ""
+	pr.issueComments[testPullNumber] = []prread.IssueComment{
+		{ID: 10, Body: "older issue comment", HTMLURL: "https://github.com/agentarchdev/agentarch/pull/123#issuecomment-10",
+			CreatedAt: "2026-12-13T15:00:00Z", User: prread.User{Login: "alice", Type: "User"}},
+	}
+	reviews := make([]prread.Review, 0, 21)
+	reviews = append(reviews, prread.Review{
+		ID: 100, State: "COMMENTED", Body: "", HTMLURL: "https://github.com/agentarchdev/agentarch/pull/123#pullrequestreview-100",
+		SubmittedAt: "2026-12-13T14:00:00Z", User: prread.User{Login: "alice", Type: "User"},
+	})
+	for i := 0; i < 20; i++ {
+		id := int64(200 + i)
+		reviews = append(reviews, prread.Review{
+			ID: id, State: "COMMENTED", Body: "",
+			HTMLURL:     fmt.Sprintf("https://github.com/agentarchdev/agentarch/pull/123#pullrequestreview-%d", id),
+			SubmittedAt: "2026-12-13T16:00:00Z", User: prread.User{Login: "alice", Type: "User"},
+		})
+	}
+	pr.reviews = reviews
+	pr.pullReviewComments = []prread.ReviewComment{
+		{ID: 50, Body: "latest human reply on older review",
+			HTMLURL:   "https://github.com/agentarchdev/agentarch/pull/123#discussion_r50",
+			CreatedAt: "2026-12-13T15:50:00Z", PullRequestReviewID: 100,
+			User: prread.User{Login: "bob", Type: "User"}},
+	}
+
+	result, err := acts.ResolveRejection(context.Background(), ResolveRequest{RejectionID: signal.RejectionID})
+	if err != nil {
+		t.Fatalf("ResolveRejection() error: %v", err)
+	}
+	if result.Status != rejection.StatusRecorded {
+		t.Fatalf("status = %q, want recorded; record=%+v", result.Status, result.Record)
+	}
+	record := result.Record
+	if record.Reason != "latest human reply on older review" || record.ReviewedBy != "bob" ||
+		record.CommentID != 50 || record.ReviewID != 100 {
+		t.Fatalf("record = %+v, want the latest comment on older review 100", record)
+	}
+	wantReviewURL := "https://github.com/agentarchdev/agentarch/pull/123#pullrequestreview-100"
+	if record.ReviewURL != wantReviewURL {
+		t.Fatalf("review url = %q, want %q", record.ReviewURL, wantReviewURL)
+	}
+	if !pr.called("PullRequestReviewComments") {
+		t.Fatalf("close reason did not use the pull-request-wide review comments: %v", pr.calls)
+	}
+	if err := record.Validate(); err != nil {
+		t.Fatalf("record.Validate() = %v", err)
+	}
+}
+
+func TestResolveCloseReasonAcrossAllReviewsRemainsReasonless(t *testing.T) {
+	signal := testCloseSignal()
+	acts, pr := resolveHarness(t, signal, testMeta(testConfigVer), snapshotFor(testConfigVer))
+	pr.pr.State = "closed"
+	pr.pr.Body = ""
+	reviews := make([]prread.Review, 0, 21)
+	reviews = append(reviews, prread.Review{
+		ID: 100, State: "COMMENTED", SubmittedAt: "2026-12-13T14:00:00Z",
+		User: prread.User{Login: "alice", Type: "User"},
+	})
+	for i := 0; i < 20; i++ {
+		reviews = append(reviews, prread.Review{
+			ID: int64(200 + i), State: "COMMENTED", SubmittedAt: "2026-12-13T16:00:00Z",
+			User: prread.User{Login: "alice", Type: "User"},
+		})
+	}
+	pr.reviews = reviews
+	pr.pullReviewComments = []prread.ReviewComment{
+		{ID: 51, Body: "bot reply on older review", CreatedAt: "2026-12-13T15:50:00Z",
+			PullRequestReviewID: 100, User: prread.User{Login: "agentarch-board", Type: "User"}},
+	}
+
+	result, err := acts.ResolveRejection(context.Background(), ResolveRequest{RejectionID: signal.RejectionID})
+	if err != nil {
+		t.Fatalf("ResolveRejection() error: %v", err)
+	}
+	if result.Status != rejection.StatusReasonless || result.Record.ReasonPresent || result.Record.Reason != "" {
+		t.Fatalf("result = %+v, want reasonless", result.Record)
+	}
+}
+
+func TestResolveCloseReviewBodyUsesPullURLFallback(t *testing.T) {
+	signal := testCloseSignal()
+	acts, pr := resolveHarness(t, signal, testMeta(testConfigVer), snapshotFor(testConfigVer))
+	pr.pr.State = "closed"
+	pr.pr.HTMLURL = "https://github.com/agentarchdev/agentarch/pull/123"
+	review := testReview()
+	review.Body = "review body without html url"
+	review.HTMLURL = ""
+	review.SubmittedAt = "2026-12-13T15:35:00Z"
+	pr.reviews = []prread.Review{review}
+
+	result, err := acts.ResolveRejection(context.Background(), ResolveRequest{RejectionID: signal.RejectionID})
+	if err != nil {
+		t.Fatalf("ResolveRejection() error: %v", err)
+	}
+	if result.Status != rejection.StatusRecorded {
+		t.Fatalf("status = %q, want recorded; record=%+v", result.Status, result.Record)
+	}
+	record := result.Record
+	want := "https://github.com/agentarchdev/agentarch/pull/123#pullrequestreview-456"
+	if record.ReviewID != testReviewID || record.ReviewURL != want {
+		t.Fatalf("record review = id %d url %q, want id %d url %q", record.ReviewID, record.ReviewURL, testReviewID, want)
+	}
+}
+
+func TestResolveClosePrefersCardIssueOverEarlierUnrelatedLink(t *testing.T) {
+	t.Run("wrapper phrasing identifies the card issue", func(t *testing.T) {
+		signal := testCloseSignal()
+		acts, pr := resolveHarness(t, signal, testMeta(testConfigVer), snapshotFor(testConfigVer))
+		pr.pr.State = "closed"
+		pr.pr.Body = "Related: https://github.com/agentarchdev/agentarch/issues/5\n" +
+			"Implements https://github.com/agentarchdev/agentarch/issues/99 for AgentArch run `run-1`.\n"
+		pr.issueComments[5] = []prread.IssueComment{
+			{ID: 50, Body: "comment on unrelated issue 5", HTMLURL: "https://github.com/agentarchdev/agentarch/issues/5#issuecomment-50",
+				CreatedAt: "2026-12-13T16:00:00Z", User: prread.User{Login: "alice", Type: "User"}},
+		}
+		pr.issueComments[99] = []prread.IssueComment{
+			{ID: 990, Body: "comment on card issue 99", HTMLURL: "https://github.com/agentarchdev/agentarch/issues/99#issuecomment-990",
+				CreatedAt: "2026-12-13T15:50:00Z", User: prread.User{Login: "carol", Type: "User"}},
+		}
+		result, err := acts.ResolveRejection(context.Background(), ResolveRequest{RejectionID: signal.RejectionID})
+		if err != nil {
+			t.Fatalf("ResolveRejection() error: %v", err)
+		}
+		if result.Status != rejection.StatusRecorded {
+			t.Fatalf("status = %q, want recorded; record=%+v", result.Status, result.Record)
+		}
+		if result.Record.Reason != "comment on card issue 99" || result.Record.CommentID != 990 {
+			t.Fatalf("record = %+v, want the card issue 99 comment", result.Record)
+		}
+	})
+
+	t.Run("resolved card URL identifies its issue among several links", func(t *testing.T) {
+		signal := testCloseSignal()
+		meta := testMeta(testConfigVer)
+		meta.CardURL = "https://github.com/agentarchdev/agentarch/issues/7"
+		acts, pr := resolveHarness(t, signal, meta, snapshotFor(testConfigVer))
+		pr.pr.State = "closed"
+		pr.pr.Body = "Related: https://github.com/agentarchdev/agentarch/issues/5\n" +
+			"Also https://github.com/agentarchdev/agentarch/issues/7\n"
+		pr.issueComments[5] = []prread.IssueComment{
+			{ID: 50, Body: "unrelated issue", CreatedAt: "2026-12-13T16:00:00Z",
+				User: prread.User{Login: "alice", Type: "User"}},
+		}
+		pr.issueComments[7] = []prread.IssueComment{
+			{ID: 70, Body: "card issue comment", CreatedAt: "2026-12-13T15:50:00Z",
+				User: prread.User{Login: "carol", Type: "User"}},
+		}
+		result, err := acts.ResolveRejection(context.Background(), ResolveRequest{RejectionID: signal.RejectionID})
+		if err != nil {
+			t.Fatalf("ResolveRejection() error: %v", err)
+		}
+		if result.Status != rejection.StatusRecorded || result.Record.Reason != "card issue comment" {
+			t.Fatalf("result = %+v, want the card issue comment", result.Record)
+		}
+	})
+}
+
+func TestResolveTerminalRejectionResolvesCardURLFromRefs(t *testing.T) {
+	signal := testReviewSignal()
+	signal.Disposition = rejection.DispositionStale
+	meta := testMeta(testConfigVer)
+	meta.CardURL = ""
+	acts, pr := resolveHarness(t, signal, meta, snapshotFor(testConfigVer))
+	cards := &fakeCards{card: board.Card{URL: "https://github.com/agentarchdev/agentarch/issues/77"}}
+	acts.Cards = cardResolverFor(cards, nil)
+
+	result, err := acts.ResolveRejection(context.Background(), ResolveRequest{RejectionID: signal.RejectionID})
+	if err != nil {
+		t.Fatalf("ResolveRejection() error: %v", err)
+	}
+	if result.Status != rejection.StatusStale {
+		t.Fatalf("status = %q, want stale", result.Status)
+	}
+	if result.Record.Card != cards.card.URL {
+		t.Fatalf("record card = %q, want resolved URL %q", result.Record.Card, cards.card.URL)
+	}
+	if len(cards.refs) != 1 || cards.refs[0] != (board.ItemRef{Board: "7", Item: "PVTI_1"}) {
+		t.Fatalf("card refs read = %+v", cards.refs)
+	}
+	if len(pr.calls) != 0 {
+		t.Fatalf("stale terminal record called GitHub: %v", pr.calls)
+	}
+	if err := result.Record.Validate(); err != nil {
+		t.Fatalf("record.Validate() = %v", err)
+	}
 }
