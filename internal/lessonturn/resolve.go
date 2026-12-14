@@ -33,7 +33,7 @@ const (
 	// maxRecordURLChars matches the rejection record's URL bound. External
 	// URLs are redacted and clipped to this length before they reach a record
 	// or evidence bundle.
-	maxRecordURLChars = 1024
+	maxRecordURLChars = rejection.MaxURLChars
 )
 
 // RejectionStore is the durable signal and rejection record seam. The K8s
@@ -725,13 +725,7 @@ func sanitizeReasonText(value string) string {
 // External readers and metadata must pass through it before a URL reaches a
 // record or the canonical evidence bundle.
 func sanitizeBoundedURL(value string) string {
-	value = strings.TrimSpace(value)
-	value = strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(value)
-	value = credscan.Redact(value)
-	if value == "" {
-		return ""
-	}
-	return clipString(value, maxRecordURLChars)
+	return rejection.SanitizeURL(value)
 }
 
 func sanitizeRecordURLs(record rejection.Record) rejection.Record {

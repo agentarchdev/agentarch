@@ -65,6 +65,9 @@ const Retention = 90 * 24 * time.Hour
 // MaxReasonChars bounds a rejection reason.
 const MaxReasonChars = 4000
 
+// MaxURLChars bounds URL fields on signals, records and evidence.
+const MaxURLChars = 1024
+
 // MaxCandidateJSONBytes bounds the encoded candidate object on a turn outcome.
 const MaxCandidateJSONBytes = 16 * 1024
 
@@ -397,10 +400,10 @@ func (r Record) Validate() error {
 		{"claim_id", r.ClaimID, 256},
 		{"stage", r.Stage, 128},
 		{"role", r.Role, 128},
-		{"card", r.Card, 1024},
-		{"pull_request", r.PullRequest, 1024},
-		{"review_url", r.ReviewURL, 1024},
-		{"comment_url", r.CommentURL, 1024},
+		{"card", r.Card, MaxURLChars},
+		{"pull_request", r.PullRequest, MaxURLChars},
+		{"review_url", r.ReviewURL, MaxURLChars},
+		{"comment_url", r.CommentURL, MaxURLChars},
 		{"delivery_id", r.DeliveryID, 128},
 		{"reviewed_by", r.ReviewedBy, 128},
 		{"evidence_digest", r.EvidenceDigest, 256},
@@ -502,6 +505,26 @@ func required(name, value string) error {
 		return fmt.Errorf("rejection: %s is required", name)
 	}
 	return nil
+}
+
+// SanitizeURL removes control characters, redacts credential-shaped text and
+// clips an external URL to MaxURLChars. External readers and metadata must use
+// it before a URL reaches a rejection record or the canonical evidence bundle.
+func SanitizeURL(value string) string {
+	value = strings.TrimSpace(value)
+	value = strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(value)
+	value = credscan.Redact(value)
+	if value == "" {
+		return ""
+	}
+	runes := []rune(value)
+	if len(runes) <= MaxURLChars {
+		return value
+	}
+	if MaxURLChars <= 3 {
+		return string(runes[:MaxURLChars])
+	}
+	return string(runes[:MaxURLChars-3]) + "..."
 }
 
 func boundedLine(name, value string, max int) error {

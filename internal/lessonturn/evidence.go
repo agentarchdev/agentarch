@@ -431,7 +431,7 @@ func boundDiffSummary(summary string) (string, bool) {
 	// prread.BuildDiffSummary already truncates at 32 KiB and appends the
 	// marker. Detect that production truncation as well as any cut performed
 	// here so Change.Truncated is truthful on the real reader path.
-	alreadyTruncated := strings.Contains(summary, prread.DiffTruncatedMarker)
+	alreadyTruncated := strings.HasSuffix(summary, prread.DiffTruncatedMarker)
 	if len(summary) <= prread.MaxDiffSummaryBytes {
 		return summary, alreadyTruncated
 	}

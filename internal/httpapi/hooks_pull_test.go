@@ -11,13 +11,59 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
+
+type fakeHookCards struct {
+	mu         sync.Mutex
+	card       board.Card
+	err        error
+	workspaces []string
+	refs       []board.ItemRef
+}
+
+func (f *fakeHookCards) ReadCard(_ context.Context, ref board.ItemRef) (board.Card, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refs = append(f.refs, ref)
+	if f.err != nil {
+		return board.Card{}, f.err
+	}
+	return f.card, nil
+}
+
+func hookCardResolverFor(reader board.CardReader, err error) httpapi.CardResolver {
+	return func(_ context.Context, workspace string) (board.CardReader, error) {
+		if cards, ok := reader.(*fakeHookCards); ok {
+			cards.mu.Lock()
+			cards.workspaces = append(cards.workspaces, workspace)
+			cards.mu.Unlock()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return reader, nil
+	}
+}
+
+func (f *fakeHookCards) readRefs() []board.ItemRef {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]board.ItemRef(nil), f.refs...)
+}
+
+func (f *fakeHookCards) resolvedWorkspaces() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.workspaces...)
+}
 
 const (
 	pullSecret    = "pull-hook-secret"
@@ -992,7 +1038,10 @@ func TestPullHookUnresolvedRoleRecordsRejectionAndStartsNoLesson(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h, rejections, starter := pullHarness(t, nil)
+			cards := &fakeHookCards{card: board.Card{URL: "https://github.com/agentarchdev/agentarch/issues/42"}}
+			h, rejections, starter := pullHarness(t, func(d *httpapi.Deps) {
+				d.Cards = hookCardResolverFor(cards, nil)
+			})
 			tt.mutate(h)
 			response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-role-unresolved",
 				readPullJSON(t, "pull_request_review.submitted.json"))
@@ -1018,8 +1067,14 @@ func TestPullHookUnresolvedRoleRecordsRejectionAndStartsNoLesson(t *testing.T) {
 				record.PullRequest != "https://github.com/agentarchdev/agentarch/pull/123" ||
 				record.ReviewID != 456 || record.ReviewedBy != "alice" ||
 				record.DeliveryID != "delivery-role-unresolved" || record.ReasonPresent ||
-				record.Card != "" {
-				t.Fatalf("role_unresolved record = %+v", record)
+				record.Card != cards.card.URL {
+				t.Fatalf("role_unresolved record = %+v, want card %q", record, cards.card.URL)
+			}
+			if refs := cards.readRefs(); len(refs) != 1 || refs[0] != (board.ItemRef{Board: "7", Item: "PVTI_1"}) {
+				t.Fatalf("card refs read = %+v, want the metadata refs", refs)
+			}
+			if workspaces := cards.resolvedWorkspaces(); len(workspaces) != 1 || workspaces[0] != "ws-1" {
+				t.Fatalf("card workspaces resolved = %v, want [ws-1]", workspaces)
 			}
 			assertLogContains(t, h.logs.String(), "role_unresolved", wantID)
 		})
@@ -1201,5 +1256,146 @@ func assertLogContains(t *testing.T, logs string, parts ...string) {
 		if !strings.Contains(logs, part) {
 			t.Fatalf("logs = %s, want %q", logs, part)
 		}
+	}
+}
+
+func TestPullHookUnresolvedRoleCardReadFailureStillRecords(t *testing.T) {
+	cases := []struct {
+		name      string
+		configure func(*httpapi.Deps)
+	}{
+		{
+			name: "card read error",
+			configure: func(d *httpapi.Deps) {
+				d.Cards = hookCardResolverFor(
+					&fakeHookCards{err: errors.New("card reader unavailable")}, nil)
+			},
+		},
+		{
+			name: "card resolver error",
+			configure: func(d *httpapi.Deps) {
+				d.Cards = hookCardResolverFor(nil, errors.New("board config unavailable"))
+			},
+		},
+		{
+			name: "missing card resolver",
+			configure: func(d *httpapi.Deps) {
+				d.Cards = nil
+			},
+		},
+		{
+			name: "resolved card has no URL",
+			configure: func(d *httpapi.Deps) {
+				d.Cards = hookCardResolverFor(&fakeHookCards{}, nil)
+			},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			h, rejections, starter := pullHarness(t, tt.configure)
+			meta := defaultRunMeta()
+			meta.Role = ""
+			h.runMeta.set(meta)
+
+			response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-role-unresolved",
+				readPullJSON(t, "pull_request_review.submitted.json"))
+			if response.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202: %s", response.Code, response.Body.String())
+			}
+			if rejections.signalCount() != 1 {
+				t.Fatalf("signals = %+v, want one", rejections.recordedSignals())
+			}
+			if len(starter.lesson()) != 0 || len(starter.retire()) != 0 {
+				t.Fatalf("unresolved role started work: lessons=%v retires=%v", starter.lesson(), starter.retire())
+			}
+			records := rejections.recordedRecords()
+			if len(records) != 1 {
+				t.Fatalf("rejection records = %+v, want one role_unresolved record", records)
+			}
+			record := records[0]
+			if record.Status != rejection.StatusRoleUnresolved || record.Card != "" {
+				t.Fatalf("record = %+v, want role_unresolved with no fabricated card URL", record)
+			}
+			if err := record.Validate(); err != nil {
+				t.Fatalf("record.Validate() = %v", err)
+			}
+			wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
+			assertLogContains(t, h.logs.String(), "role_unresolved", wantID)
+		})
+	}
+}
+
+func TestPullHookUnresolvedRoleCardURLIsRedactedAndBounded(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("a", 36)
+	longURL := "https://example.invalid/cards/" + strings.Repeat("x", 2000)
+
+	cases := []struct {
+		name     string
+		metaURL  string
+		cardURL  string
+		nilCards bool
+		check    func(t *testing.T, got string)
+	}{
+		{
+			name:    "credential-shaped reader URL is redacted",
+			cardURL: "https://github.com/agentarchdev/agentarch/issues/42?token=" + secret,
+			check: func(t *testing.T, got string) {
+				if strings.Contains(got, secret) || !strings.Contains(got, "[redacted]") {
+					t.Fatalf("card URL = %q, want credential redacted", got)
+				}
+			},
+		},
+		{
+			name:    "oversized reader URL is bounded",
+			cardURL: longURL,
+			check: func(t *testing.T, got string) {
+				if utf8.RuneCountInString(got) > rejection.MaxURLChars {
+					t.Fatalf("card URL length = %d, want <= %d", utf8.RuneCountInString(got), rejection.MaxURLChars)
+				}
+			},
+		},
+		{
+			name:     "metadata fallback URL is redacted without a reader",
+			metaURL:  "https://github.com/agentarchdev/agentarch/issues/42?token=" + secret,
+			nilCards: true,
+			check: func(t *testing.T, got string) {
+				if strings.Contains(got, secret) || !strings.Contains(got, "[redacted]") {
+					t.Fatalf("fallback card URL = %q, want credential redacted", got)
+				}
+			},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			h, rejections, starter := pullHarness(t, func(d *httpapi.Deps) {
+				if tt.nilCards {
+					d.Cards = nil
+					return
+				}
+				d.Cards = hookCardResolverFor(&fakeHookCards{card: board.Card{URL: tt.cardURL}}, nil)
+			})
+			meta := defaultRunMeta()
+			meta.Role = ""
+			meta.CardURL = tt.metaURL
+			h.runMeta.set(meta)
+
+			response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-role-unresolved",
+				readPullJSON(t, "pull_request_review.submitted.json"))
+			if response.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202: %s", response.Code, response.Body.String())
+			}
+			if len(starter.lesson()) != 0 || len(starter.retire()) != 0 {
+				t.Fatalf("unresolved role started work: lessons=%v retires=%v", starter.lesson(), starter.retire())
+			}
+			records := rejections.recordedRecords()
+			if len(records) != 1 {
+				t.Fatalf("rejection records = %+v, want one role_unresolved record", records)
+			}
+			record := records[0]
+			tt.check(t, record.Card)
+			if err := record.Validate(); err != nil {
+				t.Fatalf("record.Validate() = %v", err)
+			}
+		})
 	}
 }

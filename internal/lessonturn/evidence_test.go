@@ -843,3 +843,41 @@ func TestAssembleEvidencePartialCardReferenceIsConservative(t *testing.T) {
 		})
 	}
 }
+
+func TestAssembleEvidenceMarkerLiteralInSmallPatchIsNotTruncated(t *testing.T) {
+	f := newEvidenceFixture(t)
+	summary := prread.BuildDiffSummary([]prread.File{
+		{
+			Filename:  "internal/example.go",
+			Status:    "modified",
+			Additions: 1,
+			Patch:     "+const marker = \"" + prread.DiffTruncatedMarker + "\"\n",
+		},
+	})
+	if !strings.Contains(summary, prread.DiffTruncatedMarker) {
+		t.Fatalf("test fixture summary lacks the marker literal: %q", summary)
+	}
+	if strings.HasSuffix(summary, prread.DiffTruncatedMarker) {
+		t.Fatalf("test fixture summary looks truncated: %q", summary)
+	}
+	if len(summary) > prread.MaxDiffSummaryBytes {
+		t.Fatalf("test fixture summary length = %d, want <= %d", len(summary), prread.MaxDiffSummaryBytes)
+	}
+	f.pr.diff = summary
+
+	result, err := f.acts.AssembleEvidence(context.Background(), EvidenceRequest{
+		RejectionID: f.record.ID, Record: f.record,
+	})
+	if err != nil {
+		t.Fatalf("AssembleEvidence() error: %v", err)
+	}
+	if result.Status != rejection.StatusRecorded {
+		t.Fatalf("status = %q, want recorded", result.Status)
+	}
+	if result.Bundle.Change.Truncated {
+		t.Fatalf("small diff with marker literal in a patch reported Truncated=true: %q", result.Bundle.Change.Summary)
+	}
+	if !strings.Contains(result.Bundle.Change.Summary, prread.DiffTruncatedMarker) {
+		t.Fatalf("summary lost the patch's marker literal: %q", result.Bundle.Change.Summary)
+	}
+}

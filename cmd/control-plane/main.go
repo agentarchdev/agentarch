@@ -724,6 +724,7 @@ func run(logger *slog.Logger) error {
 		Rejections:              rejections,
 		LessonStarter:           runworkflow.NewLessonStarter(temporalClient, taskQueue),
 		BoardLogins:             boardLogins,
+		Cards:                   httpapi.CardResolver(lessonCards),
 	})
 
 	// The public half of the claims key, for any workload that verifies a
