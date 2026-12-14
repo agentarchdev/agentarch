@@ -2,7 +2,9 @@ package runcreate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,8 +12,11 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/temporal"
 
+	"sync"
+
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -156,7 +161,75 @@ func newService(store runs.Store, keys litellm.Client, starter *fakeStarter, sna
 		Repositories:   map[string]string{"ws": "agentarchdev/agentarch"},
 		KeyTTL:         time.Minute,
 		StartupTimeout: time.Minute,
+		RunMeta:        newFakeRunMeta(),
 	})
+}
+
+// fakeRunMeta is an in-memory runmeta.Recorder that records the order of
+// writes and can fail the first write.
+type fakeRunMeta struct {
+	mu        sync.Mutex
+	records   map[string]runmeta.Record
+	calls     int
+	err       error
+	deleteErr error
+	deleted   []string
+	onRecord  func()
+}
+
+func newFakeRunMeta() *fakeRunMeta {
+	return &fakeRunMeta{records: map[string]runmeta.Record{}}
+}
+
+func (f *fakeRunMeta) Record(_ context.Context, record runmeta.Record) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.onRecord != nil {
+		f.onRecord()
+	}
+	if f.err != nil {
+		return false, f.err
+	}
+	if _, exists := f.records[record.RunID]; exists {
+		return false, nil
+	}
+	f.records[record.RunID] = record
+	return true, nil
+}
+
+func (f *fakeRunMeta) Get(_ context.Context, runID string) (runmeta.Record, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	record, ok := f.records[runID]
+	if !ok {
+		return runmeta.Record{}, runmeta.ErrNotFound
+	}
+	return record, nil
+}
+
+func (f *fakeRunMeta) Delete(_ context.Context, runID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = append(f.deleted, runID)
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	delete(f.records, runID)
+	return nil
+}
+
+func (f *fakeRunMeta) get(runID string) (runmeta.Record, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	record, ok := f.records[runID]
+	return record, ok
+}
+
+func (f *fakeRunMeta) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.records)
 }
 
 // Every site the create can fail at, driven through Service.Create.
@@ -517,5 +590,216 @@ func TestEveryHumanColumnIsPinnedOnTheRunWhateverItsApprovers(t *testing.T) {
 				t.Fatalf("human columns = %v, want the squad's human stage column", start.HumanColumns)
 			}
 		})
+	}
+}
+
+func TestCodingRunWritesDurableMetadataBeforeStart(t *testing.T) {
+	snapshot := codingSnapshot()
+	snapshot.Settings.Board = &factory.BoardSettings{Provider: "github", ProjectNumber: "7"}
+	store := runs.NewMemoryStore()
+	rm := newFakeRunMeta()
+	starter := &fakeStarter{}
+	svc := newService(store, &fakeKeys{}, starter, snapshot)
+	svc.deps.RunMeta = rm
+	var startedBeforeMetadataWrite bool
+	rm.onRecord = func() {
+		// The starter must not have run yet: metadata is durable before start.
+		startedBeforeMetadataWrite = starter.calls == 0
+	}
+	result, err := svc.Create(context.Background(), Request{
+		WorkspaceID: "ws", Agent: "coder", Stage: "development", Role: "writer",
+		ClaimID: "card-ws-1-PVTI_1", Attempt: 2, Parent: "card-ws-1-PVTI_1",
+		ExternalRef: &runs.ExternalRef{Provider: "github", Board: "7", Item: "PVTI_1"},
+		PlanSummary: strings.Repeat("p", runmeta.MaxPlanSummaryChars+20),
+		TaskTitles:  []string{strings.Repeat("t", runmeta.MaxTaskTitleChars+20), "Run verify"},
+		BriefDigest: strings.Repeat("d", runmeta.MaxBriefDigestChars+10),
+		TurnReason:  strings.Repeat("r", runmeta.MaxTurnReasonChars+20),
+	}, "k-meta", "h-meta")
+	if err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	if !startedBeforeMetadataWrite {
+		t.Fatal("workflow started before the metadata record was written")
+	}
+	record, ok := rm.get(result.Creation.Run.ID)
+	if !ok {
+		t.Fatalf("no metadata record for run %s", result.Creation.Run.ID)
+	}
+	if record.Workspace != "ws" || record.Repository != "agentarchdev/agentarch" ||
+		record.Agent != "coder" || record.Model != "test-model" ||
+		record.Stage != "development" || record.Role != "writer" ||
+		record.ClaimID != "card-ws-1-PVTI_1" || record.Attempt != 2 ||
+		record.Parent != "card-ws-1-PVTI_1" || record.ConfigVersion != "v1" ||
+		record.CardProvider != "github" || record.CardProject != "7" || record.CardItem != "PVTI_1" ||
+		!record.CreatedAt.Equal(result.Creation.Run.CreatedAt) {
+		t.Fatalf("metadata record = %+v, want the run's join fields", record)
+	}
+	if record.CardURL != "" {
+		t.Fatalf("metadata card_url = %q, want empty at create (P4 resolves it by card refs)", record.CardURL)
+	}
+	if len([]rune(record.PlanSummary)) > runmeta.MaxPlanSummaryChars ||
+		len([]rune(record.TurnReason)) > runmeta.MaxTurnReasonChars ||
+		len([]rune(record.BriefDigest)) > runmeta.MaxBriefDigestChars ||
+		len(record.TaskTitles) != 2 || len([]rune(record.TaskTitles[0])) > runmeta.MaxTaskTitleChars {
+		t.Fatalf("plan context not bounded: %+v", record)
+	}
+	raw, _ := json.Marshal(record)
+	if strings.Contains(string(raw), "sk-test") || strings.Contains(string(raw), "\"key\"") {
+		t.Fatalf("metadata record leaked a credential: %s", raw)
+	}
+}
+
+func TestShellRunDoesNotWriteRunMetadata(t *testing.T) {
+	rm := newFakeRunMeta()
+	svc := newService(runs.NewMemoryStore(), &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindShell))
+	svc.deps.RunMeta = rm
+	if _, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-shell-meta", "h"); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	if rm.calls != 0 || rm.count() != 0 {
+		t.Fatalf("shell run wrote metadata: calls=%d records=%d", rm.calls, rm.count())
+	}
+}
+
+func TestMetadataWriteFailureCleansUpLikeAFailedStart(t *testing.T) {
+	t.Run("revoke and discard succeed", func(t *testing.T) {
+		store := newFaultStore()
+		keys := &fakeKeys{}
+		starter := &fakeStarter{}
+		rm := newFakeRunMeta()
+		rm.err = errors.New("apiserver unavailable")
+		svc := newService(store, keys, starter, codingSnapshot())
+		svc.deps.RunMeta = rm
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-meta-fail", "h-meta-fail")
+		assertFacts(t, err, facts{recorded: true, kept: false, runID: true})
+		var failure *Failure
+		if !errors.As(err, &failure) {
+			t.Fatalf("error = %v, want *Failure", err)
+		}
+		if failure.Outcome != "start_failed" || !strings.Contains(failure.Problem, "metadata") {
+			t.Fatalf("failure = %+v, want start_failed and a metadata problem", failure)
+		}
+		if keys.deleted != 1 {
+			t.Fatalf("revoked %d keys, want 1", keys.deleted)
+		}
+		if store.discarded != 1 {
+			t.Fatalf("discarded %d run records, want 1", store.discarded)
+		}
+		if starter.calls != 0 {
+			t.Fatalf("started %d workflows, want none", starter.calls)
+		}
+	})
+
+	t.Run("revoke fails releases the idempotency record", func(t *testing.T) {
+		store := newFaultStore()
+		keys := &fakeKeys{}
+		starter := &fakeStarter{}
+		rm := newFakeRunMeta()
+		rm.err = errors.New("apiserver unavailable")
+		svc := newService(store, keys, starter, codingSnapshot())
+		svc.deps.RunMeta = rm
+		svc.deps.Keys = &failingDeleteKeys{fakeKeys: keys}
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-meta-fail-2", "h")
+		assertFacts(t, err, facts{recorded: true, kept: true, runID: true})
+		if store.released != 1 {
+			t.Fatalf("released %d idempotency records, want 1", store.released)
+		}
+		if starter.calls != 0 {
+			t.Fatalf("started %d workflows, want none", starter.calls)
+		}
+	})
+
+	t.Run("discard fails keeps the run", func(t *testing.T) {
+		store := newFaultStore()
+		store.discardErr = errors.New("store unavailable")
+		rm := newFakeRunMeta()
+		rm.err = errors.New("apiserver unavailable")
+		svc := newService(store, &fakeKeys{}, &fakeStarter{}, codingSnapshot())
+		svc.deps.RunMeta = rm
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-meta-fail-3", "h")
+		assertFacts(t, err, facts{recorded: true, kept: true, runID: true})
+	})
+}
+
+func TestReplayEnsuresTheRunMetadataRecordExists(t *testing.T) {
+	store := runs.NewMemoryStore()
+	rm := newFakeRunMeta()
+	svc := newService(store, &fakeKeys{}, &fakeStarter{}, codingSnapshot())
+	svc.deps.RunMeta = rm
+	req := Request{WorkspaceID: "ws", Agent: "coder", Stage: "development", Role: "writer"}
+	first, err := svc.Create(context.Background(), req, "k-replay-meta", "hash")
+	if err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	if rm.count() != 1 {
+		t.Fatalf("metadata records = %d, want 1", rm.count())
+	}
+	// A lost record is healed by the replay, and a present one is a duplicate.
+	if err := rm.Delete(context.Background(), first.Creation.Run.ID); err != nil {
+		t.Fatalf("delete metadata: %v", err)
+	}
+	replayed, err := svc.Create(context.Background(), req, "k-replay-meta", "hash")
+	if err != nil {
+		t.Fatalf("replayed Create() unexpected error: %v", err)
+	}
+	if !replayed.Creation.Replayed || replayed.Outcome != "replayed" {
+		t.Fatalf("replay result = %+v, want replayed", replayed)
+	}
+	if _, ok := rm.get(first.Creation.Run.ID); !ok {
+		t.Fatal("replay did not restore the missing metadata record")
+	}
+	if rm.calls != 2 {
+		t.Fatalf("metadata Record calls = %d, want 2 (create + ensuring replay)", rm.calls)
+	}
+}
+
+func TestReplayMetadataFailureLeavesTheExistingRunAlone(t *testing.T) {
+	store := newFaultStore()
+	rm := newFakeRunMeta()
+	svc := newService(store, &fakeKeys{}, &fakeStarter{}, codingSnapshot())
+	svc.deps.RunMeta = rm
+	req := Request{WorkspaceID: "ws", Agent: "coder"}
+	first, err := svc.Create(context.Background(), req, "k-replay-fail", "hash")
+	if err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	rm.err = errors.New("apiserver unavailable")
+	_, err = svc.Create(context.Background(), req, "k-replay-fail", "hash")
+	var failure *Failure
+	if !errors.As(err, &failure) {
+		t.Fatalf("replay error = %v, want *Failure", err)
+	}
+	if failure.Recorded != true || failure.Kept != true || failure.RunID != first.Creation.Run.ID {
+		t.Fatalf("replay failure facts = %+v, want the existing run kept", failure)
+	}
+	if store.discarded != 0 || store.released != 0 {
+		t.Fatalf("replay failure cleaned up the run: discarded=%d released=%d", store.discarded, store.released)
+	}
+}
+
+func TestStartFailureDeletesTheMetadataWhenTheRunIsDiscarded(t *testing.T) {
+	store := runs.NewMemoryStore()
+	rm := newFakeRunMeta()
+	starter := &fakeStarter{err: errors.New("temporal unavailable")}
+	svc := newService(store, &fakeKeys{}, starter, codingSnapshot())
+	svc.deps.RunMeta = rm
+	_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-start-fail-meta", "h")
+	assertFacts(t, err, facts{recorded: true, kept: false, runID: true, mayHaveStarted: true})
+	if rm.count() != 0 || len(rm.deleted) != 1 {
+		t.Fatalf("metadata after discarded start: records=%d deleted=%v", rm.count(), rm.deleted)
+	}
+}
+
+func TestFailedStartReportsMetadataRetainedWhenDeleteFails(t *testing.T) {
+	store := runs.NewMemoryStore()
+	rm := newFakeRunMeta()
+	rm.deleteErr = errors.New("apiserver unavailable")
+	starter := &fakeStarter{err: errors.New("temporal unavailable")}
+	svc := newService(store, &fakeKeys{}, starter, codingSnapshot())
+	svc.deps.RunMeta = rm
+	_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-start-fail-meta-delete", "h")
+	assertFacts(t, err, facts{recorded: true, kept: true, runID: true, mayHaveStarted: true})
+	if rm.count() != 1 || len(rm.deleted) != 1 {
+		t.Fatalf("metadata after failed delete: records=%d deleted=%v, want one retained record and one delete attempt", rm.count(), rm.deleted)
 	}
 }

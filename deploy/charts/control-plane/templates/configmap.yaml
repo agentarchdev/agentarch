@@ -48,6 +48,10 @@ data:
   # base; the adapter appends /graphql, so a stub answers the same shape.
   BOARD_PROVIDER: {{ dig "provider" "" $board | quote }}
   BOARD_API_URL: {{ dig "apiURL" "https://api.github.com" $board | quote }}
+  # Platform-owned GitHub logins excluded from the human reviewer check even
+  # when GitHub types them as User (for example the token-workspace board
+  # account). Comma-separated; empty configures no exclusion.
+  GITHUB_BOARD_LOGINS: {{ .Values.githubBoardLogins | default "" | quote }}
   # Web UI base for a run's trace link in the card comment. Empty omits the
   # link; the handoff never guesses an address. The link opens the Tempo
   # datasource provisioned by the optional observability release.

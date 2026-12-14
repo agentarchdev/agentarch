@@ -89,6 +89,9 @@ helm-template: helm-deps
 	@helm template agentarch deploy \
 		--set control-plane.factory.git.repositories.acceptance=agentarchdev/agentarch \
 		| grep -q 'GIT_REPOSITORIES: "acceptance=agentarchdev/agentarch"'
+	@helm template agentarch deploy | grep -q 'GITHUB_PULL_WEBHOOK_SECRET'
+	@helm template agentarch deploy | grep -q 'githubPullWebhookSecret'
+	@helm template agentarch deploy | grep -q 'GITHUB_BOARD_LOGINS: "agentarch-board"'
 
 # The run pod's egress boundary is a platform control, so it is checked against
 # the rendered chart rather than trusted to review. The policy and proxy are on

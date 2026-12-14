@@ -39,7 +39,7 @@ would.
 
 | Secret | Keys | Source |
 | --- | --- | --- |
-| `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey` and `githubWebhookSecret` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true` (`deploy/charts/control-plane/templates/deployment.yaml:96-103`). `githubWebhookSecret` signs board deliveries and is absent in local development, where acceptance supplies it directly. |
+| `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey`, `githubWebhookSecret`, and `githubPullWebhookSecret` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true`. `githubWebhookSecret` signs board deliveries and `githubPullWebhookSecret` signs pull-request rejection deliveries; both are absent in local development, where acceptance supplies them directly. The two webhook secrets are separate so one route can be rotated or disabled without the other. |
 | `agentarch-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
 
@@ -98,6 +98,7 @@ are named `agentarch-board-<workspace_id>` in the platform namespace. The
 | `FACTORY_WORKSPACES` | ConfigMap `FACTORY_WORKSPACES` | Comma-separated publication allow-list. Empty publishes nothing. |
 | `ALLOWED_IMAGE_REGISTRIES` | ConfigMap `ALLOWED_IMAGE_REGISTRIES` | Comma-separated registries a `runtime.yaml` image may come from. Empty refuses every team image. |
 | `MCP_ALLOWED_HOSTS` | ConfigMap `MCP_ALLOWED_HOSTS` | Comma-separated hosts an `mcp.yaml` endpoint may name. Empty approves no host. |
+| `GITHUB_BOARD_LOGINS` | ConfigMap `GITHUB_BOARD_LOGINS`, chart key `githubBoardLogins` | Comma-separated platform-owned GitHub logins (for example the token-workspace board account) excluded from the pull webhook's human-reviewer check even when GitHub types them as `User`. The local umbrella chart sets `agentarch-board`; empty excludes no login, leaving a token-board account typed `User` acceptable. |
 | `POLICY_MAX_TIMEOUT_SECONDS` | ConfigMap `POLICY_MAX_TIMEOUT_SECONDS` | Platform ceiling on a workspace's timeout maximum; default `86400`. |
 | `POLICY_MAX_BUDGET_USD` | ConfigMap `POLICY_MAX_BUDGET_USD` | Platform ceiling on a workspace's budget maximum; default `50`. |
 | `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds` and the workspace policy declares no default. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m` (a 3m create-and-scheduling margin plus 1m for the revoke), plus the workspace's approval window when its policy requires approval, because the key is minted before the pod exists (`internal/runs/lifetime.go`). |
@@ -105,6 +106,7 @@ are named `agentarch-board-<workspace_id>` in the platform namespace. The
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
 | `GITHUB_WEBHOOK_SECRET` | Secret key `githubWebhookSecret`, optional | HMAC-SHA256 secret the board signs deliveries with. Absent, `POST /v1/hooks/github` answers 503 and no delivery is accepted. |
+| `GITHUB_PULL_WEBHOOK_SECRET` | Secret key `githubPullWebhookSecret`, optional | HMAC-SHA256 secret the pull-request webhook signs deliveries with. Separate from `GITHUB_WEBHOOK_SECRET`; absent, `POST /v1/hooks/github/pull` answers 503 and no pull delivery is accepted. |
 | `AGENTARCH_CLAIMS_PRIVATE_KEY` | Secret key `claimsPrivateKey`, optional | PEM-encoded P-256 signing key. Absent, the binary generates an ephemeral key, or refuses to start when `AGENTARCH_ENV=production`. `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` takes a path instead, for a mounted volume. |
 
 The chart does not set `AGENTARCH_ENV`, `AGENTARCH_CLAIMS_ISSUER`, or

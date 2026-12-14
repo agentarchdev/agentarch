@@ -218,6 +218,10 @@ question" in `docs/board-integration.md`), so a person's approval and the
 platform's move are different accounts and both can be read off the board. The
 platform does not require it: a token workspace gets a gate that still refuses
 bots, unknown senders and unlisted people, and it records the token's owner.
+For the pull-request lesson hook, the same token-owned board account appears as
+GitHub type `User`; configure its login in `GITHUB_BOARD_LOGINS` (chart value
+`githubBoardLogins`) so it is never accepted as a human reviewer. When the list
+is unset, the hook cannot distinguish that account from a person.
 
 ### What the gate does not do
 

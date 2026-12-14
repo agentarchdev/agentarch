@@ -66,6 +66,12 @@ board:
   provider: ""
   apiURL: "https://api.github.com"
 
+# Comma-separated platform-owned GitHub logins that must never count as human
+# reviewers on pull_request_review events (typically the board account used by
+# token workspaces, which GitHub reports as type User). Empty configures no
+# exclusion; deployments with a board account should set it.
+githubBoardLogins: ""
+
 # Grafana web UI base, used only to link a run's trace from its card comment.
 # Empty omits the link. This is the UI address, not the Collector's OTLP
 # endpoint. The link opens the provisioned Tempo datasource (uid `tempo`).
@@ -119,7 +125,8 @@ resources:
     memory: 256Mi
 
 # Name of a pre-created Secret. When empty, the chart renders a Secret from
-# devSecrets (local development only).
+# devSecrets (local development only). Optional keys include
+# githubWebhookSecret (board hook) and githubPullWebhookSecret (pull hook).
 existingSecret: ""
 devSecrets: {}
 

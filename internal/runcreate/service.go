@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"go.temporal.io/api/serviceerror"
@@ -19,6 +20,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -45,7 +47,10 @@ type Deps struct {
 	// ceilings. Zero uses the factory defaults.
 	PolicyMaxTimeoutSeconds int
 	PolicyMaxBudgetUSD      float64
-	Logger                  *slog.Logger
+	// RunMeta is the durable, non-secret join record written for a coding run
+	// before its workflow starts.
+	RunMeta runmeta.Recorder
+	Logger  *slog.Logger
 }
 
 // Service owns run creation. It is safe for concurrent use: creates that share
@@ -128,8 +133,11 @@ type Failure struct {
 	RunID string
 	// Recorded reports that the store wrote the run record.
 	Recorded bool
-	// Kept reports that a recorded run was kept. It is false when a failed
-	// start was cleaned up: the key was revoked and the record discarded.
+	// Kept reports that a recorded run or its durable join metadata was kept.
+	// It is false when a failed start was fully cleaned up: the key was
+	// revoked, the record discarded and any run metadata deleted. If metadata
+	// deletion fails the run record is gone but the orphaned metadata remains
+	// joinable, so Kept stays true.
 	Kept bool
 	// Refused reports a decision taken before anything was written.
 	Refused bool
@@ -161,8 +169,9 @@ func (f *Failure) Error() string {
 func (f *Failure) Unwrap() error { return f.Err }
 
 // Create makes the idempotency decision, resolves the definition, applies the
-// policy, mints the key, stores the record, and starts the workflow. A
-// replayed creation starts nothing.
+// policy, mints the key, stores the record, writes the coding run's durable
+// metadata, and starts the workflow. A replayed creation starts nothing; it
+// only ensures the metadata record exists.
 func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, requestHash string) (Result, error) {
 	// Serialize the create and start of one Idempotency-Key, then answer a
 	// replay before anything reads the factory. A replay is not a new create:
@@ -197,6 +206,23 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		}
 	}
 	if found {
+		// A replay must leave the same join record a first create wrote. The
+		// record is create-only, so ensuring it is one idempotent write: a
+		// present record is a duplicate, a pruned or lost one is healed.
+		if creation.Run.Definition.Coding() {
+			if err := s.ensureRunMeta(ctx, creation.Run, ""); err != nil {
+				s.logErrorArgs("record replayed run metadata failed", err, "run_id", creation.Run.ID)
+				return Result{}, &Failure{
+					Status:   500,
+					Problem:  "could not record the run metadata",
+					Outcome:  "error",
+					Err:      err,
+					RunID:    creation.Run.ID,
+					Recorded: true,
+					Kept:     true,
+				}
+			}
+		}
 		return Result{Creation: creation, Outcome: "replayed"}, nil
 	}
 
@@ -432,7 +458,47 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		}
 	}
 
+	if creation.Replayed {
+		// A store that decided the key was already handled (a race outside
+		// this service's lock) still ensures the join record exists, but it
+		// must never clean up the run the first create owns.
+		if creation.Run.Definition.Coding() {
+			if err := s.ensureRunMeta(ctx, creation.Run, resolved.repository); err != nil {
+				s.logErrorArgs("record replayed run metadata failed", err, "run_id", creation.Run.ID)
+				return Result{}, &Failure{
+					Status:   500,
+					Problem:  "could not record the run metadata",
+					Outcome:  "error",
+					Err:      err,
+					RunID:    creation.Run.ID,
+					Recorded: true,
+					Kept:     true,
+				}
+			}
+		}
+		return Result{Creation: creation, Outcome: "replayed"}, nil
+	}
+
 	if !creation.Replayed {
+		// The durable join record is written after the store accepted the run
+		// and before any workflow can start. A pull-request delivery can
+		// therefore only ever join a run that exists, and a metadata failure
+		// is cleaned up with the same facts as a failed start.
+		if creation.Run.Definition.Coding() {
+			if err := s.ensureRunMeta(ctx, creation.Run, resolved.repository); err != nil {
+				kept := s.cleanupFailedStart(ctx, creation, idempotencyKey)
+				s.logErrorArgs("record run metadata failed", err, "run_id", creation.Run.ID)
+				return Result{}, &Failure{
+					Status:   500,
+					Problem:  "could not record the run metadata",
+					Outcome:  "start_failed",
+					Err:      err,
+					RunID:    creation.Run.ID,
+					Recorded: true,
+					Kept:     kept,
+				}
+			}
+		}
 		namespace := s.deps.SandboxNamespace
 		if namespace == "" {
 			namespace = defaultSandboxNamespace
@@ -449,30 +515,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Repository:      resolved.repository,
 			Lessons:         append([]lesson.Selected(nil), resolved.lessons...),
 		}); err != nil {
-			// No workflow will own this key, so revoke it now. Only drop the
-			// record once the key is gone: an unrecovered key must stay
-			// discoverable, even though a replay would then look like a
-			// successful creation. A successful revoke lets a retry with the
-			// same Idempotency-Key start a fresh run.
-			cleanupCtx := context.WithoutCancel(ctx)
-			// The start failure is the response; a cleanup failure cannot be
-			// reported on top of it, so the key's audit trail and the logs are
-			// the record.
-			// The record is discarded when the key could be revoked, and kept
-			// when it could not. Whether the discard itself worked is the
-			// difference between "no run exists" and "a run exists that no
-			// workflow will finish", so it is reported rather than assumed.
-			kept := true
-			if revokeErr := s.deps.Keys.Delete(cleanupCtx, creation.Key); revokeErr == nil {
-				if discardErr := s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey); discardErr == nil {
-					kept = false
-				} else {
-					s.logErrorArgs("discard run record after a failed start failed",
-						discardErr, "run_id", creation.Run.ID)
-				}
-			} else {
-				_ = s.deps.Store.ReleaseIdempotency(cleanupCtx, creation.Run.ID, idempotencyKey)
-			}
+			kept := s.cleanupFailedStart(ctx, creation, idempotencyKey)
 			s.logErrorArgs("start run workflow failed", err, "run_id", creation.Run.ID)
 			return Result{}, &Failure{
 				Status:   500,
@@ -495,6 +538,132 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		outcome = "replayed"
 	}
 	return Result{Creation: creation, Outcome: outcome}, nil
+}
+
+// cleanupFailedStart revokes the key of a stored run whose start could not
+// finish. Only when the key is gone is the record discarded, so an
+// unrecoverable key stays discoverable. The returned kept fact tells the
+// caller whether a run or its durable join metadata remains that it must
+// settle: if the coding run's metadata cannot be deleted, kept stays true even
+// after the store record and key are gone, because a later pull delivery could
+// still join the orphaned metadata.
+func (s *Service) cleanupFailedStart(ctx context.Context, creation runs.Creation, idempotencyKey string) bool {
+	// The failure is the response; a cleanup failure cannot be reported on
+	// top of it, so the key's audit trail and the logs are the record.
+	cleanupCtx := context.WithoutCancel(ctx)
+	kept := true
+	if revokeErr := s.deps.Keys.Delete(cleanupCtx, creation.Key); revokeErr == nil {
+		if discardErr := s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey); discardErr == nil {
+			kept = false
+			if creation.Run.Definition.Coding() {
+				if deleter, ok := s.deps.RunMeta.(runMetaDeleter); ok {
+					if deleteErr := deleter.Delete(cleanupCtx, creation.Run.ID); deleteErr != nil {
+						kept = true
+						s.logErrorArgs("delete run metadata after a failed start failed",
+							deleteErr, "run_id", creation.Run.ID)
+					}
+				} else if s.deps.RunMeta != nil {
+					kept = true
+					s.logErrorArgs("delete run metadata after a failed start failed",
+						errors.New("run metadata recorder does not support Delete"), "run_id", creation.Run.ID)
+				}
+			}
+		} else {
+			s.logErrorArgs("discard run record after a failed start failed",
+				discardErr, "run_id", creation.Run.ID)
+		}
+	} else {
+		_ = s.deps.Store.ReleaseIdempotency(cleanupCtx, creation.Run.ID, idempotencyKey)
+	}
+	return kept
+}
+
+type runMetaDeleter interface {
+	Delete(ctx context.Context, runID string) error
+}
+
+// ensureRunMeta writes the coding run's create-only metadata record. A record
+// already present is a duplicate and not an error. repository is the resolved
+// clone target on a first create; a replay falls back to the platform map,
+// which is the only other source of the repository.
+func (s *Service) ensureRunMeta(ctx context.Context, run runs.Run, repository string) error {
+	if s.deps.RunMeta == nil {
+		return errors.New("run metadata recorder is not configured")
+	}
+	if repository == "" {
+		repository = s.deps.Repositories[run.WorkspaceID]
+	}
+	record := runMetaRecord(run, repository)
+	if _, err := s.deps.RunMeta.Record(ctx, record); err != nil {
+		return fmt.Errorf("runmeta: record run %q: %w", run.ID, err)
+	}
+	return nil
+}
+
+func runMetaRecord(run runs.Run, repository string) runmeta.Record {
+	record := runmeta.Record{
+		RunID:         run.ID,
+		Workspace:     run.WorkspaceID,
+		Repository:    repository,
+		Agent:         run.Agent,
+		Model:         run.Model,
+		Stage:         run.Stage,
+		Role:          run.Role,
+		ClaimID:       run.ClaimID,
+		Attempt:       run.Attempt,
+		Parent:        run.Parent,
+		ConfigVersion: run.ConfigVersion,
+		BudgetUSD:     run.BudgetUSD,
+		PlanSummary:   boundText(run.PlanSummary, runmeta.MaxPlanSummaryChars),
+		BriefDigest:   boundPlain(run.BriefDigest, runmeta.MaxBriefDigestChars),
+		TurnReason:    boundText(run.TurnReason, runmeta.MaxTurnReasonChars),
+		CreatedAt:     run.CreatedAt,
+	}
+	if run.ExternalRef != nil {
+		// CardURL is intentionally not written here: create happens before
+		// the card is read. P4 resolves URL/title/body through CardReader from
+		// these refs and records them on its rejection/evidence records.
+		record.CardProvider = run.ExternalRef.Provider
+		record.CardProject = run.ExternalRef.Board
+		record.CardItem = run.ExternalRef.Item
+	}
+	for _, title := range run.TaskTitles {
+		if len(record.TaskTitles) >= runmeta.MaxTaskTitles {
+			break
+		}
+		record.TaskTitles = append(record.TaskTitles, boundText(title, runmeta.MaxTaskTitleChars))
+	}
+	return record
+}
+
+// boundText cuts to at most max runes, keeping a trailing ellipsis when it
+// cuts. The card workflow's own cut can exceed its cap by the ellipsis; the
+// metadata record must fit the cap exactly.
+func boundText(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	if max == 1 {
+		return "…"
+	}
+	return strings.TrimSpace(string(runes[:max-1])) + "…"
+}
+
+func boundPlain(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
 }
 
 // startRejected reports a start the server refused before it could accept the
