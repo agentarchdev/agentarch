@@ -2,14 +2,15 @@ package cardworkflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"go.temporal.io/sdk/workflow"
 
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
@@ -199,6 +200,36 @@ func TestApproveGate(t *testing.T) {
 			event:     CardEvent{},
 			want:      gateRefuse,
 		},
+		{
+			name:      "an organization sender with no list",
+			approvers: nil,
+			event:     CardEvent{Actor: "acme", ActorType: "Organization"},
+			want:      gateRefuse,
+		},
+		{
+			name:      "a mannequin sender with no list",
+			approvers: nil,
+			event:     CardEvent{Actor: "ghost", ActorType: "Mannequin"},
+			want:      gateRefuse,
+		},
+		{
+			name:      "a person whose type the payload omitted",
+			approvers: nil,
+			event:     CardEvent{Actor: "alice"},
+			want:      gateRefuse,
+		},
+		{
+			name:      "a bot login whose type the payload omitted",
+			approvers: nil,
+			event:     CardEvent{Actor: "dependabot[bot]"},
+			want:      gateRefuse,
+		},
+		{
+			name:      "a listed organization",
+			approvers: []string{"acme"},
+			event:     CardEvent{Actor: "acme", ActorType: "Organization"},
+			want:      gateAdvance,
+		},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -379,6 +410,38 @@ func TestGateRefusesAnAbsentActor(t *testing.T) {
 	}
 }
 
+// A delivery the board reports as an arrival on the gate column records the
+// move. The card stays parked on the same attempt and says nothing new, but the
+// stage it reads is the board's answer: a refused move out can leave the card
+// waiting at a column it does not claim to be in.
+func TestADeliveryOntoTheGateColumnRecordsTheStage(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+
+	state := runQueryCard(t, gateInput(), []CardEvent{
+		gateEvent("d1", "intake", "review", "pm", "User"),
+		gateEvent("d2", "review", "development", "mallory", "User"),
+		gateEvent("d3", "development", "review", "pm", "User"),
+	}, acts)
+
+	if state.Stage != "review" {
+		t.Fatalf("stage = %q, want the arrival recorded", state.Stage)
+	}
+	if state.Gate == nil || state.Gate.Column != "review" || state.Gate.Attempt != 1 {
+		t.Fatalf("gate = %+v, want the same park on the same attempt", state.Gate)
+	}
+	if creator.count() != 0 {
+		t.Fatalf("started %d runs, want none: an arrival is not an approval", creator.count())
+	}
+	if len(state.Approvals) != 0 {
+		t.Fatalf("approvals = %+v, want none", state.Approvals)
+	}
+	// One park comment and one refusal: the arrival posts nothing new.
+	if len(card.bodies()) != 2 {
+		t.Fatalf("posted %d comments, want the park and the refusal", len(card.bodies()))
+	}
+}
+
 // A move that does not start at the parked gate is refused: the card is waiting
 // for the gate column to be left, not for any delivery to arrive.
 func TestGateStaysParkedWhenTheBoardMovedOn(t *testing.T) {
@@ -428,7 +491,6 @@ func TestGateApprovalIsScopedToTheAttempt(t *testing.T) {
 	in := gateInput()
 	in.State = &CardState{
 		ChildSettlement: 1,
-		GatePatch:       1,
 		ReworkPatch:     1,
 		ClaimID:         "card-ws-7-PVTI_1",
 		Stage:           "review",
@@ -516,35 +578,141 @@ func TestAGateWithNoTimeoutNeverReminds(t *testing.T) {
 	}
 }
 
-// A pre-slice card has no gate: a human stage records the move and starts
-// nothing, which is what it did before this change.
-func TestOldHistoryTakesThePreGateBranch(t *testing.T) {
-	withLegacyPatches(t)
+// A card recorded before this slice is still gated. This is the migration row
+// the approved scope promises: a card whose stage is a human column but which
+// carries no park gets its next move out checked against that column's
+// approvers. A version-guarded gate would exempt exactly this card, which is
+// the card most likely to be sitting in a gate column when the slice lands.
+func TestAPreSliceCardAtAHumanColumnIsStillGated(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	in.State = preSliceState(t)
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "intake", "review", "pm", "User"),
+		gateEvent("d2", "review", "development", "mallory", "User"),
+	}, acts)
+
+	if state.Gate == nil || state.Gate.Column != "review" {
+		t.Fatalf("gate = %+v, want a pre-slice card parked at review", state.Gate)
+	}
+	if creator.count() != 0 {
+		t.Fatalf("started %d runs, want none: an unlisted move crossed a gate", creator.count())
+	}
+	if !card.has("gate-refuse:d2") {
+		t.Fatalf("markers = %v, want the refusal", card.markers)
+	}
+}
+
+// A park delivery the hook dropped is not an excuse to skip the gate. The park
+// record is evidence of what the card asked, not the condition for asking it:
+// the card knows which of its columns is a human one, so a move that leaves one
+// is judged even though no park was ever recorded.
+func TestADroppedParkStillGatesTheMoveOut(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	in.State = &CardState{
+		ChildSettlement: 1,
+		ReworkPatch:     1,
+		ClaimID:         "card-ws-7-PVTI_1",
+		Stage:           "intake",
+		Attempt:         1,
+		Runs:            map[string]string{},
+	}
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "review", "development", "mallory", "User"),
+	}, acts)
+
+	if state.Gate == nil || state.Gate.Column != "review" {
+		t.Fatalf("gate = %+v, want the refused move recorded as a park at review", state.Gate)
+	}
+	if creator.count() != 0 {
+		t.Fatalf("started %d runs, want none with no approval", creator.count())
+	}
+	if !card.has("gate-refuse:d1") {
+		t.Fatalf("markers = %v, want the refusal", card.markers)
+	}
+	if len(state.Approvals) != 0 {
+		t.Fatalf("approvals = %+v, want none", state.Approvals)
+	}
+}
+
+// The same shape by a listed approver is an approval: the gate judges the move,
+// not the park it never saw.
+func TestADroppedParkStillAcceptsAListedApprover(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	in.State = &CardState{
+		ChildSettlement: 1,
+		ReworkPatch:     1,
+		ClaimID:         "card-ws-7-PVTI_1",
+		Stage:           "intake",
+		Attempt:         1,
+		Runs:            map[string]string{},
+	}
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "review", "development", "alice", "User"),
+	}, acts)
+
+	if len(state.Approvals) != 1 || state.Approvals[0].By != "alice" {
+		t.Fatalf("approvals = %+v, want alice's", state.Approvals)
+	}
+	if state.Gate != nil {
+		t.Fatalf("gate = %+v, want the approval to leave no park", state.Gate)
+	}
+	if creator.count() != 1 {
+		t.Fatalf("started %d runs, want the development stage's", creator.count())
+	}
+	if got := creator.requests[0].ApprovedBy; got != "alice" {
+		t.Fatalf("run approved_by = %q, want the approver", got)
+	}
+}
+
+// The platform only learns about a card from a delivery, so the first delivery
+// it ever sees for a card may be one that leaves a human column. It is judged
+// like any other: no park, no approval, no run.
+func TestACardFirstSeenAtAHumanColumnIsGated(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 
 	state := runQueryCard(t, gateInput(), []CardEvent{
-		gateEvent("d1", "intake", "review", "pm", "User"),
+		gateEvent("d1", "review", "development", "mallory", "User"),
 	}, acts)
 
-	if state.Gate != nil {
-		t.Fatalf("gate = %+v, want no gate for a card recorded before it", *state.Gate)
+	if state.Gate == nil || state.Gate.Column != "review" {
+		t.Fatalf("gate = %+v, want the first-seen move refused and parked", state.Gate)
 	}
-	if state.Stage != "review" {
-		t.Fatalf("stage = %q, want the move recorded", state.Stage)
+	if creator.count() != 0 {
+		t.Fatalf("started %d runs, want none", creator.count())
 	}
-	if creator.count() != 0 || len(card.bodies()) != 0 {
-		t.Fatalf("runs = %d comments = %d, want a silent human stage", creator.count(), len(card.bodies()))
+	if !card.has("gate-refuse:d1") {
+		t.Fatalf("markers = %v, want the refusal", card.markers)
 	}
 }
 
-// withLegacyPatches makes a card take the behavior a history recorded before
-// this slice takes: every patch answer is the pre-slice minimum.
-func withLegacyPatches(t *testing.T) {
+// preSliceState is the state a card recorded before this slice carries: the
+// payload in testdata/pre-slice-card-state.json, which is the card query output
+// a slice-3 acceptance run recorded against the cluster. It has no gate, no
+// attempt and no rework bit, because none of them existed when it was written.
+// Reading it is the migration path: the fields absent are the answers, and the
+// test drives the branch the payload selects instead of stubbing the version.
+func preSliceState(t *testing.T) *CardState {
 	t.Helper()
-	previous := getVersion
-	getVersion = func(_ workflow.Context, _ string, minSupported, _ workflow.Version) workflow.Version {
-		return minSupported
+	blob, err := os.ReadFile(filepath.Join("testdata", "pre-slice-card-state.json"))
+	if err != nil {
+		t.Fatalf("read the recorded payload: %v", err)
 	}
-	t.Cleanup(func() { getVersion = previous })
+	var state CardState
+	if err := json.Unmarshal(blob, &state); err != nil {
+		t.Fatalf("decode the recorded payload: %v", err)
+	}
+	if state.Gate != nil || state.Attempt != 0 || state.ReworkPatch != 0 {
+		t.Fatalf("payload = %+v, want one recorded before this slice", state)
+	}
+	return &state
 }

@@ -121,8 +121,9 @@ func stopRework(ctx workflow.Context, state *CardState, in Input, event CardEven
 	}
 	body := fmt.Sprintf(
 		"Rework stopped at attempt %d of %d, so %q started nothing: %s.\n\n"+
-			"The card stays where the board moved it. A person can raise limits.max_attempts "+
-			"in squad.yaml, or move the card on to a stage this attempt has not run.",
+			"The card stays where the board moved it. The cap is pinned on this card when it "+
+			"started, so a squad change does not lift it: a person moves the card on to a stage "+
+			"this attempt has not run, and that stage starts its own run.",
 		attempt, cap, event.To, reworkCause(ReworkRecord{Trigger: trigger, From: event.From, By: event.Actor}),
 	)
 	return commentCard(ctx, in.Card, "rework-stop:"+strconv.Itoa(attempt), body)

@@ -63,6 +63,16 @@ Each column names exactly one actor:
 | `human` | parks the card until a person moves it |
 | `none` | does nothing with the column |
 
+A column name is the board's, with one rule: it must not contain `/`. Every
+per-attempt record is keyed `<column>/<attempt>`, so a column called
+`Review/2` would be read as the second attempt of `Review`, and one of the two
+would answer for the other's run. `squad.yaml` refuses such a name when it is
+published, rather than letting a card find it at its first rework.
+
+`approvers` names are compared without case, and a list that repeats a name
+(`alice`, `Alice`) is refused when the file is published: the file said the same
+thing twice, and the digest should say it once.
+
 `priority` orders the stages a card could move to; `on_failure` names the column
 a failed stage sends the card back to. Every edge must point at a configured
 column, must name a stage that starts work (an `agent` or `leader` stage), and
@@ -90,11 +100,25 @@ let it through. The move *out* is the approval.
 | a person on `approvers` | always |
 | a person, with `approvers` empty | always: an empty list means any person with write access to the board |
 | a person not listed | never; the card stays parked and says so |
-| a bot | only when `approvers` names it (for example `dependabot[bot]`) |
-| no sender at all | never: the platform cannot say who moved the card, so the card parks and asks |
+| a bot, an `Organization`, a `Mannequin` | only when `approvers` names it (for example `dependabot[bot]`) |
+| any of the above with no `approvers` | never, unless it is a person |
+| no sender, or a sender whose type the delivery omits | never: the platform cannot say who moved the card, so the card parks and asks |
 
-An empty `approvers` list is deliberately not "any sender": a bot account that
-crosses a gate by default is not a gate.
+"Person" is the provider's own answer, `sender.type` = `User`; nothing else is
+read as one. A login is not evidence on its own: every automation that writes
+through a token has one, and so does this platform (see below). A login ending
+in `[bot]` is a bot whatever type arrived with it. An empty `approvers` list is
+deliberately not "any sender": an account that crosses a gate by default is not
+a gate.
+
+The gate judges the move, not the park. A delivery that leaves a human column is
+checked against that column's approvers whether or not the card recorded the
+park: a park delivery the hook dropped, a card the platform first saw already
+sitting in a human column, and a card recorded before this slice are all judged
+by the column the card itself records. A refused move on one of those records the
+park it found and asks, so the board and the card agree about where the card is
+waiting. This is the migration row: a card that carries no park but sits in a
+human column is parked by the first move out that is not an approval.
 
 A refused move posts one comment and changes nothing else. The card is not moved
 back, because a board write on an unverified decision is the thing the gate
@@ -111,6 +135,32 @@ quietly.
 When the approval is accepted, the person who made it is recorded as
 `approved_by` on the run the approval starts, and the card's `card` query keeps
 the decision log.
+
+### Telling the platform's move from a person's move
+
+The platform moves cards too, and it does it with the workspace's board
+credential. In a workspace using a static token that credential belongs to a
+person's account, so the board reports the platform's move as
+`actor_type: User` under that login: the board alone cannot tell a person's move
+from the platform's, and neither can the gate.
+
+What makes that safe is that the platform's own move never crosses a gate:
+
+- The only board writer in the platform is the run handoff. Nothing else calls
+  the board's move.
+- A run's handoff moves a card only while the card is still in the column the
+  run started in. A card a person moved is left where the person put it, and the
+  comment says which column that was.
+- A run never starts in a human column, because a human stage parks the card
+  instead of starting work. So no handoff has a gate column as its start, and a
+  move out of a gate column is always a person's.
+
+A person can read the same three facts off the card: the platform's move arrives
+with a comment on the card naming the run, its status and the column it moved
+the card to; a move the platform declined says "the run moved nothing" and names
+the column the person used; and a card that left the column its run started in
+has a comment from that run saying so. Anything else that moves a card is
+someone's own action on the board.
 
 ### What the gate does not do
 
@@ -137,9 +187,13 @@ written before attempts reads as attempt 1; nothing is rewritten.
 
 A run's failure lands the card on its stage's effective failure column: the
 stage's `on_failure` when it names one, and the workspace's `failure_column`
-otherwise. That column is pinned on the run when it is created, and the card
-reads the same two values when it classifies the delivery that follows, so the
-run and the card cannot disagree about where a failure goes.
+otherwise. The card passes the column it will classify the run's outcome against
+in the request that starts the run, and the run pins that value instead of
+resolving it from the snapshot it is created with. So a squad published between
+the card's first delivery and the run's create cannot make the card and the run
+read different failure columns: they pin one value, at one moment, and both
+carry it. A create that no card asked for - the public run API - pins the stage's
+value from the snapshot it resolves.
 
 The delivery that follows a stage is classified as data, in this order:
 
@@ -154,9 +208,15 @@ Either rework bumps the attempt and starts the target stage under the new one.
 At `limits.max_attempts` the card refuses before any side effect: nothing
 starts, the run that asked for the rework has already been paid for, one comment
 says which stage and cap stopped it, and the card records `ReworkStop`. A card
-that stopped stays stopped: later deliveries start nothing and say nothing new.
-A person raises `limits.max_attempts` in `squad.yaml` or moves the card on to a
-stage this attempt has not run.
+that stopped does not rework again: a later delivery that would be a rework
+starts nothing and says nothing new. It can still advance: a person who moves
+the card on to a stage this attempt has not run gets that stage's run, because
+moving forward is a person's decision rather than another round trip.
+
+The cap is pinned on the card when it starts, with the squad it was started
+with, so raising `limits.max_attempts` in `squad.yaml` does not lift it for a
+card that is already running. The way out for a stopped card is the one above:
+a person moves it on.
 
 ### The card reads its outcome from the board, not from the run store
 

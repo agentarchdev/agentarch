@@ -23,11 +23,17 @@ const (
 	// patchChildSettlement gates the charge-on-finish settlement and the start
 	// that reads the platform's facts instead of an error's type.
 	patchChildSettlement = "slice-3-child-settlement"
-	// patchGate gates parking at a human stage and judging the move out of it.
-	patchGate = "slice-4-gate"
 	// patchRework gates the attempt keys and the failure-or-rejection rework.
 	patchRework = "slice-4-rework"
 )
+
+// The gate is deliberately not one of them. A gate only issues work for a
+// column the card was started with, and the columns a card is started with are
+// pinned in its input: a history recorded before human stages existed has no
+// human column to reach the gate with, so replaying it takes the same branches
+// with the gate in place. Gating it behind a version would exempt exactly the
+// cards the migration row promises to protect: a card recorded before the slice
+// that is sitting in a human column today would accept any move out of it.
 
 // getVersion is workflow.GetVersion. It is a variable so a test can drive the
 // branch a pre-slice history takes: the test environment records the markers on
@@ -40,7 +46,6 @@ var getVersion = workflow.GetVersion
 // fresh execution rather than for the card.
 type cardPatches struct {
 	childSettlement bool
-	gate            bool
 	rework          bool
 }
 
@@ -57,7 +62,6 @@ func askVersion(ctx workflow.Context, id string) int {
 func storedPatches(state *CardState) cardPatches {
 	return cardPatches{
 		childSettlement: settlementPatched(state),
-		gate:            state.GatePatch == 1,
 		rework:          state.ReworkPatch == 1,
 	}
 }
@@ -92,7 +96,6 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 	// question; every handoff carries the answers in the state it passes on.
 	if in.State == nil {
 		state.ChildSettlement = askVersion(ctx, patchChildSettlement)
-		state.GatePatch = askVersion(ctx, patchGate)
 		state.ReworkPatch = askVersion(ctx, patchRework)
 	}
 	patches := storedPatches(&state)
@@ -118,7 +121,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if childrenTimer == nil && childrenLive(state) {
 			childrenTimer = workflow.NewTimer(ctx, childPollInterval)
 		}
-		if gateTimer == nil && patches.gate && reminderDue(state, in) {
+		if gateTimer == nil && reminderDue(state, in) {
 			gateTimer = workflow.NewTimer(ctx, reminderWait(ctx, state, in))
 		}
 		// A selector on the workflow's own cancellation lets the card retire
@@ -213,21 +216,26 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 
 	column := event.To
 
-	// A parked card judges the move before anything else. A refusal has to
-	// answer the delivery even when the target column has no stage, and an
-	// approval has to be recorded before the run it unlocks begins.
+	// A delivery that leaves a human stage is judged before anything else, and
+	// so is one that arrives while the card is parked: a refusal has to answer
+	// even when the target column has no stage, and an approval has to be
+	// recorded before the run it unlocks begins. The gate decides whether it
+	// applies from the card's own stage, not from a park record, so a mask a
+	// dropped delivery never posted is still a gate.
+	// The gate is judged for every card, including one recorded before it
+	// existed: the migration row promises that a card sitting in a human column
+	// gets its next move out checked against that column's approvers, and a
+	// version-guarded gate would exempt exactly that card.
 	var approvedBy string
-	if patches.gate && state.Gate != nil {
-		approval, handled, err := gateMove(ctx, state, in, event)
-		if err != nil {
-			return err
-		}
-		if handled {
-			return nil
-		}
-		if approval != nil {
-			approvedBy = approval.By
-		}
+	approval, handled, err := gateMove(ctx, state, in, event)
+	if err != nil {
+		return err
+	}
+	if handled {
+		return nil
+	}
+	if approval != nil {
+		approvedBy = approval.By
 	}
 
 	policy, configured := in.Columns[column]
@@ -267,13 +275,16 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	// shows where the card is and the next event can be judged against it.
 	state.Stage = column
 	state.Events++
+	// The card's first round of work is attempt 1, and it says so from the
+	// moment it enters a stage: a reader comparing the card's attempt with its
+	// run's should not have to know that a zero in the card means one.
+	if state.Attempt < 1 {
+		state.Attempt = 1
+	}
 	attempt := currentAttempt(*state)
 
 	switch policy.Stage.Action {
 	case factory.SquadActionHuman:
-		if !patches.gate {
-			return nil
-		}
 		// A gate parks the card and says who can let it through. It starts
 		// nothing itself: the person's move out is the approval, and the run
 		// the move starts records them.
@@ -324,15 +335,20 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	// also its workflow id. Reading it from the state keeps it identical in a
 	// test, where the execution id is the harness's own.
 	claimID := state.ClaimID
+	// The card pins the failure column it will classify this run's outcome
+	// against, so the run lands where the card reads a failure even if the squad
+	// is published again while the run is live.
+	failure, _ := failureColumn(in, column)
 	if err := workflow.ExecuteActivity(actx, (*Activities).StartRun, StartRunRequest{
-		Card:       in.Card,
-		Stage:      column,
-		Role:       policy.Stage.Role,
-		Agent:      agent,
-		ClaimID:    claimID,
-		DeliveryID: event.DeliveryID,
-		Attempt:    attempt,
-		ApprovedBy: approvedBy,
+		Card:          in.Card,
+		Stage:         column,
+		Role:          policy.Stage.Role,
+		Agent:         agent,
+		ClaimID:       claimID,
+		DeliveryID:    event.DeliveryID,
+		Attempt:       attempt,
+		ApprovedBy:    approvedBy,
+		FailureColumn: failure,
 	}).Get(actx, &started); err != nil {
 		return err
 	}

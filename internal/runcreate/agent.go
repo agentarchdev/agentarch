@@ -43,17 +43,22 @@ type resolvedAgent struct {
 // boardConfig copies the workspace's board mapping into the run's start
 // request. Nil when the workspace declares no board.
 //
-// The failure column is the stage's own on_failure when it names one, and the
-// workspace's failure column otherwise. Pinning it here is what makes a failure
-// land where the stage said: the card reads the same two values when it
-// classifies the delivery that follows, so the two cannot disagree.
-func (r resolvedAgent) boardConfig(stage string) *runs.BoardConfig {
+// The failure column is the one the caller pinned when it has one, and the
+// stage's own on_failure or the workspace's failure column otherwise. A card
+// pins the value it will classify the run's failure against, so a squad
+// published between the card's first delivery and this create cannot make the
+// run land where the card does not read a failure. A public create pins nothing
+// and resolves the stage here, from the snapshot it is being created with.
+func (r resolvedAgent) boardConfig(stage, pinned string) *runs.BoardConfig {
 	if r.board == nil {
 		return nil
 	}
-	failure := r.board.FailureColumn
-	if target := r.failureColumn(stage); target != "" {
-		failure = target
+	failure := strings.TrimSpace(pinned)
+	if failure == "" {
+		failure = r.board.FailureColumn
+		if target := r.failureColumn(stage); target != "" {
+			failure = target
+		}
 	}
 	return &runs.BoardConfig{
 		Provider:      r.board.Provider,

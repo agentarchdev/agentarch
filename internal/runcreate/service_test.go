@@ -435,7 +435,7 @@ func TestAStagesFailureColumnIsPinnedOnTheRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveAgent() unexpected error: %v", err)
 	}
-	board := resolved.boardConfig("In Progress")
+	board := resolved.boardConfig("In Progress", "")
 	if board == nil {
 		t.Fatal("boardConfig() = nil, want the workspace's board")
 	}
@@ -450,7 +450,21 @@ func TestAStagesFailureColumnIsPinnedOnTheRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveAgent() unexpected error: %v", err)
 	}
-	if got := resolved.boardConfig("Review").FailureColumn; got != "Blocked" {
+	if got := resolved.boardConfig("Review", "").FailureColumn; got != "Blocked" {
 		t.Fatalf("failure column = %q, want the workspace's failure_column", got)
+	}
+
+	// A card passes the column it will classify the run's failure against, and
+	// the run pins that value even when the current snapshot disagrees: a squad
+	// published between the card's first delivery and this create cannot make
+	// the run land where the card does not read a failure.
+	resolved, err = svc.resolveAgent(context.Background(), Request{
+		WorkspaceID: "ws", Agent: "coder", Stage: "In Progress", FailureColumn: "Blocked",
+	})
+	if err != nil {
+		t.Fatalf("resolveAgent() unexpected error: %v", err)
+	}
+	if got := resolved.boardConfig("In Progress", "Blocked").FailureColumn; got != "Blocked" {
+		t.Fatalf("failure column = %q, want the card's pinned column, not the snapshot's", got)
 	}
 }

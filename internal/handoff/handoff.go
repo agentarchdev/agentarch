@@ -75,16 +75,33 @@ type Request struct {
 	// PullRequest is the draft pull request the run opened, when one exists.
 	// It is read back from the wrapper's marker by the workflow.
 	PullRequest *PullRequest
+	// StartedColumn is the column the card was in when the run started, which
+	// is the stage the run served. Empty for a run that does not serve a card
+	// stage, such as a public create or a child run.
+	//
+	// A card still there is the run's to move. A card somewhere else has been
+	// moved by a person while the run was live, and that move wins: the handoff
+	// records the intent and moves nothing, so a slow run cannot drag a card
+	// back out of the review a person put it in.
+	StartedColumn string
+	// KeptByPerson is the column the handoff found the card in when it declined
+	// to move it. Handoff fills it; a caller does not set it.
+	KeptByPerson string
 }
 
 // Outcome records what the handoff did, for the workflow log and for tests.
 type Outcome struct {
-	// Column is the column the card should now be in.
+	// Column is the column the run asked the card to be in.
 	Column string
 	// Moved reports whether a move was attempted.
 	Moved bool
 	// Commented reports whether a comment was attempted.
 	Commented bool
+	// Kept reports that the run found the card somewhere other than the column
+	// the run started in and left it there: a person's move outranks the run's.
+	Kept bool
+	// Found is the column the card was in when the handoff read it.
+	Found string
 }
 
 // Tokens turns a workspace's credentials into a usable token.
@@ -204,7 +221,15 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 			req.Ref.Item,
 		)
 	}
-	if item.Column != column {
+	outcome.Found = item.Column
+	// A card that moved while the run was live belongs to the person who moved
+	// it. The run's own status still lands in the comment, so the board says
+	// what the work did; the column is not overwritten.
+	if started := strings.TrimSpace(req.StartedColumn); started != "" && item.Column != started {
+		outcome.Kept = true
+		req.KeptByPerson = item.Column
+	}
+	if item.Column != column && !outcome.Kept {
 		if err := adapter.Move(ctx, req.Ref, column); err != nil {
 			return outcome, classify(fmt.Errorf("move card %s to %q: %w", req.Ref.Item, column, err))
 		}
@@ -380,6 +405,13 @@ func Body(req Request) string {
 	fmt.Fprintf(&b, "- Workspace: `%s`\n", req.WorkspaceID)
 	if req.BudgetUSD > 0 {
 		fmt.Fprintf(&b, "- Budget: $%.4f\n", req.BudgetUSD)
+	}
+	if req.KeptByPerson != "" {
+		fmt.Fprintf(&b,
+			"- The card is in `%s`, not the column this run started in, so the run moved nothing: "+
+				"a person moved it while the run was live, and their move wins.\n",
+			req.KeptByPerson,
+		)
 	}
 	if req.PullRequest != nil && req.PullRequest.URL != "" {
 		fmt.Fprintf(&b, "- Pull request: <%s>\n", req.PullRequest.URL)

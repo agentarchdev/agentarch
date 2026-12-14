@@ -79,6 +79,12 @@ type StartRunRequest struct {
 	// ApprovedBy names the person who let the card through the gate that
 	// unlocked this run. Empty when no gate was crossed.
 	ApprovedBy string
+	// FailureColumn is the column the card will read this run's failure
+	// against, pinned on the card with the squad it was started with. The run
+	// pins the same value, so a squad published between the card's first
+	// delivery and this create cannot make the run land somewhere the card does
+	// not recognize as failure.
+	FailureColumn string
 }
 
 // Start states. A start reports what exists, not what an error suggests.
@@ -189,18 +195,19 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		budget = &req.BudgetUSD
 	}
 	request := runcreate.Request{
-		WorkspaceID: req.Card.Workspace,
-		ProjectID:   req.Card.Project,
-		SpecID:      req.Card.Item,
-		Agent:       req.Agent,
-		BudgetUSD:   budget,
-		ExternalRef: reference,
-		Stage:       req.Stage,
-		Role:        req.Role,
-		Parent:      req.Parent,
-		ClaimID:     req.ClaimID,
-		Attempt:     req.Attempt,
-		ApprovedBy:  req.ApprovedBy,
+		WorkspaceID:   req.Card.Workspace,
+		ProjectID:     req.Card.Project,
+		SpecID:        req.Card.Item,
+		Agent:         req.Agent,
+		BudgetUSD:     budget,
+		ExternalRef:   reference,
+		Stage:         req.Stage,
+		Role:          req.Role,
+		Parent:        req.Parent,
+		ClaimID:       req.ClaimID,
+		Attempt:       req.Attempt,
+		ApprovedBy:    req.ApprovedBy,
+		FailureColumn: req.FailureColumn,
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {

@@ -39,6 +39,10 @@ type HandoffRequest struct {
 	PullRequest *handoff.PullRequest `json:"pull_request,omitempty"`
 	// Coding marks a run that implements a card and may open a pull request.
 	Coding bool `json:"coding,omitempty"`
+	// StartedColumn is the card column the run started in, which is the stage
+	// the run served. Empty for a run that serves no card stage: a public create
+	// and a child run both leave the column alone.
+	StartedColumn string `json:"started_column,omitempty"`
 }
 
 // HandoffOutcome is what the activity reports back, for the workflow log and
@@ -47,6 +51,10 @@ type HandoffOutcome struct {
 	Column    string `json:"column"`
 	Moved     bool   `json:"moved"`
 	Commented bool   `json:"commented"`
+	// Kept reports that the card was moved by a person while the run was live,
+	// so the run left its column alone. Found is the column it found.
+	Kept  bool   `json:"kept,omitempty"`
+	Found string `json:"found,omitempty"`
 }
 
 // handoffRequest builds the activity input from the workflow input and the run
@@ -73,6 +81,18 @@ func handoffRequest(in Input, run runs.Run) HandoffRequest {
 		req.Board = in.ExternalRef.Board
 		req.Item = in.ExternalRef.Item
 	}
+	// Only a run the card started for its own stage owns that column. A child
+	// run serves a task under a card, and the column it names is the parent
+	// card's stage, not a column the child card is in, so it carries no start
+	// column: the handoff moves the card it was given, which is the child's own.
+	//
+	// A run for a human stage never reaches here either: a human stage parks the
+	// card instead of starting work. That is what keeps the platform's own move
+	// from ever being a move out of a gate column, even though its board token
+	// belongs to a person's account.
+	if strings.TrimSpace(in.Parent) == "" {
+		req.StartedColumn = strings.TrimSpace(in.Stage)
+	}
 	if in.Board != nil {
 		req.ProjectNumber = in.Board.ProjectNumber
 		req.SuccessColumn = in.Board.SuccessColumn
@@ -84,14 +104,15 @@ func handoffRequest(in Input, run runs.Run) HandoffRequest {
 // toHandoff translates the activity input into the handoff package's request.
 func (r HandoffRequest) toHandoff() handoff.Request {
 	req := handoff.Request{
-		WorkspaceID: r.WorkspaceID,
-		Provider:    r.Provider,
-		Ref:         board.ItemRef{Board: r.Board, Item: r.Item},
-		Status:      r.Status,
-		RunID:       r.RunID,
-		BudgetUSD:   r.BudgetUSD,
-		Coding:      r.Coding,
-		PullRequest: r.PullRequest,
+		WorkspaceID:   r.WorkspaceID,
+		Provider:      r.Provider,
+		Ref:           board.ItemRef{Board: r.Board, Item: r.Item},
+		Status:        r.Status,
+		RunID:         r.RunID,
+		BudgetUSD:     r.BudgetUSD,
+		Coding:        r.Coding,
+		PullRequest:   r.PullRequest,
+		StartedColumn: r.StartedColumn,
 	}
 	// A run created before board settings were pinned has an empty project
 	// number and uses the deprecated ConfigMap fallback.

@@ -299,7 +299,9 @@ func TestAdvanceToAnUnrunStageDoesNotBumpTheAttempt(t *testing.T) {
 		gateEvent("d2", "development", "later", "pm", "User"),
 	}, acts)
 
-	if state.Attempt != 0 || currentAttempt(state) != 1 {
+	// The card writes the attempt it is on, so a reader comparing it with the
+	// run it started sees the same number: 1 on both, never 0 on one.
+	if state.Attempt != 1 || currentAttempt(state) != 1 {
 		t.Fatalf("attempt = %d, want the first attempt", state.Attempt)
 	}
 	if len(state.Reworks) != 0 || state.ReworkStop != nil {
@@ -406,7 +408,6 @@ func TestACardRecordedBeforeAttemptsStartsTheNewAttemptUnderANewKey(t *testing.T
 		// The patch answers travel with the state, so this card has them: it is
 		// a card created after the change whose run keys predate attempts.
 		ChildSettlement: 1,
-		GatePatch:       1,
 		ReworkPatch:     1,
 		ClaimID:         "card-ws-7-PVTI_1",
 		Stage:           "development",
@@ -438,17 +439,21 @@ func TestACardRecordedBeforeAttemptsStartsTheNewAttemptUnderANewKey(t *testing.T
 // A pre-slice card has no rework: the move its stage fails into is an ordinary
 // advance, and no attempt is recorded.
 func TestACardRecordedBeforeTheReworkAdvances(t *testing.T) {
-	withLegacyPatches(t)
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
+	in := reworkInput()
+	in.State = preSliceState(t)
 
-	state := runQueryCard(t, reworkInput(), []CardEvent{
+	state := runQueryCard(t, in, []CardEvent{
 		gateEvent("d1", "intake", "development", "pm", "User"),
 		gateEvent("d2", "development", "blocked", "pm", "User"),
 	}, acts)
 
-	if state.Attempt != 0 {
-		t.Fatalf("attempt = %d, want no attempt for a card recorded before it", state.Attempt)
+	// The pre-slice card takes no rework, and it still records the attempt it
+	// is on: the number is how every per-attempt key is read, and a card that
+	// left it at zero would read as anything a later reader guessed.
+	if state.Attempt != 1 {
+		t.Fatalf("attempt = %d, want the first attempt for a card recorded before the rework", state.Attempt)
 	}
 	if len(state.Reworks) != 0 || state.ReworkStop != nil {
 		t.Fatalf("reworks = %+v stop = %+v, want the pre-slice path", state.Reworks, state.ReworkStop)

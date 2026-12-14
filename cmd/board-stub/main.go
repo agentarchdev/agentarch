@@ -75,6 +75,10 @@ var options = []option{
 	{ID: "OPT_progress", Name: "In Progress"},
 	{ID: "OPT_review", Name: "Review"},
 	{ID: "OPT_blocked", Name: "Blocked"},
+	// A gate nobody is named on. The acceptance uses it to prove an empty
+	// approvers list still refuses an account the provider does not call a
+	// person; a real project only needs the options its squad names.
+	{ID: "OPT_signoff", Name: "Sign-off"},
 }
 
 // newState starts the stub with one card. The item id is a parameter so the

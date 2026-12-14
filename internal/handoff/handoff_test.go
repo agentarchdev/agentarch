@@ -347,6 +347,87 @@ func TestHandoffSkipsAMoveThatWouldChangeNothing(t *testing.T) {
 	}
 }
 
+// pinnedService wires a handoff for a run that carries its mapping, so only the
+// Secret is read.
+func pinnedService(b *fakeBoard) *Service {
+	return &Service{
+		Configs: &fakeProvider{ws: workspace()},
+		Secrets: &fakeCredentials{creds: boardconfig.Credentials{Token: "secret"}},
+		Tokens:  &fakeTokens{token: "tok"},
+		NewBoard: func(boardconfig.Workspace, string) board.Board {
+			return b
+		},
+	}
+}
+
+// A person's move outranks a run's: a card that left the column its run started
+// in was moved by a person while the run was live, so the handoff records what
+// it would have done and moves nothing. This is also what keeps the platform
+// from dragging a card back out of the review a person put it in.
+func TestHandoffKeepsACardAPersonMovedWhileTheRunWasLive(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Ref: request().Ref, Column: "Todo"}}
+	req := pinnedRequest()
+	req.StartedColumn = "In Progress"
+
+	outcome, err := pinnedService(b).Handoff(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	if !outcome.Kept || outcome.Moved {
+		t.Fatalf("outcome = %+v, want the move kept", outcome)
+	}
+	if outcome.Found != "Todo" {
+		t.Fatalf("found = %q, want the column the person moved the card to", outcome.Found)
+	}
+	if len(b.moves) != 0 {
+		t.Fatalf("moves = %v, want a person's move to win", b.moves)
+	}
+	if len(b.comments) != 1 {
+		t.Fatalf("comments = %d, want the run to still report", len(b.comments))
+	}
+	body := b.comments[0]
+	if !strings.Contains(body, "`Todo`") || !strings.Contains(body, "moved nothing") {
+		t.Fatalf("comment does not say the run moved nothing:\n%s", body)
+	}
+}
+
+// A card still in the column its run started in is the run's to move, and the
+// outcome says what the handoff found.
+func TestHandoffMovesACardStillInItsStartedColumn(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Ref: request().Ref, Column: "In Progress"}}
+	req := pinnedRequest()
+	req.StartedColumn = "In Progress"
+
+	outcome, err := pinnedService(b).Handoff(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	if outcome.Kept || !outcome.Moved {
+		t.Fatalf("outcome = %+v, want the run to move its own card", outcome)
+	}
+	if outcome.Found != "In Progress" {
+		t.Fatalf("found = %q, want the started column", outcome.Found)
+	}
+	if len(b.moves) != 1 || b.moves[0] != "Review" {
+		t.Fatalf("moves = %v, want one move to Review", b.moves)
+	}
+}
+
+// A run that serves no card stage - a public create, or a run whose card is not
+// the one it reports to - carries no started column, and the handoff moves the
+// card it was given.
+func TestHandoffMovesWhenTheRunCarriesNoStartedColumn(t *testing.T) {
+	b := &fakeBoard{item: board.Item{Ref: request().Ref, Column: "In Progress"}}
+
+	outcome, err := pinnedService(b).Handoff(context.Background(), pinnedRequest())
+	if err != nil {
+		t.Fatalf("handoff: %v", err)
+	}
+	if outcome.Kept || !outcome.Moved {
+		t.Fatalf("outcome = %+v, want the move", outcome)
+	}
+}
+
 func TestHandoffFailsWhenTheCardBelongsToAnotherProject(t *testing.T) {
 	provider := &fakeProvider{ws: workspace()}
 	req := request()

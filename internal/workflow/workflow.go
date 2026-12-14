@@ -360,7 +360,8 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 				sdkworkflow.GetLogger(ctx).Error("board handoff", "error", handoffErr)
 			} else {
 				sdkworkflow.GetLogger(ctx).Info("board handoff",
-					"column", outcome.Column, "moved", outcome.Moved, "commented", outcome.Commented)
+					"column", outcome.Column, "moved", outcome.Moved, "commented", outcome.Commented,
+					"kept", outcome.Kept, "found", outcome.Found)
 			}
 		}
 

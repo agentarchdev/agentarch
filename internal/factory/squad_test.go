@@ -369,6 +369,70 @@ func TestSquadRefusesASelfFailureEdge(t *testing.T) {
 	}
 }
 
+// A column name is part of every per-attempt key, so a name that contains the
+// separator is refused when the file is published rather than misread when the
+// card reworks.
+func TestSquadRefusesAColumnWithTheAttemptSeparator(t *testing.T) {
+	squad := strings.Replace(validSquad, `  - column: qa
+    action: agent
+    role: writer
+    priority: 20
+    on_failure: development`, `  - column: qa/2
+    action: agent
+    role: writer
+    priority: 20
+    on_failure: development`, 1)
+	root := writeTree(t, squadFiles(squad))
+	_, err := Load(root, LoadOptions{})
+	if err == nil {
+		t.Fatal("Load() accepted a column that contains the attempt separator")
+	}
+	if !strings.Contains(err.Error(), "stages[2].column") ||
+		!strings.Contains(err.Error(), "must not contain") {
+		t.Fatalf("error does not name the column and the rule:\n%v", err)
+	}
+}
+
+// The same approver twice is one approver: the file said the same thing twice.
+func TestSquadRefusesAnApproverRepeatedWithoutCase(t *testing.T) {
+	squad := strings.Replace(validSquad,
+		"    approvers:\n      - alice\n",
+		"    approvers:\n      - alice\n      - Alice\n", 1)
+	root := writeTree(t, squadFiles(squad))
+	_, err := Load(root, LoadOptions{})
+	if err == nil {
+		t.Fatal("Load() accepted the same approver twice")
+	}
+	if !strings.Contains(err.Error(), "approvers[1]") ||
+		!strings.Contains(err.Error(), "repeats") {
+		t.Fatalf("error does not name the repeated approver:\n%v", err)
+	}
+}
+
+// A list of names that differ is kept as it is, in the order the file gave.
+func TestSquadKeepsDistinctApprovers(t *testing.T) {
+	squad := strings.Replace(validSquad,
+		"    approvers:\n      - alice\n",
+		"    approvers:\n      - alice\n      - bob\n", 1)
+	root := writeTree(t, squadFiles(squad))
+	loaded, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() refused two distinct approvers: %v", err)
+	}
+	if len(loaded.Workspaces) != 1 {
+		t.Fatalf("workspaces = %d, want the fixture's one", len(loaded.Workspaces))
+	}
+	var approvers []string
+	for _, stage := range loaded.Workspaces[0].Squad.Stages {
+		if stage.Column == "review" {
+			approvers = stage.Approvers
+		}
+	}
+	if len(approvers) != 2 || approvers[0] != "alice" || approvers[1] != "bob" {
+		t.Fatalf("approvers = %v, want both names in order", approvers)
+	}
+}
+
 func TestSquadRefusesApproversOnANonHumanStage(t *testing.T) {
 	squad := strings.Replace(validSquad, `  - column: development
     action: agent

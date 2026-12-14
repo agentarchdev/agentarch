@@ -252,6 +252,15 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 		case column == "":
 			errs = append(errs, fieldError(file, field+".column", "is required"))
 			valid = false
+		case strings.Contains(column, "/"):
+			// Every per-attempt record is keyed "<column>/<attempt>", so a
+			// column that itself contains a slash is read as another column's
+			// attempt: stage "Review/2" at attempt 1 and stage "Review" at
+			// attempt 2 would share one key, and one of them would read the
+			// other's run as its own.
+			errs = append(errs, fieldError(file, field+".column",
+				"must not contain %q: attempt keys are written \"<column>/<attempt>\"", "/"))
+			valid = false
 		case stage.Priority < 0:
 			errs = append(errs, fieldError(file, field+".priority",
 				"must be zero or positive, got %d", stage.Priority))
@@ -286,12 +295,26 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 				valid = false
 			}
 		case SquadActionHuman:
+			names := make(map[string]int, len(stage.Approvers))
 			for approverIndex, approver := range stage.Approvers {
-				if strings.TrimSpace(approver) == "" {
+				name := strings.TrimSpace(approver)
+				if name == "" {
 					errs = append(errs, fieldError(file,
 						fmt.Sprintf("%s.approvers[%d]", field, approverIndex), "must not be empty"))
 					valid = false
+					continue
 				}
+				// Two entries that differ only in case are one approver. Refuse
+				// the duplicate rather than keeping one of them: the file said
+				// the same thing twice, and the digest should say it once.
+				if first, ok := names[strings.ToLower(name)]; ok {
+					errs = append(errs, fieldError(file,
+						fmt.Sprintf("%s.approvers[%d]", field, approverIndex),
+						"repeats approvers[%d] (%q); names are compared without case", first, name))
+					valid = false
+					continue
+				}
+				names[strings.ToLower(name)] = approverIndex
 			}
 		case "":
 			errs = append(errs, fieldError(file, field+".action",
