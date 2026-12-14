@@ -153,6 +153,14 @@ func (GitHub) Decode(deliveryID string, body []byte, now time.Time) (Result, err
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return Result{}, fmt.Errorf("webhook: decode payload: %w", err)
 	}
+	// The action is read before anything else, because a delivery that is not a
+	// column change need not carry a project at all: GitHub's `created` and
+	// `deleted` items name no project number, and answering them as malformed
+	// marks a healthy hook as failing in the repository's delivery log. The
+	// handler treats this sentinel as accepted-and-ignored.
+	if payload.Action != "" && payload.Action != "edited" {
+		return Result{}, fmt.Errorf("%w: action %q", ErrNotAColumnChange, payload.Action)
+	}
 	// A real delivery names the project only inside the change; the top-level
 	// field is for hand-written payloads.
 	project := strings.TrimSpace(payload.ProjectNumber)
@@ -172,9 +180,6 @@ func (GitHub) Decode(deliveryID string, body []byte, now time.Time) (Result, err
 	}
 	if item == "" {
 		return Result{}, errors.New("webhook: projects_v2_item has no item id")
-	}
-	if payload.Action != "" && payload.Action != "edited" {
-		return Result{}, fmt.Errorf("%w: action %q", ErrNotAColumnChange, payload.Action)
 	}
 	change := payload.Changes.FieldValue
 	if change.FieldName != "" && !strings.EqualFold(change.FieldName, "Status") {

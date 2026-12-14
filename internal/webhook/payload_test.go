@@ -231,6 +231,21 @@ func TestGitHubDecodeFallsBackToTheContentNode(t *testing.T) {
 	}
 }
 
+// GitHub sends an item event for every change to a card, not just a column
+// change, and the created and deleted shapes carry no project number at all.
+// Those deliveries are accepted and ignored; answering them as malformed marks
+// a healthy hook as failing in the repository's delivery log. The live proof on
+// 2026-12-14 saw exactly that: `created` answered 400 and `edited` 202 on the
+// same hook.
+func TestGitHubDecodeIgnoresAnItemEventThatIsNotAColumnChange(t *testing.T) {
+	body := `{"action":"created","projects_v2_item":{"node_id":"PVTI_1",` +
+		`"content":{"node_id":"I_1"}},"sender":{"login":"bolacha","type":"User"}}`
+	_, err := (GitHub{}).Decode("d-created", []byte(body), time.Now())
+	if !errors.Is(err, ErrNotAColumnChange) {
+		t.Fatalf("Decode(created) = %v, want ErrNotAColumnChange so the hook answers 202", err)
+	}
+}
+
 func TestGitHubDecodeRefusesWhatItCannotRoute(t *testing.T) {
 	now := time.Now()
 	tests := []struct {
