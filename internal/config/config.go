@@ -206,6 +206,14 @@ func GitHubWebhookSecret() (string, error) {
 	return serviceToken("GITHUB_WEBHOOK_SECRET")
 }
 
+// GitHubPullWebhookSecret returns GITHUB_PULL_WEBHOOK_SECRET, the HMAC secret
+// the pull-request hook verifies. It is separate from the board hook's secret
+// so rotating or disabling one route does not affect the other. Empty leaves
+// POST /v1/hooks/github/pull answering 503.
+func GitHubPullWebhookSecret() (string, error) {
+	return serviceToken("GITHUB_PULL_WEBHOOK_SECRET")
+}
+
 // BoardProvider returns BOARD_PROVIDER. Empty means the deployment lands no
 // handoffs, which is what a stack without a board runs.
 func BoardProvider() (string, error) {

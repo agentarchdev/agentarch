@@ -386,9 +386,11 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
 - **No claim or lease on a card.** Two runs can name the same card and both
   move it. GitHub's update carries no precondition, so the platform cannot
   detect the race or decide which run owns the card.
-- **No webhook ingress and no card-initiated runs.** This slice is outbound
-  only: a terminal run moves its card. Nothing reads a card to start a run and
-  nothing verifies a webhook signature.
+- **Webhook ingress is limited to board signals and pull-request rejection
+  records.** The board hook wakes a card workflow after an HMAC check; the pull
+  hook records a rejection signal and starts a lesson or retirement workflow by
+  a deterministic id. Neither handler reads a card to start a run, calls
+  GitHub, or creates a pod.
 - **The move and the comment are not atomic, and a retried comment can
   duplicate.** A lost response can leave a comment that the next attempt does
   not see in the first 100 comments. The run id in the body is the marker a
@@ -408,6 +410,64 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
   Concurrent-writer behaviour, read-after-write visibility for comments under
   an App token, and rate-limit responses are not recorded; the automated check
   exercises a stub that answers the same GraphQL shapes.
+
+## Durable run metadata and pull-request ingress
+
+A coding run writes a create-only, non-secret metadata ConfigMap in the
+control-plane namespace before its workflow starts. The object is
+`agentarch-run-<sha256(run_id)[:16]>`, labelled `agentarch/run=metadata`, with
+the JSON record under the `record` key. It carries the join facts (workspace,
+repository, agent, model, stage, role, claim, attempt, parent, card reference,
+config version, budget) and bounded plan context (`plan_summary`,
+`task_titles`, `brief_digest`, `turn_reason`); it holds no virtual key, token,
+checkout, card body, or log. A metadata write failure is cleaned up like a
+failed workflow start: the run key is revoked and the run record discarded. A
+replayed create ensures the metadata exists without overwriting the first
+record. Records are kept for 90 days and a best-effort hourly pruner deletes
+expired ones by annotation.
+
+The lesson loop's inbound surface is `POST /v1/hooks/github/pull`, configured
+with the optional `GITHUB_PULL_WEBHOOK_SECRET` (chart Secret key
+`githubPullWebhookSecret`). Absent, the route answers 503. A signed delivery
+is capped at 1 MiB, requires `X-GitHub-Delivery`, and is verified with HMAC
+before decoding. The handler accepts and ignores unrelated events, other pull
+actions, `COMMENTED`/`APPROVED` reviews, bot/organization authors, merged
+closes, and pull requests it cannot join. It does no GitHub network call, model
+call, or pod work.
+
+`pull_request_review/submitted` with `CHANGES_REQUESTED` and a human author, a
+human `pull_request_review/dismissed`, and a human `pull_request/closed` with
+`merged:false` and an empty `merged_at` are joined to a run by the head branch
+`agentarch/run-<run id>` (falling back to the PR body's `- Run:` or
+`Implements ... for AgentArch run` markers). The join reads run metadata, checks
+that the repository matches the PR's base repository, and checks the workspace
+is configured; an unknown or mismatched PR is accepted, logged as
+`pr_not_linked` with its number, and writes no rejection record. A changes
+request whose `commit_id` differs from the PR head is recorded with signal
+disposition `stale` and logged; it starts no lesson. Role comes from metadata,
+falling back to the squad's unique role for the run's agent; an unresolved role
+records `role_unresolved` and starts no lesson.
+
+An eligible delivery writes one create-only signal ConfigMap named from
+`sha256(source + ":" + provider event key)`. For reviews the provider event key
+is the review id, so submission and dismissal share the rejection id
+`R-<uppercase hash>`; for a closed PR it is the PR number. The signal carries
+the delivery id, workspace, run, repository, PR, review, reviewer, time, and
+disposition, with no secret. The handler then starts `LessonWorkflow` (id
+`lesson-<rejection id>`) or, for a dismissal, `LessonRetireWorkflow` (id
+`lesson-retire-<rejection id>`). A repeated start is idempotent, so a retried
+delivery heals a failed start without creating a second execution. Signal and
+workflow failures answer 5xx so GitHub's delivery log shows the failure; a
+redelivery repeats the safe create-only write and start. Rejection signals and
+the records later written by the lesson workflow are retained for 90 days and
+pruned hourly.
+
+The reason/evidence client (`internal/prread`) uses a read-only App token
+scoped to one repository with `pull_requests: read`, `issues: read`, and
+`metadata: read`, caps responses, paginates boundedly, and builds a
+deterministic redacted 32 KiB diff summary. The lesson turn, evidence
+assembly, and draft publisher are registered by later slices; this slice
+defines the durable signals, metadata, and ingress.
 
 ## Runner
 

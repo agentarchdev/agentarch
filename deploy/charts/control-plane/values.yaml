@@ -119,7 +119,8 @@ resources:
     memory: 256Mi
 
 # Name of a pre-created Secret. When empty, the chart renders a Secret from
-# devSecrets (local development only).
+# devSecrets (local development only). Optional keys include
+# githubWebhookSecret (board hook) and githubPullWebhookSecret (pull hook).
 existingSecret: ""
 devSecrets: {}
 

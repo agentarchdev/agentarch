@@ -18,6 +18,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
+	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
@@ -83,6 +84,18 @@ type Deps struct {
 	// HookDecoder turns a verified body into a typed event. Nil uses the
 	// GitHub projects_v2_item decoder.
 	HookDecoder webhook.Decoder
+	// PullHookSecret is the HMAC secret for POST /v1/hooks/github/pull. It is
+	// separate from HookSecret; empty leaves the pull route answering 503.
+	PullHookSecret []byte
+	// RunMeta joins a pull request to the coding run that opened it. Coding
+	// creates write it before starting their workflow.
+	RunMeta runmeta.Recorder
+	// Rejections stores the create-only rejection signal (and, when the
+	// implementation supports it, the role-unresolved rejection record).
+	Rejections RejectionSignalRecorder
+	// LessonStarter starts the lesson or retirement workflow by its
+	// deterministic rejection-id-derived workflow id.
+	LessonStarter LessonStarter
 }
 
 // New builds the run API router. Register /healthz and /version on the
@@ -102,6 +115,7 @@ func New(d Deps) *http.ServeMux {
 			StartupTimeout:          d.StartupTimeout,
 			PolicyMaxTimeoutSeconds: d.PolicyMaxTimeoutSeconds,
 			PolicyMaxBudgetUSD:      d.PolicyMaxBudgetUSD,
+			RunMeta:                 d.RunMeta,
 			Logger:                  d.Logger,
 		})
 	}
@@ -126,6 +140,11 @@ func New(d Deps) *http.ServeMux {
 	// requireAuth.
 	mux.Handle("POST /v1/hooks/github", instrument(
 		d.Metrics, "githubHook", http.HandlerFunc(h.githubHook),
+	))
+	// The pull-request inbound surface for the lesson loop. It has its own
+	// HMAC secret and is likewise outside the user bearer auth.
+	mux.Handle("POST /v1/hooks/github/pull", instrument(
+		d.Metrics, "githubPullHook", http.HandlerFunc(h.githubPullHook),
 	))
 	return mux
 }

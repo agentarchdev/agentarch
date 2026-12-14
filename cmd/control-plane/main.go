@@ -41,7 +41,9 @@ import (
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
+	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 	"github.com/agentarchdev/agentarch/internal/sandbox/k8s"
@@ -513,6 +515,9 @@ func run(logger *slog.Logger) error {
 	projection.Fallback = store
 	projection.Metrics = metricSet
 
+	runMeta := runmeta.K8s{Client: factoryClient, Namespace: namespace}
+	rejections := rejection.K8s{Client: factoryClient, Namespace: namespace}
+
 	// One run-creation service serves both callers: the public POST /v1/runs
 	// handler and the card workflow's start-run activity. A card-started run
 	// therefore passes the same policy and idempotency rules as an API call.
@@ -528,6 +533,7 @@ func run(logger *slog.Logger) error {
 		StartupTimeout:          startupTimeout,
 		PolicyMaxTimeoutSeconds: factoryPolicyTimeout,
 		PolicyMaxBudgetUSD:      factoryPolicyBudget,
+		RunMeta:                 runMeta,
 		Logger:                  logger,
 	})
 
@@ -633,6 +639,13 @@ func run(logger *slog.Logger) error {
 	if hookSecret == "" {
 		logger.Info("github webhook disabled: GITHUB_WEBHOOK_SECRET is unset")
 	}
+	pullHookSecret, err := config.GitHubPullWebhookSecret()
+	if err != nil {
+		return err
+	}
+	if pullHookSecret == "" {
+		logger.Info("github pull webhook disabled: GITHUB_PULL_WEBHOOK_SECRET is unset")
+	}
 
 	mux := httpapi.New(httpapi.Deps{
 		Store:                   store,
@@ -655,6 +668,10 @@ func run(logger *slog.Logger) error {
 		BoardRoutes:             boardRoutes,
 		CardStarter:             &cardworkflow.Starter{Client: temporalClient, TaskQueue: taskQueue},
 		Deliveries:              deliveries,
+		PullHookSecret:          []byte(pullHookSecret),
+		RunMeta:                 runMeta,
+		Rejections:              rejections,
+		LessonStarter:           runworkflow.NewLessonStarter(temporalClient, taskQueue),
 	})
 
 	// The public half of the claims key, for any workload that verifies a
@@ -691,6 +708,10 @@ func run(logger *slog.Logger) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Both durable record families are kept for 90 days. Pruning is best
+	// effort: a failed pass logs and leaves the records for the next hour.
+	go pruneLessonRecords(ctx, logger, runMeta, rejections)
 
 	// The board route index follows the published snapshots. The read at start
 	// may find nothing, because the sync loop publishes after boot, so the
@@ -776,4 +797,34 @@ func run(logger *slog.Logger) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// recordPruneInterval is how often the control plane removes run metadata and
+// lesson-loop records past their 90-day retention.
+const recordPruneInterval = time.Hour
+
+func pruneLessonRecords(ctx context.Context, logger *slog.Logger, runMeta runmeta.K8s, rejections rejection.K8s) {
+	prune := func() {
+		if deleted, err := runMeta.Prune(ctx); err != nil {
+			logger.Error("prune run metadata failed", "error", err)
+		} else if deleted > 0 {
+			logger.Info("pruned run metadata", "deleted", deleted)
+		}
+		if deleted, err := rejections.Prune(ctx); err != nil {
+			logger.Error("prune rejection records failed", "error", err)
+		} else if deleted > 0 {
+			logger.Info("pruned rejection records", "deleted", deleted)
+		}
+	}
+	prune()
+	ticker := time.NewTicker(recordPruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			prune()
+		}
+	}
 }

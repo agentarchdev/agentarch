@@ -22,6 +22,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -189,7 +190,63 @@ type harness struct {
 	workflow *fakeWorkflow
 	metrics  *metrics.Metrics
 	factory  *fakeFactory
+	runMeta  *fakeRunMeta
 	logs     *bytes.Buffer
+}
+
+// fakeRunMeta is the create-only in-memory counterpart of runmeta.K8s.
+type fakeRunMeta struct {
+	mu      sync.Mutex
+	records map[string]runmeta.Record
+	err     error
+}
+
+func newFakeRunMeta() *fakeRunMeta {
+	return &fakeRunMeta{records: map[string]runmeta.Record{}}
+}
+
+func (f *fakeRunMeta) Record(_ context.Context, record runmeta.Record) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return false, f.err
+	}
+	if f.records == nil {
+		f.records = map[string]runmeta.Record{}
+	}
+	if _, exists := f.records[record.RunID]; exists {
+		return false, nil
+	}
+	f.records[record.RunID] = record
+	return true, nil
+}
+
+func (f *fakeRunMeta) Get(_ context.Context, runID string) (runmeta.Record, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return runmeta.Record{}, f.err
+	}
+	record, ok := f.records[runID]
+	if !ok {
+		return runmeta.Record{}, runmeta.ErrNotFound
+	}
+	return record, nil
+}
+
+func (f *fakeRunMeta) set(record runmeta.Record) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.records == nil {
+		f.records = map[string]runmeta.Record{}
+	}
+	f.records[record.RunID] = record
+}
+
+func (f *fakeRunMeta) setError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
 }
 
 // fakeFactory serves one snapshot. The zero value is not usable; newFakeFactory
@@ -338,6 +395,7 @@ func newHarnessWithDeps(t *testing.T, mutate func(*httpapi.Deps)) *harness {
 	runWorkflow := &fakeWorkflow{}
 	metricSet := metrics.New()
 	factoryProvider := newFakeFactory()
+	runMeta := newFakeRunMeta()
 	logs := &bytes.Buffer{}
 	deps := httpapi.Deps{
 		Store:          store,
@@ -350,6 +408,7 @@ func newHarnessWithDeps(t *testing.T, mutate func(*httpapi.Deps)) *harness {
 		InternalAuth:   auth.NewInternal(internalToken),
 		Logger:         slog.New(slog.NewJSONHandler(logs, nil)),
 		Metrics:        metricSet,
+		RunMeta:        runMeta,
 	}
 	if mutate != nil {
 		mutate(&deps)
@@ -357,7 +416,7 @@ func newHarnessWithDeps(t *testing.T, mutate func(*httpapi.Deps)) *harness {
 	handler := httpapi.New(deps)
 	return &harness{
 		handler: handler, store: store, keys: keys, workflow: runWorkflow,
-		metrics: metricSet, factory: factoryProvider, logs: logs,
+		metrics: metricSet, factory: factoryProvider, runMeta: runMeta, logs: logs,
 	}
 }
 

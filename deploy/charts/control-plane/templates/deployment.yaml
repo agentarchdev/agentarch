@@ -93,6 +93,15 @@ spec:
                   name: {{ include "control-plane.secretName" . }}
                   key: githubWebhookSecret
                   optional: true
+            # The pull-request webhook secret used by the lesson loop. It is
+            # separate from the board's secret; absent leaves
+            # POST /v1/hooks/github/pull answering 503.
+            - name: GITHUB_PULL_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "control-plane.secretName" . }}
+                  key: githubPullWebhookSecret
+                  optional: true
             # Dev-only bearer for the user-facing routes. Shared environments
             # replace the dev verifier and leave this key out of the Secret.
             - name: CONTROL_PLANE_DEV_AUTH_TOKEN

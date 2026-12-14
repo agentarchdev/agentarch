@@ -378,6 +378,7 @@ func TestServiceTokens(t *testing.T) {
 		t.Setenv("CONTROL_PLANE_DEV_AUTH_TOKEN", "")
 		t.Setenv("INTERNAL_SERVICE_TOKEN", "")
 		t.Setenv("GITHUB_WEBHOOK_SECRET", "")
+		t.Setenv("GITHUB_PULL_WEBHOOK_SECRET", "")
 		if got, err := DevAuthToken(); err != nil || got != "" {
 			t.Fatalf("DevAuthToken() = %q, %v; want empty, nil", got, err)
 		}
@@ -387,12 +388,16 @@ func TestServiceTokens(t *testing.T) {
 		if got, err := GitHubWebhookSecret(); err != nil || got != "" {
 			t.Fatalf("GitHubWebhookSecret() = %q, %v; want empty, nil", got, err)
 		}
+		if got, err := GitHubPullWebhookSecret(); err != nil || got != "" {
+			t.Fatalf("GitHubPullWebhookSecret() = %q, %v; want empty, nil", got, err)
+		}
 	})
 
 	t.Run("values are returned", func(t *testing.T) {
 		t.Setenv("CONTROL_PLANE_DEV_AUTH_TOKEN", "dev-secret")
 		t.Setenv("INTERNAL_SERVICE_TOKEN", "internal-secret")
 		t.Setenv("GITHUB_WEBHOOK_SECRET", "hook-secret")
+		t.Setenv("GITHUB_PULL_WEBHOOK_SECRET", "pull-hook-secret")
 		if got, err := DevAuthToken(); err != nil || got != "dev-secret" {
 			t.Fatalf("DevAuthToken() = %q, %v; want dev-secret, nil", got, err)
 		}
@@ -401,6 +406,9 @@ func TestServiceTokens(t *testing.T) {
 		}
 		if got, err := GitHubWebhookSecret(); err != nil || got != "hook-secret" {
 			t.Fatalf("GitHubWebhookSecret() = %q, %v; want hook-secret, nil", got, err)
+		}
+		if got, err := GitHubPullWebhookSecret(); err != nil || got != "pull-hook-secret" {
+			t.Fatalf("GitHubPullWebhookSecret() = %q, %v; want pull-hook-secret, nil", got, err)
 		}
 	})
 
@@ -414,6 +422,20 @@ func TestServiceTokens(t *testing.T) {
 			t.Fatalf("error echoed the credential: %v", err)
 		}
 		if !strings.Contains(err.Error(), "CONTROL_PLANE_DEV_AUTH_TOKEN") {
+			t.Fatalf("error does not name the field: %v", err)
+		}
+	})
+
+	t.Run("pull webhook secret rejects whitespace without echoing", func(t *testing.T) {
+		t.Setenv("GITHUB_PULL_WEBHOOK_SECRET", "pull-do-not-print me")
+		_, err := GitHubPullWebhookSecret()
+		if err == nil {
+			t.Fatal("GitHubPullWebhookSecret() with whitespace: want error")
+		}
+		if strings.Contains(err.Error(), "pull-do-not-print") {
+			t.Fatalf("error echoed the credential: %v", err)
+		}
+		if !strings.Contains(err.Error(), "GITHUB_PULL_WEBHOOK_SECRET") {
 			t.Fatalf("error does not name the field: %v", err)
 		}
 	})

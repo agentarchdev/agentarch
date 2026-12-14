@@ -1,0 +1,408 @@
+package httpapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/rejection"
+	"github.com/agentarchdev/agentarch/internal/runmeta"
+	"github.com/agentarchdev/agentarch/internal/webhook"
+)
+
+// LessonStarter starts the lesson loop's workflows. Both methods must use a
+// deterministic workflow id derived from rejectionID:
+//
+//	StartLesson      -> "lesson-" + rejectionID
+//	StartRetire      -> "lesson-retire-" + rejectionID
+//
+// A repeated start of an existing execution is a success, so a redelivery can
+// heal a start that previously failed without creating a second execution.
+type LessonStarter interface {
+	StartLesson(ctx context.Context, rejectionID string) error
+	StartRetire(ctx context.Context, rejectionID string) error
+}
+
+// LessonWorkflowID is the idempotent Temporal workflow id for one rejection's
+// lesson turn.
+func LessonWorkflowID(rejectionID string) string {
+	return "lesson-" + strings.TrimSpace(rejectionID)
+}
+
+// LessonRetireWorkflowID is the idempotent Temporal workflow id for retiring
+// a candidate after a review dismissal. It differs from LessonWorkflowID
+// because a submitted and a dismissed review share the rejection id.
+func LessonRetireWorkflowID(rejectionID string) string {
+	return "lesson-retire-" + strings.TrimSpace(rejectionID)
+}
+
+// RejectionSignalRecorder stores the create-only rejection signal. The
+// handler needs no reader here; the lesson workflow reads the signal by
+// rejection id later.
+type RejectionSignalRecorder interface {
+	RecordSignal(ctx context.Context, signal rejection.Signal) (bool, error)
+}
+
+// rejectionRecordWriter is the optional part of a rejection store the handler
+// uses for the role-unresolved branch. rejection.K8s implements both
+// RejectionSignalRecorder and this method; keeping this separate lets a
+// signal-only test double exercise the normal path without implementing record
+// writes it never reaches.
+type rejectionRecordWriter interface {
+	RecordRejection(ctx context.Context, record rejection.Record) (bool, error)
+}
+
+// githubPullHook is the lesson loop's inbound surface.
+//
+// The order is deliberate: verify the body's HMAC before decoding, classify
+// and join before writing anything, write at most one durable signal, then
+// start the workflow by its deterministic id. No GitHub call, model call or
+// pod work happens here; GitHub allows ten seconds and a retry may heal a
+// failed start.
+func (h *handlers) githubPullHook(w http.ResponseWriter, r *http.Request) {
+	deps := h.deps
+	if len(deps.PullHookSecret) == 0 {
+		writeProblem(w, r, http.StatusServiceUnavailable, "the pull webhook is not configured")
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxHookBodyBytes+1))
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "the webhook body could not be read")
+		return
+	}
+	if len(body) > maxHookBodyBytes {
+		writeProblem(w, r, http.StatusBadRequest, "the webhook body exceeds 1 MiB")
+		return
+	}
+	if err := webhook.Verify(deps.PullHookSecret, r.Header.Get(webhook.SignatureHeader), body); err != nil {
+		writeProblem(w, r, http.StatusUnauthorized, "the webhook signature does not match the body")
+		return
+	}
+
+	event := strings.TrimSpace(r.Header.Get(webhook.EventHeader))
+	// A verified event the pull route does not handle (ping, installation,
+	// issues, ...) is accepted without reading further: answering an error
+	// would mark a healthy hook as failing in GitHub's delivery log.
+	if event != webhook.EventPullRequest && event != webhook.EventPullRequestReview {
+		if deps.Logger != nil {
+			deps.Logger.Info("pull webhook ignored event", "event", event, "delivery", strings.TrimSpace(r.Header.Get(webhook.DeliveryHeader)))
+		}
+		writeAccepted(w)
+		return
+	}
+
+	deliveryID := strings.TrimSpace(r.Header.Get(webhook.DeliveryHeader))
+	if deliveryID == "" {
+		writeProblem(w, r, http.StatusBadRequest, "the delivery id header is required")
+		return
+	}
+
+	result, err := webhook.DecodePull(event, deliveryID, body, time.Now())
+	if err != nil {
+		switch {
+		case errors.Is(err, webhook.ErrNotPullEvent), errors.Is(err, webhook.ErrPullIgnored):
+			writeAccepted(w)
+			return
+		default:
+			writeProblem(w, r, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	class := webhook.ClassifyPull(result)
+	if class.Ignored != "" {
+		if deps.Logger != nil {
+			deps.Logger.Info("pull webhook ignored delivery",
+				"reason", class.Ignored, "detail", class.IgnoredDetail,
+				"delivery", deliveryID, "pull_request", result.PullRequest.Number)
+		}
+		writeAccepted(w)
+		return
+	}
+
+	runID := webhook.RunIDFromPull(result.PullRequest)
+	if runID == "" {
+		h.logPRNotLinked(result, deliveryID, "no run id in branch or body")
+		writeAccepted(w)
+		return
+	}
+	if deps.RunMeta == nil {
+		h.hookError(r, "no run metadata recorder configured", errors.New("runmeta recorder is nil"))
+		writeProblem(w, r, http.StatusInternalServerError, "the run metadata store is not configured")
+		return
+	}
+	meta, err := deps.RunMeta.Get(r.Context(), runID)
+	if err != nil {
+		if errors.Is(err, runmeta.ErrNotFound) {
+			h.logPRNotLinked(result, deliveryID, "no run metadata for "+runID)
+			writeAccepted(w)
+			return
+		}
+		h.hookError(r, "read run metadata failed", err)
+		writeProblem(w, r, http.StatusInternalServerError, "could not read the run metadata")
+		return
+	}
+	if meta.RunID == "" {
+		meta.RunID = runID
+	}
+	if meta.Workspace == "" || !strings.EqualFold(strings.TrimSpace(meta.Repository), strings.TrimSpace(result.Repository)) {
+		h.logPRNotLinked(result, deliveryID, "run metadata repository or workspace does not match the pull request")
+		writeAccepted(w)
+		return
+	}
+	if deps.Factory == nil {
+		h.hookError(r, "no factory provider configured", errors.New("factory provider is nil"))
+		writeProblem(w, r, http.StatusInternalServerError, "the workspace configuration is not configured")
+		return
+	}
+	snapshot, err := deps.Factory.Current(r.Context(), meta.Workspace)
+	if err != nil {
+		if errors.Is(err, factory.ErrNotConfigured) {
+			h.logPRNotLinked(result, deliveryID, "workspace "+meta.Workspace+" is not configured")
+			writeAccepted(w)
+			return
+		}
+		h.hookError(r, "read workspace snapshot failed", err)
+		writeProblem(w, r, http.StatusInternalServerError, "could not read the workspace configuration")
+		return
+	}
+	if snapshot.Workspace != "" && snapshot.Workspace != meta.Workspace {
+		h.logPRNotLinked(result, deliveryID, "workspace snapshot belongs to another workspace")
+		writeAccepted(w)
+		return
+	}
+
+	if deps.Rejections == nil {
+		h.hookError(r, "no rejection signal store configured", errors.New("rejection signal recorder is nil"))
+		writeProblem(w, r, http.StatusInternalServerError, "the rejection signal store is not configured")
+		return
+	}
+	signal := buildPullSignal(result, class, meta, runID)
+	if _, err := deps.Rejections.RecordSignal(r.Context(), signal); err != nil {
+		h.hookError(r, "record rejection signal failed", err)
+		writeProblem(w, r, http.StatusInternalServerError, "could not record the rejection signal")
+		return
+	}
+
+	if class.Stale {
+		if deps.Logger != nil {
+			deps.Logger.Info(fmt.Sprintf(
+				"review %d targets commit %s, the pull request head is %s; no lesson",
+				result.Review.ID, result.Review.CommitID, result.PullRequest.Head.SHA),
+				"delivery", deliveryID, "pull_request", result.PullRequest.Number,
+				"rejection_id", signal.RejectionID)
+		}
+		writeAccepted(w)
+		return
+	}
+
+	if class.Kind == webhook.PullReviewDismissed {
+		if deps.LessonStarter == nil {
+			h.hookError(r, "no lesson starter configured", errors.New("lesson starter is nil"))
+			writeProblem(w, r, http.StatusInternalServerError, "the lesson workflow is not configured")
+			return
+		}
+		if err := deps.LessonStarter.StartRetire(r.Context(), signal.RejectionID); err != nil {
+			h.hookError(r, "start lesson retire workflow failed", err)
+			writeProblem(w, r, http.StatusInternalServerError, "could not start the lesson retirement workflow")
+			return
+		}
+		writeAccepted(w)
+		return
+	}
+
+	if resolveRole(meta, snapshot) == "" {
+		if writer, ok := deps.Rejections.(rejectionRecordWriter); ok {
+			record := buildRoleUnresolvedRecord(result, class, meta, signal)
+			if _, err := writer.RecordRejection(r.Context(), record); err != nil {
+				h.hookError(r, "record role-unresolved rejection failed", err)
+				writeProblem(w, r, http.StatusInternalServerError, "could not record the rejection")
+				return
+			}
+		} else if deps.Logger != nil {
+			deps.Logger.Warn("rejection record writer is not configured; role_unresolved was not persisted",
+				"rejection_id", signal.RejectionID)
+		}
+		if deps.Logger != nil {
+			deps.Logger.Info("role_unresolved",
+				"rejection_id", signal.RejectionID, "run_id", meta.RunID,
+				"agent", meta.Agent, "delivery", deliveryID)
+		}
+		writeAccepted(w)
+		return
+	}
+
+	if deps.LessonStarter == nil {
+		h.hookError(r, "no lesson starter configured", errors.New("lesson starter is nil"))
+		writeProblem(w, r, http.StatusInternalServerError, "the lesson workflow is not configured")
+		return
+	}
+	if err := deps.LessonStarter.StartLesson(r.Context(), signal.RejectionID); err != nil {
+		h.hookError(r, "start lesson workflow failed", err)
+		writeProblem(w, r, http.StatusInternalServerError, "could not start the lesson workflow")
+		return
+	}
+	writeAccepted(w)
+}
+
+func (h *handlers) logPRNotLinked(result webhook.PullResult, deliveryID, reason string) {
+	if h.deps.Logger == nil {
+		return
+	}
+	h.deps.Logger.Info("pr_not_linked",
+		"pull_request", result.PullRequest.Number,
+		"repository", result.Repository,
+		"delivery", deliveryID,
+		"reason", reason)
+}
+
+// buildPullSignal turns a joined delivery into the create-only signal the
+// lesson loop reads. The provider event key is the review id for review events
+// (so a dismissal shares its submitted review's rejection id) and the pull
+// request number for a closed event.
+func buildPullSignal(result webhook.PullResult, class webhook.PullClassification, meta runmeta.Record, runID string) rejection.Signal {
+	source := rejection.SourcePullRequest
+	providerKey := strconv.Itoa(result.PullRequest.Number)
+	var reviewID int64
+	if result.Event == webhook.EventPullRequestReview {
+		source = rejection.SourcePullRequestReview
+		if result.Review != nil {
+			reviewID = result.Review.ID
+			providerKey = strconv.FormatInt(result.Review.ID, 10)
+		}
+	}
+	disposition := class.Disposition
+	if disposition == "" {
+		switch class.Kind {
+		case webhook.PullReviewChangesRequested:
+			disposition = rejection.DispositionReviewChangesRequested
+		case webhook.PullReviewDismissed:
+			disposition = rejection.DispositionReviewDismissed
+		case webhook.PullClosedUnmerged:
+			disposition = rejection.DispositionPRClosedUnmerged
+		}
+	}
+	reviewer := strings.TrimSpace(result.Reviewer.Login)
+	if reviewer == "" {
+		reviewer = strings.TrimSpace(result.Sender.Login)
+	}
+	return rejection.Signal{
+		RejectionID:      rejection.ID(source, providerKey),
+		Source:           source,
+		ProviderEventKey: providerKey,
+		DeliveryID:       result.DeliveryID,
+		Workspace:        meta.Workspace,
+		RunID:            runID,
+		Repository:       result.Repository,
+		PullRequest:      result.PullRequest.Number,
+		PullRequestURL:   result.PullRequest.HTMLURL,
+		ReviewID:         reviewID,
+		Reviewer:         reviewer,
+		ReceivedAt:       result.ReceivedAt,
+		Disposition:      disposition,
+	}
+}
+
+// resolveRole returns the run's role from metadata, falling back to the
+// workspace squad's unique member bound to the run's agent. An empty result
+// means role_unresolved; the platform never invents a role.
+func resolveRole(meta runmeta.Record, snapshot factory.Snapshot) string {
+	if role := strings.TrimSpace(meta.Role); role != "" {
+		return role
+	}
+	if snapshot.Squad == nil || strings.TrimSpace(meta.Agent) == "" {
+		return ""
+	}
+	roles := map[string]struct{}{}
+	for _, member := range snapshot.Squad.Members {
+		if strings.TrimSpace(member.Agent) == strings.TrimSpace(meta.Agent) {
+			if role := strings.TrimSpace(member.Role); role != "" {
+				roles[role] = struct{}{}
+			}
+		}
+	}
+	if len(roles) != 1 {
+		return ""
+	}
+	for only := range roles {
+		return only
+	}
+	return ""
+}
+
+func buildRoleUnresolvedRecord(
+	result webhook.PullResult,
+	class webhook.PullClassification,
+	meta runmeta.Record,
+	signal rejection.Signal,
+) rejection.Record {
+	trigger := rejection.TriggerPRChangesRequested
+	switch class.Kind {
+	case webhook.PullClosedUnmerged:
+		trigger = rejection.TriggerPRClosedUnmerged
+	case webhook.PullReviewDismissed:
+		trigger = rejection.TriggerPRChangesRequested
+	}
+	record := rejection.Record{
+		ID:            signal.RejectionID,
+		Workspace:     meta.Workspace,
+		Source:        signal.Source,
+		Trigger:       trigger,
+		Status:        rejection.StatusRoleUnresolved,
+		RunID:         meta.RunID,
+		ClaimID:       meta.ClaimID,
+		Stage:         meta.Stage,
+		Card:          cardString(meta),
+		PullRequest:   pullURL(result),
+		DeliveryID:    signal.DeliveryID,
+		ReviewedBy:    signal.Reviewer,
+		ReviewedAt:    reviewedAt(result),
+		CreatedAt:     result.ReceivedAt,
+		ReasonPresent: false,
+	}
+	if result.Review != nil {
+		record.ReviewID = result.Review.ID
+		record.ReviewURL = result.Review.HTMLURL
+	}
+	return record
+}
+
+func cardString(meta runmeta.Record) string {
+	if strings.TrimSpace(meta.CardURL) != "" {
+		return strings.TrimSpace(meta.CardURL)
+	}
+	parts := make([]string, 0, 3)
+	for _, part := range []string{meta.CardProvider, meta.CardProject, meta.CardItem} {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func pullURL(result webhook.PullResult) string {
+	if url := strings.TrimSpace(result.PullRequest.HTMLURL); url != "" {
+		return url
+	}
+	if repo := strings.TrimSpace(result.Repository); repo != "" {
+		return fmt.Sprintf("https://github.com/%s/pull/%d", repo, result.PullRequest.Number)
+	}
+	return ""
+}
+
+func reviewedAt(result webhook.PullResult) time.Time {
+	if result.Review != nil {
+		if raw := strings.TrimSpace(result.Review.SubmittedAt); raw != "" {
+			if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+				return parsed.UTC()
+			}
+		}
+	}
+	return result.ReceivedAt
+}

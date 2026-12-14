@@ -133,9 +133,9 @@ Willow, kagent, Promptfoo, and ArgoCD. Those components are not deployed by
 `values-local.yaml` is target design, not the profile the Makefile installs;
 that profile is `deploy/values-local.yaml`.
 
-The board handoff is outbound only. Webhook ingress, card-initiated runs,
-claims or leases on a card, and more than one project per workspace are not
-built.
+The board handoff is outbound; board and pull-request webhook ingress exist.
+The lesson turn and publisher, card-initiated runs, claims or leases on a card,
+and more than one project per workspace are not built.
 
 ## Repository layout
 
