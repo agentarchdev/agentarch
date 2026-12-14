@@ -69,6 +69,9 @@ type state struct {
 	// column moved none: a park and a refusal post a comment and leave the
 	// column where it is.
 	moves int
+	// github is the deterministic REST surface: installation tokens, read-only
+	// pull request metadata and the in-memory configuration repository.
+	github *githubState
 }
 
 type fault struct {
@@ -85,6 +88,10 @@ var options = []option{
 	// approvers list still refuses an account the provider does not call a
 	// person; a real project only needs the options its squad names.
 	{ID: "OPT_signoff", Name: "Sign-off"},
+	// The lesson-loop acceptance starts a coding run from this column so the
+	// run carries a stage and role without changing the shell stages checks
+	// 12-15 depend on. No other delivery in the script uses it.
+	{ID: "OPT_coding", Name: "Coding"},
 }
 
 // newState starts the stub with one card. The item id is a parameter so the
@@ -107,6 +114,7 @@ func newState(projectNumber int, item string) *state {
 		repository:      "org/repo",
 		linked:          map[string]bool{},
 		nextIssueNumber: 100,
+		github:          newGitHubState(),
 	}
 }
 
@@ -121,7 +129,9 @@ func (s *state) snapshot() map[string]any {
 		"comments": append([]string(nil), s.comments...),
 		"title":    s.title,
 		"body":     s.body,
+		"url":      s.url,
 		"draft":    s.draft,
+		"github":   s.github.snapshot(),
 		"children": s.childSnapshot(),
 		"sub_issues": func() []string {
 			out := make([]string, 0, len(s.linked))
@@ -241,8 +251,18 @@ func newHandler(logger *slog.Logger, st *state) http.Handler {
 		st.faults = map[string]fault{}
 		st.children = nil
 		st.linked = map[string]bool{}
+		st.github.reset()
 		st.mu.Unlock()
 		writeJSON(w, http.StatusOK, st.snapshot())
+	})
+	mux.HandleFunc("POST /_seed", func(w http.ResponseWriter, r *http.Request) {
+		serveSeed(st, w, r)
+	})
+	mux.HandleFunc("/app/installations/", func(w http.ResponseWriter, r *http.Request) {
+		serveGitHub(st, w, r)
+	})
+	mux.HandleFunc("/repos/", func(w http.ResponseWriter, r *http.Request) {
+		serveGitHub(st, w, r)
 	})
 	mux.HandleFunc("POST /_fail", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
