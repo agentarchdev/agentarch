@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -109,6 +110,9 @@ func (b *cardBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
 
 func (b *cardBoard) Move(context.Context, board.ItemRef, string) error { return nil }
 
+// Comment posts the body and confirms the marker the way the real adapter does:
+// the board reads its thread back and looks for the marker inside a comment. A
+// body that omits it is ErrUnconfirmed, not silence.
 func (b *cardBoard) Comment(_ context.Context, _ board.ItemRef, body, marker string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -120,6 +124,9 @@ func (b *cardBoard) Comment(_ context.Context, _ board.ItemRef, body, marker str
 	if b.failFirstComment {
 		b.failFirstComment = false
 		return board.ErrUnconfirmed
+	}
+	if !strings.Contains(body, marker) {
+		return fmt.Errorf("%w: comment marker %q was not found after posting", board.ErrUnconfirmed, marker)
 	}
 	return nil
 }

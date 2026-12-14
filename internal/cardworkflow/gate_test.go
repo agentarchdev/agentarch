@@ -2,6 +2,8 @@ package cardworkflow
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +34,10 @@ func (b *gateBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
 
 func (b *gateBoard) Move(context.Context, board.ItemRef, string) error { return nil }
 
+// Comment records the comment and then confirms the marker, the way the real
+// adapter does: the board reads its thread back and looks for the marker in the
+// body. A body that omits it is a comment the board accepted and cannot
+// confirm, which is ErrUnconfirmed rather than silence.
 func (b *gateBoard) Comment(_ context.Context, _ board.ItemRef, body, marker string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -41,6 +47,9 @@ func (b *gateBoard) Comment(_ context.Context, _ board.ItemRef, body, marker str
 	b.posted[marker] = true
 	b.comments = append(b.comments, body)
 	b.markers = append(b.markers, marker)
+	if !strings.Contains(body, marker) {
+		return fmt.Errorf("%w: comment marker %q was not found after posting", board.ErrUnconfirmed, marker)
+	}
 	return nil
 }
 
@@ -101,6 +110,36 @@ func gateEvent(deliveryID, from, to, actor, actorType string) CardEvent {
 		Actor:      actor,
 		ActorType:  actorType,
 		OccurredAt: time.Now().UTC(),
+	}
+}
+
+// A comment the board cannot confirm is a failure, not a silent no-op: the real
+// adapter reads its thread back and looks for the marker inside a comment. The
+// activity therefore has to put the marker in the body, and the fake has to
+// refuse a body that omits it. This is the coupling the acceptance run found
+// broken, asserted here instead of remembered.
+func TestACommentWhoseBodyOmitsTheMarkerIsUnconfirmed(t *testing.T) {
+	card := newGateBoard()
+	acts, _ := gateActivities(card)
+	cardRef := CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}
+
+	if err := acts.CommentGate(context.Background(), GateCommentRequest{
+		Card:   cardRef,
+		Marker: "gate-park:review/1",
+		Body:   "This card is waiting at the review stage.",
+	}); err != nil {
+		t.Fatalf("CommentGate() = %v, want the confirmed post", err)
+	}
+	body := strings.Join(card.bodies(), "\n")
+	if !strings.Contains(body, "gate-park:review/1") {
+		t.Fatalf("posted body does not carry its marker:\n%s", body)
+	}
+
+	// The board's half of the contract: a comment whose body does not contain
+	// the marker is unconfirmed, whatever the caller passed as the marker.
+	err := card.Comment(context.Background(), board.ItemRef{}, "no marker in this body", "gate-refuse:d9")
+	if !errors.Is(err, board.ErrUnconfirmed) {
+		t.Fatalf("Comment(body without the marker) = %v, want ErrUnconfirmed", err)
 	}
 }
 

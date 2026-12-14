@@ -3,6 +3,8 @@ package cardworkflow
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -160,10 +162,15 @@ func (f *fakeBoard) resolvedCount() int {
 	return len(f.resolved)
 }
 
-func (f *fakeBoard) Comment(_ context.Context, _ board.ItemRef, _ string, marker string) error {
+// Comment records the marker and confirms it the way the real adapter does: a
+// body that does not carry the marker is ErrUnconfirmed.
+func (f *fakeBoard) Comment(_ context.Context, _ board.ItemRef, body, marker string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.comments = append(f.comments, marker)
+	if !strings.Contains(body, marker) {
+		return fmt.Errorf("%w: comment marker %q was not found after posting", board.ErrUnconfirmed, marker)
+	}
 	return nil
 }
 
