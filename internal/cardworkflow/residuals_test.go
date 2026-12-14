@@ -263,10 +263,10 @@ func TestAChildWithNoRunIsReleasedWithANote(t *testing.T) {
 	}
 }
 
-// A run record kept after a failed start has no workflow: nothing can spend it,
-// and the cancel call would not answer, so the card releases and says what is
-// left behind.
-func TestAKeptRunWithNoWorkflowIsReleased(t *testing.T) {
+// A run record kept after a start the cluster rejected has no workflow: nothing
+// can spend it, and the cancel call would not answer, so the card releases and
+// says what is left behind.
+func TestAKeptRunWithARejectedStartIsReleased(t *testing.T) {
 	card := newChildBoard()
 	projection := &fakeRuns{}
 	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
@@ -279,6 +279,9 @@ func TestAKeptRunWithNoWorkflowIsReleased(t *testing.T) {
 		RunID:    "run-orphan",
 		Recorded: true,
 		Kept:     true,
+		// The server refused the start before accepting the execution, so no
+		// workflow exists.
+		MayHaveStarted: false,
 	}
 
 	in := childrenInput(4, 1)
@@ -307,6 +310,57 @@ func TestAKeptRunWithNoWorkflowIsReleased(t *testing.T) {
 	// must not name it.
 	if strings.Contains(child.Note, "/cancel") {
 		t.Fatalf("note = %q, want no cancel call for a run with no workflow", child.Note)
+	}
+}
+
+// A kept run whose start was never refused may be running: the card holds its
+// reservation, names the run and the key, and leaves it to a person. It does not
+// hand the money back and does not promise a cancel call the workflow may not
+// answer.
+func TestAKeptRunWithAnUncertainStartIsHeld(t *testing.T) {
+	card := newChildBoard()
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, _ := childActivities(t, card, &fakeRuns{}, decision)
+	creator.failure = &runcreate.Failure{
+		Status:   500,
+		Problem:  "could not start the run workflow",
+		Outcome:  "start_failed",
+		Err:      errors.New("temporal: start timed out"),
+		RunID:    "run-uncertain",
+		Recorded: true,
+		Kept:     true,
+		// The start timed out after the cluster may have accepted it.
+		MayHaveStarted: true,
+	}
+
+	in := childrenInput(4, 1)
+	queried := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		10*time.Second, 15*time.Second)
+
+	child := childByKey(queried, "impl")
+	if child == nil {
+		t.Fatal("the child record was dropped")
+	}
+	if child.Released || child.ReservedUSD != 0.1 {
+		t.Fatalf("child = %+v, want the reservation held: the run may be spending", child)
+	}
+	if child.SpentUSD != 0 {
+		t.Fatalf("charged = %v, want nothing: the run has not ended", child.SpentUSD)
+	}
+	if child.Status != ChildBlocked || !child.Unresolved {
+		t.Fatalf("child = %+v, want it blocked for a person", child)
+	}
+	if child.RunID != "run-uncertain" {
+		t.Fatalf("run = %q, want the kept run named", child.RunID)
+	}
+	startKey := claimStageKey(in.Card.Key(), "child-impl")
+	for _, want := range []string{"run-uncertain", "idempotency key " + startKey, "a person must reconcile"} {
+		if !strings.Contains(child.Note, want) {
+			t.Fatalf("note = %q, want it to contain %q", child.Note, want)
+		}
+	}
+	if strings.Contains(child.Note, "/cancel") {
+		t.Fatalf("note = %q, want no cancel call for a start nobody confirmed", child.Note)
 	}
 }
 

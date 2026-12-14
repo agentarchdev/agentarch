@@ -266,6 +266,12 @@ func reserve(state *CardState, key string, usd float64, in Input, now time.Time)
 	if usd <= 0 {
 		return ChildRecord{}, false
 	}
+	if held := childByKey(*state, key); held != nil && held.countsCapacity() {
+		// The task already holds a reservation from an earlier attempt. Taking
+		// another would count the same money twice and let a second child spend
+		// what the first may already be spending.
+		return *held, true
+	}
 	if remainingUSD(*state, in) < usd {
 		return ChildRecord{}, false
 	}

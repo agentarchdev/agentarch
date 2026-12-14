@@ -596,8 +596,13 @@ func TestReserveRefusesOverTheCap(t *testing.T) {
 	if reserved := reservedUSD(state); reserved != 0.2 {
 		t.Fatalf("reserved = %v, want only the accepted reservations", reserved)
 	}
-	if _, ok := reserve(&state, "one", 0.1, in, now); ok {
-		t.Fatal("reserve() accepted a second reservation for the same task")
+	// A task that already holds a reservation keeps it: the retry must not take
+	// a second one, and the total must not move.
+	if held, ok := reserve(&state, "one", 0.1, in, now); !ok || held.ReservedUSD != 0.1 {
+		t.Fatalf("reserve() = %+v, %v, want the reservation already held", held, ok)
+	}
+	if reserved := reservedUSD(state); reserved != 0.2 {
+		t.Fatalf("reserved = %v, want a duplicate reservation to add nothing", reserved)
 	}
 }
 

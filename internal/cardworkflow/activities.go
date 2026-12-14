@@ -85,12 +85,14 @@ const (
 	// store wrote nothing, or a failed start was cleaned up.
 	StartFailedNoRun = "failed_no_run"
 	// StartKeptRun is a create that failed after a run record was written and
-	// kept, and whose workflow never started. Nothing can spend it, so the card
-	// releases its reservation and says the record remains.
+	// kept, and whose start the cluster rejected before it could accept the
+	// execution. Nothing can spend it, so the card releases its reservation and
+	// says the record remains.
 	StartKeptRun = "kept_run"
 	// StartAmbiguous is a start that could not tell whether the run has a
-	// workflow: the key answered that a run exists, but not whether anything
-	// owns it. The card holds the reservation and asks a person to reconcile.
+	// workflow: the key answered that a run exists, or the start request timed
+	// out after the cluster may have accepted it. The card holds the reservation
+	// and asks a person to reconcile.
 	StartAmbiguous = "ambiguous"
 )
 
@@ -212,7 +214,14 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		switch {
 		case failure.Refused:
 			outcome.State = StartRefused
+		case failure.RunExists() && failure.MayHaveStarted:
+			// The record was kept and the start was never refused: a timeout or
+			// a lost response may have been accepted, so a workflow may own the
+			// key. Hold, and ask a person rather than handing the money back.
+			outcome.State = StartAmbiguous
 		case failure.RunExists():
+			// Kept after a rejection the cluster answered before accepting the
+			// execution: no workflow exists to spend it.
 			outcome.State = StartKeptRun
 		default:
 			outcome.State = StartFailedNoRun

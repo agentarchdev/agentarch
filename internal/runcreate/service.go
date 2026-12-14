@@ -14,6 +14,8 @@ import (
 	"log/slog"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
+
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -112,6 +114,12 @@ type Failure struct {
 	Kept bool
 	// Refused reports a decision taken before anything was written.
 	Refused bool
+	// MayHaveStarted reports that a failed start of a recorded run may have
+	// been accepted: a timeout or a lost response leaves the workflow possibly
+	// running. It is false only when the server rejected the start before it
+	// could accept the execution, which is what a caller needs to know before
+	// releasing the money a run would spend.
+	MayHaveStarted bool
 	// Unknown reports a create that could not learn what exists: the store
 	// could not say whether the key already holds a run. A caller must not read
 	// it as an absence — it holds its reservation and asks the key.
@@ -444,6 +452,10 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				RunID:    creation.Run.ID,
 				Recorded: true,
 				Kept:     kept,
+				// A rejection the server answered before accepting the
+				// execution proves nothing is running; a timeout or a lost
+				// response does not, and the workflow may own the key.
+				MayHaveStarted: !startRejected(err),
 			}
 		}
 	}
@@ -453,6 +465,35 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		outcome = "replayed"
 	}
 	return Result{Creation: creation, Outcome: outcome}, nil
+}
+
+// startRejected reports a start the server refused before it could accept the
+// execution. The client cannot see the cluster's state, so only the error types
+// that are decided before acceptance count: a timeout, an unavailable service or
+// any other error leaves the workflow possibly running and must never be read as
+// a rejection.
+func startRejected(err error) bool {
+	var invalid *serviceerror.InvalidArgument
+	if errors.As(err, &invalid) {
+		return true
+	}
+	var missing *serviceerror.NotFound
+	if errors.As(err, &missing) {
+		return true
+	}
+	var denied *serviceerror.PermissionDenied
+	if errors.As(err, &denied) {
+		return true
+	}
+	var precondition *serviceerror.FailedPrecondition
+	if errors.As(err, &precondition) {
+		return true
+	}
+	var unimplemented *serviceerror.Unimplemented
+	if errors.As(err, &unimplemented) {
+		return true
+	}
+	return false
 }
 
 func (s *Service) logError(message string, err error) {

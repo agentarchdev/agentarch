@@ -89,15 +89,25 @@ With children on, each task gets a child issue under the parent's project, a
   charges the child, and the card moves on. A card holding a child therefore
   shows which run it waits on instead of hiding a reservation. A run the
   platform cannot read is held the same way, never released on an unknown.
+- A record that names a run is settled by reading that run, whatever status the
+  record carries: the run is the only thing that says whether its money was
+  spent. A record read as live is marked running, so no second run starts for
+  the same task; one read as gone is released only then.
 - A start the platform refuses, or one that fails with the key still empty,
   returns the reservation and is retried on the card's poll timer up to a small
   attempt cap. Nothing is charged for a run that was never written.
 - A start that did not answer is settled by its idempotency key: a run under the
   key is adopted, a key that is empty is the case above, and a key that cannot be
-  read is not an absence. An adopted run whose workflow never started, and a
-  start that kept hitting an unreadable key, keep their reservation for a person
-  and say so in the record, with the key named. The record then promises no call:
-  a run with no workflow has nothing to cancel.
+  read is not an absence. An adopted run, and a start that kept hitting an
+  unreadable key, keep their reservation for a person and say so in the record,
+  with the run and the key named. The record then promises no call: whether a
+  workflow owns the run is exactly what nobody knows.
+- A kept run is released only when the start was rejected before the cluster
+  could accept it, which is the one case that proves no workflow exists. A start
+  that timed out or lost its response keeps the reservation, because the cluster
+  may have accepted it: the record holds, names the run and the key, and says a
+  person must reconcile it. When the release applies it says so: nothing can
+  spend the money and the run's key was not revoked, so the record remains.
 
 The card's `card` query returns the children ledger — each child's status, run
 id and note — so a held child can be found without reading logs. The run API's

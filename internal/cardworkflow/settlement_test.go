@@ -228,6 +228,111 @@ func TestAHeldChildIsNeverReleasedAndNamesTheCancel(t *testing.T) {
 	}
 }
 
+// An unknown start keeps its money across the polls between attempts. The hold
+// is marked unresolved from the first unanswered attempt, so settlement cannot
+// read the waiting record as an ended child and hand the money to the next one
+// while the run the start may have created is alive.
+func TestAnUnreadableStartNeverReturnsItsReservedMoney(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = 5 * time.Second
+	t.Cleanup(func() { childPollInterval = previous })
+
+	card := newChildBoard()
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, _ := childActivities(t, card, &fakeRuns{}, decision)
+	// Every create fails and the key cannot be read: two polls sit between the
+	// first attempt and the second.
+	creator.fail = 1_000
+	creator.replayErr = errors.New("runcreate: the store is unavailable")
+
+	in := childrenInput(4, 1)
+	var samples []ChildRecord
+	queried := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		20*time.Second, 25*time.Second,
+		func(env *testsuite.TestWorkflowEnvironment) {
+			for _, at := range []time.Duration{8 * time.Second, 14 * time.Second, 20 * time.Second} {
+				env.RegisterDelayedCallback(func() {
+					var state CardState
+					value, err := env.QueryWorkflow(QueryCard)
+					if err == nil {
+						err = value.Get(&state)
+					}
+					if err != nil {
+						t.Errorf("query at the hold: %v", err)
+						return
+					}
+					if child := childByKey(state, "impl"); child != nil {
+						samples = append(samples, *child)
+					}
+				}, at)
+			}
+		})
+
+	if len(samples) < 3 {
+		t.Fatalf("samples = %d, want the record read at every poll", len(samples))
+	}
+	for i, sample := range samples {
+		if sample.ReservedUSD != 0.1 || sample.Released {
+			t.Fatalf("poll %d: child = %+v, want the reservation held through every poll", i, sample)
+		}
+		if !sample.Unresolved {
+			t.Fatalf("poll %d: child = %+v, want the unknown start marked for a person", i, sample)
+		}
+	}
+	if creator.replays == 0 {
+		t.Fatal("the card never asked the key, so the hold was not earned")
+	}
+	child := childByKey(queried, "impl")
+	if child == nil || child.ReservedUSD != 0.1 || child.Released {
+		t.Fatalf("child = %+v, want the money still committed after the polls", child)
+	}
+}
+
+// A record that is not marked running but names a live run is not an ended
+// child: the run is spending, so the reservation must survive the settlement
+// pass and the record is marked running so no second run starts for the task.
+func TestAWaitingChildWithALiveRunKeepsItsReservation(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = 30 * time.Second
+	t.Cleanup(func() { childPollInterval = previous })
+
+	in := childrenInput(4, 1)
+	projection := &fakeRuns{}
+	projection.set("run-live", runs.StatusRunning)
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, _ := childActivities(t, newChildBoard(), projection, decision)
+
+	now := time.Now()
+	state := newState(in)
+	state.Plan = &leaderturn.Plan{Tasks: []leaderturn.Task{{Key: "impl", Title: "Implement it", Role: "writer"}}}
+	state.ChildSettlement = 1
+	state.Children = []ChildRecord{{
+		Key: "impl", Status: ChildWaiting, RunID: "run-live",
+		ReservedUSD: 0.1, ReservedAt: now.Add(-time.Hour),
+	}}
+	in.State = &state
+
+	queried := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		65*time.Second, 70*time.Second)
+
+	child := childByKey(queried, "impl")
+	if child == nil {
+		t.Fatal("the child record was dropped")
+	}
+	if child.Released || child.ReservedUSD != 0.1 {
+		t.Fatalf("child = %+v, want the reservation held: the run it names is alive", child)
+	}
+	if child.Status != ChildRunning {
+		t.Fatalf("status = %q, want running, because the run it names is running", child.Status)
+	}
+	if !strings.Contains(child.Note, "/v1/runs/run-live/cancel") {
+		t.Fatalf("note = %q, want the cancel call for the live run", child.Note)
+	}
+	if got := creator.count(); got != 0 {
+		t.Fatalf("runs = %d, want no second run for a task that already names one", got)
+	}
+}
+
 // A run the platform cannot read is held, never released on an unknown: the
 // note names the run so a person can end it.
 func TestAnUnreadableRunHoldsWithTheCancelNote(t *testing.T) {

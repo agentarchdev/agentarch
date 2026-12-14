@@ -6,6 +6,10 @@ import (
 	"testing"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/sdk/temporal"
+
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -241,7 +245,7 @@ func TestCreateReportsWhatExistsWhenItFails(t *testing.T) {
 		starter := &fakeStarter{err: errors.New("temporal: namespace unavailable")}
 		svc := newService(store, &fakeKeys{}, starter, testSnapshot(factory.KindShell))
 		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
-		assertFacts(t, err, facts{recorded: true, kept: false, refused: false, runID: true})
+		assertFacts(t, err, facts{recorded: true, kept: false, runID: true, mayHaveStarted: true})
 		if store.discarded != 1 {
 			t.Fatalf("discarded %d records, want the failed start cleaned up", store.discarded)
 		}
@@ -253,7 +257,7 @@ func TestCreateReportsWhatExistsWhenItFails(t *testing.T) {
 		starter := &fakeStarter{err: errors.New("temporal: namespace unavailable")}
 		svc := newService(store, &fakeKeys{}, starter, testSnapshot(factory.KindShell))
 		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
-		assertFacts(t, err, facts{recorded: true, kept: true, refused: false, runID: true})
+		assertFacts(t, err, facts{recorded: true, kept: true, runID: true, mayHaveStarted: true})
 	})
 
 	t.Run("workflow start error, revoke fails", func(t *testing.T) {
@@ -263,7 +267,35 @@ func TestCreateReportsWhatExistsWhenItFails(t *testing.T) {
 		svc := newService(store, keys, starter, testSnapshot(factory.KindShell))
 		svc.deps.Keys = &failingDeleteKeys{fakeKeys: keys}
 		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
-		assertFacts(t, err, facts{recorded: true, kept: true, refused: false, runID: true})
+		assertFacts(t, err, facts{recorded: true, kept: true, runID: true, mayHaveStarted: true})
+		if store.released != 1 {
+			t.Fatalf("released %d idempotency records, want the kept run's record released", store.released)
+		}
+	})
+
+	// A start the server rejected never ran. The card may release the money a
+	// run would have spent, and the kept record says why nothing spent it.
+	t.Run("workflow start rejected, record kept", func(t *testing.T) {
+		store := newFaultStore()
+		keys := &fakeKeys{}
+		starter := &fakeStarter{err: serviceerror.NewInvalidArgument("workflow type is not registered")}
+		svc := newService(store, keys, starter, testSnapshot(factory.KindShell))
+		svc.deps.Keys = &failingDeleteKeys{fakeKeys: keys}
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: true, kept: true, runID: true, mayHaveStarted: false})
+	})
+
+	// A start that timed out after the cluster accepted the execution may be
+	// running: the record is kept and the facts say so, even when the key
+	// could not be revoked.
+	t.Run("workflow start timeout, revoke fails", func(t *testing.T) {
+		store := newFaultStore()
+		keys := &fakeKeys{}
+		starter := &fakeStarter{err: temporal.NewTimeoutError(enumspb.TIMEOUT_TYPE_START_TO_CLOSE, nil)}
+		svc := newService(store, keys, starter, testSnapshot(factory.KindShell))
+		svc.deps.Keys = &failingDeleteKeys{fakeKeys: keys}
+		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
+		assertFacts(t, err, facts{recorded: true, kept: true, runID: true, mayHaveStarted: true})
 		if store.released != 1 {
 			t.Fatalf("released %d idempotency records, want the kept run's record released", store.released)
 		}
@@ -291,7 +323,7 @@ func (f *failingDeleteKeys) Delete(context.Context, string) error {
 }
 
 type facts struct {
-	refused, recorded, kept, runID, unknown bool
+	refused, recorded, kept, runID, unknown, mayHaveStarted bool
 }
 
 func assertFacts(t *testing.T, err error, want facts) {
@@ -314,6 +346,9 @@ func assertFacts(t *testing.T, err error, want facts) {
 	}
 	if failure.Unknown != want.unknown {
 		t.Fatalf("%s: unknown = %v, want %v", failure.Problem, failure.Unknown, want.unknown)
+	}
+	if failure.MayHaveStarted != want.mayHaveStarted {
+		t.Fatalf("%s: may have started = %v, want %v", failure.Problem, failure.MayHaveStarted, want.mayHaveStarted)
 	}
 	if got := failure.RunExists(); got != (want.recorded && want.kept) {
 		t.Fatalf("%s: RunExists() = %v, want %v", failure.Problem, got, want.recorded && want.kept)

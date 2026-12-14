@@ -70,33 +70,54 @@ func settleChildrenOnStatus(ctx workflow.Context, state *CardState, now time.Tim
 		if child.Released {
 			continue
 		}
-		if child.Status != ChildRunning {
-			// A record that ended without settling its reservation - blocked by
-			// a dependency, or left waiting by a plan that replaced it - must
-			// not hold budget. The one exception is a child a person has to
-			// reconcile, whose run may exist.
-			if child.countsCapacity() && !child.Unresolved {
-				releaseStale(state, child.Key, now)
-			}
+		// A child a person has to reconcile keeps whatever it holds. Its run may
+		// exist, so releasing would hand its money to a child that could spend
+		// it a second time.
+		if child.Unresolved {
 			continue
 		}
 		if child.RunID == "" {
-			// Marked running with no run at all: no key was minted, so nothing
-			// could have been spent.
-			release(state, child.Key, ChildReleased, fmt.Sprintf(
-				"released $%.2f for task %q: it was marked running but no run was ever recorded, so nothing could have spent it",
-				child.ReservedUSD, child.Key), now)
+			switch {
+			case child.Status == ChildRunning:
+				// Marked running with no run at all: no key was minted, so
+				// nothing could have been spent.
+				release(state, child.Key, ChildReleased, fmt.Sprintf(
+					"released $%.2f for task %q: it was marked running but no run was ever recorded, so nothing could have spent it",
+					child.ReservedUSD, child.Key), now)
+			case child.countsCapacity():
+				// A record that ended without a run - blocked by a dependency,
+				// or left waiting by a plan that replaced it - must not hold
+				// budget: nothing could have spent it.
+				releaseHeld(state, child.Key, fmt.Sprintf(
+					"the child is %s and holds no run, so nothing could spend it", child.Status), now)
+			}
 			continue
 		}
+		// The record names a run, and the run is the only thing that can say
+		// whether its money was spent. A record that is not marked running is
+		// read too: releasing it unread could hand back money a live run is
+		// spending.
+		running := child.Status == ChildRunning
 		held := child.ReservedUSD
 		status, err := childRunStatus(ctx, child.RunID, state.ClaimID, child.Key)
 		switch {
 		case err != nil:
+			// Unreadable is not an absence: hold, never release.
 			holdRun(state, child.Key, now, fmt.Sprintf(
 				"run %s could not be read: %v", child.RunID, err))
 		case !status.Found:
-			holdRun(state, child.Key, now, fmt.Sprintf(
-				"the platform has no record of run %s", child.RunID))
+			if running {
+				// A running child whose run the platform cannot find is held
+				// with the run named: it may still exist, and the record must
+				// not lose the money until someone says it does not.
+				holdRun(state, child.Key, now, fmt.Sprintf(
+					"the platform has no record of run %s", child.RunID))
+				continue
+			}
+			// The child ended and its run is gone: the read is an answer, so
+			// nothing can spend the reservation.
+			releaseHeld(state, child.Key, fmt.Sprintf(
+				"the child is %s and the platform has no record of run %s", child.Status, child.RunID), now)
 		case status.Terminal:
 			// Terminal, so it cannot spend again: charge the reservation once
 			// and record the status that ended it. A released record is skipped
@@ -108,6 +129,14 @@ func settleChildrenOnStatus(ctx workflow.Context, state *CardState, now time.Tim
 			}
 			charge(state, child.Key, ChildFailed, note, held, now)
 		default:
+			if !running {
+				// The run is live, so the child is running whatever the record
+				// said. Recording that stops the next poll from starting a
+				// second run for the same task.
+				setChild(state, child.Key, now, func(record *ChildRecord) {
+					record.Status = ChildRunning
+				})
+			}
 			holdRun(state, child.Key, now, fmt.Sprintf(
 				"run %s is %s", child.RunID, status.Status))
 		}
@@ -133,18 +162,21 @@ func runHoldNote(child ChildRecord, condition string) string {
 		condition, child.ReservedUSD, child.RunID), leaderturn.MaxReasonChars)
 }
 
-// releaseStale ends a reservation that outlived the child holding it. It keeps
+// releaseHeld ends a reservation that outlived the child holding it. It keeps
 // the child's status: the work is still blocked or waiting, only its money goes
-// back, and the note says why.
-func releaseStale(state *CardState, key string, now time.Time) {
+// back, and the note says why. A child a person has to reconcile is never
+// released here, whatever its status says.
+func releaseHeld(state *CardState, key, why string, now time.Time) {
 	setChild(state, key, now, func(child *ChildRecord) {
+		if child.Unresolved {
+			return
+		}
 		held := child.ReservedUSD
 		child.Released = true
 		child.ReservedUSD = 0
 		child.ReservedAt = time.Time{}
 		child.Note = cutText(fmt.Sprintf(
-			"released $%.2f: the child is %s and holds no run, so nothing could spend it. %s",
-			held, child.Status, child.Note), leaderturn.MaxReasonChars)
+			"released $%.2f: %s. %s", held, why, child.Note), leaderturn.MaxReasonChars)
 	})
 }
 
@@ -478,6 +510,10 @@ func holdUnknownStart(state *CardState, key, startKey string, err error, now tim
 			return
 		}
 		record.Status = ChildWaiting
+		// Unresolved from the first unanswered attempt: settlement must never
+		// read the wait as an ended child and hand the reservation back while
+		// the run it may have started is alive.
+		record.Unresolved = true
 		record.Note = cutText(fmt.Sprintf(
 			"the start did not answer (attempt %d of %d): a run may exist under idempotency key %s, so its reservation of $%.2f is held while the card retries: %v",
 			record.Attempts, MaxChildStartAttempts, startKey, record.ReservedUSD, err), leaderturn.MaxReasonChars)
