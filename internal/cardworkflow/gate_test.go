@@ -491,6 +491,7 @@ func TestGateApprovalIsScopedToTheAttempt(t *testing.T) {
 	in := gateInput()
 	in.State = &CardState{
 		ChildSettlement: 1,
+		GatePatch:       1,
 		ReworkPatch:     1,
 		ClaimID:         "card-ws-7-PVTI_1",
 		Stage:           "review",
@@ -578,29 +579,65 @@ func TestAGateWithNoTimeoutNeverReminds(t *testing.T) {
 	}
 }
 
-// A card recorded before this slice is still gated. This is the migration row
-// the approved scope promises: a card whose stage is a human column but which
-// carries no park gets its next move out checked against that column's
-// approvers. A version-guarded gate would exempt exactly this card, which is
-// the card most likely to be sitting in a gate column when the slice lands.
-func TestAPreSliceCardAtAHumanColumnIsStillGated(t *testing.T) {
+// A card recorded before this slice takes the branch its history recorded: the
+// human stage records the move and starts nothing, and the move out is an
+// ordinary delivery. That is not a gap in the gate, it is what makes the replay
+// of such a history deterministic - the old code posted no comment, so the new
+// one must not either. The next test covers where the card becomes gated.
+func TestACardRecordedBeforeTheGateTakesTheOldBranch(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 	in := gateInput()
 	in.State = preSliceState(t)
+	// The card is sitting at a human column when the slice lands, which is the
+	// card the migration row was written for.
+	in.State.Stage = "review"
 
 	state := runQueryCard(t, in, []CardEvent{
-		gateEvent("d1", "intake", "review", "pm", "User"),
-		gateEvent("d2", "review", "development", "mallory", "User"),
+		gateEvent("d1", "review", "development", "mallory", "User"),
+	}, acts)
+
+	if state.Gate != nil {
+		t.Fatalf("gate = %+v, want the pre-slice branch to record nothing", state.Gate)
+	}
+	if len(card.bodies()) != 0 {
+		t.Fatalf("posted %d comments, want none: a pre-slice history has no comment to match", len(card.bodies()))
+	}
+	// The old branch starts the target stage's run, which is what its history
+	// already holds. This is the cost of the bit, not an accident.
+	if creator.count() != 1 {
+		t.Fatalf("started %d runs, want the one the old branch starts", creator.count())
+	}
+}
+
+// The handoff is where a card recorded before the gate acquires it: the next
+// execution's history is empty, so recording the answer there cannot diverge,
+// and every move after it is judged. This is the migration row, restated: a
+// pre-slice card is gated from its next execution rather than from its next
+// delivery.
+func TestACardIsGatedFromItsNextExecution(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	pre := preSliceState(t)
+	pre.Stage = "review"
+	carried := carryInput(in, *pre)
+	if carried.State == nil || carried.State.GatePatch != 1 {
+		t.Fatalf("carried state = %+v, want the gate recorded on the handoff", carried.State)
+	}
+	in = carried
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "review", "development", "mallory", "User"),
 	}, acts)
 
 	if state.Gate == nil || state.Gate.Column != "review" {
-		t.Fatalf("gate = %+v, want a pre-slice card parked at review", state.Gate)
+		t.Fatalf("gate = %+v, want the refused move recorded as a park", state.Gate)
 	}
 	if creator.count() != 0 {
-		t.Fatalf("started %d runs, want none: an unlisted move crossed a gate", creator.count())
+		t.Fatalf("started %d runs, want none after the handoff", creator.count())
 	}
-	if !card.has("gate-refuse:d2") {
+	if !card.has("gate-refuse:d1") {
 		t.Fatalf("markers = %v, want the refusal", card.markers)
 	}
 }
@@ -615,6 +652,7 @@ func TestADroppedParkStillGatesTheMoveOut(t *testing.T) {
 	in := gateInput()
 	in.State = &CardState{
 		ChildSettlement: 1,
+		GatePatch:       1,
 		ReworkPatch:     1,
 		ClaimID:         "card-ws-7-PVTI_1",
 		Stage:           "intake",
@@ -648,6 +686,7 @@ func TestADroppedParkStillAcceptsAListedApprover(t *testing.T) {
 	in := gateInput()
 	in.State = &CardState{
 		ChildSettlement: 1,
+		GatePatch:       1,
 		ReworkPatch:     1,
 		ClaimID:         "card-ws-7-PVTI_1",
 		Stage:           "intake",

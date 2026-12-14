@@ -28,6 +28,11 @@ func TestAPreSliceHistoryReplaysUnderThisCode(t *testing.T) {
 		"pre-slice-stub-history.json",
 		"pre-slice-leader-history.json",
 		"slice4-gate-history.json",
+		// Recorded by the pre-slice binary from a card that entered and left a
+		// human column, against a local dev server. It is why the gate carries a
+		// version bit: under an ungated gate this replay fails at the comment a
+		// park would post, because the history has no such command.
+		"pre-slice-human-history.json",
 	} {
 		t.Run(name, func(t *testing.T) {
 			replayer := worker.NewWorkflowReplayer()

@@ -23,17 +23,22 @@ const (
 	// patchChildSettlement gates the charge-on-finish settlement and the start
 	// that reads the platform's facts instead of an error's type.
 	patchChildSettlement = "slice-3-child-settlement"
+	// patchGate gates parking at a human stage and judging the move out of it.
+	patchGate = "slice-4-gate"
 	// patchRework gates the attempt keys and the failure-or-rejection rework.
 	patchRework = "slice-4-rework"
 )
 
-// The gate is deliberately not one of them. A gate only issues work for a
-// column the card was started with, and the columns a card is started with are
-// pinned in its input: a history recorded before human stages existed has no
-// human column to reach the gate with, so replaying it takes the same branches
-// with the gate in place. Gating it behind a version would exempt exactly the
-// cards the migration row promises to protect: a card recorded before the slice
-// that is sitting in a human column today would accept any move out of it.
+// The gate is gated like the others, and the reason is a recorded history: the
+// pre-slice workflow already accepted `action: human` and answered a delivery
+// into such a column by recording the stage and starting nothing. The gate
+// answers the same delivery with a park and a comment, and a comment is a
+// command the old history does not have, so replaying that history under an
+// ungated gate fails the way it should - the card wedges. Everything the gate
+// decides for a card that is gated is unaffected by this; the cost of the bit is
+// that a card recorded before the slice is gated from its next execution, which
+// is a fresh, empty history where recording the answer cannot diverge. See
+// carryInput.
 
 // getVersion is workflow.GetVersion. It is a variable so a test can drive the
 // branch a pre-slice history takes: the test environment records the markers on
@@ -46,6 +51,7 @@ var getVersion = workflow.GetVersion
 // fresh execution rather than for the card.
 type cardPatches struct {
 	childSettlement bool
+	gate            bool
 	rework          bool
 }
 
@@ -62,6 +68,7 @@ func askVersion(ctx workflow.Context, id string) int {
 func storedPatches(state *CardState) cardPatches {
 	return cardPatches{
 		childSettlement: settlementPatched(state),
+		gate:            state.GatePatch == 1,
 		rework:          state.ReworkPatch == 1,
 	}
 }
@@ -96,6 +103,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 	// question; every handoff carries the answers in the state it passes on.
 	if in.State == nil {
 		state.ChildSettlement = askVersion(ctx, patchChildSettlement)
+		state.GatePatch = askVersion(ctx, patchGate)
 		state.ReworkPatch = askVersion(ctx, patchRework)
 	}
 	patches := storedPatches(&state)
@@ -121,7 +129,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if childrenTimer == nil && childrenLive(state) {
 			childrenTimer = workflow.NewTimer(ctx, childPollInterval)
 		}
-		if gateTimer == nil && reminderDue(state, in) {
+		if gateTimer == nil && patches.gate && reminderDue(state, in) {
 			gateTimer = workflow.NewTimer(ctx, reminderWait(ctx, state, in))
 		}
 		// A selector on the workflow's own cancellation lets the card retire
@@ -220,22 +228,25 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	// so is one that arrives while the card is parked: a refusal has to answer
 	// even when the target column has no stage, and an approval has to be
 	// recorded before the run it unlocks begins. The gate decides whether it
-	// applies from the card's own stage, not from a park record, so a mask a
+	// applies from the card's own stage, not from a park record, so a park a
 	// dropped delivery never posted is still a gate.
-	// The gate is judged for every card, including one recorded before it
-	// existed: the migration row promises that a card sitting in a human column
-	// gets its next move out checked against that column's approvers, and a
-	// version-guarded gate would exempt exactly that card.
+	//
+	// A card recorded before the gate existed takes its old branch here - the
+	// stage recorded, nothing started, nothing said - because the history it
+	// carries has no comment in it and a comment would wedge the replay. It is
+	// gated from its next execution: carryInput sets the bit on every handoff.
 	var approvedBy string
-	approval, handled, err := gateMove(ctx, state, in, event)
-	if err != nil {
-		return err
-	}
-	if handled {
-		return nil
-	}
-	if approval != nil {
-		approvedBy = approval.By
+	if patches.gate {
+		approval, handled, err := gateMove(ctx, state, in, event)
+		if err != nil {
+			return err
+		}
+		if handled {
+			return nil
+		}
+		if approval != nil {
+			approvedBy = approval.By
+		}
 	}
 
 	policy, configured := in.Columns[column]
@@ -285,6 +296,12 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 
 	switch policy.Stage.Action {
 	case factory.SquadActionHuman:
+		if !patches.gate {
+			// A card recorded before the gate existed recorded the stage and did
+			// nothing, and its history says so. Parking would add a comment the
+			// replay cannot match.
+			return nil
+		}
 		// A gate parks the card and says who can let it through. It starts
 		// nothing itself: the person's move out is the approval, and the run
 		// the move starts records them.

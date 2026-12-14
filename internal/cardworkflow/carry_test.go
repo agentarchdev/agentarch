@@ -57,6 +57,25 @@ func TestCarryKeepsTheCardAndResetsTheEventCounter(t *testing.T) {
 	}
 }
 
+// A handoff is where a card recorded before the gate existed acquires it: the
+// answer is written into the state, not asked of GetVersion, because a fresh
+// execution's history is empty and would answer for the new execution rather
+// than for the card.
+func TestCarryGatesACardRecordedBeforeTheGate(t *testing.T) {
+	in := leaderInput()
+	state := newState(in)
+	state.GatePatch = 0
+
+	next := carryInput(in, state)
+	if next.State == nil || next.State.GatePatch != 1 {
+		t.Fatalf("carried gate bit = %+v, want the card gated from this execution", next.State)
+	}
+	// The rest of the carried state is untouched by the migration.
+	if next.State.ClaimID != state.ClaimID || next.State.Stage != state.Stage {
+		t.Fatalf("carried state = %+v, want the same card", next.State)
+	}
+}
+
 // The resumed execution builds its state from what it carried, not from a fresh
 // card, and initialises the maps an older generation may not have had.
 func TestNewStateCarriesTheLedger(t *testing.T) {

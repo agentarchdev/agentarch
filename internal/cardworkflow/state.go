@@ -155,11 +155,13 @@ type CardState struct {
 	// history recorded before the change and means the pre-slice settlement;
 	// 1 is charge-on-finish. There is no third value.
 	ChildSettlement int `json:"child_settlement,omitempty"`
-	// ReworkPatch is the rework decision, taken the same way and at the same
-	// time: zero, the field absent, is a card recorded before that change,
-	// which keeps the behavior it had. The gate has no such bit: it applies to
-	// every card, because the columns a card was started with decide whether a
-	// delivery can reach it at all.
+	// GatePatch and ReworkPatch are the slice-4 behavior decisions, taken the
+	// same way and at the same time: zero, the field absent, is a card recorded
+	// before that change, which keeps the behavior it had. A card only takes
+	// the gate after a handoff, where the answer is recorded on a fresh history
+	// (see carryInput), so a pre-slice card is gated from its next execution
+	// rather than from its next delivery.
+	GatePatch   int `json:"gate_patch,omitempty"`
 	ReworkPatch int `json:"rework_patch,omitempty"`
 	// Attempt is how many times the card has entered its current round of
 	// work: 1 for the first, one more for every accepted rework. An old record

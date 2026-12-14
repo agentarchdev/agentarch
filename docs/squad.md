@@ -113,12 +113,10 @@ a gate.
 
 The gate judges the move, not the park. A delivery that leaves a human column is
 checked against that column's approvers whether or not the card recorded the
-park: a park delivery the hook dropped, a card the platform first saw already
-sitting in a human column, and a card recorded before this slice are all judged
-by the column the card itself records. A refused move on one of those records the
-park it found and asks, so the board and the card agree about where the card is
-waiting. This is the migration row: a card that carries no park but sits in a
-human column is parked by the first move out that is not an approval.
+park: a park delivery the hook dropped, and a card the platform first saw already
+sitting in a human column, are judged by the column the card itself records. A
+refused move on one of those records the park it found and asks, so the board and
+the card agree about where the card is waiting.
 
 A refused move posts one comment and changes nothing else. The card is not moved
 back, because a board write on an unverified decision is the thing the gate
@@ -126,6 +124,27 @@ exists to prevent, and an unapproved move may be a mistake or a revert someone
 meant. A delivery whose `from` is not the parked column is refused the same way:
 the card is waiting for the gate column to be left, not for any delivery to
 arrive.
+
+### A card recorded before this slice
+
+The gate is versioned, and that version answer is why the migration promise is
+narrower than it looks. A card whose history was recorded before the gate
+existed keeps the behaviour that history recorded: a human column records the
+stage, starts nothing and says nothing, exactly as the old code did. It is gated
+from its next execution: the card's next handoff writes the answer into its
+state, on a fresh and empty history, and every move after that handoff is
+judged.
+
+Why not judge it at once: the old history already holds a delivery into a human
+column with no comment after it, and a gate answering that same delivery would
+post a park comment the replay cannot find. The workflow would fail with a
+non-determinism error and the card would wedge with no way forward. Determinism
+wins, so the promise is "the next execution is gated", not "the next move is
+judged", and the cost is worth stating plainly: a card recorded before this
+slice that never hands off is not gated, and a move out of its human column
+before that handoff is accepted the way the old code accepted it. A workspace
+that wants the gate to hold such a card can take it through one handoff first;
+until then, treat an approval on it as advisory.
 
 `limits.human_timeout_seconds` arms one reminder. The reminder is a status line
 in the card's comment thread: it never advances the card, never records an
@@ -161,6 +180,16 @@ the card to; a move the platform declined says "the run moved nothing" and names
 the column the person used; and a card that left the column its run started in
 has a comment from that run saying so. Anything else that moves a card is
 someone's own action on the board.
+
+The limit that follows: where the workspace's board credential is a person's
+token, the account a gate records is that person. A gate is then only as strong
+as the distinctness of the credentials - anyone who can use that token can move
+a card out of a gate and be recorded as the token's owner. A workspace that owns
+human gates should give the platform its own App credential ("the App credential
+question" in `docs/board-integration.md`), so a person's approval and the
+platform's move are different accounts and both can be read off the board. The
+platform does not require it: a token workspace gets a gate that still refuses
+bots, unknown senders and unlisted people, and it records the token's owner.
 
 ### What the gate does not do
 
