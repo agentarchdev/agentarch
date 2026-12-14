@@ -3012,7 +3012,11 @@ check_rework() {
   fi
   code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_STAGE_COLUMN" "$BOARD_SUCCESS_COLUMN" "$BOARD_PLATFORM_LOGIN" "User" rework-review)
   assert_eq "$code" 202 "the success delivery HTTP"
-  if ! wait_card_state "$BOARD_REWORK_ITEM" '.gate.column // empty'; then
+  # The card was already parked at this column from the dropped-park refusal,
+  # so the park alone says nothing about this delivery: wait for the stage to
+  # have moved into the human column, which is what this delivery does.
+  if ! wait_card_state "$BOARD_REWORK_ITEM" \
+    ".stage == \"$BOARD_SUCCESS_COLUMN\" and .gate.column == \"$BOARD_SUCCESS_COLUMN\""; then
     fail "the card never parked at $BOARD_SUCCESS_COLUMN after the rework"
     return 1
   fi
