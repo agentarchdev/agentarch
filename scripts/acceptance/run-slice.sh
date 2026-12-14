@@ -45,6 +45,25 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# A cluster-free entry point for the generations-bound guard. It resolves the
+# path from the caller before this script changes directory, and before lib.sh
+# creates an evidence file or the normal path installs a cleanup trap.
+CHECK_BOUNDS_FILE=""
+if [ "${1:-}" = "--check-generations-bounds" ]; then
+  if [ "$#" -ne 2 ]; then
+    printf 'usage: %s --check-generations-bounds <dashboard.json>\n' "$0" >&2
+    exit 2
+  fi
+  case "$2" in
+    /*) CHECK_BOUNDS_FILE="$2" ;;
+    *) CHECK_BOUNDS_FILE="$PWD/$2" ;;
+  esac
+fi
+if [ -n "$CHECK_BOUNDS_FILE" ]; then
+  ACCEPT_TRANSCRIPT="${ACCEPT_TRANSCRIPT:-/dev/null}"
+  ACCEPT_EVIDENCE="${ACCEPT_EVIDENCE:-${TMPDIR:-/tmp}}"
+fi
+
 # shellcheck source=lib.sh
 . "$SCRIPT_DIR/lib.sh"
 
@@ -240,8 +259,12 @@ cleanup() {
   rm -rf "$ACCEPT_TMP"
   exit "$rc"
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+# The standalone guard exits before the acceptance run and must not touch the
+# cluster: cleanup here deletes configmaps, so install it only for a full run.
+if [ -z "$CHECK_BOUNDS_FILE" ]; then
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM
+fi
 
 finish() {
   section "Result"
@@ -1393,6 +1416,83 @@ print(json.dumps({
 PY
 }
 
+# generations_panel_targets prints one panel's target array from the shipped
+# dashboard. The title is the stable identity; selecting by the first target's
+# query missed a panel whose targets were reordered or empty.
+generations_panel_targets() {
+  local dash="$1" title="$2"
+  python3 - "$dash" "$title" <<'PY'
+import json, sys
+with open(sys.argv[1]) as fh:
+    dashboard = json.load(fh)
+for panel in dashboard.get("panels", []):
+    if panel.get("title") == sys.argv[2]:
+        print(json.dumps(panel.get("targets", [])))
+        break
+PY
+}
+
+# check_generations_bounds fails unless every target of both generation panels
+# carries an integer limit <= 20 and an integer spss <= 10. It reads no cluster
+# state, so the same function runs standalone against any dashboard file.
+check_generations_bounds() {
+  local dash="$1" err line
+  if [ ! -f "$dash" ]; then
+    fail "generations dashboard not found at $dash"
+    return 1
+  fi
+  if ! err=$(python3 - "$dash" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as fh:
+    dashboard = json.load(fh)
+
+bounds = {
+    "Generations in the run's trace": (20, 10),
+    "Recent generations": (20, 10),
+}
+panels = {panel.get("title"): panel for panel in dashboard.get("panels", [])}
+errors = []
+for title, (max_limit, max_spss) in bounds.items():
+    panel = panels.get(title)
+    if panel is None:
+        errors.append(f"generations panel {title!r} not found")
+        continue
+    targets = panel.get("targets")
+    if not isinstance(targets, list) or not targets:
+        errors.append(f"generations panel {title!r} has no targets")
+        continue
+    for index, target in enumerate(targets):
+        if not isinstance(target, dict):
+            errors.append(f"generations panel {title!r} target {index} is not an object")
+            continue
+        for key, maximum in (("limit", max_limit), ("spss", max_spss)):
+            if key not in target:
+                errors.append(f"generations panel {title!r} target {index} has no {key}")
+                continue
+            value = target[key]
+            if type(value) is not int:
+                errors.append(
+                    f"generations panel {title!r} target {index} {key} is not an integer: {value!r}"
+                )
+            elif value > maximum:
+                errors.append(
+                    f"generations panel {title!r} target {index} {key} is {value}, above {maximum}"
+                )
+if errors:
+    print("\n".join(errors))
+    sys.exit(1)
+PY
+  ); then
+    while IFS= read -r line; do
+      [ -n "$line" ] && fail "$line"
+    done <<<"$err"
+    return 1
+  fi
+  pass "every target of both generation panels is bounded (limit <= 20, spss <= 10)"
+}
+
 check_telemetry() {
   section "Check 6 — the run's own trace carries the five dimensions; a fake key reads [REDACTED]"
   ensure_forward tempo control-plane tempo "$TEMPO_PORT:3200" || true
@@ -1513,37 +1613,27 @@ check_telemetry() {
     fail "generations dashboard not found at $dash"
     return 1
   fi
-  local panel_set_json panel_unset_json panel_set_query panel_unset_query panel_file panel_code
+  local panel_set_targets panel_unset_targets panel_set_query panel_unset_query panel_file panel_code
   local panel_set_limit panel_set_spss panel_unset_limit panel_unset_spss
-  panel_target() {
-    python3 - "$dash" "$1" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-want_set = sys.argv[2] == "set"
-for p in d["panels"]:
-    t = p["targets"][0]
-    if ("$trace_id" in t["query"]) == want_set:
-        print(json.dumps(t))
-        break
-PY
-  }
-  panel_set_json=$(panel_target set)
-  panel_unset_json=$(panel_target unset)
-  panel_set_query=$(printf '%s' "$panel_set_json" | jq -r '.query // empty' 2>/dev/null)
-  panel_unset_query=$(printf '%s' "$panel_unset_json" | jq -r '.query // empty' 2>/dev/null)
-  panel_set_limit=$(printf '%s' "$panel_set_json" | jq -r '.limit // 100' 2>/dev/null)
-  panel_set_spss=$(printf '%s' "$panel_set_json" | jq -r '.spss // 50' 2>/dev/null)
-  panel_unset_limit=$(printf '%s' "$panel_unset_json" | jq -r '.limit // 100' 2>/dev/null)
-  panel_unset_spss=$(printf '%s' "$panel_unset_json" | jq -r '.spss // 50' 2>/dev/null)
+  if ! check_generations_bounds "$dash"; then
+    return 1
+  fi
+  panel_set_targets=$(generations_panel_targets "$dash" "Generations in the run's trace")
+  panel_unset_targets=$(generations_panel_targets "$dash" "Recent generations")
+  if ! jq -e 'type == "array" and length > 0' <<<"$panel_set_targets" >/dev/null 2>&1 ||
+    ! jq -e 'type == "array" and length > 0' <<<"$panel_unset_targets" >/dev/null 2>&1; then
+    fail "generations dashboard no longer has a trace-scoped and a default panel"
+    return 1
+  fi
+  panel_set_query=$(printf '%s' "$panel_set_targets" | jq -r '.[0].query // empty' 2>/dev/null)
+  panel_unset_query=$(printf '%s' "$panel_unset_targets" | jq -r '.[0].query // empty' 2>/dev/null)
+  panel_set_limit=$(printf '%s' "$panel_set_targets" | jq -r '.[0].limit' 2>/dev/null)
+  panel_set_spss=$(printf '%s' "$panel_set_targets" | jq -r '.[0].spss' 2>/dev/null)
+  panel_unset_limit=$(printf '%s' "$panel_unset_targets" | jq -r '.[0].limit' 2>/dev/null)
+  panel_unset_spss=$(printf '%s' "$panel_unset_targets" | jq -r '.[0].spss' 2>/dev/null)
   if [ -z "$panel_set_query" ] || [ -z "$panel_unset_query" ]; then
     fail "generations dashboard no longer has a trace-scoped and a default query"
     return 1
-  fi
-  if [ "$panel_unset_limit" -gt 20 ] 2>/dev/null; then
-    fail "default generations panel limit is $panel_unset_limit; it must stay at or below 20 to bound memory"
-  fi
-  if [ "$panel_unset_spss" -gt 10 ] 2>/dev/null; then
-    fail "default generations panel spss is $panel_unset_spss; it must stay at or below 10 to bound memory"
   fi
 
   # Baseline before the first default query: the comparison must cover the
@@ -3068,6 +3158,13 @@ check_rework() {
   fi
   pass "the cap stopped the rework at attempt 2 of 2 with one comment"
 }
+
+if [ -n "$CHECK_BOUNDS_FILE" ]; then
+  rc=0
+  check_generations_bounds "$CHECK_BOUNDS_FILE" || rc=1
+  rm -rf "$ACCEPT_TMP"
+  exit "$rc"
+fi
 
 {
   printf '# Run API acceptance — %s\n\n' "$ACCEPT_STAMP"
