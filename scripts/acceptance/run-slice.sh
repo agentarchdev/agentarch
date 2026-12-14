@@ -130,6 +130,13 @@ PULL_WEBHOOK_SECRET="${PULL_WEBHOOK_SECRET:-acceptance-pull-webhook-secret}"
 # Secrets this acceptance created for the lesson publisher and coding App.
 # Cleanup deletes only the ones this run created.
 CREATED_ACCEPTANCE_SECRETS=""
+# Objects this acceptance creates in the shared cluster. Cleanup deletes or
+# terminates only the exact rejection ids, run metadata, and lesson workflows
+# recorded here; broad label/prefix cleanup would destroy other runs' durable
+# records and in-flight workflows.
+TRACKED_REJECTION_IDS_FILE="$ACCEPT_TMP/tracked-rejection-ids"
+TRACKED_RUN_META_IDS_FILE="$ACCEPT_TMP/tracked-run-meta-ids"
+LESSON_FIXTURES_ADDED=0
 
 CP_PID=""
 LITELLM_PF_PID=""
@@ -266,11 +273,15 @@ cleanup() {
     # The card workflow's durable delivery records. They are this acceptance's
     # own state: a rerun must start from a card that has not been claimed.
     kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1
-    # The lesson loop's signals, rejection records, turn and publish outcomes,
-    # and the run metadata fixtures. They are keyed by review or run id and
-    # this acceptance owns all of them.
-    kubectl -n control-plane delete configmap -l agentarch/rejection --ignore-not-found >/dev/null 2>&1
-    kubectl -n control-plane delete configmap -l agentarch/run=metadata --ignore-not-found >/dev/null 2>&1
+    # Delete only the rejection and run metadata records this acceptance
+    # created, tracked by their exact ids. Label-wide cleanup would delete
+    # durable records belonging to other runs on the shared cluster.
+    track_run_meta_id "$RUN_ID"
+    for extra in ${EXTRA_RUN_IDS:-}; do
+      track_run_meta_id "$extra"
+    done
+    delete_tracked_rejections
+    delete_tracked_run_metadata
     for extra in ${CREATED_ACCEPTANCE_SECRETS:-}; do
       kubectl -n control-plane delete secret "$extra" --ignore-not-found >/dev/null 2>&1
     done
@@ -285,10 +296,14 @@ cleanup() {
     "$ACCEPT_TMP/temporal-probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default \
       -mode terminate-prefix -prefix "card-$WORKSPACE_ID-" -timeout 30s \
       >"$ACCEPT_TMP/card-cleanup.log" 2>&1 || true
-    # Lesson workflows and retire workflows share the lesson- prefix.
-    "$ACCEPT_TMP/temporal-probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default \
-      -mode terminate-prefix -prefix "lesson-" -timeout 30s \
-      >"$ACCEPT_TMP/lesson-cleanup.log" 2>&1 || true
+    # Only the lesson and retire workflows this run started, by exact id.
+    terminate_tracked_lesson_workflows
+  fi
+  # Check 18 writes fixture lessons into the temporary ws-acceptance source.
+  # Put the workspace back on its clean repository snapshot while the watcher
+  # is still running, so no fixture lesson stays selectable after the run.
+  if [ "${LESSON_FIXTURES_ADDED:-0}" = "1" ]; then
+    restore_factory_lessons >/dev/null 2>&1 || true
   fi
   # Stop the control plane before deleting the test-only factory snapshots:
   # its sync loop would republish a snapshot it still sees in the source
@@ -3353,6 +3368,26 @@ print(100000 + value % 900000000)
 PY
 }
 
+# track_rejection_id records one rejection id this acceptance produced. The
+# cleanup uses the list to delete only these records and terminate only their
+# lesson workflows, never every object sharing the production labels/prefix.
+# It appends to a file so calls inside command substitutions still persist.
+track_rejection_id() {
+  local rid="$1" file="${TRACKED_REJECTION_IDS_FILE:-}"
+  [ -n "$rid" ] && [ -n "$file" ] || return 0
+  if ! grep -qxF "$rid" "$file" 2>/dev/null; then
+    printf '%s\n' "$rid" >>"$file"
+  fi
+}
+
+track_run_meta_id() {
+  local run_id="$1" file="${TRACKED_RUN_META_IDS_FILE:-}"
+  [ -n "$run_id" ] && [ -n "$file" ] || return 0
+  if ! grep -qxF "$run_id" "$file" 2>/dev/null; then
+    printf '%s\n' "$run_id" >>"$file"
+  fi
+}
+
 rejection_id() {
   python3 - "$1" "$2" <<'PY'
 import hashlib, sys
@@ -3362,11 +3397,24 @@ PY
 }
 
 review_rejection_id() {
-  rejection_id pull_request_review "agentarchdev/agentarch#review-$1"
+  local rid
+  rid=$(rejection_id pull_request_review "agentarchdev/agentarch#review-$1")
+  track_rejection_id "$rid"
+  printf '%s' "$rid"
 }
 
 close_rejection_id() {
-  rejection_id pull_request "agentarchdev/agentarch#pr-$1"
+  local rid
+  rid=$(rejection_id pull_request "agentarchdev/agentarch#pr-$1")
+  track_rejection_id "$rid"
+  printf '%s' "$rid"
+}
+
+runmeta_configmap_name() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+print("agentarch-run-" + hashlib.sha256(sys.argv[1].encode()).hexdigest()[:32])
+PY
 }
 
 # make_pull_payload writes one minimal pull_request or pull_request_review
@@ -3470,6 +3518,7 @@ PY
     fail "could not create run metadata for $run_id"
     return 1
   fi
+  track_run_meta_id "$run_id"
 }
 
 rejection_for_id() {
@@ -3534,6 +3583,89 @@ lesson_gateway_state() {
 }
 lesson_gateway_calls() {
   lesson_gateway_state | jq -r '.calls | length // 0' 2>/dev/null || echo 0
+}
+
+# delete_tracked_rejections removes only ConfigMaps whose rejection id is in
+# this run's tracked list. It lists by the production label for lookup, then
+# filters by the exact annotation id before deleting by object name.
+delete_tracked_rejections() {
+  local file="${TRACKED_REJECTION_IDS_FILE:-}" ids
+  [ -n "$file" ] && [ -s "$file" ] || return 0
+  ids=$(jq -R . "$file" | jq -s .) || return 0
+  kubectl -n control-plane get configmaps -l agentarch/rejection -o json 2>/dev/null |
+    jq -r --argjson ids "$ids" \
+      '.items[] | select(.metadata.annotations["agentarch/rejection.id"] as $id | $ids | index($id)) | .metadata.name' 2>/dev/null |
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      kubectl -n control-plane delete configmap "$name" --ignore-not-found >/dev/null 2>&1 || true
+    done
+}
+
+# delete_tracked_run_metadata removes only the run metadata ConfigMaps whose
+# run ids this acceptance seeded. The object name is derived from the exact id.
+delete_tracked_run_metadata() {
+  local file="${TRACKED_RUN_META_IDS_FILE:-}" run_id name
+  [ -n "$file" ] && [ -s "$file" ] || return 0
+  while IFS= read -r run_id; do
+    [ -n "$run_id" ] || continue
+    name=$(runmeta_configmap_name "$run_id" 2>/dev/null || true)
+    [ -n "$name" ] || continue
+    kubectl -n control-plane delete configmap "$name" --ignore-not-found >/dev/null 2>&1 || true
+  done <"$file"
+}
+
+# terminate_tracked_lesson_workflows ends only the lesson and retire workflows
+# for the rejection ids this run produced. Terminating an already finished or
+# never-started id prints no claim and is harmless.
+terminate_tracked_lesson_workflows() {
+  local file="${TRACKED_REJECTION_IDS_FILE:-}" rid wf
+  [ -x "$ACCEPT_TMP/temporal-probe" ] && [ -n "${TEMPORAL_HOSTPORT:-}" ] && [ -s "$file" ] || return 0
+  while IFS= read -r rid; do
+    [ -n "$rid" ] || continue
+    for wf in "lesson-$rid" "lesson-retire-$rid"; do
+      "$ACCEPT_TMP/temporal-probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default \
+        -mode terminate -workflow-id "$wf" -timeout 10s >/dev/null 2>&1 || true
+    done
+  done <"$file"
+}
+
+# restore_factory_lessons removes check 18's fixture lesson files from the
+# temporary source tree and waits for the watcher to point ws-acceptance back
+# at a clean snapshot. The fixture snapshot ConfigMap this run published is
+# deleted once it is no longer current.
+restore_factory_lessons() {
+  local lessons_dir="$ACCEPT_TMP/factory/ws-acceptance/lessons"
+  local before_version before_current deadline current_version current_cm lessons_data
+  if [ ! -d "$lessons_dir" ]; then
+    LESSON_FIXTURES_ADDED=0
+    return 0
+  fi
+  before_version=$(config_pointer_version "$WORKSPACE_ID")
+  before_current=$(kubectl -n control-plane get configmap "agentarch-factory-$WORKSPACE_ID" \
+    -o jsonpath='{.data.current}' 2>/dev/null || true)
+  rm -rf "$lessons_dir"
+  deadline=$(( $(date +%s) + 60 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    current_version=$(config_pointer_version "$WORKSPACE_ID")
+    current_cm=$(kubectl -n control-plane get configmap "agentarch-factory-$WORKSPACE_ID" \
+      -o jsonpath='{.data.current}' 2>/dev/null || true)
+    if [ -n "$current_version" ] && [ "$current_version" != "$before_version" ]; then
+      lessons_data=$(kubectl -n control-plane get configmap "$current_cm" \
+        -o jsonpath='{.data.lessons}' 2>/dev/null || true)
+      if ! printf '%s' "$lessons_data" | grep -q 'L-LEADER00001'; then
+        if [ -n "$before_current" ] && [ "$before_current" != "$current_cm" ]; then
+          if kubectl -n control-plane get configmap "$before_current" \
+            -o jsonpath='{.data.lessons}' 2>/dev/null | grep -q 'L-LEADER00001'; then
+            kubectl -n control-plane delete configmap "$before_current" --ignore-not-found >/dev/null 2>&1 || true
+          fi
+        fi
+        LESSON_FIXTURES_ADDED=0
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  return 1
 }
 
 config_pointer_version() {
@@ -3662,8 +3794,6 @@ dismiss_lesson_review() {
 check_pull_rejections() {
   section "Check 16 — pull-request signal ingress and rejection records"
   ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
-  kubectl -n control-plane delete configmap -l agentarch/rejection --ignore-not-found >/dev/null 2>&1 || true
-  kubectl -n control-plane delete configmap -l agentarch/run=metadata --ignore-not-found >/dev/null 2>&1 || true
   retire_card "$BOARD_REJECTION_ITEM"
   start_card_stub "$BOARD_REJECTION_ITEM" rejection || return 1
   local version run_pos run_commented run_approved run_stale run_bot run_merged run_unknown
@@ -4235,6 +4365,7 @@ write("L-EXPIRED0001", "leader", ["Todo"], "Keep the error path covered when ext
 write("L-SUPERSEDED1", "leader", ["Todo"], "Keep the error path covered when extending the handler.", datetime.timedelta(hours=-1), datetime.timedelta(days=30))
 write("L-REPLACER001", "coder", ["Todo"], "Prefer a small helper over duplicated validation branches.", datetime.timedelta(hours=-1), datetime.timedelta(days=30), supersedes="L-SUPERSEDED1")
 PY
+  LESSON_FIXTURES_ADDED=1
   mv "$tmpdir" "$root/lessons"
   if ! "$FACTORYCTL_BIN" validate --source "$ACCEPT_TMP/factory" >"$ACCEPT_TMP/check18-validate.log" 2>&1; then
     fail "lesson fixtures did not validate"
@@ -4336,6 +4467,22 @@ PY
   assert_not_contains "$ids" L-SUPERSEDED1 "coding run omits the superseded lesson"
   cancel_and_await "$coding_run" || true
   retire_card "$BOARD_CODING_ITEM"
+
+  # Put ws-acceptance back on a clean snapshot without the fixture lessons so
+  # they are no longer selectable after this check and the cluster matches the
+  # documented environment.
+  if restore_factory_lessons; then
+    pass "ws-acceptance restored to a clean snapshot without fixture lessons"
+    current=$(kubectl -n control-plane get configmap "agentarch-factory-$WORKSPACE_ID" -o jsonpath='{.data.current}' 2>/dev/null || true)
+    lessons_json=$(kubectl -n control-plane get configmap "$current" -o jsonpath='{.data.lessons}' 2>/dev/null || true)
+    if printf '%s' "$lessons_json" | grep -q 'L-LEADER00001'; then
+      fail "ws-acceptance snapshot still carries fixture lessons after restore"
+    else
+      pass "ws-acceptance snapshot carries no fixture lessons after restore"
+    fi
+  else
+    fail "ws-acceptance did not return to a clean snapshot after fixture lessons"
+  fi
 }
 
 check_boundaries() {
@@ -4357,12 +4504,13 @@ check_boundaries() {
   before_publish=$(rejection_total publish)
   code=$(deliver_move "$BOARD_BOUNDARY_ITEM" "Todo" "Todo" "acceptance" "User" boundary)
   assert_eq "$code" 202 "card-text boundary delivery HTTP"
-  if ! wait_card_state "$BOARD_BOUNDARY_ITEM" '.turns[0].outcome // empty' 120; then
-    fail "card-text boundary leader turn did not finish"
+  if ! wait_card_state "$BOARD_BOUNDARY_ITEM" \
+    '.turns[0].outcome == "applied" and ((.children[0].run_id // empty) | length > 0)' 120; then
+    fail "card-text boundary leader turn did not finish with a child run"
   else
-    pass "card-text boundary leader turn finished"
+    pass "card-text boundary leader turn finished with a child run"
   fi
-  state=$(card_state "$BOARD_BOUNDARY_ITEM")
+  state=$CARD_STATE
   assert_eq "$(printf '%s' "$state" | jq -r '.turns[0].outcome // empty')" applied "card-text leader turn outcome"
   sleep 2
   after_signal=$(rejection_total signal)

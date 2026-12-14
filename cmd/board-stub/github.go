@@ -171,14 +171,29 @@ func (g *githubState) reset() {
 	*g = *newGitHubState()
 }
 
+// snapshot returns a deep copy of the GitHub state so callers may encode or
+// inspect it after the state lock is released. The live fixtures are mutated
+// by concurrent REST handlers (for example closing or editing a config pull),
+// so returning live pointers would race with JSON encoding.
 func (g *githubState) snapshot() map[string]any {
 	pulls := map[string]any{}
 	for number, pull := range g.pulls {
-		pulls[strconv.Itoa(number)] = pull
+		copied := *pull
+		if pull.MergedAt != nil {
+			mergedAt := *pull.MergedAt
+			copied.MergedAt = &mergedAt
+		}
+		copied.Reviews = append([]reviewFixture(nil), pull.Reviews...)
+		copied.ReviewComments = append([]reviewCommentFixture(nil), pull.ReviewComments...)
+		copied.IssueComments = append([]issueCommentFixture(nil), pull.IssueComments...)
+		copied.Files = append([]fileFixture(nil), pull.Files...)
+		pulls[strconv.Itoa(number)] = &copied
 	}
 	issues := map[string]any{}
 	for number, issue := range g.issues {
-		issues[strconv.Itoa(number)] = issue
+		copied := *issue
+		copied.Comments = append([]issueCommentFixture(nil), issue.Comments...)
+		issues[strconv.Itoa(number)] = &copied
 	}
 	refs := map[string]string{}
 	for name, sha := range g.refs {
@@ -196,8 +211,25 @@ func (g *githubState) snapshot() map[string]any {
 		}
 		branches[name] = map[string]any{"files": files}
 	}
+	mints := make([]mintRecord, 0, len(g.tokenMints))
+	for _, mint := range g.tokenMints {
+		copied := mint
+		copied.Repositories = append([]string(nil), mint.Repositories...)
+		if mint.Permissions != nil {
+			copied.Permissions = make(map[string]string, len(mint.Permissions))
+			for permission, value := range mint.Permissions {
+				copied.Permissions[permission] = value
+			}
+		}
+		mints = append(mints, copied)
+	}
+	configPRs := make([]*configPull, 0, len(g.configPRs))
+	for _, pull := range g.configPRs {
+		copied := *pull
+		configPRs = append(configPRs, &copied)
+	}
 	return map[string]any{
-		"token_mints": append([]mintRecord(nil), g.tokenMints...),
+		"token_mints": mints,
 		"requests":    append([]requestRecord(nil), g.requests...),
 		"forbidden":   append([]requestRecord(nil), g.forbidden...),
 		"pulls":       pulls,
@@ -208,7 +240,7 @@ func (g *githubState) snapshot() map[string]any {
 			"refs":           refs,
 			"files":          files,
 			"branches":       branches,
-			"pulls":          append([]*configPull(nil), g.configPRs...),
+			"pulls":          configPRs,
 		},
 	}
 }

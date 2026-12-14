@@ -712,8 +712,9 @@ this tree that answers the same GraphQL shapes the adapter sends to GitHub. It
 also serves the deterministic GitHub REST surface checks 16-17 need (install
 tokens, pull reviews/comments/files, and the configuration repository). It
 exercises the platform's path, not GitHub's semantics; no live GitHub project
-is involved, and checks 16-19 call the local lesson gateway stub instead of a
-real model. When the optional observability release is installed, the check
+is involved. Checks 16-17 drive lesson turns through the local lesson gateway
+stub instead of a real model; checks 18-19 drive leader turns through the
+in-cluster model gateway. When the optional observability release is installed, the check
 also port-forwards Grafana and asserts the successful run's comment links
 `<GRAFANA_URL>/explore?left=…` with the `tempo` datasource and the run's trace
 id; without that release it records that the link is unchecked.

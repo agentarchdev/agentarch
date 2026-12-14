@@ -8,11 +8,13 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -264,8 +266,14 @@ func TestLessonPublisherRoundTripAgainstTheConfigStub(t *testing.T) {
 	if err != nil || retired.Status != lessonpublish.RetireStatusRetired {
 		t.Fatalf("Retire() = (%+v, %v), want retired", retired, err)
 	}
-	if !strings.Contains(prs[0].Body, lessonpublish.WithdrawnMessage) || prs[0].State != "closed" {
-		t.Fatalf("retired PR = %+v, want closed with the withdrawn note", prs[0])
+	if prs[0].State == "closed" {
+		t.Fatalf("pre-retire snapshot mutated after Retire(): %+v", prs[0])
+	}
+	afterSnapshot := st.githubSnapshot()
+	afterConfig, _ := afterSnapshot["config_repo"].(map[string]any)
+	afterPRs, _ := afterConfig["pulls"].([]*configPull)
+	if len(afterPRs) != 1 || !strings.Contains(afterPRs[0].Body, lessonpublish.WithdrawnMessage) || afterPRs[0].State != "closed" {
+		t.Fatalf("retired PR = %+v, want closed with the withdrawn note", afterPRs)
 	}
 }
 
@@ -333,6 +341,79 @@ func TestConfigStubValidatesWritesAndRecordsForbiddenCalls(t *testing.T) {
 	files, _ := branch["files"].(map[string]string)
 	if len(files) != 0 {
 		t.Fatalf("invalid write stored files: %+v", files)
+	}
+}
+
+func TestStateSnapshotIsSafeDuringConcurrentMutations(t *testing.T) {
+	server, _ := newRESTTestServer(t)
+	open := make([]map[string]any, 0, 12)
+	for i := 1; i <= 12; i++ {
+		open = append(open, map[string]any{
+			"number": i, "title": "lesson candidate",
+			"body": strings.Repeat("b", 2048), "branch": fmt.Sprintf("agentarch/lesson-%d", i),
+		})
+	}
+	seedStub(t, server, map[string]any{
+		"config_files":    map[string]string{"ws-acceptance/squad.yaml": "leader: lead\n"},
+		"open_config_prs": open,
+	})
+
+	const readers, writers, iterations = 4, 4, 40
+	errs := make(chan error, readers+writers)
+	var wg sync.WaitGroup
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				resp, err := server.Client().Get(server.URL + "/_state")
+				if err != nil {
+					errs <- fmt.Errorf("GET /_state: %w", err)
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					errs <- fmt.Errorf("GET /_state HTTP = %d", resp.StatusCode)
+					return
+				}
+			}
+		}()
+	}
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				payload, _ := json.Marshal(map[string]any{
+					"body": strings.Repeat(fmt.Sprint(id), 1024) + fmt.Sprint(i),
+				})
+				req, err := http.NewRequest(http.MethodPatch,
+					server.URL+"/repos/agentarchdev/agentarch-config/pulls/1", bytes.NewReader(payload))
+				if err != nil {
+					errs <- err
+					return
+				}
+				req.Header.Set("Authorization", "Bearer token")
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := server.Client().Do(req)
+				if err != nil {
+					errs <- fmt.Errorf("PATCH pull: %w", err)
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					errs <- fmt.Errorf("PATCH pull HTTP = %d", resp.StatusCode)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }
 
