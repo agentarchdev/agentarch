@@ -15,6 +15,8 @@
 // the configuration version a run records.
 package factory
 
+import "github.com/agentarchdev/agentarch/internal/lesson"
+
 // MaxInstructionsBytes bounds one agent's instructions. The snapshot carries
 // them to the pod as an environment variable, and an environment entry shares
 // the ConfigMap's 1 MiB limit; 64 KiB leaves room for the rest of the pod and
@@ -182,6 +184,9 @@ type Workspace struct {
 	// Squad is the workspace's stage and roster policy from squad.yaml. Nil
 	// keeps today's behavior: no column action, so no card starts work.
 	Squad *Squad
+	// Lessons are the workspace's validated lessons from lessons/<id>.yaml,
+	// sorted by id. Nil keeps today's behavior and the snapshot digest.
+	Lessons []lesson.Lesson
 }
 
 // Tree is a fully validated source tree.

@@ -234,13 +234,18 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 		workspace.Squad = squad
 		return nil
 	})
+
+	// Lessons reference the squad's roles and columns, so they load after it.
+	lessons, lessonErrs := loadLessons(dir, name, workspace.Squad)
+	workspace.Lessons = lessons
+	errs = append(errs, lessonErrs...)
 	return workspace, errs
 }
 
 // checkWorkspaceEntries enforces the workspace shape: factory.yaml,
-// runtime.yaml, mcp.yaml, agents/<agent>.yaml and skills/** are the only files
-// a workspace may hold. A typo'd file name used to be ignored silently; now it
-// fails review.
+// runtime.yaml, mcp.yaml, squad.yaml, agents/<agent>.yaml, skills/** and
+// lessons/<id>.yaml are the only files a workspace may hold. A typo'd file
+// name used to be ignored silently; now it fails review.
 func checkWorkspaceEntries(dir string) []error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -252,14 +257,14 @@ func checkWorkspaceEntries(dir string) []error {
 		switch entry.Name() {
 		case "factory.yaml", "runtime.yaml", "mcp.yaml", "squad.yaml":
 			allowed = !entry.IsDir()
-		case "agents", "skills":
+		case "agents", "skills", "lessons":
 			allowed = entry.IsDir()
 		}
 		if allowed {
 			continue
 		}
 		errs = append(errs, fieldError(filepath.Join(dir, entry.Name()), "",
-			"is not a workspace file; a workspace holds factory.yaml, runtime.yaml, mcp.yaml, squad.yaml, agents/ and skills/"))
+			"is not a workspace file; a workspace holds factory.yaml, runtime.yaml, mcp.yaml, squad.yaml, agents/, skills/ and lessons/"))
 	}
 	return errs
 }
