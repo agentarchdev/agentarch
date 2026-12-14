@@ -128,6 +128,14 @@ func TestAssembleEvidenceBuildsBoundedCanonicalBundle(t *testing.T) {
 	if len(bundle.Config.SquadRoles) != 2 || bundle.Config.SquadRoles[0] != "reviewer" || bundle.Config.SquadRoles[1] != "writer" {
 		t.Fatalf("squad roles = %v, want sorted unique [reviewer writer]", bundle.Config.SquadRoles)
 	}
+	if len(bundle.Config.SquadStages) != 2 || bundle.Config.SquadStages[0] != "development" || bundle.Config.SquadStages[1] != "review" {
+		t.Fatalf("squad stages = %v, want sorted unique [development review]", bundle.Config.SquadStages)
+	}
+	if result.Context.Workspace != testWorkspace || result.Context.Trigger != rejection.TriggerPRChangesRequested ||
+		len(result.Context.Roles) != 2 || len(result.Context.Stages) != 2 ||
+		result.Context.Stages[0] != "development" || result.Context.Stages[1] != "review" {
+		t.Fatalf("validation context = %+v, want pinned trigger, roles and stages", result.Context)
+	}
 	if bundle.Config.Policy == nil || bundle.Config.Policy.BudgetUSD == nil {
 		t.Fatalf("policy = %+v, want pinned policy block", bundle.Config.Policy)
 	}
@@ -491,6 +499,9 @@ func TestAssembleEvidenceDigestIsSensitiveToIncludedFields(t *testing.T) {
 		"config squad leader":   func(b *EvidenceBundle) { b.Config.SquadLeader = "other" },
 		"config squad roles": func(b *EvidenceBundle) {
 			b.Config.SquadRoles = append(b.Config.SquadRoles, "extra")
+		},
+		"config squad stages": func(b *EvidenceBundle) {
+			b.Config.SquadStages = append(b.Config.SquadStages, "extra")
 		},
 		"config policy": func(b *EvidenceBundle) {
 			b.Config.Policy = nil

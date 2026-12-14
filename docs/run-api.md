@@ -499,8 +499,16 @@ redacts complete and truncated/partial private-key and certificate PEM blocks
 traversal components, workflow/action paths, credential directories at any
 depth, env files, key/certificate extensions and credential-named files while
 keeping ordinary source files that merely contain a word such as key or token.
-The lesson turn, evidence assembly, and draft publisher are registered by later
-slices; this slice defines the durable signals, metadata, and ingress.
+The lesson workflow now resolves the rejection, assembles the bounded evidence
+bundle, writes the immutable rejection record, makes one tool-free lesson turn,
+and writes a create-only outcome (`noop`, `candidate`, `rejected` or `failed`).
+The turn calls `LESSON_MODEL` (chart value `lessonModel`, default
+`deepseek-flash`) at `LESSON_GATEWAY_URL` (chart value `lessonGatewayURL`,
+falling back to `GATEWAY_URL`) with one ephemeral LiteLLM key alias
+`lesson-<rejection id>`, scoped to that model, capped at $0.05 for five
+minutes, and deleted on success and failure. A noop, rejected candidate and
+failed turn end the workflow; a valid candidate stops at the publisher seam.
+The draft publisher and retirement workflow arrive in a later slice.
 
 The checked-in pull-delivery fixtures are synthetic/redacted GitHub-shaped
 payloads, not recorded live deliveries. No real signed pull delivery has been

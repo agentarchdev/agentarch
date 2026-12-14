@@ -75,6 +75,7 @@ type ConfigEvidence struct {
 	Instructions  string          `json:"instructions"`
 	SquadLeader   string          `json:"squad_leader,omitempty"`
 	SquadRoles    []string        `json:"squad_roles,omitempty"`
+	SquadStages   []string        `json:"squad_stages,omitempty"`
 	Policy        *factory.Policy `json:"policy,omitempty"`
 }
 
@@ -119,6 +120,10 @@ type EvidenceResult struct {
 	Bundle      EvidenceBundle `json:"bundle,omitempty"`
 	CardURL     string         `json:"card_url,omitempty"`
 	Detail      string         `json:"detail,omitempty"`
+	// Context is the trusted validation context for the turn: squad roles,
+	// configured stages, trigger and active lesson links from the pinned
+	// snapshot. It is not part of the evidence bundle or the model message.
+	Context CandidateContext `json:"context,omitempty"`
 }
 
 // AssembleEvidence reads the pinned configuration snapshot, the card, plan
@@ -281,8 +286,9 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 	// bounded to 8,000 characters across ids and texts.
 	lessons, lessonsOmitted := activeLessons(snapshot.Lessons, a.now(), MaxExistingLessonChars)
 
-	// Squad roles are sorted and unique; nil stays nil for deterministic JSON.
-	var squadRoles []string
+	// Squad roles and stages are sorted and unique; nil stays nil for
+	// deterministic JSON.
+	var squadRoles, squadStages []string
 	squadLeader := ""
 	if snapshot.Squad != nil {
 		squadLeader = strings.TrimSpace(snapshot.Squad.Leader)
@@ -294,6 +300,14 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 			}
 		}
 		sort.Strings(squadRoles)
+		seenStages := make(map[string]bool, len(snapshot.Squad.Stages))
+		for _, stage := range snapshot.Squad.Stages {
+			if column := strings.TrimSpace(stage.Column); column != "" && !seenStages[column] {
+				seenStages[column] = true
+				squadStages = append(squadStages, column)
+			}
+		}
+		sort.Strings(squadStages)
 	}
 
 	recordForBundle := sanitizeRecordURLs(record)
@@ -316,6 +330,7 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 			Instructions:  clipString(credscan.Redact(agent.Instructions), MaxInstructionChars),
 			SquadLeader:   squadLeader,
 			SquadRoles:    squadRoles,
+			SquadStages:   squadStages,
 			Policy:        snapshot.Settings.Policy,
 		},
 		Plan:            plan,
@@ -339,7 +354,33 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 		Digest:      digest,
 		Bundle:      bundle,
 		CardURL:     cardURL,
+		Context: CandidateContext{
+			Workspace: meta.Workspace,
+			Trigger:   record.Trigger,
+			Roles:     squadRoles,
+			Stages:    squadStages,
+			Lessons:   lessonLinks(snapshot.Lessons, a.now()),
+		},
 	}, nil
+}
+
+// lessonLinks lists every non-expired lesson in the pinned workspace with its
+// supersedes edge. The candidate validator resolves active ids and cycles from
+// these links; expired lessons are not active and cannot be superseded.
+func lessonLinks(lessons []lesson.Lesson, now time.Time) []LessonLink {
+	active := make([]lesson.Lesson, 0, len(lessons))
+	for _, item := range lessons {
+		if item.Expired(now) {
+			continue
+		}
+		active = append(active, item)
+	}
+	sort.Slice(active, func(i, j int) bool { return active[i].ID < active[j].ID })
+	links := make([]LessonLink, 0, len(active))
+	for _, item := range active {
+		links = append(links, LessonLink{ID: item.ID, Supersedes: item.Supersedes})
+	}
+	return links
 }
 
 // CanonicalBundle returns the deterministic JSON bytes the evidence digest
@@ -496,6 +537,9 @@ func redactBundle(bundle EvidenceBundle) EvidenceBundle {
 	bundle.Config.SquadLeader = redact(bundle.Config.SquadLeader)
 	for i := range bundle.Config.SquadRoles {
 		bundle.Config.SquadRoles[i] = redact(bundle.Config.SquadRoles[i])
+	}
+	for i := range bundle.Config.SquadStages {
+		bundle.Config.SquadStages[i] = redact(bundle.Config.SquadStages[i])
 	}
 
 	bundle.Plan.PlanSummary = redact(bundle.Plan.PlanSummary)
