@@ -7,6 +7,12 @@ shipper. It lives in
 (`agentarch-observability` in namespace `observability`), and is not a dependency
 of `deploy/` or of `make verify`/`make acceptance`.
 
+Traces are the exception. Tempo is a dependency of the platform chart, because
+the platform contract says a run's trace is retained and queryable even when a
+deployment brings its own observability backend. This chart provisions the Tempo
+datasource and the dashboard that reads it, so the optional release is the one
+Grafana a person opens for metrics, logs, and traces together.
+
 The control plane exposes its own metrics; the stack only scrapes them. The
 metric families and their labels are in
 [Metrics](#metrics), and the targets are listed in
@@ -72,6 +78,13 @@ kubectl -n observability port-forward svc/agentarch-observability-kube-prometheu
 kubectl -n observability port-forward svc/agentarch-observability-loki 13100:3100
 ```
 
+Tempo is in the platform release, so it is forwarded from the `control-plane`
+namespace when you want to query it without Grafana:
+
+```sh
+kubectl -n control-plane port-forward svc/tempo 13200:3200
+```
+
 The Grafana admin password is generated once by
 `scripts/observability/bootstrap-grafana-secret.sh` and never printed by the
 scripts. Delete the Secret before the next `make observability` to rotate it.
@@ -114,9 +127,10 @@ prints that deprecation warning on every run.
 | Component | What runs | Notes |
 | --- | --- | --- |
 | kube-prometheus-stack 96.2.1 | Prometheus v3.17, kube-state-metrics, node-exporter | Alertmanager, the default rule groups, and the control-plane component scrapers (API server, controller manager, scheduler, etcd, proxy, CoreDNS) are off. Retention is `72h` with a `3GiB` size cap. |
-| Grafana 13.4 | one Grafana pod | Dashboards and the Loki datasource are provisioned from ConfigMaps; the admin password comes from the `agentarch-grafana-admin` Secret. |
+| Grafana 13.4 | one Grafana pod | Dashboards and the Loki and Tempo datasources are provisioned from ConfigMaps; the admin password comes from the `agentarch-grafana-admin` Secret. |
 | Loki 7.7 | one single-binary Loki | Filesystem storage, `retention_period: 72h`, compactor enabled, caches and the canary off. |
 | Alloy 1.16 | one DaemonSet | Reads every pod's log files from the node's `/var/log/pods` and writes to Loki after redaction. |
+| Tempo 2.9 | one StatefulSet in the platform release (`tempo` in `control-plane`) | Local filesystem storage, `tempo.tempo.retention: 72h`, a 4Gi volume, and no Kafka or object store. The datasource in this release points at Tempo's HTTP API in the platform namespace, `http://tempo.<namespace>.svc.cluster.local:3200`. |
 
 Every component has an explicit CPU and memory request and limit; see
 [Footprint](#footprint).
@@ -138,7 +152,8 @@ histograms on the same endpoint. Without it the first install ingested 110k
 series; with it the stack settles at about 33k active series.
 
 LiteLLM's metrics server is disabled in this profile, so no `litellm_*` series
-are scraped. LiteLLM's request and spend detail lives in Langfuse instead.
+are scraped. A run's model and tokens are span attributes in its Tempo trace,
+and per-run spend comes from LiteLLM's `/key/info` and spend log.
 
 ## Metrics
 
@@ -181,7 +196,7 @@ Temporal UI is the place to look for those.
 
 ## Dashboards
 
-The five dashboards are plain JSON in `deploy/observability/dashboards/` and
+The six dashboards are plain JSON in `deploy/observability/dashboards/` and
 are rendered into labelled ConfigMaps by `templates/dashboards.yaml`. Grafana's
 dashboard sidecar loads them; there is nothing to import by hand.
 
@@ -192,20 +207,137 @@ dashboard sidecar loads them; there is nothing to import by hand.
 | `agentarch-spend` | Model spend | spend per classified run, budget classification, and where the per-request detail lives |
 | `agentarch-handoff` | Board handoff | moved, unchanged, unconfirmed, and not-configured handoffs, plus the unconfirmed share |
 | `agentarch-capacity` | Pod resources and capacity | requests and limits against allocatable, working set by namespace, top pods, PVC usage |
+| `agentarch-generations` | Generations | a run's prompt, completion, model, and tokens from its Tempo spans |
 
 The capacity dashboard is the reason the stack exists for sizing: memory limits
 sit above allocatable on the local profile (about 130% measured), which is the
 overcommit the research measured rather than an empty panel.
 
-`agentarch-spend` carries a `Langfuse URL` dashboard variable (default
-`http://localhost:3000`) and a `Langfuse traces` link in its header; both point
-at the same address, which is the local Langfuse web UI.
+`agentarch-spend` carries a `Grafana URL` dashboard variable (default
+`http://localhost:13001`, the port-forward above) and a link to the
+`agentarch-generations` dashboard. `agentarch-generations` has a `Trace ID`
+textbox variable (default empty) and two table panels:
+
+- **Recent generations** is the default view. It filters on the generation span
+  itself, so it renders with no variable set, across the dashboard's `72h`
+  range (the local retention):
+
+  ```traceql
+  { span.gen_ai.request.model != nil }
+    | select(span.gen_ai.prompt, span.gen_ai.completion,
+             span.gen_ai.request.model,
+             span.gen_ai.usage.input_tokens, span.gen_ai.usage.output_tokens)
+  ```
+
+- **Generations in the run's trace** filters to the id in the variable. Tempo
+  2.9 rejects some `trace:id` regular expressions in its fetch path with HTTP
+  500 and `operator not supported for IDs: =~`; a full id passed to `=~`
+  triggers it, while a wildcard pattern can return 200. The old panel's
+  `=~` plus generation filter and `select` hit it on a populated dashboard, so
+  this panel uses exact `=`; the query is empty when the variable is empty:
+
+  ```traceql
+  { trace:id = "$trace_id" && span.gen_ai.request.model != nil }
+    | select(span.gen_ai.prompt, span.gen_ai.completion,
+             span.gen_ai.request.model,
+             span.gen_ai.usage.input_tokens, span.gen_ai.usage.output_tokens)
+  ```
+
+The runner stamps prompt and completion on its `agentarch.run` span, and
+LiteLLM stamps the model and token usage on its own spans in the same trace.
+A span that does not carry one of those attributes shows an empty cell rather
+than a guess. `internal/telemetry/attributes_test.go` pins the names the panels
+and acceptance check 6 share, and that check executes each panel's exact query
+string against live Tempo with the variable set and unset.
+
+The **Recent generations** panel is a cross-run feed. With no `Trace ID` it
+shows the latest generation rows from every run in the time range, not only the
+run a reader arrived from, so anyone who can read the Tempo datasource can read
+every run's prompt and completion there. That is the content decision, and
+access is the control; a deployment that needs per-run isolation must scope
+Grafana or the datasource, or use the trace-scoped panel. The default page is
+bounded at 20 traces and 10 spans per trace because a 100-trace page carrying
+full content OOM-killed Tempo at its old 512Mi limit. Both fields are editable
+in Grafana, and raising either or widening the time range can exceed the 1Gi
+headroom even though the shipped default cannot; acceptance bounds only the
+shipped default.
+
+The Tempo datasource also joins a span to its logs. It maps `service.name`,
+`k8s.namespace.name`, and `k8s.pod.name` to Loki's `service_name`, `namespace`,
+and `pod` labels and uses a custom LogQL query built from `${__tags}`. The run
+span carries its namespace and pod name, and the pod is unique to the run, so
+**Logs for this span** opens that run's whole stream. Alloy rewrites
+`service_name` to `agentarch-run` only for pods carrying the `agentarch-run`
+label, because the stream otherwise inherits the container name `agent` while
+the span says `agentarch-run`; that mismatch silently breaks the default tag
+mapping.
+
+Traces written before this change have no `k8s.namespace.name` or
+`k8s.pod.name`, and their Loki streams carry `service_name="agent"`. Their
+trace-to-logs pivot therefore returns no logs or another run's logs, depending
+on what is in the window. This heals as the old data ages out of the 72h
+retention; there is no backfill, and no migration is required.
 
 `make observability-verify` parses each dashboard and asserts that the rendered
 chart carries one labelled ConfigMap per file. After an install, the same
-checks can be repeated against Grafana itself; the datasource is
-`prometheus` (uid) and each panel query is a real PromQL expression over the
-scraped series.
+checks can be repeated against Grafana itself; the datasources are `prometheus`,
+`loki`, and `tempo` (uids), and each panel query is a real PromQL, LogQL, or
+TraceQL expression over the stored data.
+
+## What the trace store holds
+
+A run's trace now holds the content of the run, not only its shape. The
+`agentarch.run` span carries two text attributes:
+
+- `gen_ai.prompt` is the agent's resolved instructions, the
+  `AGENTARCH_INSTRUCTIONS` value the workflow passes to the sandbox. It is not
+  the card body: the card text travels as `RunRequest.Task`, and the stub-model
+  runner does not send it, so for a stub-model run the prompt is the
+  definition's instructions and nothing else.
+- `gen_ai.completion` is the whole response envelope the runner read back from
+  LiteLLM: `id`, `model`, `choices`, `usage`, and the rest of the JSON object.
+  It is not only the model's answer text. The card comment parses
+  `choices[0].message.content` out of the same envelope.
+
+Before this change that content stayed in the run pod's log and on the card;
+Langfuse never received it. The generations dashboard renders both fields for
+whoever opens it.
+
+The span is emitted by the stub-model runner. A coding run's harness
+(`runtimes/coding/entrypoint/`) does not emit an `agentarch.run` span or print
+the `agentarch-run: trace` line, so a coding run has no trace, no `trace_id` on
+its response, and no link on its card. Its diff and pull request are still in
+the card comment and the run record. Instrumenting that harness is separate
+work; the claims in this section, acceptance check 6, and the generations
+dashboard cover stub-model runs.
+
+Anyone with access to this Grafana and its Tempo datasource can read that
+content. Access is the deployment's decision: Grafana authentication, the
+datasource's permissions, and who can reach the service. This repository's local
+profile has a single admin account, which is not a production access model.
+
+Redaction is narrow by design. The Collector replaces key-shaped strings
+(`sk-` and `sk_`) in `gen_ai.prompt`, `gen_ai.completion`, and
+`mcp.tool.arguments`; it does not classify, mask, or drop card text or model
+output. A secret pasted into a card body, a tool argument, or emitted by a model
+is stored the same as any other text. Read "scrubbed" here as "key-shaped
+strings replaced", not as "content safe to store".
+
+Retention is the deployment's setting: `tempo.tempo.retention` in the platform
+values, `72h` in this repository's local profile. That is the Tempo chart's
+config block, not a top-level value: `tempo.retention` is accepted by Helm and
+silently ignored, while `--set tempo.tempo.retention=1h` renders
+`block_retention: 1h`. Check the rendered value with:
+
+```sh
+helm template agentarch deploy --set tempo.tempo.retention=1h \
+  | grep block_retention
+```
+
+There is no second copy of the content elsewhere in the chart, and nothing
+expires it ahead of that setting. A deployment that must keep content for a
+shorter or longer time changes `tempo.tempo.retention`; it should also confirm
+the volume is sized for that retention.
 
 ## Logs
 
@@ -218,7 +350,9 @@ depend on.
 
 Loki streams carry `namespace`, `pod`, and `container`, plus the runtime's
 `stream` (stdout or stderr) and Alloy's `job`, `instance`, and `service_name`.
-The log file path is dropped because it changes on rotation.
+Run pods are relabeled to `service_name="agentarch-run"` to match their span;
+other pods keep the container-derived value. The log file path is dropped
+because it changes on rotation.
 
 The chart assumes Docker's JSON framing, which is what Colima's k3s writes
 (`/var/lib/docker/containers`): `alloy.alloy.mounts.dockercontainers` mounts
@@ -279,7 +413,7 @@ make observability-log-check  # needs the release: writes a fixture key to a pod
 ```
 
 `make observability-verify` runs `helm lint` with and without the local values,
-renders the chart, parses all five dashboards, asserts the rendered Alloy
+renders the chart, parses all six dashboards, asserts the rendered Alloy
 ClusterRole has neither a `secrets` nor a `pods/log` rule, and runs the
 redaction fixtures against the rendered expression.
 
@@ -304,6 +438,7 @@ ingesting, Alloy replaying log files):
 | Prometheus | 429Mi | 1Gi |
 | Loki | 269Mi, plus 70Mi for the rules sidecar | 512Mi |
 | Alloy | 191Mi while replaying logs, 102Mi steady | 192Mi |
+| Tempo (platform release) | 137–452Mi across repeated five-query runs (379Mi and 236Mi at `33a95ac`) | 1Gi |
 | kube-state-metrics | 18Mi | 256Mi |
 | Prometheus operator | 18Mi | 256Mi |
 | node-exporter | 10Mi | 128Mi |
@@ -314,12 +449,24 @@ from 8,092Mi (67%) before the install to 8,831Mi (73%) after, roughly +740Mi.
 Seventeen targets are up and about 29k series are active; Prometheus's head
 holds more until compaction drops series that no longer exist.
 
-Two 4Gi volumes are bound while the release is installed: Prometheus and Loki.
-Both are `local-path` claims, so the data survives pod restarts but not
-`colima delete`. `make observability-down` deletes the namespace, so both
-volumes and their data go with it; Loki's StatefulSet additionally sets
-`persistentVolumeClaimRetentionPolicy: whenDeleted: Delete`, so its claim also
-disappears if the StatefulSet alone is removed.
+Two 4Gi volumes are bound while this release is installed: Prometheus and Loki.
+Tempo adds a third 4Gi volume, in the `control-plane` namespace, for as long as
+the platform release is installed. All three are `local-path` claims, so the data
+survives pod restarts but not `colima delete`. `make observability-down` deletes
+the namespace, so Prometheus and Loki volumes and their data go with it; Loki's
+StatefulSet additionally sets `persistentVolumeClaimRetentionPolicy:
+whenDeleted: Delete`, so its claim also disappears if the StatefulSet alone is
+removed. Tempo's claim goes with the platform release's namespace or its PVC.
+
+The Tempo figure is from `kubectl top` on a fresh pod at the current limits
+(`500m`/`1Gi`), with five runs of the dashboard's exact default query (limit 20
+traces, 10 spans per trace) and zero restarts. Repeated five-query runs observed
+`137Mi` to `452Mi`; the two passes at `33a95ac` read `379Mi` and `236Mi`.
+The earlier `512Mi` limit was too small: the same dashboard's then-default
+100-trace page with full prompt and completion text OOM-killed the container
+(exit 137) after five restarts. The panel is bounded and the limit is doubled;
+acceptance check 6 reruns that default query five times and fails if the restart
+count moves or the last termination says `OOMKilled`.
 
 ## Limits
 
@@ -327,16 +474,23 @@ disappears if the StatefulSet alone is removed.
   looking at the local platform, not for paging anyone.
 - Prometheus keeps 72h or 3GiB, whichever comes first; Loki keeps 72h. Older
   data is compacted away.
+- Tempo cuts a block every minute (`tempo.tempo.ingester.max_block_duration:
+  1m` in `deploy/values-local.yaml`). Search reads complete blocks, so the
+  default 30m block could hide a fresh run from a TraceQL search while its
+  trace-by-id read already worked; one minute keeps acceptance and dashboard
+  searches timely. The local profile accepts roughly 1,440 blocks a day instead
+  of 48 and the extra compaction work; the base chart leaves Tempo's 30m
+  default, and retention stays `72h`.
 - The API server, controller manager, scheduler, etcd, kube-proxy, and CoreDNS
   scrapers are off to keep node memory and the series count down. Cluster
   control-plane health comes from `up` and node-exporter only.
 - The collector's `:8889` endpoint is a Prometheus exporter for OTLP metrics.
   No pipeline sends OTLP metrics today, so the endpoint only answers `up`; its
   panel says so.
-- LiteLLM metrics are off; per-model and per-run spend live in Langfuse. The
-  spend dashboard links to it through the `Langfuse URL` variable, whose default
-  is `http://localhost:3000`; the acceptance port-forwards Langfuse on a free
-  port, so set the variable to that port to follow a run's trace.
+- LiteLLM metrics are off; per-model and per-run spend come from LiteLLM's
+  `/key/info` and spend log. A run's model, tokens, prompt, and completion are
+  in its Tempo trace; the spend dashboard links to the generations dashboard,
+  whose `Trace ID` variable takes the id from the run response or its card.
 - Log redaction matches virtual-key shapes only. A secret a user puts in a
   prompt comes back in the completion, and the sandbox's log line keeps it in
   the clear; see [Logs](#logs).
@@ -344,8 +498,9 @@ disappears if the StatefulSet alone is removed.
   scraped every 15s (the other ServiceMonitors use 30s). A run shorter than one
   scrape still appears in the counters, but a `rate()` panel needs a second
   sample.
-- The run dashboards show counts and durations, not run ids. Trace and log
-  lookup by run id goes through Langfuse and Loki.
+- The run dashboards show counts and durations, not run ids. Trace lookup by
+  run id goes through the run response's `trace_id` (stub-model runs), the card
+  link, and Grafana's Tempo datasource; log lookup goes through Loki.
 - Alloy keeps its read positions in the pod's `/tmp`, so a DaemonSet restart
   re-reads the log files from the beginning. Expect duplicate entries for
   lines written before the restart; Loki's 72h retention bounds how far back

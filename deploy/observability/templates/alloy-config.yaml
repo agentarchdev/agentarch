@@ -45,6 +45,18 @@ data:
         source_labels = ["__meta_kubernetes_pod_container_name"]
         target_label  = "container"
       }
+      // Run pods log under the container name in service_name ("agent"), but
+      // their agentarch.run span says service.name=agentarch-run. The Tempo
+      // datasource maps service.name to service_name, so the run's stream label
+      // has to agree or the span-to-logs link silently finds nothing. The pod
+      // label selects only the run sandboxes, wherever they are created; the
+      // controller and every other pod keep their own service_name.
+      rule {
+        source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+        regex         = "agentarch-run"
+        target_label  = "service_name"
+        replacement   = "agentarch-run"
+      }
     }
 
     // local.file_match expands the glob in __path__ and re-checks it, so a
@@ -82,9 +94,9 @@ data:
       stage.cri {}
       {{- end }}
 
-      // LiteLLM virtual keys and Langfuse project keys both start with sk-,
-      // and the sk_ spelling appears in some SDKs. The pattern stops at the
-      // first character a key cannot contain.
+      // LiteLLM virtual keys start with sk-, and the sk_ spelling appears in
+      // some SDKs. The pattern stops at the first character a key cannot
+      // contain.
       //
       // The outer parentheses matter: stage.replace substitutes the captured
       // groups, not the whole match, so an uncaptured pattern is a silent

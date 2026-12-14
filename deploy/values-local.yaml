@@ -24,8 +24,8 @@ telemetry:
   allowUnscrubbed: false
   otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
   # The local install runs the whole Phase 6 path: the Collector scrubs, then
-  # forwards to Langfuse. Credentials come from the langfuse-otel-auth Secret.
-  langfuse:
+  # forwards to Tempo. The trace store needs no credentials.
+  tempo:
     enabled: true
   debugExporter: false
 
@@ -74,8 +74,8 @@ control-plane:
 
 # Phase 6 dev credentials. The dependencies themselves stay disabled in
 # values.yaml; these make a local install deterministic so re-rendering does
-# not roll a random Postgres password or Langfuse salt. DEV ONLY, never used
-# on a cluster with real data.
+# not roll a random Postgres password. DEV ONLY, never used on a cluster with
+# real data.
 litellm:
   enabled: true
   postgresql:
@@ -85,30 +85,26 @@ litellm:
       password: local-dev-litellm-db
       postgres-password: local-dev-litellm-db-admin
 
-langfuse:
+tempo:
   enabled: true
-  langfuse:
-    # Headless initialization: org, project, API keys and the first user come
-    # from the langfuse-init Secret, created imperatively. Keeps the keys out of
-    # values files while making a fresh install deterministic.
-    additionalEnvFrom:
-      - secretRef:
-          name: langfuse-init
-    salt:
-      value: local-dev-langfuse-salt
-    encryptionKey:
-      # 64 hex characters: 256 bits, as Langfuse requires.
-      value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-  postgresql:
-    auth:
-      password: local-dev-langfuse-db
-  redis:
-    auth:
-      password: local-dev-langfuse-redis
+  tempo:
+    # The local profile keeps 72h of traces, which matches Loki and
+    # Prometheus, in a 4Gi volume.
+    retention: 72h
+    ingester:
+      # TraceQL search reads complete blocks, so Tempo's 30m default can hide
+      # a fresh run's trace while its trace-by-id read already works. Cut a
+      # block every minute in this profile so acceptance and dashboard
+      # searches see new runs promptly. This trades roughly 1,440 blocks a day
+      # for search freshness; the WAL still protects unflushed data.
+      max_block_duration: 1m
+  persistence:
+    enabled: true
+    size: 4Gi
 
 # Remaining Phase 6 dependencies, enabled for the local install turn.
 # Prerequisites outside the umbrella: `make telemetry-prereqs` installs the
-# Gateway API CRDs, cert-manager and the ClickHouse operator.
+# Gateway API CRDs and agentgateway CRDs.
 agentgateway-crds:
   enabled: true
 

@@ -5,8 +5,8 @@
 # The expression is read out of the rendered ConfigMap rather than repeated
 # here, so changing the chart's pattern without changing its behaviour is
 # caught: the fixture below is matched against the pattern that will actually
-# run in the cluster. LiteLLM and Langfuse keys both start with sk- (and some
-# SDKs emit sk_), followed by token characters.
+# run in the cluster. LiteLLM keys start with sk- (and some SDKs emit sk_),
+# followed by token characters.
 #
 # Usage: check-redaction.sh <rendered-manifests.yaml>
 set -euo pipefail
@@ -45,7 +45,7 @@ fixtures = [
         ["upstream rejected key", "after 3 retries"],
     ),
     (
-        "langfuse project pk-lf-0123 is fine",
+        "project key pk-lf-0123 is fine",
         [],
         ["pk-lf-0123 is fine"],
     ),

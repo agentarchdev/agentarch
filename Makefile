@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down
+.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -57,7 +57,7 @@ factoryctl-image-check: factoryctl-image
 		-v "$(CURDIR)/factory:/config:ro" \
 		$(FACTORYCTL_IMAGE) validate --source /config
 
-# Resolve the remote charts (agentgateway, litellm, temporal, langfuse, the
+# Resolve the remote charts (agentgateway, litellm, temporal, tempo, the
 # Collector) into deploy/charts/. Chart.lock pins them, so build is
 # reproducible; update is the fallback on a checkout without the lock. Skip the
 # download when every dependency is already present, so `make verify` stays a
@@ -69,12 +69,12 @@ factoryctl-image-check: factoryctl-image
 helm-deps:
 	@if [ ! -f deploy/Chart.lock ]; then \
 		helm repo add temporal https://go.temporal.io/helm-charts --force-update >/dev/null; \
-		helm repo add langfuse https://langfuse.github.io/langfuse-k8s --force-update >/dev/null; \
+		helm repo add grafana https://grafana.github.io/helm-charts --force-update >/dev/null; \
 		helm repo add opentelemetry https://open-telemetry.github.io/opentelemetry-helm-charts --force-update >/dev/null; \
 		helm dependency update deploy; \
 	elif helm dependency list deploy | grep -qE 'missing|wrong version'; then \
 		helm repo add temporal https://go.temporal.io/helm-charts --force-update >/dev/null; \
-		helm repo add langfuse https://langfuse.github.io/langfuse-k8s --force-update >/dev/null; \
+		helm repo add grafana https://grafana.github.io/helm-charts --force-update >/dev/null; \
 		helm repo add opentelemetry https://open-telemetry.github.io/opentelemetry-helm-charts --force-update >/dev/null; \
 		helm dependency build deploy; \
 	else \
@@ -105,14 +105,10 @@ check-egress-live:
 gateway-api-crds:
 	kubectl apply -f $(GATEWAY_API_CRDS_URL)
 
-# Langfuse renders ClickHouseCluster/KeeperCluster custom resources, so its
-# bundled ClickHouse needs the ClickHouse operator, and the operator's webhooks
-# need cert-manager. Neither is a dependency of the agentarch chart: both are
-# cluster-scoped platform prerequisites, installed once per cluster and pinned
-# here so a fresh machine reproduces the same install. `make verify` does not
+# Cluster-scoped CRDs the platform's dependencies do not ship. Tempo needs none:
+# its single-binary chart stores traces on a local volume, so the ClickHouse
+# operator and cert-manager are no longer prerequisites. `make verify` does not
 # run this because it does not touch a cluster.
-CERT_MANAGER_VERSION ?= v1.21.3
-CLICKHOUSE_OPERATOR_VERSION ?= 0.0.9
 AGENTGATEWAY_CRDS_VERSION ?= 1.8.1
 
 telemetry-prereqs: helm-deps gateway-api-crds
@@ -124,13 +120,6 @@ telemetry-prereqs: helm-deps gateway-api-crds
 	helm template agentgateway-crds deploy/charts/agentgateway-crds-$(AGENTGATEWAY_CRDS_VERSION).tgz | kubectl apply --server-side -f -
 	kubectl label crd agentgatewaybackends.agentgateway.dev agentgatewaymodels.agentgateway.dev agentgatewayparameters.agentgateway.dev agentgatewaypolicies.agentgateway.dev app.kubernetes.io/managed-by=Helm --overwrite
 	kubectl annotate crd agentgatewaybackends.agentgateway.dev agentgatewaymodels.agentgateway.dev agentgatewayparameters.agentgateway.dev agentgatewaypolicies.agentgateway.dev meta.helm.sh/release-name=agentarch meta.helm.sh/release-namespace=control-plane --overwrite
-	helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
-		--version $(CERT_MANAGER_VERSION) \
-		-n cert-manager --create-namespace \
-		--set crds.enabled=true --wait --timeout 5m
-	helm upgrade --install clickhouse-operator oci://ghcr.io/clickhouse/clickhouse-operator-helm \
-		--version $(CLICKHOUSE_OPERATOR_VERSION) \
-		-n clickhouse-operator-system --create-namespace --wait --timeout 5m
 
 # Local install of the telemetry path. Two passes are required: Temporal's
 # schema setup runs as a pre-upgrade hook, and it reads the
@@ -217,6 +206,24 @@ observability: observability-deps
 observability-down:
 	helm uninstall $(OBSERVABILITY_RELEASE) -n $(OBSERVABILITY_NAMESPACE) --ignore-not-found
 	kubectl delete namespace $(OBSERVABILITY_NAMESPACE) --ignore-not-found --wait=true --timeout=180s
+
+# Print, but never run, the commands that remove what the retired Langfuse
+# subchart left in the cluster. Helm deletes its own objects on upgrade; the
+# subchart's Secrets and PVCs are not managed any more, so they need a one-time
+# manual delete. See docs/upgrade.md for what each command destroys.
+langfuse-cleanup:
+	@echo "# Read-only: this target prints commands, it deletes nothing."
+	@echo "# List the objects Helm left behind:"
+	@echo "kubectl -n $(FACTORY_NAMESPACE) get secret -o name | grep -i langfuse"
+	@echo "kubectl -n $(FACTORY_NAMESPACE) get pvc -o name | grep -i langfuse"
+	@echo
+	@echo "# Delete the leftover Secrets (old Langfuse credentials and encryption keys):"
+	@echo "kubectl -n $(FACTORY_NAMESPACE) delete secret \$$(kubectl -n $(FACTORY_NAMESPACE) get secret -o name | grep -i langfuse | cut -d/ -f2)"
+	@echo
+	@echo "# Delete the leftover PVCs (all old Langfuse traces and metadata, 5 GiB):"
+	@echo "kubectl -n $(FACTORY_NAMESPACE) delete pvc \$$(kubectl -n $(FACTORY_NAMESPACE) get pvc -o name | grep -i langfuse | cut -d/ -f2)"
+	@echo
+	@echo "# Tempo's own volume (storage-tempo-0) is untouched by the commands above."
 
 dev-up:
 	colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.34.3+k3s1 --kubernetes-disable=traefik

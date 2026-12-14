@@ -45,8 +45,8 @@ Upgrading an existing install or runtime image from the old name? The
 - The run pod calls agentgateway with its run-scoped key. The upstream model
   credential stays in the cluster Secret and is never placed in the pod.
 - The pod emits its own OTLP span. The Collector scrubs `sk-` values and sends
-  traces to Langfuse. The acceptance checks the run's trace under five
-  dimensions and checks the scrubbing path separately.
+  traces to Tempo. The acceptance checks the run's trace under five dimensions
+  and checks the scrubbing path separately.
 
 **Board handoff**
 
@@ -55,8 +55,8 @@ Upgrading an existing install or runtime image from the old name? The
   comment carrying the run facts and the run's final answer in a collapsed
   block, and reads each mutation back. A refused read-back records
   `board_move_unconfirmed:` and leaves the card where it is. The answer comes
-  from the run pod's log, capped at 4,000 characters; a Langfuse trace link is
-  added when `LANGFUSE_URL` is set.
+  from the run pod's log, capped at 4,000 characters; a Grafana trace link is
+  added when `GRAFANA_URL` is set.
 - `cmd/board-stub` is an in-memory GitHub Projects endpoint used by the
   acceptance. It drives the real adapter and workflow but not GitHub.
 - `cmd/board-smoke` performs the same handoff once against a live project.
@@ -113,10 +113,9 @@ Upgrading an existing install or runtime image from the old name? The
 **Chart and tooling**
 
 - `deploy/` is the runnable umbrella chart. It vendors agent-sandbox and pulls
-  agentgateway, LiteLLM, Temporal, Langfuse, and the OpenTelemetry Collector.
+  agentgateway, LiteLLM, Temporal, Tempo, and the OpenTelemetry Collector.
   `deploy/values-local.yaml` is the local profile. Gateway API and agentgateway
-  CRDs, cert-manager, and the ClickHouse operator are installed separately by
-  `make telemetry-prereqs`.
+  CRDs are installed separately by `make telemetry-prereqs`.
 - The control-plane subchart exists, but this repository publishes no
   control-plane image. The local profile disables it and runs the control plane
   as a host process instead.
@@ -181,7 +180,7 @@ built.
   image pulls. `make verify` itself does not touch a cluster.
 - For `make acceptance`: a reachable `kubectl` context, `DEEPSEEK_API_KEY` in
   `dev/.env.local`, and free local ports. The script uses `:18080` for the host
-  control plane and picks free ports for the LiteLLM, Temporal, and Langfuse
+  control plane and picks free ports for the LiteLLM, Temporal, and Tempo
   port-forwards.
 
 ## Run it locally
@@ -219,7 +218,7 @@ bash scripts/dev/bootstrap-secrets.sh
 The chart's control-plane subchart is disabled by `deploy/values-local.yaml`,
 and no control-plane image is published. `make acceptance` is the maintained
 way to run the control plane locally: it builds `cmd/control-plane` and starts
-it on `:18080` with the in-cluster LiteLLM, Temporal, and Langfuse
+it on `:18080` with the in-cluster LiteLLM, Temporal, and Tempo
 port-forwarded. For a manual process, build `go build ./cmd/control-plane` and
 use the environment and port-forward setup in
 `scripts/acceptance/run-slice.sh`; the configuration keys are listed in
@@ -294,10 +293,10 @@ make acceptance
 The acceptance needs the k3s cluster and takes several minutes; it is not a
 cluster-free unit test. It runs `make telemetry-prereqs` and
 `make telemetry-install` again (both are idempotent), waits for the workloads,
-port-forwards LiteLLM, Temporal, and Langfuse, builds the host control plane,
+port-forwards LiteLLM, Temporal, and Tempo, builds the host control plane,
 and drives eleven checks: create and replay; the Sandbox and pod environment; a
 real model call through the gateway; the status timeline; key revocation; the
-Langfuse trace and redaction; the board handoff; definition validation and
+Tempo trace and redaction; the board handoff; definition validation and
 publication; the agent-default model path; the explicit-model path; and a
 definition change that versions the next run. The handoff checks use
 `cmd/board-stub`, not live GitHub. The transcript is written to

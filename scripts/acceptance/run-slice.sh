@@ -10,7 +10,7 @@
 #   3. the pod log shows a completion through the gateway and its OTLP trace
 #   4. GET walked pending -> running -> succeeded
 #   5. the run key is gone and a second revoke returns 204
-#   6. the run's own trace carries the five dimensions in Langfuse, and a
+#   6. the run's own trace carries the five dimensions in Tempo, and a
 #      synthetic fake-key span reads [REDACTED]
 #   7. the run's card moved to the success column with one comment naming the
 #      run and the budget; canceled and failed runs landed in the failure
@@ -48,6 +48,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$SCRIPT_DIR/lib.sh"
 
+# A cluster-free entry point for the generations-bound guard. It resolves the
+# path from the caller before this script changes directory.
+CHECK_BOUNDS_FILE=""
+if [ "${1:-}" = "--check-generations-bounds" ]; then
+  if [ "$#" -ne 2 ]; then
+    printf 'usage: %s --check-generations-bounds <dashboard.json>\n' "$0" >&2
+    exit 2
+  fi
+  case "$2" in
+    /*) CHECK_BOUNDS_FILE="$2" ;;
+    *) CHECK_BOUNDS_FILE="$PWD/$2" ;;
+  esac
+fi
+
 cd "$ACCEPT_ROOT"
 
 CP_PORT="${CP_PORT:-18080}"
@@ -72,6 +86,10 @@ WORKSPACE_ID="ws-acceptance"
 PROJECT_ID="proj-acceptance"
 SPEC_ID="spec-acceptance"
 AGENT="agent-acceptance"
+# The resolved instructions the ws-acceptance agent definition pins. The run
+# span's gen_ai.prompt must equal this exactly: it is AGENTARCH_INSTRUCTIONS,
+# not the card body.
+RUN_INSTRUCTIONS="Reply with exactly: agentarch-run-ok"
 # The agent the generated squad names as its leader. Check 13 needs a leader
 # stage on the workspace whose board this script drives, and the leader's prompt
 # is generated with the squad.
@@ -81,7 +99,8 @@ MODEL="deepseek-flash"
 CP_PID=""
 LITELLM_PF_PID=""
 TEMPORAL_PF_PID=""
-LANGFUSE_PF_PID=""
+TEMPO_PF_PID=""
+GRAFANA_PF_PID=""
 GATEWAY_PF_PID=""
 # How many times ensure_forward had to replace a dead forward; recorded in the
 # transcript so a pass that needed a recovery is not read as a clean one.
@@ -105,12 +124,14 @@ RUN_STATUSES=()
 TIMELINE=""
 LITELLM_PORT=""
 TEMPORAL_PORT=""
-LANGFUSE_PORT=""
+TEMPO_PORT=""
 GATEWAY_PORT=""
 GATEWAY_HOST_URL=""
 LITELLM_URL=""
 TEMPORAL_HOSTPORT=""
-LANGFUSE_URL=""
+TEMPO_URL=""
+GRAFANA_PORT=""
+GRAFANA_URL=""
 DEV_TOKEN=""
 INTERNAL_TOKEN=""
 LITELLM_MASTER_KEY=""
@@ -189,8 +210,9 @@ cleanup() {
   stop_pid "$BOARD_STUB_PID"
   stop_pid "$LITELLM_PF_PID"
   stop_pid "$TEMPORAL_PF_PID"
-  stop_pid "$LANGFUSE_PF_PID"
+  stop_pid "$TEMPO_PF_PID"
   stop_pid "$GATEWAY_PF_PID"
+  stop_pid "$GRAFANA_PF_PID"
   rm -rf "$ACCEPT_TMP"
   exit "$rc"
 }
@@ -260,7 +282,8 @@ start_forward() {
   case "$name" in
     litellm) LITELLM_PF_PID="$pid" ;;
     temporal) TEMPORAL_PF_PID="$pid" ;;
-    langfuse) LANGFUSE_PF_PID="$pid" ;;
+    tempo) TEMPO_PF_PID="$pid" ;;
+    grafana) GRAFANA_PF_PID="$pid" ;;
     gateway) GATEWAY_PF_PID="$pid" ;;
   esac
   if wait_for_port "$local_port" 20; then
@@ -274,13 +297,16 @@ start_forward() {
 
 # forward_ok probes the local end of a port-forward. A kubectl port-forward can
 # die while its local listener still accepts connections, so the path is probed
-# rather than the socket: an HTTP request for LiteLLM and Langfuse, a connect
+# rather than the socket: an HTTP request for LiteLLM and Tempo, a connect
 # for Temporal. An EOF here is the same failure a create's key mint once hit.
 forward_ok() {
   local name="$1" port="$2"
   case "$name" in
     litellm) curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/health/readiness" 2>/dev/null ;;
-    langfuse) curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/api/public/ready" 2>/dev/null ;;
+    tempo) curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/ready" 2>/dev/null ;;
+    # Grafana keeps /api/health public; it needs no credential to prove the
+    # forward carries traffic.
+    grafana) curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/api/health" 2>/dev/null ;;
     temporal) port_open "$port" ;;
     # The gateway answers 401 without a key, which is a live path: any HTTP
     # status at all means the forward carried the request through.
@@ -298,7 +324,8 @@ ensure_forward() {
   case "$name" in
     litellm) pid="$LITELLM_PF_PID" ;;
     temporal) pid="$TEMPORAL_PF_PID" ;;
-    langfuse) pid="$LANGFUSE_PF_PID" ;;
+    tempo) pid="$TEMPO_PF_PID" ;;
+    grafana) pid="$GRAFANA_PF_PID" ;;
     gateway) pid="$GATEWAY_PF_PID" ;;
     *) fail "ensure_forward: unknown forward $name"; return 1 ;;
   esac
@@ -316,7 +343,8 @@ ensure_forward() {
   case "$name" in
     litellm) LITELLM_PF_PID="" ;;
     temporal) TEMPORAL_PF_PID="" ;;
-    langfuse) LANGFUSE_PF_PID="" ;;
+    tempo) TEMPO_PF_PID="" ;;
+    grafana) GRAFANA_PF_PID="" ;;
     gateway) GATEWAY_PF_PID="" ;;
   esac
   start_forward "$ns" "$svc" "$mapping" "$name"
@@ -604,9 +632,8 @@ preflight() {
   if ! run_make telemetry-prereqs; then return 1; fi
   if ! run_make telemetry-install; then return 1; fi
   wait_workload deployment litellm 240
-  wait_workload deployment langfuse-web 300
-  wait_workload deployment langfuse-worker 300
   wait_workload deployment agentarch-otel-collector 180
+  wait_workload statefulset tempo 300
   wait_workload deployment temporal-frontend 240
   # Starting a workflow needs the history and matching services, not just the
   # frontend. The install restarts the Temporal pods, and a frontend that is
@@ -615,7 +642,6 @@ preflight() {
   wait_workload deployment temporal-matching 240
   wait_workload deployment temporal-worker 240
   wait_workload deployment agentgateway 180
-  wait_workload statefulset langfuse-clickhouse-0-0 300
   local tpl
   tpl=$(kubectl -n control-plane get sandboxtemplate agent-run -o jsonpath='{.spec.podTemplate.spec.containers[0].command[2]}' 2>/dev/null || true)
   if [ -n "$tpl" ] && printf '%s' "$tpl" | grep -q 'chat/completions' &&
@@ -626,15 +652,26 @@ preflight() {
   fi
   LITELLM_PORT=$(free_port)
   TEMPORAL_PORT=$(free_port)
-  LANGFUSE_PORT=$(free_port)
+  TEMPO_PORT=$(free_port)
   GATEWAY_PORT=$(free_port)
   LITELLM_URL="http://127.0.0.1:$LITELLM_PORT"
   TEMPORAL_HOSTPORT="127.0.0.1:$TEMPORAL_PORT"
-  LANGFUSE_URL="http://127.0.0.1:$LANGFUSE_PORT"
+  TEMPO_URL="http://127.0.0.1:$TEMPO_PORT"
   GATEWAY_HOST_URL="http://127.0.0.1:$GATEWAY_PORT/v1"
   start_forward control-plane litellm "$LITELLM_PORT:4000" litellm || return 1
   start_forward control-plane temporal-frontend "$TEMPORAL_PORT:7233" temporal || return 1
-  start_forward control-plane langfuse-web "$LANGFUSE_PORT:3000" langfuse || return 1
+  start_forward control-plane tempo "$TEMPO_PORT:3200" tempo || return 1
+  # The Grafana release is optional (its own release, not part of the platform
+  # chart), so a card's trace link is checked only when it is installed. With
+  # no GRAFANA_URL the handoff writes no Trace line, which is the documented
+  # behaviour for an unset URL.
+  if kubectl -n observability get svc agentarch-observability-grafana >/dev/null 2>&1; then
+    GRAFANA_PORT=$(free_port)
+    GRAFANA_URL="http://127.0.0.1:$GRAFANA_PORT"
+    start_forward observability agentarch-observability-grafana "$GRAFANA_PORT:80" grafana || return 1
+  else
+    note "observability release not installed; the card's trace link stays unset and is not checked"
+  fi
   # The host control plane's leader turns call the gateway from this machine,
   # where the in-cluster service name does not resolve. The pods keep that name
   # (RUN_GATEWAY_URL), which is the address that works from inside the cluster.
@@ -649,33 +686,26 @@ preflight() {
     return 1
   fi
   pass "control-plane credentials read from the agentarch-control-plane Secret"
-  # Install-time assertion for the Langfuse exporter: the Collector uses the
-  # langfuse-init key pair as its Basic auth. If Postgres persisted old keys
-  # while langfuse-init was recreated, every pod stays healthy and only trace
-  # export fails with 401. Ask Langfuse to authenticate the pair now, with a
-  # short retry so a fresh headless init is not a spurious failure.
-  local langfuse_public langfuse_secret langfuse_code="" langfuse_project_id=""
-  langfuse_public=$(kget_secret control-plane langfuse-init LANGFUSE_INIT_PROJECT_PUBLIC_KEY || true)
-  langfuse_secret=$(kget_secret control-plane langfuse-init LANGFUSE_INIT_PROJECT_SECRET_KEY || true)
-  if [ -z "$langfuse_public" ] || [ -z "$langfuse_secret" ]; then
-    fail "langfuse-init Secret is missing the project API key pair"
-    return 1
-  fi
-  local langfuse_deadline=$(( $(date +%s) + 60 ))
-  while [ "$(date +%s)" -lt "$langfuse_deadline" ]; do
-    langfuse_code=$(curl -sS --max-time 5 -o "$ACCEPT_TMP/langfuse-projects.json" -w '%{http_code}' \
-      -u "$langfuse_public:$langfuse_secret" "$LANGFUSE_URL/api/public/projects" 2>/dev/null || true)
-    if [ "$langfuse_code" = 200 ]; then
-      langfuse_project_id=$(jq -r '.data[0].id // empty' "$ACCEPT_TMP/langfuse-projects.json" 2>/dev/null || true)
-      break
-    fi
+  # Install-time assertion for the trace export: Tempo answers its readiness
+  # path and the Collector's rendered config still names its OTLP exporter. The
+  # end-to-end proof is check 6; this catches a values mistake before the run.
+  local tempo_code="" tempo_deadline=$(( $(date +%s) + 60 ))
+  while [ "$(date +%s)" -lt "$tempo_deadline" ]; do
+    tempo_code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$TEMPO_URL/ready" 2>/dev/null || true)
+    [ "$tempo_code" = 200 ] && break
     sleep 2
   done
-  if [ "$langfuse_code" != 200 ]; then
-    fail "Langfuse rejected the langfuse-init API pair (last HTTP ${langfuse_code:-none}); the Collector would export with 401"
+  if [ "$tempo_code" != 200 ]; then
+    fail "Tempo did not answer /ready (last HTTP ${tempo_code:-none}); the Collector would export into nothing"
     return 1
   fi
-  pass "Langfuse accepted the langfuse-init API pair (project ${langfuse_project_id:-unknown})"
+  pass "Tempo is ready on $TEMPO_URL"
+  if kubectl -n control-plane get configmap agentarch-otel-collector -o jsonpath='{.data.relay}' 2>/dev/null | grep -q 'otlphttp/tempo'; then
+    pass "Collector config exports traces with otlphttp/tempo"
+  else
+    fail "Collector config has no otlphttp/tempo exporter; make telemetry-install did not apply this checkout"
+    return 1
+  fi
   local cp_bin="$ACCEPT_TMP/control-plane"
   if ! go build -o "$cp_bin" ./cmd/control-plane >"$ACCEPT_TMP/build.log" 2>&1; then
     fail "go build ./cmd/control-plane failed"
@@ -711,6 +741,7 @@ preflight() {
     printf 'CONTROL_PLANE_DEV_AUTH_TOKEN=%s\n' "$DEV_TOKEN"
     printf 'RUNTIME_MODE=%s\n' sandbox
     printf 'LITELLM_URL=%s\n' "$LITELLM_URL"
+    printf 'GRAFANA_URL=%s\n' "$GRAFANA_URL"
     printf 'TEMPORAL_HOSTPORT=%s\n' "$TEMPORAL_HOSTPORT"
     printf 'TEMPORAL_NAMESPACE=%s\n' default
     printf 'TEMPORAL_TASK_QUEUE=%s\n' "$TASK_QUEUE"
@@ -769,7 +800,7 @@ preflight() {
   else
     pass "unlisted workspace ws-unlisted stayed unpublished"
   fi
-  note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Langfuse $LANGFUSE_PORT, gateway $GATEWAY_PORT, board stub $BOARD_STUB_PORT; control plane :$CP_PORT"
+  note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Tempo $TEMPO_PORT, Grafana ${GRAFANA_PORT:-unset}, gateway $GATEWAY_PORT, board stub $BOARD_STUB_PORT; control plane :$CP_PORT"
 }
 
 check_create() {
@@ -929,11 +960,11 @@ print("claims_ref=%s" % ref("AGENTARCH_CLAIMS_JWT"))
 print("env_names=%s" % ",".join(sorted(env)))
 print("provider_names=%s" % ",".join(sorted(
     name for name in env
-    if any(part in name.upper() for part in ("DEEPSEEK", "LITELLM", "LANGFUSE", "MASTER", "SALT"))
+    if any(part in name.upper() for part in ("DEEPSEEK", "LITELLM", "MASTER", "SALT"))
 )))
 print("literal_sk=%s" % ("yes" if any("sk-" in (item.get("value") or "") for item in env.values()) else "no"))
 spec = json.dumps(pod)
-provider_markers = ("DEEPSEEK_API_KEY", "LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "LANGFUSE_SECRET_KEY", "agentarch-litellm-upstream")
+provider_markers = ("DEEPSEEK_API_KEY", "LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "agentarch-litellm-upstream")
 print("spec_has_provider=%s" % ("yes" if any(marker in spec for marker in provider_markers) else "no"))
 PY
   # shellcheck disable=SC1090
@@ -1028,7 +1059,7 @@ check_model_call() {
     if [ -n "$total" ]; then note "usage total_tokens=$total"; else fail "completion has no usage"; fi
   fi
   # The span POST happens before the tail sleep; wait for that log line so the
-  # trace id the pod announced can be compared with the trace Langfuse stored.
+  # trace id the pod announced can be compared with the trace Tempo stored.
   deadline=$(( $(date +%s) + 30 ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
     log=$(kubectl -n control-plane logs "$RUN_POD" -c agent 2>/dev/null || true)
@@ -1086,6 +1117,7 @@ check_status() {
     fail "terminal error: ${run_error:-none}"
   fi
   assert_eq "$(jq -r '.pod_name // empty' "$body")" "$RUN_POD" "final pod_name"
+  assert_eq "$(jq -r '.trace_id // empty' "$body")" "$RUN_TRACE_ID" "final trace_id names the run's trace"
   assert_eq "$(jq -r 'has("key")' "$body")" false "final GET has a key field"
   local joined
   joined=$(printf '%s ' "${RUN_STATUSES[@]}")
@@ -1130,57 +1162,261 @@ check_revoke() {
   note "revoke HTTP: $r1 then $r2; /key/info HTTP $info_code status=$info_status; /v1/models HTTP $models_code"
 }
 
-check_telemetry() {
-  section "Check 6 — the run's own trace carries the five dimensions; a fake key reads [REDACTED]"
-  ensure_forward langfuse control-plane langfuse-web "$LANGFUSE_PORT:3000" || true
-  local ch_pw=""
-  ch_pw=$(kget_secret control-plane langfuse-clickhouse-auth password || true)
-  if [ -z "$ch_pw" ]; then
-    fail "cannot read the ClickHouse password from langfuse-clickhouse-auth"
-    return 1
-  fi
-  ch() {
-    kubectl -n control-plane exec langfuse-clickhouse-0-0-0 -- \
-      clickhouse-client --user default --password "$ch_pw" --query "$1" 2>/dev/null
-  }
+# tempo_trace reads one trace from Tempo's HTTP API and prints the HTTP status.
+# Tempo answers 404 until the trace is indexed, so every caller retries. The
+# body is written to the path in $2; the caller parses it with tempo_summary.
+tempo_trace() {
+  local trace_id="$1" body="$2"
+  curl -sS --max-time 10 -o "$body" -w '%{http_code}' "$TEMPO_URL/api/traces/$trace_id" 2>/dev/null || true
+}
 
-  # Part 1: the span the run pod emitted for its gateway call. It is the run's
-  # own trace, not a synthetic one.
-  note "part 1: the run pod's own span"
-  local row="" deadline=$(( $(date +%s) + 90 ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    row=$(ch "SELECT trace_id, name, metadata_names, metadata_values FROM events_full WHERE name='agentarch.run' AND indexOf(metadata_names, 'resourceAttributes.user_api_key_alias') > 0 AND metadata_values[indexOf(metadata_names, 'resourceAttributes.user_api_key_alias')] = '$RUN_ALIAS' ORDER BY event_ts DESC LIMIT 1 FORMAT JSONEachRow" || true)
-    [ -n "$row" ] && break
-    sleep 2
+# tempo_search runs one TraceQL string through Tempo's search API over the last
+# 72h (the local retention) and prints the HTTP status. The body goes to $2 so
+# the caller can read the matching trace ids. $3 and $4 are the page limit and
+# spans-per-spanset the dashboard target uses; passing them keeps the query the
+# panel runs and the query the check runs identical.
+tempo_search() {
+  local query="$1" body="$2" limit="${3:-100}" spss="${4:-50}" end start
+  end=$(date +%s)
+  start=$((end - 259200))
+  curl -sS --max-time 30 -G -o "$body" -w '%{http_code}' \
+    --data-urlencode "q=$query" \
+    --data-urlencode "start=$start" \
+    --data-urlencode "end=$end" \
+    --data-urlencode "limit=$limit" \
+    --data-urlencode "spss=$spss" \
+    "$TEMPO_URL/api/search" 2>/dev/null || true
+}
+
+# tempo_restart_count and tempo_last_termination read the one Tempo pod's
+# container state. A restart while a search is running is a failed check even
+# when the query returned rows: the store dropped data and a dashboard open
+# must never do that.
+tempo_restart_count() {
+  kubectl -n control-plane get pod tempo-0 \
+    -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null || true
+}
+
+tempo_last_termination() {
+  kubectl -n control-plane get pod tempo-0 \
+    -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}/{.status.containerStatuses[0].lastState.terminated.exitCode}' 2>/dev/null || true
+}
+
+# tempo_working_set_mi prints the pod's current working set in Mi, or an empty
+# string when metrics are not available yet.
+tempo_working_set_mi() {
+  local raw
+  raw=$(kubectl top pod tempo-0 -n control-plane --no-headers 2>/dev/null | awk 'NR==1{print $3}')
+  case "$raw" in
+    *Gi) awk -v v="${raw%Gi}" 'BEGIN { printf "%.0f\n", v * 1024 }' ;;
+    *Mi) printf '%s\n' "${raw%Mi}" ;;
+    *) printf '' ;;
+  esac
+}
+
+# search_names_trace reports whether a Tempo search body contains $2, and fails
+# loudly when the body is not the expected JSON shape.
+search_names_trace() {
+  local body="$1" trace_id="$2"
+  jq -e --arg t "$trace_id" '(.traces // []) | any(.traceID == $t)' "$body" >/dev/null 2>&1
+}
+
+# search_has_selected_attributes checks the panel's SELECT projection against
+# the search response itself. A query that returns trace rows without the
+# selected attributes fails, so deleting the select cannot pass silently.
+search_has_selected_attributes() {
+  local body="$1" key
+  SEARCH_MISSING=""
+  for key in gen_ai.prompt gen_ai.completion gen_ai.request.model \
+    gen_ai.usage.input_tokens gen_ai.usage.output_tokens; do
+    if ! jq -e --arg k "$key" \
+      '[.traces[]?.spanSet.spans[]?.attributes[]?.key] | index($k) != null' \
+      "$body" >/dev/null 2>&1; then
+      SEARCH_MISSING="$key"
+      return 1
+    fi
   done
-  if [ -z "$row" ]; then
-    fail "ClickHouse has no agentarch.run span for key alias $RUN_ALIAS; the pod did not export, or the Collector dropped it"
-    return 1
-  fi
-  local summary
-  summary=$(printf '%s' "$row" | python3 -c '
+  return 0
+}
+
+# tempo_summary reduces one Tempo trace to the attributes the contract names.
+# Tempo returns OTLP JSON in `batches`; `resourceSpans` is accepted too so a
+# future response shape does not silently pass. It prints one JSON object for
+# the first span named $2, plus the count of LiteLLM spans carrying $3.
+tempo_summary() {
+  python3 - "$1" "$2" "$3" <<'PY'
 import json
 import sys
 
-record = json.loads(sys.stdin.read())
-pairs = dict(zip(record.get("metadata_names", []), record.get("metadata_values", [])))
+path, want_name, want_alias = sys.argv[1:4]
+
+def value(raw):
+    if isinstance(raw, (str, int, float, bool)):
+        return str(raw)
+    raw = raw or {}
+    for key in ("stringValue", "intValue", "doubleValue", "boolValue"):
+        if key in raw:
+            return str(raw[key])
+    return ""
+
+def attributes(raw):
+    return {a.get("key", ""): value(a.get("value")) for a in raw or []}
+
+try:
+    data = json.load(open(path))
+except Exception:
+    print(json.dumps({"found": False}))
+    sys.exit(0)
+
+batches = data.get("batches") or data.get("resourceSpans") or []
+spans = []
+for batch in batches:
+    resource = attributes((batch.get("resource") or {}).get("attributes"))
+    scopes = batch.get("scopeSpans") or batch.get("instrumentationLibrarySpans") or []
+    for scope in scopes:
+        for span in scope.get("spans") or []:
+            spans.append({
+                "name": span.get("name", ""),
+                "resource": resource,
+                "attrs": attributes(span.get("attributes")),
+            })
+
+run = next((s for s in spans if s["name"] == want_name), None)
+litellm = [s for s in spans if s["attrs"].get("litellm.metadata.user_api_key_alias") == want_alias]
+found = run is not None
+run = run or {"resource": {}, "attrs": {}}
 print(json.dumps({
-    "name": record.get("name", ""),
-    "trace": record.get("trace_id", ""),
-    "workspace": pairs.get("resourceAttributes.org.workspace_id", ""),
-    "project": pairs.get("resourceAttributes.app.project_id", ""),
-    "spec": pairs.get("resourceAttributes.app.spec_id", ""),
-    "agent": pairs.get("resourceAttributes.gen_ai.agent.name", ""),
-    "alias": pairs.get("resourceAttributes.user_api_key_alias", ""),
-    "run_id": pairs.get("resourceAttributes.agentarch.run.id", ""),
-    "model": pairs.get("attributes.gen_ai.request.model", ""),
-    "operation": pairs.get("attributes.gen_ai.operation.name", ""),
-    "input_tokens": pairs.get("attributes.gen_ai.usage.input_tokens", ""),
-    "output_tokens": pairs.get("attributes.gen_ai.usage.output_tokens", ""),
+    "found": found,
+    "span_count": len(spans),
+    "name": run.get("name", ""),
+    "workspace": run["resource"].get("org.workspace_id", ""),
+    "project": run["resource"].get("app.project_id", ""),
+    "spec": run["resource"].get("app.spec_id", ""),
+    "agent": run["resource"].get("gen_ai.agent.name", ""),
+    "alias": run["resource"].get("user_api_key_alias", ""),
+    "run_id": run["resource"].get("agentarch.run.id", ""),
+    "model": run["attrs"].get("gen_ai.request.model", ""),
+    "operation": run["attrs"].get("gen_ai.operation.name", ""),
+    "input_tokens": run["attrs"].get("gen_ai.usage.input_tokens", "0") or "0",
+    "output_tokens": run["attrs"].get("gen_ai.usage.output_tokens", "0") or "0",
+    "prompt": run["attrs"].get("gen_ai.prompt", ""),
+    "completion": run["attrs"].get("gen_ai.completion", ""),
+    "tool_arguments": run["attrs"].get("mcp.tool.arguments", ""),
+    "litellm_spans": len(litellm),
 }))
-')
-  local trace name workspace project spec agent alias run_id model operation input_tokens output_tokens
-  trace=$(printf '%s' "$summary" | jq -r '.trace')
+PY
+}
+
+# generations_panel_targets prints one panel's target array from the shipped
+# dashboard. The title is the stable identity; selecting by the first target's
+# query missed a panel whose targets were reordered or empty.
+generations_panel_targets() {
+  local dash="$1" title="$2"
+  python3 - "$dash" "$title" <<'PY'
+import json, sys
+with open(sys.argv[1]) as fh:
+    dashboard = json.load(fh)
+for panel in dashboard.get("panels", []):
+    if panel.get("title") == sys.argv[2]:
+        print(json.dumps(panel.get("targets", [])))
+        break
+PY
+}
+
+# check_generations_bounds fails unless every target of both generation panels
+# carries an integer limit <= 20 and an integer spss <= 10. It reads no cluster
+# state, so the same function runs standalone against any dashboard file.
+check_generations_bounds() {
+  local dash="$1" err line
+  if [ ! -f "$dash" ]; then
+    fail "generations dashboard not found at $dash"
+    return 1
+  fi
+  if ! err=$(python3 - "$dash" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as fh:
+    dashboard = json.load(fh)
+
+bounds = {
+    "Generations in the run's trace": (20, 10),
+    "Recent generations": (20, 10),
+}
+panels = {panel.get("title"): panel for panel in dashboard.get("panels", [])}
+errors = []
+for title, (max_limit, max_spss) in bounds.items():
+    panel = panels.get(title)
+    if panel is None:
+        errors.append(f"generations panel {title!r} not found")
+        continue
+    targets = panel.get("targets")
+    if not isinstance(targets, list) or not targets:
+        errors.append(f"generations panel {title!r} has no targets")
+        continue
+    for index, target in enumerate(targets):
+        if not isinstance(target, dict):
+            errors.append(f"generations panel {title!r} target {index} is not an object")
+            continue
+        for key, maximum in (("limit", max_limit), ("spss", max_spss)):
+            if key not in target:
+                errors.append(f"generations panel {title!r} target {index} has no {key}")
+                continue
+            value = target[key]
+            if type(value) is not int:
+                errors.append(
+                    f"generations panel {title!r} target {index} {key} is not an integer: {value!r}"
+                )
+            elif value > maximum:
+                errors.append(
+                    f"generations panel {title!r} target {index} {key} is {value}, above {maximum}"
+                )
+if errors:
+    print("\n".join(errors))
+    sys.exit(1)
+PY
+  ); then
+    while IFS= read -r line; do
+      [ -n "$line" ] && fail "$line"
+    done <<<"$err"
+    return 1
+  fi
+  pass "every target of both generation panels is bounded (limit <= 20, spss <= 10)"
+}
+
+check_telemetry() {
+  section "Check 6 — the run's own trace carries the five dimensions; a fake key reads [REDACTED]"
+  ensure_forward tempo control-plane tempo "$TEMPO_PORT:3200" || true
+
+  # Part 1: the span the run pod emitted for its gateway call. It is the run's
+  # own trace, not a synthetic one. Tempo is the source: the pod announced the
+  # trace id in its log, and the check reads that trace back by id and asserts
+  # the attributes the promise names.
+  note "part 1: the run pod's own span"
+  if [ -z "$RUN_TRACE_ID" ]; then
+    fail "check 3 captured no trace id from the pod log"
+    return 1
+  fi
+  local trace="$RUN_TRACE_ID" trace_file="$ACCEPT_TMP/tempo-run.json" summary="" deadline code=""
+  deadline=$(( $(date +%s) + 90 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    code=$(tempo_trace "$trace" "$trace_file")
+    if [ "$code" = 200 ]; then
+      summary=$(tempo_summary "$trace_file" agentarch.run "$RUN_ALIAS" 2>/dev/null || echo '{"found":false}')
+      # LiteLLM exports its spans after it answers, so the run span can land
+      # first. Wait for both before deciding that traceparent was lost.
+      local spans
+      spans=$(printf '%s' "$summary" | jq -r '.litellm_spans // 0' 2>/dev/null || echo 0)
+      if [ "$(printf '%s' "$summary" | jq -r '.found // false')" = true ] &&
+        [ "${spans:-0}" -gt 0 ] 2>/dev/null; then break; fi
+    fi
+    sleep 2
+  done
+  if [ -z "$summary" ] || [ "$(printf '%s' "$summary" | jq -r '.found // false')" != true ]; then
+    fail "Tempo has no agentarch.run span in trace $trace (last HTTP ${code:-none}); the pod did not export, or the Collector dropped it"
+    return 1
+  fi
+  local name workspace project spec agent alias run_id model operation input_tokens output_tokens prompt completion span_count litellm_spans
   name=$(printf '%s' "$summary" | jq -r '.name')
   workspace=$(printf '%s' "$summary" | jq -r '.workspace')
   project=$(printf '%s' "$summary" | jq -r '.project')
@@ -1192,12 +1428,11 @@ print(json.dumps({
   operation=$(printf '%s' "$summary" | jq -r '.operation')
   input_tokens=$(printf '%s' "$summary" | jq -r '.input_tokens')
   output_tokens=$(printf '%s' "$summary" | jq -r '.output_tokens')
+  prompt=$(printf '%s' "$summary" | jq -r '.prompt')
+  completion=$(printf '%s' "$summary" | jq -r '.completion')
+  span_count=$(printf '%s' "$summary" | jq -r '.span_count')
+  litellm_spans=$(printf '%s' "$summary" | jq -r '.litellm_spans')
   assert_eq "$name" "agentarch.run" "run span name"
-  if [ -n "$RUN_TRACE_ID" ]; then
-    assert_eq "$trace" "$RUN_TRACE_ID" "run span trace id vs the id the pod announced"
-  else
-    fail "check 3 captured no trace id from the pod log"
-  fi
   assert_eq "$workspace" "$WORKSPACE_ID" "run span workspace dimension"
   assert_eq "$project" "$PROJECT_ID" "run span project dimension"
   assert_eq "$spec" "$SPEC_ID" "run span spec dimension"
@@ -1211,61 +1446,196 @@ print(json.dumps({
   else
     fail "run span usage is missing or zero (input=${input_tokens:-none} output=${output_tokens:-none})"
   fi
-  note "run trace: $trace"
+  if [ "$prompt" = "$RUN_INSTRUCTIONS" ]; then
+    pass "run span gen_ai.prompt is the agent's AGENTARCH_INSTRUCTIONS"
+  else
+    fail "run span gen_ai.prompt is not AGENTARCH_INSTRUCTIONS (got $(printf '%s' "$prompt" | cut -c1-120))"
+  fi
+  local completion_content
+  completion_content=$(printf '%s' "$completion" | jq -er '.choices[0].message.content // empty' 2>/dev/null || true)
+  if [ -n "$completion_content" ]; then
+    pass "run span gen_ai.completion decodes to a choice with content"
+  else
+    fail "run span gen_ai.completion is not a LiteLLM envelope with non-empty choice content"
+  fi
 
-  # The join: the LiteLLM spans for this call must be in the same trace,
-  # which only happens if the runner's traceparent reached LiteLLM.
-  local litellm_spans=""
-  deadline=$(( $(date +%s) + 60 ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    litellm_spans=$(ch "SELECT count() AS litellm_spans FROM events_full WHERE trace_id='$trace' AND indexOf(metadata_names, 'attributes.litellm.metadata.user_api_key_alias') > 0 AND metadata_values[indexOf(metadata_names, 'attributes.litellm.metadata.user_api_key_alias')] = '$RUN_ALIAS' FORMAT JSONEachRow" 2>/dev/null | jq -r '.litellm_spans // 0' 2>/dev/null || echo 0)
-    case "$litellm_spans" in '' | *[!0-9]*) litellm_spans=0 ;; esac
-    [ "$litellm_spans" -gt 0 ] && break
+  # The five dimensions are proved against the trace read by id, then each one
+  # is used as a real TraceQL filter against Tempo's search API. A passing
+  # filter must select this trace; the promise's "sliceable" claim is only the
+  # query Tempo executes, not an unconditional pass. Search is retried because
+  # the ingester only exposes a trace to search after its block completes; the
+  # local profile cuts a block every minute, and the poll adds a few seconds.
+  # Each filter carries the run's unique key alias so the page cannot hide it.
+  SEARCH_LAST_CODE=""
+  search_finds_trace() {
+    local query="$1" body="$2" want="$3" limit="${4:-100}" spss="${5:-50}" deadline
+    deadline=$(( $(date +%s) + 300 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      SEARCH_LAST_CODE=$(tempo_search "$query" "$body" "$limit" "$spss")
+      if [ "$SEARCH_LAST_CODE" = 200 ] && search_names_trace "$body" "$want"; then
+        return 0
+      fi
+      sleep 2
+    done
+    return 1
+  }
+  assert_sliceable() {
+    local label="$1" filter="$2" search_file="$ACCEPT_TMP/tempo-slice-$1.json"
+    if search_finds_trace "{ $filter }" "$search_file" "$trace"; then
+      pass "TraceQL slice by $label selects trace $trace"
+    else
+      fail "TraceQL slice by $label did not select trace $trace (last HTTP ${SEARCH_LAST_CODE:-none})"
+    fi
+  }
+  assert_sliceable workspace "resource.org.workspace_id = \"$WORKSPACE_ID\" && resource.user_api_key_alias = \"$RUN_ALIAS\""
+  assert_sliceable project "resource.app.project_id = \"$PROJECT_ID\" && resource.user_api_key_alias = \"$RUN_ALIAS\""
+  assert_sliceable agent "resource.gen_ai.agent.name = \"$AGENT\" && resource.user_api_key_alias = \"$RUN_ALIAS\""
+  assert_sliceable model "span.gen_ai.request.model = \"$MODEL\" && resource.user_api_key_alias = \"$RUN_ALIAS\""
+  assert_sliceable alias "resource.user_api_key_alias = \"$RUN_ALIAS\""
+  note "spec is recorded above, not part of the promise's five"
+
+  # The generations dashboard's exact query strings, read from the shipped
+  # JSON, are executed against live Tempo twice: once with the trace_id
+  # variable set to this run and once with it unset (the default view). Tempo
+  # rejects a regexp on trace:id, so a broken query fails here as a non-200,
+  # and a query that returns nothing fails the attribute read below.
+  local dash="$ACCEPT_ROOT/deploy/observability/dashboards/agentarch-generations.json"
+  if [ ! -f "$dash" ]; then
+    fail "generations dashboard not found at $dash"
+    return 1
+  fi
+  local panel_set_targets panel_unset_targets panel_set_query panel_unset_query panel_file panel_code
+  local panel_set_limit panel_set_spss panel_unset_limit panel_unset_spss
+  if ! check_generations_bounds "$dash"; then
+    return 1
+  fi
+  panel_set_targets=$(generations_panel_targets "$dash" "Generations in the run's trace")
+  panel_unset_targets=$(generations_panel_targets "$dash" "Recent generations")
+  if ! jq -e 'type == "array" and length > 0' <<<"$panel_set_targets" >/dev/null 2>&1 ||
+    ! jq -e 'type == "array" and length > 0' <<<"$panel_unset_targets" >/dev/null 2>&1; then
+    fail "generations dashboard no longer has a trace-scoped and a default panel"
+    return 1
+  fi
+  panel_set_query=$(printf '%s' "$panel_set_targets" | jq -r '.[0].query // empty' 2>/dev/null)
+  panel_unset_query=$(printf '%s' "$panel_unset_targets" | jq -r '.[0].query // empty' 2>/dev/null)
+  panel_set_limit=$(printf '%s' "$panel_set_targets" | jq -r '.[0].limit' 2>/dev/null)
+  panel_set_spss=$(printf '%s' "$panel_set_targets" | jq -r '.[0].spss' 2>/dev/null)
+  panel_unset_limit=$(printf '%s' "$panel_unset_targets" | jq -r '.[0].limit' 2>/dev/null)
+  panel_unset_spss=$(printf '%s' "$panel_unset_targets" | jq -r '.[0].spss' 2>/dev/null)
+  if [ -z "$panel_set_query" ] || [ -z "$panel_unset_query" ]; then
+    fail "generations dashboard no longer has a trace-scoped and a default query"
+    return 1
+  fi
+
+  # Baseline before the first default query: the comparison must cover the
+  # first panel open too, not only the five repeats. An OOM already present
+  # here is a failed baseline, not a starting point.
+  local restarts_before last_before restarts_after last_after
+  restarts_before=$(tempo_restart_count)
+  last_before=$(tempo_last_termination)
+  if [ -z "$restarts_before" ]; then
+    fail "could not read tempo-0 restart count"
+    return 1
+  fi
+  if printf '%s' "$last_before" | grep -q OOMKilled; then
+    fail "tempo-0's last termination is already OOMKilled before the default panel query"
+    return 1
+  fi
+  note "tempo before default panel query: restarts=$restarts_before last-termination=${last_before:-none}"
+
+  # Set: the query, limit, and spans-per-spanset Grafana runs with the variable
+  # filled in. Retry because the search index can trail the trace-by-id read.
+  local set_query="${panel_set_query//\$trace_id/$trace}"
+  panel_file="$ACCEPT_TMP/tempo-panel-set.json"
+  if search_finds_trace "$set_query" "$panel_file" "$trace" "$panel_set_limit" "$panel_set_spss"; then
+    pass "generations panel query with trace_id set returns the run's trace"
+  else
+    fail "generations panel query with trace_id set returned HTTP ${SEARCH_LAST_CODE:-none} without trace $trace"
+  fi
+  # The search response must itself carry the panel's selected attributes.
+  # Reading them from the trace-by-id call instead would pass even if the
+  # panel's select were deleted.
+  if search_has_selected_attributes "$panel_file"; then
+    pass "panel query with trace_id set returns prompt, completion, model, and both usage attributes"
+  else
+    fail "panel query with trace_id set omitted selected attribute ${SEARCH_MISSING:-unknown} from the search response"
+  fi
+  if [ -n "$prompt" ] && [ -n "$completion" ] && [ -n "$model" ]; then
+    pass "the trace-by-id read carries the exact prompt, completion, and model"
+  else
+    fail "the trace-by-id read returned no generation attributes"
+  fi
+
+  # Unset: the default view. The dashboard must render with no variable, so its
+  # query filters on the generation span itself and returns recent traces. The
+  # page limit is not required to include the run's own trace; the response
+  # must carry the panel's selected attributes.
+  panel_file="$ACCEPT_TMP/tempo-panel-unset.json"
+  local unset_deadline=$(( $(date +%s) + 90 ))
+  while [ "$(date +%s)" -lt "$unset_deadline" ]; do
+    panel_code=$(tempo_search "$panel_unset_query" "$panel_file" "$panel_unset_limit" "$panel_unset_spss")
+    if [ "$panel_code" = 200 ] && jq -e '(.traces // []) | length > 0' "$panel_file" >/dev/null 2>&1; then
+      break
+    fi
     sleep 2
   done
+  if [ "$panel_code" = 200 ] && jq -e '(.traces // []) | length > 0' "$panel_file" >/dev/null 2>&1; then
+    pass "generations panel query with trace_id unset returns recent generation traces"
+  else
+    fail "generations panel query with trace_id unset returned HTTP ${panel_code:-none} or no traces"
+  fi
+  if search_has_selected_attributes "$panel_file"; then
+    pass "default panel query returns prompt, completion, model, and both usage attributes"
+  else
+    fail "default panel query omitted selected attribute ${SEARCH_MISSING:-unknown} from the search response"
+  fi
+
+  # Opening the default panel is the heaviest query a reader can run, and it
+  # used to OOM-kill Tempo at 512Mi. The baseline above covers the first open;
+  # these five repeats keep the same baseline, record the peak working set, and
+  # require the container to stay up: same restart count, no OOMKilled.
+  local peak_file sampler_pid peak stress_code stress_failed=false i
+  peak_file="$ACCEPT_TMP/tempo-mem.txt"
+  : >"$peak_file"
+  ( while :; do tempo_working_set_mi >>"$peak_file"; sleep 1; done ) &
+  sampler_pid=$!
+  for i in 1 2 3 4 5; do
+    stress_code=$(tempo_search "$panel_unset_query" "$ACCEPT_TMP/tempo-stress-$i.json" "$panel_unset_limit" "$panel_unset_spss")
+    if [ "$stress_code" != 200 ]; then
+      fail "default panel query repeat $i returned HTTP ${stress_code:-none}"
+      stress_failed=true
+    fi
+    sleep 2
+  done
+  kill "$sampler_pid" 2>/dev/null || true
+  wait "$sampler_pid" 2>/dev/null || true
+  peak=$(awk 'NF { n = $1 + 0; if (n > m) m = n } END { if (m) print m }' "$peak_file")
+  restarts_after=$(tempo_restart_count)
+  last_after=$(tempo_last_termination)
+  if [ -n "$peak" ] && [ "$peak" -gt 0 ] 2>/dev/null; then
+    note "default panel query x5: peak working set ${peak}Mi (limit 1Gi)"
+  else
+    fail "kubectl top returned no Tempo working set during the default-query stress"
+    stress_failed=true
+  fi
+  if [ "$restarts_after" = "$restarts_before" ] && ! printf '%s' "$last_after" | grep -q OOMKilled; then
+    pass "Tempo survived five default-panel queries: restarts stayed $restarts_after, last termination ${last_after:-none}"
+  else
+    fail "Tempo restarted under the default panel query: restarts $restarts_before -> ${restarts_after:-unknown}, last termination ${last_after:-none}"
+    stress_failed=true
+  fi
+  if [ "$stress_failed" = true ]; then
+    return 1
+  fi
+
+  # The join: the LiteLLM spans for this call must be in the same trace, which
+  # only happens if the runner's traceparent reached LiteLLM.
   if [ "${litellm_spans:-0}" -gt 0 ]; then
     pass "traceparent propagated: $litellm_spans LiteLLM span(s) carry the alias in the run's trace"
   else
     fail "no LiteLLM span carries the alias in trace $trace; traceparent did not propagate"
   fi
-
-  # The promise's five dimensions, through Langfuse's own API: workspace,
-  # project, agent, model, and key alias. Model is a span attribute, the rest
-  # are resource attributes.
-  local public secret filter obs found
-  public=$(kget_secret control-plane langfuse-init LANGFUSE_INIT_PROJECT_PUBLIC_KEY || true)
-  secret=$(kget_secret control-plane langfuse-init LANGFUSE_INIT_PROJECT_SECRET_KEY || true)
-  filter=$(python3 -c '
-import json
-import sys
-
-keys = [
-    "resourceAttributes.org.workspace_id",
-    "resourceAttributes.app.project_id",
-    "resourceAttributes.gen_ai.agent.name",
-    "attributes.gen_ai.request.model",
-    "resourceAttributes.user_api_key_alias",
-]
-values = sys.argv[1:6]
-print(json.dumps([
-    {"type": "stringObject", "column": "metadata", "key": key, "operator": "=", "value": value}
-    for key, value in zip(keys, values)
-]))
-' "$WORKSPACE_ID" "$PROJECT_ID" "$AGENT" "$MODEL" "$RUN_ALIAS")
-  found=""
-  deadline=$(( $(date +%s) + 60 ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    obs=$(curl -sS -G "$LANGFUSE_URL/api/public/v2/observations" \
-      --data-urlencode "filter=$filter" --data-urlencode 'limit=20' \
-      -u "$public:$secret" 2>/dev/null || true)
-    if printf '%s' "$obs" | jq -e --arg trace "$trace" '.data[]? | select(.traceId == $trace)' >/dev/null 2>&1; then
-      found=yes
-      break
-    fi
-    sleep 2
-  done
-  assert_eq "$found" yes "Langfuse v2 five-dimension filter returned the run's trace"
-  note "filter: workspace, project, agent, model, alias (spec is recorded above, not part of the promise's five)"
+  note "run trace: $trace ($span_count spans)"
 
   # Part 2: the redaction clause. A synthetic span, in its own trace, carries a
   # fake key in the three scrubbed attributes. The Collector must store
@@ -1305,48 +1675,44 @@ print("collector_status=%d" % urllib.request.urlopen(request, timeout=10).status
   if [ "$collector_out" != "collector_status=200" ]; then
     tail -n 10 "$ACCEPT_TMP/exec.err" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
   fi
-  local ch_row=""
-  deadline=$(( $(date +%s) + 40 ))
+  local synth_file="$ACCEPT_TMP/tempo-synthetic.json" synth_summary="" synth_code=""
+  deadline=$(( $(date +%s) + 60 ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    ch_row=$(ch "SELECT trace_id, name, input, output, metadata_names, metadata_values FROM events_full WHERE trace_id='$synth_trace_id' ORDER BY event_ts DESC LIMIT 1 FORMAT JSONEachRow" || true)
-    [ -n "$ch_row" ] && break
+    synth_code=$(tempo_trace "$synth_trace_id" "$synth_file")
+    if [ "$synth_code" = 200 ]; then
+      synth_summary=$(tempo_summary "$synth_file" agentarch.synthetic.run "$RUN_ALIAS" 2>/dev/null || echo '{"found":false}')
+      if [ "$(printf '%s' "$synth_summary" | jq -r '.found // false')" = true ]; then break; fi
+    fi
     sleep 2
   done
-  if [ -z "$ch_row" ]; then
-    fail "ClickHouse has no row for synthetic trace $synth_trace_id"
+  if [ -z "$synth_summary" ] || [ "$(printf '%s' "$synth_summary" | jq -r '.found // false')" != true ]; then
+    fail "Tempo has no row for synthetic trace $synth_trace_id (last HTTP ${synth_code:-none})"
     return 1
   fi
-  local synth_summary
-  synth_summary=$(printf '%s' "$ch_row" | python3 -c '
-import json
-import sys
-
-record = json.loads(sys.stdin.read())
-pairs = dict(zip(record.get("metadata_names", []), record.get("metadata_values", [])))
-fake = sys.argv[1]
-print(json.dumps({
-    "name": record.get("name", ""),
-    "input": record.get("input") or "",
-    "output": record.get("output") or "",
-    "workspace": pairs.get("resourceAttributes.org.workspace_id", ""),
-    "project": pairs.get("resourceAttributes.app.project_id", ""),
-    "agent": pairs.get("resourceAttributes.gen_ai.agent.name", ""),
-    "fake_in_input": fake in (record.get("input") or ""),
-    "fake_in_output": fake in (record.get("output") or ""),
-}))
-' "$fake_key")
-  local synth_name synth_input synth_output synth_workspace synth_project synth_agent
+  local synth_name synth_input synth_output synth_tool synth_workspace synth_project synth_agent
   synth_name=$(printf '%s' "$synth_summary" | jq -r '.name')
-  synth_input=$(printf '%s' "$synth_summary" | jq -r '.input')
-  synth_output=$(printf '%s' "$synth_summary" | jq -r '.output')
+  synth_input=$(printf '%s' "$synth_summary" | jq -r '.prompt')
+  synth_output=$(printf '%s' "$synth_summary" | jq -r '.completion')
+  synth_tool=$(printf '%s' "$synth_summary" | jq -r '.tool_arguments')
   synth_workspace=$(printf '%s' "$synth_summary" | jq -r '.workspace')
   synth_project=$(printf '%s' "$synth_summary" | jq -r '.project')
   synth_agent=$(printf '%s' "$synth_summary" | jq -r '.agent')
   assert_eq "$synth_name" "agentarch.synthetic.run" "synthetic span name"
   assert_contains "$synth_input" "[REDACTED]" "synthetic input"
   assert_contains "$synth_output" "[REDACTED]" "synthetic output"
-  assert_eq "$(printf '%s' "$synth_summary" | jq -r '.fake_in_input')" false "fake key absent from synthetic input"
-  assert_eq "$(printf '%s' "$synth_summary" | jq -r '.fake_in_output')" false "fake key absent from synthetic output"
+  assert_contains "$synth_tool" "[REDACTED]" "synthetic tool arguments"
+  for field in input output tool; do
+    case "$field" in
+      input) value="$synth_input" ;;
+      output) value="$synth_output" ;;
+      tool) value="$synth_tool" ;;
+    esac
+    if printf '%s' "$value" | grep -Fq "$fake_key"; then
+      fail "fake key survived in the synthetic $field"
+    else
+      pass "fake key absent from synthetic $field"
+    fi
+  done
   assert_eq "$synth_workspace" "$WORKSPACE_ID" "synthetic span workspace"
   assert_eq "$synth_project" "$PROJECT_ID" "synthetic span project"
   assert_eq "$synth_agent" "$AGENT" "synthetic span agent"
@@ -1355,8 +1721,8 @@ print(json.dumps({
   else
     fail "the synthetic span reused the run's trace id"
   fi
-  note "ClickHouse synthetic input: $synth_input"
-  note "ClickHouse synthetic output: $synth_output"
+  note "Tempo synthetic input: $synth_input"
+  note "Tempo synthetic output: $synth_output"
 }
 
 # board_state reads the stub's single card.
@@ -1454,6 +1820,51 @@ await_run() {
   return 1
 }
 
+# assert_terminal_trace_id checks the trace id on a terminal run body. The
+# workflow reads the pod log before publishing every terminal status, so a
+# failed or canceled run whose runner printed a trace line must report it.
+# When the pod is already gone, the check still requires the id's shape; when
+# cancellation won the race before the runner printed, it says so.
+assert_terminal_trace_id() {
+  local label="$1" body="$2" pod logs logged reported
+  reported=$(jq -r '.trace_id // empty' "$body")
+  pod=$(jq -r '.pod_name // empty' "$body")
+  if [ -z "$pod" ]; then
+    note "$label: no pod was created before the terminal status; no trace id expected"
+    return 0
+  fi
+  logs=$(kubectl -n control-plane logs "$pod" 2>/dev/null || true)
+  logged=""
+  if [ -n "$logs" ]; then
+    logged=$(printf '%s\n' "$logs" |
+      sed -nE 's/^agentarch-run: trace ([0-9a-f]{32}) span [0-9a-f]{16}[[:space:]]*$/\1/p' |
+      tail -n 1)
+  fi
+  if [ -z "$reported" ]; then
+    if [ -n "$logged" ]; then
+      fail "$label: pod printed trace $logged but the run reported no trace_id"
+      return 1
+    fi
+    note "$label: pod $pod printed no trace line before it ended; no trace_id expected"
+    return 0
+  fi
+  if [[ "$reported" =~ ^[0-9a-f]{32}$ ]]; then
+    pass "$label: trace_id $reported"
+  else
+    fail "$label: trace_id is '$reported', want a 32-hex id from the pod log"
+    return 1
+  fi
+  if [ -z "$logs" ]; then
+    note "$label: pod $pod is gone; compared the id's shape only"
+    return 0
+  fi
+  if [ -z "$logged" ]; then
+    fail "$label: pod $pod log has no trace line to compare"
+    return 1
+  fi
+  assert_eq "$reported" "$logged" "$label: trace_id equals the pod log trace line"
+}
+
 # await_handoff_error polls the run until its error contains want. The workflow
 # sets the run's execution status before its deferred handoff runs, so a poll
 # that stops at the status can observe the error a moment later. This waits for
@@ -1509,6 +1920,15 @@ check_handoff() {
   assert_contains "$comment" "$RUN_ID" "successful run: comment names the run"
   assert_contains "$comment" "succeeded" "successful run: comment names the outcome"
   assert_contains "$comment" "$budget" "successful run: comment names the budget"
+  # The card's trace link is the path a reader takes from the board into the
+  # run's trace: Grafana Explore, the provisioned Tempo datasource, and this
+  # run's trace id.
+  if [ -n "$GRAFANA_URL" ]; then
+    assert_contains "$comment" "$GRAFANA_URL/explore?left=" "successful run: comment links the trace in Grafana"
+    assert_contains "$comment" "%22datasource%22%3A%22tempo%22" "successful run: link names the Tempo datasource"
+    assert_contains "$comment" "%22queryType%22%3A%22traceId%22" "successful run: link uses the trace-by-id query"
+    assert_contains "$comment" "$RUN_TRACE_ID" "successful run: link names the run's trace id"
+  fi
   note "card column: $CARD_COLUMN; comments: $CARD_COMMENTS"
   note "comment: $(printf '%s' "$comment" | cut -c1-240)"
 
@@ -1525,6 +1945,7 @@ check_handoff() {
   assert_eq "$code" 202 "canceled run: cancel HTTP"
   await_run "$canceled_id" || return 1
   assert_eq "$LAST_STATUS" canceled "canceled run: status"
+  assert_terminal_trace_id "canceled run" "$LAST_BODY" || true
   await_card "$BOARD_FAILURE_COLUMN" 1 || fail "canceled run: card never reached $BOARD_FAILURE_COLUMN with one comment"
   assert_eq "$CARD_COLUMN" "$BOARD_FAILURE_COLUMN" "canceled run: card column"
   assert_eq "$CARD_COMMENTS" 1 "canceled run: comment count"
@@ -1544,6 +1965,7 @@ check_handoff() {
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $failed_id"
   await_run "$failed_id" || return 1
   assert_eq "$LAST_STATUS" failed "failed run: status"
+  assert_terminal_trace_id "failed run" "$LAST_BODY" || true
   assert_not_contains "$(jq -r '.error // empty' "$LAST_BODY")" "board_move_unconfirmed:" "failed run: handoff completed"
   await_card "$BOARD_FAILURE_COLUMN" 1 || fail "failed run: card never reached $BOARD_FAILURE_COLUMN with one comment"
   assert_eq "$CARD_COLUMN" "$BOARD_FAILURE_COLUMN" "failed run: card column"
@@ -2159,6 +2581,13 @@ PY
   assert_eq "$(board_field '.children | length')" 1 "one child issue after the replay"
 }
 
+if [ -n "$CHECK_BOUNDS_FILE" ]; then
+  if check_generations_bounds "$CHECK_BOUNDS_FILE"; then
+    exit 0
+  fi
+  exit 1
+fi
+
 {
   printf '# Run API acceptance — %s\n\n' "$ACCEPT_STAMP"
   printf -- '- Host: `%s`\n' "$(hostname)"
@@ -2167,7 +2596,7 @@ PY
   printf -- '- Context: `%s`\n' "$(kubectl config current-context 2>/dev/null || echo unknown)"
   printf -- '- Run: workspace `%s`, project `%s`, spec `%s`, agent `%s`, model `%s`, budget `%s`, timeout `%ss`\n' \
     "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS"
-  printf -- '- Control plane: host process on `:%s`; LiteLLM/Temporal/Langfuse through port-forwards.\n' "$CP_PORT"
+  printf -- '- Control plane: host process on `:%s`; LiteLLM/Temporal/Tempo through port-forwards.\n' "$CP_PORT"
   printf -- '- Temporal task queue `%s`.\n' "$TASK_QUEUE"
   printf -- '- Board: host stub for project `%s`, card `%s`; workspace objects `agentarch-board-%s`.\n' \
     "$BOARD_PROJECT" "$BOARD_ITEM" "$WORKSPACE_ID"

@@ -1,6 +1,6 @@
-# Loki is the only datasource this chart adds: the Prometheus datasource is
-# provisioned by kube-prometheus-stack with uid "prometheus", which the
-# dashboards reference.
+# Prometheus is provisioned by kube-prometheus-stack with uid "prometheus",
+# which the dashboards reference. This ConfigMap adds Loki and Tempo, the other
+# two stores a reader opens from one Grafana.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -20,4 +20,42 @@ data:
         url: http://agentarch-observability-loki.{{ .Release.Namespace }}.svc.cluster.local:3100
         jsonData:
           maxLines: 1000
+        editable: false
+  # Tempo lives in the platform release, not in this one (the platform contract
+  # says a run's trace is retained), so the URL crosses namespaces. The uid
+  # `tempo` is what the control plane's card link opens. The namespace comes
+  # from targets.platformNamespace, which the platform release is installed
+  # into; hardcoding it would break a non-default install.
+  tempo.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Tempo
+        uid: tempo
+        type: tempo
+        access: proxy
+        url: http://tempo.{{ .Values.targets.platformNamespace }}.svc.cluster.local:3200
+        jsonData:
+          # Both stores are in this Grafana: pivot from a span to the same
+          # run's logs. A custom query avoids a trace-id field the log lines do
+          # not carry: the run span names its own namespace and pod, the pod is
+          # unique to the run, and Alloy labels the streams with both. The tag
+          # mapping covers all three attributes; the Grafana placeholder turns
+          # the ones present on the span into the LogQL selector. Grafana's
+          # provisioner expands ${...} in this file, so the placeholder is
+          # escaped with $$ to reach Grafana literally.
+          tracesToLogsV2:
+            datasourceUid: loki
+            spanStartTimeShift: "-5m"
+            spanEndTimeShift: "5m"
+            tags:
+              - key: service.name
+                value: service_name
+              - key: k8s.namespace.name
+                value: namespace
+              - key: k8s.pod.name
+                value: pod
+            customQuery: true
+            query: '{$${__tags}}'
+            filterByTraceID: false
+            filterBySpanID: false
         editable: false

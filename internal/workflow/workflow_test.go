@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/agentarchdev/agentarch/internal/claims"
+	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -30,7 +31,10 @@ type fakeRuntime struct {
 	creates     []sandbox.RunRequest
 	createErr   error
 	statusErr   error
-	cancels     int
+	// statusErrAfter fails Status once this many successful calls have
+	// happened. Zero fails every call when statusErr is set.
+	statusErrAfter int
+	cancels        int
 }
 
 func (f *fakeRuntime) Create(_ context.Context, req sandbox.RunRequest) (sandbox.RunRef, error) {
@@ -46,7 +50,8 @@ func (f *fakeRuntime) Create(_ context.Context, req sandbox.RunRequest) (sandbox
 func (f *fakeRuntime) Status(context.Context, sandbox.RunRef) (sandbox.RunState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.statusErr != nil {
+	if f.statusErr != nil &&
+		(f.statusErrAfter == 0 || f.statusCalls >= f.statusErrAfter) {
 		return "", f.statusErr
 	}
 	if len(f.states) == 0 {
@@ -133,6 +138,8 @@ func (f *fakeClaims) requests() []claims.Claims {
 	defer f.mu.Unlock()
 	return append([]claims.Claims(nil), f.signed...)
 }
+
+// fakeLogs lives in card_test.go; this test only seeds its chunks.
 
 type testEnv struct {
 	runtime    *fakeRuntime
@@ -606,6 +613,77 @@ func TestRunWorkflowCanceled(t *testing.T) {
 	t.Logf("status history: %v; key delete calls: %d", view.StatusHistory, len(env.keys.deletedKeys()))
 	if env.runtime.cancels != 1 {
 		t.Fatalf("runtime Cancel calls = %d, want 1", env.runtime.cancels)
+	}
+}
+
+// A canceled workflow never reaches the normal artifact read. The deferred
+// cleanup reads the pod log with a disconnected context, so the canceled run
+// still reports the trace id the runner printed.
+func TestRunWorkflowCanceledKeepsTheTraceID(t *testing.T) {
+	const traceID = "84c39bb4ffacf07f02b28417ae91da2b"
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning)
+	env.activities.Logs = &fakeLogs{
+		head: handoff.LogChunk{Text: "agentarch-run: trace " + traceID + " span 0123456789abcdef\n"},
+	}
+
+	view, err := env.execute(t, func(env *testsuite.TestWorkflowEnvironment) {
+		env.RegisterDelayedCallback(func() {
+			env.CancelWorkflow()
+		}, 20*time.Millisecond)
+	})
+	if err != nil && !temporal.IsCanceledError(err) {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusCanceled {
+		t.Fatalf("status = %q, want canceled", view.Run.Status)
+	}
+	if view.Run.TraceID != traceID {
+		t.Fatalf("trace id = %q, want %q from the pod log", view.Run.TraceID, traceID)
+	}
+}
+
+// A wait that fails before the pod is ready still reads the trace line before
+// the failure becomes public.
+func TestRunWorkflowWaitReadyFailureKeepsTheTraceID(t *testing.T) {
+	const traceID = "c1e0a7e2f39e479db7e0b00f6afca3c0"
+	env := newTestEnv(t, sandbox.RunPending)
+	env.runtime.statusErr = errors.New("status unavailable")
+	env.activities.Logs = &fakeLogs{
+		head: handoff.LogChunk{Text: "agentarch-run: trace " + traceID + " span 0123456789abcdef\n"},
+	}
+
+	view, err := env.execute(t, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if view.Run.TraceID != traceID {
+		t.Fatalf("trace id = %q, want %q from the pod log", view.Run.TraceID, traceID)
+	}
+}
+
+// A failure reading the terminal state still reads the trace line the pod
+// printed before AwaitFinished gave up.
+func TestRunWorkflowAwaitFinishedFailureKeepsTheTraceID(t *testing.T) {
+	const traceID = "e3e578913746672277e1251a28ee9993"
+	env := newTestEnv(t, sandbox.RunRunning)
+	env.runtime.statusErr = errors.New("status unavailable")
+	env.runtime.statusErrAfter = 2 // WaitReady and one AwaitFinished poll succeed.
+	env.activities.Logs = &fakeLogs{
+		head: handoff.LogChunk{Text: "agentarch-run: trace " + traceID + " span 0123456789abcdef\n"},
+	}
+
+	view, err := env.execute(t, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if view.Run.TraceID != traceID {
+		t.Fatalf("trace id = %q, want %q from the pod log", view.Run.TraceID, traceID)
 	}
 }
 

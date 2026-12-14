@@ -112,9 +112,9 @@ type Service struct {
 	// Logs reads the run pod's log for the card artifact. Nil, an empty log,
 	// or a read failure records the absence and still posts the comment.
 	Logs Logs
-	// LangfuseURL is the web base for a run's trace link. Empty omits the
+	// GrafanaURL is the web base for a run's trace link. Empty omits the
 	// link rather than guessing an address.
-	LangfuseURL string
+	GrafanaURL string
 	// Logger records the one-time fallback warning. Nil discards it.
 	Logger *slog.Logger
 
@@ -358,7 +358,7 @@ func (s *Service) readArtifact(ctx context.Context, runID string) Artifact {
 		// trace link; the missing-output reason stays honest.
 		missing := Artifact{Absent: "the run pod's log could not be read"}
 		if headErr == nil {
-			missing.TraceURL = traceURL(head.Text, "", s.LangfuseURL)
+			missing.TraceURL = traceURL(head.Text, "", s.GrafanaURL)
 		}
 		return missing
 	}
@@ -366,7 +366,7 @@ func (s *Service) readArtifact(ctx context.Context, runID string) Artifact {
 	if headErr == nil {
 		headLog = head.Text
 	}
-	return buildArtifact(headLog, tail.Text, tail.Truncated, s.LangfuseURL)
+	return buildArtifact(headLog, tail.Text, tail.Truncated, s.GrafanaURL)
 }
 
 // Body is the comment text. It names the run id because that id is also the

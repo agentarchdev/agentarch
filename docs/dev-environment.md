@@ -30,18 +30,26 @@ colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.
 ## Why these resources
 
 - **6 CPUs and 12 GB memory.** The stack is LiteLLM and its Postgres,
-  Temporal's four services, agentgateway, the OpenTelemetry Collector, and
-  Langfuse (web, worker, ClickHouse, Postgres, Redis, and an S3-compatible
-  store), plus the cluster prerequisites. Six CPUs keeps the API server and the
-  Temporal worker responsive while Langfuse and ClickHouse start. 12 GB is the
-  practical floor; Phase 6 measured about 7,460 MiB used of 12 GiB (62%) with
-  everything running.
-- **Langfuse web is the memory-sensitive workload.** It needs
-  `NODE_OPTIONS=--max-old-space-size=1536` and a 2 GiB limit. Without the heap
-  flag and the limit, its startup crashes before it serves
-  `/api/public/health`; this was the Phase 6 startup failure. The local values
-  set both.
-- **60 GB disk.** ClickHouse and Postgres grow during trace-heavy testing; 60 GB avoids a resize in the middle of a run.
+  Temporal's four services, agentgateway, the OpenTelemetry Collector, and Tempo
+  (one StatefulSet with a local volume), plus the cluster prerequisites. Six
+  CPUs keeps the API server and the Temporal worker responsive while the model
+  path starts. 12 GB remains the practical floor; the platform stack uses well
+  under it, and the optional observability release is what makes the headroom
+  matter.
+- **Tempo is the only workload added for traces.** It stores to a local volume
+  with `retention: 72h`; there is no ClickHouse, Postgres, Redis, or object
+  store to wait for. It requests `100m`/`256Mi` and is limited to `500m`/`1Gi`.
+  It measured about `33Mi` just after install and `137–452Mi` working set
+  across repeated five-query runs of the dashboard's default query (20 traces,
+  10 spans per trace), with zero restarts; the two passes at `33a95ac` read
+  `379Mi` and `236Mi`. The earlier `512Mi` limit was too small: the original
+  100-trace
+  default page with full prompt and completion text OOM-killed the container
+  (exit 137) through five restarts. Against roughly `3GiB` across Langfuse's
+  seven pods before the swap, the 1Gi limit is still headroom rather than a
+  reservation.
+- **60 GB disk.** Tempo and Postgres grow during trace-heavy testing; 60 GB
+  avoids a resize in the middle of a run.
 - **No UI flags.** The profile is CPU-only. GPU workloads need a host with a GPU runtime and are out of scope for local development.
 
 ## Why Kubernetes 1.34
@@ -54,7 +62,7 @@ The Phase 7 smoke test ran on this exact version (`v1.34.3+k3s1`): the
 agent-sandbox dependency and umbrella installed, a run Sandbox reached
 `Ready=True`, the pod completed a real model call through agentgateway and
 emitted its own OTLP span, `GET` walked `pending → running → succeeded`, the
-key was revoked, and Langfuse returned the run's own trace under the
+key was revoked, and Tempo returned the run's own trace under the
 five-dimension filter (workspace, project, agent, model, key alias) with
 LiteLLM's spans in the same trace. The `kagent` mode remains untested because
 Agent Substrate requires Kubernetes 1.37+.
@@ -66,9 +74,9 @@ Agent Substrate requires Kubernetes 1.37+.
 | agentgateway | `deployment/agentgateway`; Service in `agentgateway-system` | LLM/MCP data plane. The run pod's `OPENAI_BASE_URL` points here. |
 | LiteLLM | `deployment/litellm`, `agentarch-postgresql` | Virtual-key mint/revoke, model routing, OTel export. |
 | Temporal | `temporal-frontend`, `temporal-history`, `temporal-matching`, `temporal-worker` | Durable run workflow. |
-| Langfuse | `langfuse-web`, `langfuse-worker`, `langfuse-clickhouse-0-0` (StatefulSet; its pod is `langfuse-clickhouse-0-0-0`), `langfuse-postgresql`, `langfuse-redis`, `langfuse-s3-all-in-one` | Traces and the five-dimension query. |
-| OpenTelemetry Collector | `deployment/agentarch-otel-collector` | Scrubs `sk-` values and fans traces out to Langfuse. |
-| Cluster prerequisites | cert-manager, ClickHouse operator, Gateway API and agentgateway CRDs | Installed by `make telemetry-prereqs`; not part of the umbrella. |
+| Tempo | `statefulset/tempo`; Service in `control-plane` | Traces, the five-dimension query, and the Grafana generations panel. |
+| OpenTelemetry Collector | `deployment/agentarch-otel-collector` | Scrubs `sk-` values and exports traces to Tempo. |
+| Cluster prerequisites | Gateway API and agentgateway CRDs | Installed by `make telemetry-prereqs`; not part of the umbrella. |
 
 The control-plane subchart is intentionally disabled in `deploy/values-local.yaml`.
 `make acceptance` builds and runs the control plane on the host instead.
@@ -91,22 +99,19 @@ make telemetry-prereqs
 make telemetry-install
 ```
 
-`telemetry-prereqs` applies the Gateway API and agentgateway CRDs, cert-manager,
-and the ClickHouse operator. `telemetry-install` runs
-`scripts/dev/bootstrap-secrets.sh` (the four Secrets the stack mounts; the
-script also creates the `control-plane` namespace because nothing else in the
-install does; see [secrets.md](secrets.md)), then runs two Helm passes: the
-first installs everything except Temporal and waits for `agentarch-postgresql-0`;
-the second enables Temporal. A single pass fails because Temporal's pre-upgrade
-hook reads the LiteLLM database Secret that the LiteLLM subchart creates after
-hooks. Both targets are idempotent.
+`telemetry-prereqs` applies the Gateway API and agentgateway CRDs.
+`telemetry-install` runs `scripts/dev/bootstrap-secrets.sh` (the three Secrets
+the stack mounts; the script also creates the `control-plane` namespace because
+nothing else in the install does; see [secrets.md](secrets.md)), then runs two
+Helm passes: the first installs everything except Temporal and waits for
+`agentarch-postgresql-0`; the second enables Temporal. A single pass fails
+because Temporal's pre-upgrade hook reads the LiteLLM database Secret that the
+LiteLLM subchart creates after hooks. Both targets are idempotent.
 
 Within the bootstrap, `agentarch-control-plane` is re-applied from the fixed dev
-literals on every run; `agentarch-litellm-upstream` and `langfuse-init` are created
-only when missing, so re-running keeps their generated credentials stable; and
-`langfuse-otel-auth` is derived from `langfuse-init` on every run. The script
-refuses to create a new `langfuse-init` while the Langfuse Postgres volume still
-exists, because that database keeps the keys it was seeded with.
+literals on every run and `agentarch-litellm-upstream` is created only when
+missing, so re-running keeps its generated credentials stable. Tempo needs no
+Secret: it stores traces locally and has no authentication in the local stack.
 
 The first install needs an upstream model credential: copy `dev/.env.example`
 to `dev/.env.local` and fill in `DEEPSEEK_API_KEY` (and `DEEPSEEK_API_BASE`).
@@ -125,7 +130,8 @@ development-only Secrets by design.
 ## Optional observability stack
 
 `make observability` installs a second release (`agentarch-observability` in
-namespace `observability`) with Prometheus, Grafana, Loki, and Alloy. It is
+namespace `observability`) with Prometheus, Grafana, Loki, and Alloy, and
+provisions Grafana with a Tempo datasource and the six dashboards. It is
 optional: `make verify` and `make acceptance` never resolve or install it, and
 the platform stack runs the same with or without it.
 
@@ -156,7 +162,7 @@ make acceptance
 
 The script runs `make telemetry-prereqs` and `make telemetry-install` again
 (idempotent), waits for the workloads, port-forwards the in-cluster LiteLLM,
-Temporal, and Langfuse on free local ports, builds `cmd/control-plane` and
+Temporal, and Tempo on free local ports, builds `cmd/control-plane` and
 `cmd/factoryctl`, and starts the control plane on `:18080` with the run worker.
 It writes a temporary factory source tree (the repository's `factory/` plus
 workspaces for the board-failure and configuration checks), starts the control

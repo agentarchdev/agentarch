@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -57,13 +58,17 @@ type PullRequest struct {
 
 // Artifact is the run's own output for its card. Answer is empty when the log
 // could not supply one; Absent then says why, in words a card reader can act
-// on. TraceURL is present only when a trace id and LANGFUSE_URL are both
+// on. TraceURL is present only when a trace id and GRAFANA_URL are both
 // configured.
 type Artifact struct {
 	Answer    string
 	Truncated bool
-	TraceURL  string
-	Absent    string
+	// TraceID is the Tempo trace id read from the pod log, empty when the
+	// runner printed none. TraceURL is present only when a trace id and
+	// GRAFANA_URL are both configured.
+	TraceID  string
+	TraceURL string
+	Absent   string
 	// PullRequest is the draft pull request a coding run opened. It is nil
 	// for a shell run and for a coding run that produced none.
 	PullRequest *PullRequest
@@ -75,16 +80,17 @@ type Artifact struct {
 //
 // It is the single-string form of buildArtifact, used when the same text holds
 // both the trace line and the completion. The handoff reads those separately.
-func BuildArtifact(log, langfuseURL string) Artifact {
-	return buildArtifact(log, log, false, langfuseURL)
+func BuildArtifact(log, grafanaURL string) Artifact {
+	return buildArtifact(log, log, false, grafanaURL)
 }
 
 // buildArtifact extracts the answer from tail and the trace id from head. A
 // truncated tail means older log bytes are unavailable, so a missing marker is
 // reported as exceeding the read bound rather than as absent.
-func buildArtifact(head, tail string, tailTruncated bool, langfuseURL string) Artifact {
+func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Artifact {
 	artifact := Artifact{}
-	if url := traceURL(head, tail, langfuseURL); url != "" {
+	artifact.TraceID = traceIDFromLog(head, tail)
+	if url := traceURL(head, tail, grafanaURL); url != "" {
 		artifact.TraceURL = url
 	}
 	// The pull-request marker is the durable link back to GitHub. It can be
@@ -210,20 +216,40 @@ func ArtifactFromLogs(ctx context.Context, logs Logs, runID string) Artifact {
 	return buildArtifact(headLog, tail.Text, tail.Truncated, "")
 }
 
+// grafanaTempoDatasourceUID is the uid deploy/observability provisions for the
+// Tempo datasource. A card link that named another uid would open nothing.
+const grafanaTempoDatasourceUID = "tempo"
+
 // traceURL builds the trace link from whichever read contains the trace line.
-// An unset Langfuse URL omits the link rather than guessing an address.
-func traceURL(head, tail, langfuseURL string) string {
-	if strings.TrimSpace(langfuseURL) == "" {
+// An unset Grafana URL omits the link rather than guessing an address. The
+// link opens Grafana Explore on the provisioned Tempo datasource in the
+// trace-by-id query mode, which is not bounded by the dashboard time range;
+// a TraceQL search would go empty once the retained trace aged past the range.
+func traceURL(head, tail, grafanaURL string) string {
+	if strings.TrimSpace(grafanaURL) == "" {
 		return ""
 	}
-	traceID := lastTraceID(head)
-	if traceID == "" {
-		traceID = lastTraceID(tail)
-	}
+	traceID := traceIDFromLog(head, tail)
 	if traceID == "" {
 		return ""
 	}
-	return strings.TrimRight(strings.TrimSpace(langfuseURL), "/") + "/trace/" + traceID
+	// The range still covers the chart's 72h retention so the surrounding
+	// Explore view starts on a useful window; the trace-by-id query itself
+	// does not depend on it.
+	left := fmt.Sprintf(
+		`{"datasource":%q,"queries":[{"refId":"A","query":%q,"queryType":"traceId"}],"range":{"from":"now-72h","to":"now"}}`,
+		grafanaTempoDatasourceUID, traceID,
+	)
+	return strings.TrimRight(strings.TrimSpace(grafanaURL), "/") + "/explore?left=" + url.QueryEscape(left)
+}
+
+// traceIDFromLog returns the trace id the runner printed, checking the head
+// first so a long tail cannot hide it.
+func traceIDFromLog(head, tail string) string {
+	if traceID := lastTraceID(head); traceID != "" {
+		return traceID
+	}
+	return lastTraceID(tail)
 }
 
 // completionContent returns the content of the last parseable completion in

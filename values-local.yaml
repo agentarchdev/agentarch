@@ -62,7 +62,7 @@ agentgateway:
   oidc:
     issuerUrl: "http://auth.agentarch.local/realms/agentarch-platform"
   telemetry:
-    otlpEndpoint: "http://langfuse-web:3000/api/public/otel"
+    otlpEndpoint: "http://agentarch-otel-collector.control-plane.svc:4317"
   resources:
     requests:
       cpu: 100m
@@ -91,7 +91,7 @@ litellm:
       master_key: "os.environ/PROXY_MASTER_KEY"
       store_model_in_db: true
     litellm_settings:
-      callbacks: ["langfuse_otel"]
+      callbacks: ["otel"]
       # Ensures sk_ virtual key metadata (user_id, project_id, workspace_id, spec_id)
       # propagates onto every OpenTelemetry span
       redact_user_api_key_info: true
@@ -104,21 +104,19 @@ litellm:
       memory: 512Mi
 
 # ------------------------------------------------------------------------------
-# 4. Langfuse (4D Analytics: Project, Agent, Workspace, Model & sk_ Key)
+# 4. Tempo (4D Trace Store: Project, Agent, Workspace, Model & sk_ Key)
 # ------------------------------------------------------------------------------
-langfuse:
+tempo:
   enabled: true
-  langfuse:
-    nextauth:
-      url: "http://traces.agentarch.local"
-      secret:
-        value: "local-dev-nextauth-secret-change-me"
-    salt:
-      value: "local-dev-salt-change-me"
-    encryptionKey:
-      value: "0000000000000000000000000000000000000000000000000000000000000000"
-  web:
-    replicas: 1
+  tempo:
+    retention: 72h
+    storage:
+      trace:
+        backend: local
+        local:
+          path: /var/tempo/traces
+        wal:
+          path: /var/tempo/wal
     resources:
       requests:
         cpu: 150m
@@ -126,46 +124,9 @@ langfuse:
       limits:
         cpu: 1000m
         memory: 768Mi
-  worker:
-    replicas: 1
-    resources:
-      requests:
-        cpu: 150m
-        memory: 384Mi
-      limits:
-        cpu: 1000m
-        memory: 768Mi
-  postgresql:
-    primary:
-      resources:
-        requests:
-          cpu: 100m
-          memory: 256Mi
-        limits:
-          memory: 512Mi
-  clickhouse:
-    replicaCount: 1
-    shards: 1
-    zookeeper:
-      enabled: false
-    resources:
-      requests:
-        cpu: 200m
-        memory: 768Mi
-      limits:
-        cpu: 1000m
-        memory: 1536Mi
-  redis:
-    architecture: standalone
-    master:
-      resources:
-        requests:
-          cpu: 50m
-          memory: 128Mi
-        limits:
-          memory: 256Mi
-  s3:
-    deploy: true # Uses lightweight local MinIO
+  persistence:
+    enabled: true
+    size: 10Gi
 
 # ------------------------------------------------------------------------------
 # 5. Temporal (Durable Workflows for Post-Run Meta-Agent Loops)

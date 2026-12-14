@@ -10,7 +10,7 @@ You are building an enterprise-grade, open-source agentic platform on Kubernetes
 4. **ALWAYS propagate OTel attribution headers** (`enduser.id`, `org.workspace_id`, `app.project_id`, `app.spec_id`, `gen_ai.agent.name`) across every service boundary.
 
 ## 3. Use Directly vs. Copy Reference Code
-* **Deploy directly via Helm (do not rewrite):** Keycloak, `agentgateway`, LiteLLM Proxy (digest-pinned), `kagent` / `agent-sandbox`, Kueue, KEDA, Temporal, Willow OTLP Router, Langfuse, Prometheus/Grafana, ArgoCD.
+* **Deploy directly via Helm (do not rewrite):** Keycloak, `agentgateway`, LiteLLM Proxy (digest-pinned), `kagent` / `agent-sandbox`, Kueue, KEDA, Temporal, Willow OTLP Router, Tempo, Prometheus/Grafana, ArgoCD.
 * **Copy / adapt reference implementations:**
   * Copy **Paperclip** (MIT) patterns for PostgreSQL workspace/project/task schemas, atomic task checkout, heartbeat delta payloads, and Review/Approval gates.
   * Copy **NVIDIA OpenShell** (Apache 2.0) Landlock/seccomp and egress supervisor templates if targeting K8s < 1.37.
@@ -31,8 +31,8 @@ You are building an enterprise-grade, open-source agentic platform on Kubernetes
 ## 5. Step-by-Step Build Order
 1. **Scaffold `deploy/`:** Create the umbrella `Chart.yaml`, `values.yaml`, Kueue queues, and `agentgateway` CEL RBAC templates (`SPEC_INFRA_HELM.md`).
 2. **Build `services/control-plane/`:** Implement OIDC JWT middleware (Keycloak), LiteLLM `POST /key/generate` virtual key minting, and pod spawning via `kagent`/`agent-sandbox` CRDs.
-3. **Wire Observability:** Configure `Willow OTLP Router` scrubbing rules and verify 4D attribute ingestion (`SPEC_ANALYTICS_KEYS.md`) in Langfuse.
-4. **Build `services/meta-agent/`:** Implement `MetaAgentUpgradeWorkflow` in Temporal with Langfuse trace fetching, Promptfoo regression execution, and GitHub PR / Paperclip handoff (`SPEC_META_AGENT_LOOP.md`).
+3. **Wire Observability:** Configure `Willow OTLP Router` scrubbing rules and verify 4D attribute ingestion (`SPEC_ANALYTICS_KEYS.md`) in Tempo through Grafana.
+4. **Build `services/meta-agent/`:** Implement `MetaAgentUpgradeWorkflow` in Temporal with Tempo trace fetching, Promptfoo regression execution, and GitHub PR / Paperclip handoff (`SPEC_META_AGENT_LOOP.md`).
 
 ## 6. Implementation Language & Module Layout
 * All platform code is **Go** (ADR-006). Use one Go module at the repository root; split modules only when a build boundary proves necessary.

@@ -47,5 +47,5 @@ All spans emitted by `agentgateway`, `LiteLLM Proxy`, `kagent`, and `Temporal` m
 * **Ingest:** Receive OTLP/gRPC (`:4317`) and OTLP/HTTP (`:4318`) from all planes.
 * **Scrubbing:** Apply regex/NER redaction to `gen_ai.prompt`, `gen_ai.completion`, and tool arguments to strip API keys (`sk-.*`, `ghp_.*`), bearer tokens, and PII (emails, SSNs, credit cards).
 * **Fan-Out:**
-  * **Langfuse:** Full scrubbed traces, tool-call trees, token costs, and user/project tags.
+  * **Tempo/Grafana:** Full scrubbed traces, tool-call trees, and user/project tags; costs come from LiteLLM's spend log.
   * **Prometheus/Grafana:** Aggregated RED metrics (Rate, Errors, Duration) and token/dollar burn-rate alerts.

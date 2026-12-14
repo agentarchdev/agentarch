@@ -25,6 +25,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
+	"github.com/agentarchdev/agentarch/internal/telemetry"
 )
 
 const (
@@ -696,12 +697,12 @@ func bundleEnv(entries []sandbox.EnvVar) []map[string]any {
 // requires, so an identifier cannot inject another attribute.
 func otelResourceAttributes(req sandbox.RunRequest) string {
 	pairs := []string{
-		"org.workspace_id=" + url.QueryEscape(req.Attributes.WorkspaceID),
-		"app.project_id=" + url.QueryEscape(req.Attributes.ProjectID),
-		"app.spec_id=" + url.QueryEscape(req.Attributes.SpecID),
-		"gen_ai.agent.name=" + url.QueryEscape(req.Attributes.Agent),
+		telemetry.ResourceWorkspaceID + "=" + url.QueryEscape(req.Attributes.WorkspaceID),
+		telemetry.ResourceProjectID + "=" + url.QueryEscape(req.Attributes.ProjectID),
+		telemetry.ResourceSpecID + "=" + url.QueryEscape(req.Attributes.SpecID),
+		telemetry.ResourceAgentName + "=" + url.QueryEscape(req.Attributes.Agent),
 		"agentarch.config.version=" + url.QueryEscape(req.ConfigVersion),
-		"user_api_key_alias=" + url.QueryEscape(req.KeyAlias),
+		telemetry.ResourceKeyAlias + "=" + url.QueryEscape(req.KeyAlias),
 	}
 	return strings.Join(pairs, ",")
 }
@@ -723,17 +724,20 @@ func stringAttribute(key, value string) otelJSONAttribute {
 
 // otelResourceJSON renders the resource attributes the run span carries. They
 // are the four run identifiers, the key alias that joins the run to LiteLLM's
-// spans, and the run id itself.
+// spans, the run id itself, and the pod identity that joins the trace to the
+// run's log stream in Loki.
 func otelResourceJSON(req sandbox.RunRequest) string {
 	return marshalOTELAttributes([]otelJSONAttribute{
 		stringAttribute("service.name", "agentarch-run"),
-		stringAttribute("org.workspace_id", req.Attributes.WorkspaceID),
-		stringAttribute("app.project_id", req.Attributes.ProjectID),
-		stringAttribute("app.spec_id", req.Attributes.SpecID),
-		stringAttribute("gen_ai.agent.name", req.Attributes.Agent),
+		stringAttribute("k8s.namespace.name", req.Namespace),
+		stringAttribute("k8s.pod.name", "run-"+req.RunID),
+		stringAttribute(telemetry.ResourceWorkspaceID, req.Attributes.WorkspaceID),
+		stringAttribute(telemetry.ResourceProjectID, req.Attributes.ProjectID),
+		stringAttribute(telemetry.ResourceSpecID, req.Attributes.SpecID),
+		stringAttribute(telemetry.ResourceAgentName, req.Attributes.Agent),
 		stringAttribute("agentarch.config.version", req.ConfigVersion),
-		stringAttribute("user_api_key_alias", req.KeyAlias),
-		stringAttribute("agentarch.run.id", req.RunID),
+		stringAttribute(telemetry.ResourceKeyAlias, req.KeyAlias),
+		stringAttribute(telemetry.ResourceRunID, req.RunID),
 	})
 }
 
@@ -742,9 +746,9 @@ func otelResourceJSON(req sandbox.RunRequest) string {
 // are the only attributes it builds itself.
 func otelSpanAttrsJSON(req sandbox.RunRequest) string {
 	rendered := marshalOTELAttributes([]otelJSONAttribute{
-		stringAttribute("gen_ai.operation.name", "chat"),
-		stringAttribute("gen_ai.request.model", req.Model),
-		stringAttribute("agentarch.run.id", req.RunID),
+		stringAttribute(telemetry.SpanOperation, "chat"),
+		stringAttribute(telemetry.SpanModel, req.Model),
+		stringAttribute(telemetry.ResourceRunID, req.RunID),
 	})
 	return strings.TrimSuffix(strings.TrimPrefix(rendered, "["), "]")
 }

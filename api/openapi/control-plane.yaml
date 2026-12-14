@@ -310,6 +310,15 @@ components:
         pod_name:
           type: string
           description: Sandbox pod name, once the runtime has created it.
+        trace_id:
+          type: string
+          readOnly: true
+          description: |
+            Tempo trace id read from the run pod's log. Omitted when the log
+            could not be read or the runner printed no trace line. A coding
+            run's harness prints none today. A failed run can have a trace id
+            whose trace has no agentarch.run span when the runner never reached
+            its span export; the card link then opens that partial trace.
         budget_usd:
           type: number
           format: double

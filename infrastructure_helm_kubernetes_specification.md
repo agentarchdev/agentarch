@@ -18,7 +18,7 @@ deploy/
 │   ├── temporal/
 │   ├── paperclip/
 │   ├── willow-otlp/
-│   └── langfuse/
+│   └── tempo/
 └── templates/
     ├── gateway/                # K8s Gateway, HTTPRoute, CEL RBAC policies
     ├── kueue/                  # ClusterQueue & per-team LocalQueue manifests
