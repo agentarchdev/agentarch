@@ -375,7 +375,7 @@ jobs:
     uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:11668d65c86538fea73e72e02be76d085b22712567e029cb06d333d94abd77e4
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:138204537fcb0d4c50af8f4ed1482581aff4610e36e3f2b5771d1327846a448f
 ```
 
 **A private platform repository** uses the workflow's source fallback
