@@ -63,17 +63,15 @@ data:
       # Metrics leg: Prometheus scrapes this port through the chart Service.
       prometheus:
         endpoint: 0.0.0.0:8889
-      # Defined unconditionally so a config rendered without Langfuse still has
-      # a valid traces pipeline; it joins the pipeline only on request.
+      # Defined unconditionally so a config rendered without Tempo still has a
+      # valid traces pipeline; it joins the pipeline only on request.
       debug:
         verbosity: detailed
-      {{- if .Values.telemetry.langfuse.enabled }}
-      otlphttp/langfuse:
-        endpoint: {{ .Values.telemetry.langfuse.otlpEndpoint | quote }}
-        headers:
-          # base64(public-key:secret-key), from the langfuse-otel-auth Secret
-          # via extraEnvsFrom. Never inline credentials here.
-          Authorization: "Basic ${env:LANGFUSE_OTLP_AUTH}"
+      {{- if .Values.telemetry.tempo.enabled }}
+      # Traces land in Tempo's OTLP/HTTP receiver. No credentials: Tempo is
+      # in-cluster and the Collector is the only process that talks to it.
+      otlphttp/tempo:
+        endpoint: {{ .Values.telemetry.tempo.otlpEndpoint | quote }}
       {{- end }}
     extensions:
       health_check:
@@ -85,13 +83,13 @@ data:
           receivers: [otlp]
           processors: [memory_limiter, transform/scrub, redaction/keys, batch]
           exporters:
-            {{- if .Values.telemetry.langfuse.enabled }}
-            - otlphttp/langfuse
+            {{- if .Values.telemetry.tempo.enabled }}
+            - otlphttp/tempo
             {{- end }}
             {{- if .Values.telemetry.debugExporter }}
             - debug
             {{- end }}
-            {{- if not (or .Values.telemetry.langfuse.enabled .Values.telemetry.debugExporter) }}
+            {{- if not (or .Values.telemetry.tempo.enabled .Values.telemetry.debugExporter) }}
             - debug
             {{- end }}
         metrics:

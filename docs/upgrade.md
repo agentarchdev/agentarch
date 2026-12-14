@@ -68,8 +68,8 @@ deployment that sets the old names must be updated too. See
   must be updated. The shipped dashboards already are.
 - **Telemetry names.** The synthetic span is `agentarch.run`, the attribute is
   `agentarch.config.version`, and the OTel resource attributes keep the same
-  keys. A Langfuse query or dashboard filtered on the old span name needs the
-  new one.
+  keys. A Tempo or Grafana query filtered on the old span name needs the new
+  one.
 - **Temporal.** The default task queue is `agentarch-runs`. Renaming a task
   queue while histories exist leaves work on the old queue; finish the old
   queue with its old workers, or run the new queue after the in-flight runs

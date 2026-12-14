@@ -233,15 +233,15 @@ func BoardAPIURL() (string, error) {
 	return raw, nil
 }
 
-// LangfuseURL returns LANGFUSE_URL, the web UI base the handoff links a run's
+// GrafanaURL returns GRAFANA_URL, the web UI base the handoff links a run's
 // trace from. Empty omits the link instead of guessing an address.
-func LangfuseURL() (string, error) {
-	raw := strings.TrimRight(strings.TrimSpace(os.Getenv("LANGFUSE_URL")), "/")
+func GrafanaURL() (string, error) {
+	raw := strings.TrimRight(strings.TrimSpace(os.Getenv("GRAFANA_URL")), "/")
 	if raw == "" {
 		return "", nil
 	}
 	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
-		return "", fmt.Errorf("invalid LANGFUSE_URL %q: must be an http or https URL", raw)
+		return "", fmt.Errorf("invalid GRAFANA_URL %q: must be an http or https URL", raw)
 	}
 	return raw, nil
 }

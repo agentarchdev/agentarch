@@ -424,28 +424,28 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Each agent request's model, tokens, and cost live in Langfuse, linked from the run's trace. This dashboard reads `agentarch_run_spend_usd`, recorded once when the control plane classifies a failed run's budget; a run that succeeds never reaches classification, so its spend appears in Langfuse only. LiteLLM's own metrics server is off in this profile, so no `litellm_*` series are available.\n\n- [Open Langfuse](${langfuse_url}) (the `Langfuse URL` variable at the top; the acceptance port-forwards Langfuse on a free port, so paste that port)\n- Per-run spend: the `spend` field on the run's virtual key (`/key/info`)\n- Trace lookup: the run's `trace_id`, shown in the run response\n\nThe **Langfuse traces** link in the dashboard header opens the same address."
+        "content": "Each agent request's prompt, completion, model, and tokens live in the run's Tempo trace; open the **Generations** dashboard or follow the trace link on the run's card. Per-run spend comes from LiteLLM's spend log and the run's virtual key, not from the trace store. This dashboard reads `agentarch_run_spend_usd`, recorded once when the control plane classifies a failed run's budget; a run that succeeds never reaches classification, so no `agentarch_run_spend_usd` sample exists for it. LiteLLM's own metrics server is off in this profile, so no `litellm_*` series are available.\n\n- [Open the run's generations](${grafana_url}/d/agentarch-generations/agentarch-generations) (the `Grafana URL` variable at the top; `make observability` port-forwards Grafana on 13001)\n- Per-run spend: the `spend` field on the run's virtual key (`/key/info`)\n- Trace lookup: the run's `trace_id`, shown in the run response and linked from its card"
       }
     }
   ],
   "templating": {
     "list": [
       {
-        "name": "langfuse_url",
-        "label": "Langfuse URL",
+        "name": "grafana_url",
+        "label": "Grafana URL",
         "type": "textbox",
-        "description": "Langfuse web UI address; the acceptance port-forwards it on a free port, so set it to that port to follow a run's trace.",
-        "query": "http://localhost:3000",
+        "description": "Grafana address; the default matches the port-forward in docs/observability.md, where the run's trace and generations are opened.",
+        "query": "http://localhost:13001",
         "current": {
           "selected": false,
-          "text": "http://localhost:3000",
-          "value": "http://localhost:3000"
+          "text": "http://localhost:13001",
+          "value": "http://localhost:13001"
         },
         "options": [
           {
             "selected": true,
-            "text": "http://localhost:3000",
-            "value": "http://localhost:3000"
+            "text": "http://localhost:13001",
+            "value": "http://localhost:13001"
           }
         ],
         "hide": 0
@@ -457,9 +457,9 @@
   },
   "links": [
     {
-      "title": "Langfuse traces",
+      "title": "Run generations",
       "type": "link",
-      "url": "${langfuse_url}",
+      "url": "${grafana_url}/d/agentarch-generations/agentarch-generations",
       "targetBlank": true,
       "icon": "external link",
       "keepTime": true,

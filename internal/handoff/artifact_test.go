@@ -1,9 +1,33 @@
 package handoff
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 )
+
+// assertGrafanaTraceURL checks the link opens Grafana Explore on the
+// provisioned Tempo datasource with the trace-id TraceQL query.
+func assertGrafanaTraceURL(t *testing.T, got, base, traceID string) {
+	t.Helper()
+	prefix := base + "/explore?left="
+	if !strings.HasPrefix(got, prefix) {
+		t.Fatalf("TraceURL = %q, want prefix %q", got, prefix)
+	}
+	left, err := url.QueryUnescape(strings.TrimPrefix(got, prefix))
+	if err != nil {
+		t.Fatalf("TraceURL left state is not URL-encoded: %v", err)
+	}
+	for _, want := range []string{
+		`"datasource":"tempo"`,
+		`"queryType":"traceql"`,
+		traceID,
+	} {
+		if !strings.Contains(left, want) {
+			t.Fatalf("TraceURL state = %q, want %q", left, want)
+		}
+	}
+}
 
 const stubLog = `agentarch-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3
 agentarch-run: calling http://agentgateway.agentgateway-system.svc/v1/chat/completions
@@ -16,9 +40,7 @@ func TestBuildArtifactTakesTheTraceFromTheHead(t *testing.T) {
 	head := "agentarch-run: trace e01994ca4ecbe48460b72b371920cce1 span 389cbe726b684fe3\n"
 	tail := `agentarch-run: completion {"choices":[{"message":{"content":"done"}}]}`
 	artifact := buildArtifact(head, tail, false, "http://localhost:3000")
-	if artifact.TraceURL != "http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1" {
-		t.Fatalf("TraceURL = %q, want the head's trace", artifact.TraceURL)
-	}
+	assertGrafanaTraceURL(t, artifact.TraceURL, "http://localhost:3000", "e01994ca4ecbe48460b72b371920cce1")
 	if artifact.Answer != "done" {
 		t.Fatalf("Answer = %q, want done", artifact.Answer)
 	}
@@ -42,10 +64,11 @@ func TestBuildArtifactFromTheStubLog(t *testing.T) {
 	if artifact.Truncated {
 		t.Fatal("Truncated = true, want false for a short answer")
 	}
-	want := "http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1"
-	if artifact.TraceURL != want {
-		t.Fatalf("TraceURL = %q, want %q", artifact.TraceURL, want)
+	want := "http://localhost:3000/explore?left="
+	if !strings.HasPrefix(artifact.TraceURL, want) {
+		t.Fatalf("TraceURL = %q, want prefix %q", artifact.TraceURL, want)
 	}
+	assertGrafanaTraceURL(t, artifact.TraceURL, "http://localhost:3000", "e01994ca4ecbe48460b72b371920cce1")
 	if artifact.Absent != "" {
 		t.Fatalf("Absent = %q, want empty", artifact.Absent)
 	}
@@ -77,10 +100,10 @@ func TestBuildArtifactWithoutATrace(t *testing.T) {
 	}
 }
 
-func TestBuildArtifactOmitsTheTraceWithoutALangfuseURL(t *testing.T) {
+func TestBuildArtifactOmitsTheTraceWithoutAGrafanaURL(t *testing.T) {
 	artifact := BuildArtifact(stubLog, "")
 	if artifact.TraceURL != "" {
-		t.Fatalf("TraceURL = %q, want none without LANGFUSE_URL", artifact.TraceURL)
+		t.Fatalf("TraceURL = %q, want none without GRAFANA_URL", artifact.TraceURL)
 	}
 	if artifact.Answer == "" {
 		t.Fatal("Answer is empty, want the completion")

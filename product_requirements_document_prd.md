@@ -43,7 +43,7 @@ This document defines the requirements for an enterprise-grade, open-source agen
 * **NFR-3 (Open-Source Licensing):** All core components must use permissive open-source licenses (Apache 2.0 or MIT).
 
 ## 5. Phased Delivery Milestones
-1. **Phase 1 (Foundation):** Umbrella Helm chart with Keycloak, `agentgateway`, LiteLLM Proxy, Kueue, KEDA, and Langfuse.
+1. **Phase 1 (Foundation):** Umbrella Helm chart with Keycloak, `agentgateway`, LiteLLM Proxy, Kueue, KEDA, and Tempo.
 2. **Phase 2 (Agent Runtime & Workspaces):** Deploy `kagent` / `agent-sandbox`, Paperclip workspace control plane, and `sk_...` key minting + OTel attribution.
 3. **Phase 3 (Durable Loops & HITL):** Wire Temporal/LangGraph workflows, `khook` event wakeups, and A2A/human approval gates.
 4. **Phase 4 (Meta-Agent Engine):** Deploy post-run Temporal evaluation pipeline, Promptfoo regression suites, DSPy/Meta-Agent patchers, and ArgoCD GitOps rollout.

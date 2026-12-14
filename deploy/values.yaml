@@ -28,7 +28,7 @@ telemetry:
   # The Collector is the scrubbing hop (ADR-004/ADR-010 as amended); Willow is
   # an allowed implementation behind the same endpoint. Every exporter in the
   # platform points here, and the Collector is the only process that talks to
-  # Langfuse.
+  # Tempo.
   otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
   collector:
     # Name of the Service the opentelemetry-collector subchart creates (its
@@ -38,12 +38,12 @@ telemetry:
   # Adds the debug exporter to the traces pipeline. Off by default: it prints
   # span contents. The local proof renders the same template with it on.
   debugExporter: false
-  langfuse:
-    # Off until the langfuse dependency is installed. The exporter is omitted
+  tempo:
+    # Off until the tempo dependency is installed. The exporter is omitted
     # from the Collector config while this is false, so the pipeline stays
     # valid with the debug exporter alone.
     enabled: false
-    otlpEndpoint: http://langfuse-web.control-plane.svc:3000/api/public/otel
+    otlpEndpoint: http://tempo.control-plane.svc:4318
 
 control-plane:
   enabled: true
@@ -114,8 +114,9 @@ control-plane:
   board:
     provider: ""
     apiURL: https://api.github.com
-  # Langfuse web UI base for the trace link in a card comment. Empty omits it.
-  langfuseURL: ""
+  # Grafana web base for the trace link in a card comment. The link opens the
+  # provisioned Tempo datasource (uid `tempo`). Empty omits the link.
+  grafanaURL: ""
 
 # Vendored upstream chart (deploy/charts/agent-sandbox). The run adapter reads
 # the SandboxTemplate CRD in Phase 4, so the extensions controller must be on;
@@ -307,8 +308,8 @@ litellm:
     - agentarch-litellm-upstream
   # OTel v2 (LITELLM_OTEL_V2) emits one trace per proxy request with the
   # canonical gen_ai.* attributes plus the virtual-key identity. Export goes to
-  # the Collector over OTLP/HTTP so the langfuse exporter stays the only process
-  # that talks to Langfuse.
+  # the Collector over OTLP/HTTP so the Collector's Tempo exporter stays the
+  # only process that talks to the trace store.
   envVars:
     LITELLM_OTEL_V2: "true"
     OTEL_EXPORTER: otlp_http
@@ -448,109 +449,34 @@ temporal:
         cpu: 500m
         memory: 256Mi
 
-langfuse:
+tempo:
   enabled: false
-  # The Collector exporter and the acceptance check expect langfuse-web.
-  fullnameOverride: langfuse
-  langfuse:
-    replicas: 1
-    features:
-      telemetryEnabled: false
+  # The Collector exporter and the acceptance check expect the Service `tempo`.
+  fullnameOverride: tempo
+  tempo:
+    # No anonymous usage reporting to Grafana Labs.
+    reportingEnabled: false
+    # The chart's default ballast is 1 GiB, which the local proof does not need.
+    memBallastSizeMbs: 0
+    retention: 72h
+    # Local filesystem storage: one workload, no Kafka and no object store.
+    storage:
+      trace:
+        backend: local
+        local:
+          path: /var/tempo/traces
+        wal:
+          path: /var/tempo/wal
     resources:
       requests:
         cpu: 100m
-        memory: 256Mi
+        memory: 192Mi
       limits:
         cpu: 500m
         memory: 512Mi
-    web:
-      replicas: 1
-      # Node sizes its heap from the container limit; the default cap (~512 MiB)
-      # crashes Langfuse web during startup migrations. Raise the heap to
-      # 1.5 GiB and give the container room for it.
-      additionalEnv:
-        - name: NODE_OPTIONS
-          value: "--max-old-space-size=1536"
-      resources:
-        requests:
-          cpu: 100m
-          memory: 256Mi
-        limits:
-          cpu: "1"
-          memory: 2Gi
-    worker:
-      replicas: 1
-      # Same Node heap sizing as web; the worker batches OTLP writes into
-      # ClickHouse and buffers under load.
-      additionalEnv:
-        - name: NODE_OPTIONS
-          value: "--max-old-space-size=768"
-      resources:
-        requests:
-          cpu: 100m
-          memory: 256Mi
-        limits:
-          cpu: 500m
-          memory: 1Gi
-  # Renamed so it cannot collide with LiteLLM's bundled <release>-postgresql.
-  postgresql:
-    deploy: true
-    fullnameOverride: langfuse-postgresql
-    storage:
-      requestedSize: 2Gi
-    resources:
-      requests:
-        cpu: 50m
-        memory: 64Mi
-      limits:
-        cpu: 500m
-        memory: 256Mi
-  redis:
-    deploy: true
-    fullnameOverride: langfuse-redis
-  clickhouse:
-    deploy: true
-    # The chart deploys ClickHouseCluster/KeeperCluster CRs, so a live install
-    # needs the ClickHouse operator and its cert-manager prerequisite (not a
-    # Helm dependency, see the Phase 6 evidence). The guard is skipped for
-    # offline rendering, where no API discovery exists.
-    crdCheck: false
-    cluster:
-      replicas: 1
-      storage:
-        size: 2Gi
-      resources:
-        requests:
-          cpu: 250m
-          memory: 512Mi
-        limits:
-          cpu: "1"
-          memory: 2Gi
-    keeper:
-      enabled: true
-      replicas: 1
-      storage:
-        size: 1Gi
-      resources:
-        requests:
-          cpu: 50m
-          memory: 64Mi
-        limits:
-          cpu: 250m
-          memory: 256Mi
-  s3:
-    deploy: true
-    fullnameOverride: langfuse-s3
-    allInOne:
-      data:
-        size: 2Gi
-      resources:
-        requests:
-          cpu: 50m
-          memory: 96Mi
-        limits:
-          cpu: 500m
-          memory: 512Mi
+  persistence:
+    enabled: true
+    size: 4Gi
 
 opentelemetry-collector:
   enabled: false
@@ -565,12 +491,6 @@ opentelemetry-collector:
   configMap:
     create: false
     existingName: agentarch-otel-collector
-  extraEnvsFrom:
-    # LANGFUSE_OTLP_AUTH = base64(public-key:secret-key), created imperatively
-    # and optional so a config without Langfuse still starts.
-    - secretRef:
-        name: langfuse-otel-auth
-        optional: true
   serviceAccount:
     automountServiceAccountToken: false
   ports:

@@ -262,7 +262,7 @@ func TestLiteLLMMasterKey(t *testing.T) {
 	})
 }
 
-func TestLangfuseURL(t *testing.T) {
+func TestGrafanaURL(t *testing.T) {
 	tests := []struct {
 		name    string
 		env     string
@@ -271,24 +271,24 @@ func TestLangfuseURL(t *testing.T) {
 	}{
 		{name: "unset is empty", env: "", want: ""},
 		{name: "http URL", env: "http://localhost:3000", want: "http://localhost:3000"},
-		{name: "trailing slash removed", env: "https://langfuse.example/", want: "https://langfuse.example"},
-		{name: "not a URL", env: "langfuse.example", wantErr: true},
+		{name: "trailing slash removed", env: "https://grafana.example/", want: "https://grafana.example"},
+		{name: "not a URL", env: "grafana.example", wantErr: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv("LANGFUSE_URL", test.env)
-			got, err := LangfuseURL()
+			t.Setenv("GRAFANA_URL", test.env)
+			got, err := GrafanaURL()
 			if test.wantErr {
 				if err == nil {
-					t.Fatalf("LangfuseURL() = %q, want an error", got)
+					t.Fatalf("GrafanaURL() = %q, want an error", got)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("LangfuseURL() unexpected error: %v", err)
+				t.Fatalf("GrafanaURL() unexpected error: %v", err)
 			}
 			if got != test.want {
-				t.Fatalf("LangfuseURL() = %q, want %q", got, test.want)
+				t.Fatalf("GrafanaURL() = %q, want %q", got, test.want)
 			}
 		})
 	}

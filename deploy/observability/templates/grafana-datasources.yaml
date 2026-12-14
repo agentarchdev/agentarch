@@ -1,6 +1,6 @@
-# Loki is the only datasource this chart adds: the Prometheus datasource is
-# provisioned by kube-prometheus-stack with uid "prometheus", which the
-# dashboards reference.
+# Prometheus is provisioned by kube-prometheus-stack with uid "prometheus",
+# which the dashboards reference. This ConfigMap adds Loki and Tempo, the other
+# two stores a reader opens from one Grafana.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -20,4 +20,29 @@ data:
         url: http://agentarch-observability-loki.{{ .Release.Namespace }}.svc.cluster.local:3100
         jsonData:
           maxLines: 1000
+        editable: false
+  # Tempo lives in the platform release, not in this one (the platform contract
+  # says a run's trace is retained), so the URL crosses namespaces. The uid
+  # `tempo` is what the control plane's card link opens.
+  tempo.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Tempo
+        uid: tempo
+        type: tempo
+        access: proxy
+        url: http://tempo.control-plane.svc.cluster.local:3200
+        jsonData:
+          # Both stores are in this Grafana: pivot from a span to the same
+          # trace's logs without copying an id. The tag is the one Loki
+          # streams carry; a missing tag must not hide the link.
+          tracesToLogsV2:
+            datasourceUid: loki
+            spanStartTimeShift: "-5m"
+            spanEndTimeShift: "5m"
+            tags:
+              - key: service.name
+                value: service_name
+            filterByTraceID: true
+            filterBySpanID: false
         editable: false

@@ -3,8 +3,8 @@ name: agentarch-platform
 description: >
   Enterprise Open-Source Agentic Platform Umbrella Chart.
   Combines Keycloak OIDC, agentgateway (Gateway API + CEL RBAC),
-  LiteLLM Proxy (sk_ virtual keys), Langfuse (4D OTLP analytics),
-  Temporal (Meta-Agent loops), Paperclip (Team UI/Tasks), and
+  LiteLLM Proxy (sk_ virtual keys), Tempo (4D OTLP trace store behind
+  Grafana), Temporal (Meta-Agent loops), Paperclip (Team UI/Tasks), and
   Kubernetes-native sandboxed agent runtimes (kagent / agent-sandbox).
 type: application
 version: 0.1.0
@@ -15,7 +15,7 @@ appVersion: "2026.12"
 # Makefile renders it. Its dependencies are not vendored, so
 # `helm dependency build` is required before `helm template` can succeed.
 #
-# The pins below lag `deploy/` (langfuse 1.5.x vs 2.4.0, temporal 0.50.x vs
+# The pins below lag `deploy/` (tempo 1.20.x vs 1.24.4, temporal 0.50.x vs
 # 1.9.0, agent-sandbox 1.0.x vs 0.1.6); read the runnable chart for what is
 # installed.
 #
@@ -44,11 +44,11 @@ dependencies:
     repository: "oci://ghcr.io/berriai/litellm-helm"
     condition: litellm.enabled
 
-  # 4. 4D Analytics & Trace Store (Project / Agent / Workspace / Model / sk_ key)
-  - name: langfuse
-    version: "1.5.x"
-    repository: "https://langfuse.github.io/langfuse-k8s"
-    condition: langfuse.enabled
+  # 4. 4D Trace Store (Project / Agent / Workspace / Model / sk_ key)
+  - name: tempo
+    version: "1.20.x"
+    repository: "https://grafana.github.io/helm-charts"
+    condition: tempo.enabled
 
   # 5. Durable Orchestrator for Post-Run Meta-Agent Evaluation & Upgrade Loops
   - name: temporal

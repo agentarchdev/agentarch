@@ -312,12 +312,13 @@ inside the same fenced block. If the retained tail dropped older bytes and no
 completion is in it, the comment says the log is larger than the 1 MiB read
 bound instead of claiming the completion is absent.
 
-When `LANGFUSE_URL` is set, the comment also links the run's trace. The same
-log carries `agentarch-run: trace <trace_id> span <span_id>`, so the link is
-`<LANGFUSE_URL>/trace/<trace_id>`. The link comes from the head read, so a long
-log cannot push the trace line out of the tail. With the variable unset the
-comment omits the link rather than guessing an address; it also omits the link
-when the log has no trace line.
+When `GRAFANA_URL` is set, the comment also links the run's trace. The same
+log carries `agentarch-run: trace <trace_id> span <span_id>`, so the link opens
+Grafana Explore on the provisioned Tempo datasource with the trace-id query,
+`<GRAFANA_URL>/explore?left=…{ trace:id = "<trace_id>" }…`. The link comes from
+the head read, so a long log cannot push the trace line out of the tail. With
+the variable unset the comment omits the link rather than guessing an address;
+it also omits the link when the log has no trace line.
 
 The artifact is best effort and never fails the handoff. If the log cannot be
 read, is empty, or carries no parseable completion, the comment still posts its
@@ -436,20 +437,16 @@ cluster where `make telemetry-install` already ran.
 
 Preflight:
 
-- `make telemetry-prereqs` (Gateway API and agentgateway CRDs, cert-manager,
-  ClickHouse operator).
+- `make telemetry-prereqs` (Gateway API and agentgateway CRDs).
 - `make telemetry-install` (the umbrella; two Helm passes because Temporal's
-  pre-upgrade hook reads the LiteLLM database Secret). It creates the four
+  pre-upgrade hook reads the LiteLLM database Secret). It creates the three
   Secrets the stack mounts through `scripts/dev/bootstrap-secrets.sh`; the
   first run needs `DEEPSEEK_API_KEY` (from the environment or
   `dev/.env.local`), and later runs keep the existing Secrets.
-- Wait for LiteLLM, Langfuse web/worker, the Collector, Temporal, agentgateway,
-  and ClickHouse.
-- Assert that Langfuse accepts the `langfuse-init` API pair
-  (`GET /api/public/projects`) before any run starts. A persisted Langfuse
-  database with recreated keys leaves every pod healthy and breaks trace export
-  with a 401, which this check turns into a preflight failure.
-- Port-forward LiteLLM, Temporal, and Langfuse on free local ports. The
+- Wait for LiteLLM, Tempo, the Collector, Temporal, and agentgateway.
+- Assert that Tempo answers `/ready` and that the Collector's rendered config
+  names `otlphttp/tempo` before any run starts.
+- Port-forward LiteLLM, Temporal, and Tempo on free local ports. The
   in-cluster LiteLLM is the one agentgateway uses; the optional compose proxy
   on port 4000 is not involved.
 - Read the `agentarch-board-<workspace_id>` Secret and ConfigMap that
@@ -466,7 +463,7 @@ The eleven checks, in order:
 | 3 | The pod log shows a completion through the gateway | `agentarch-run: calling http://agentgateway...`; completion content, model, token usage; the trace and span ids the pod announced; `agentarch-run-span:` |
 | 4 | `GET` walked `pending → running → succeeded` | status timeline, `pod_name`, null `error` |
 | 5 | The key is gone and a second revoke returns 204 | first and second revoke `204`; `/key/info` `status=deleted`; `/v1/models` `401` |
-| 6 | The run's own trace is sliceable by five dimensions; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, LiteLLM spans in the same trace, and the Langfuse v2 five-dimension match; then a synthetic fake-key span read back with `[REDACTED]` |
+| 6 | The run's own trace is sliceable by five dimensions; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, prompt and completion, LiteLLM spans in the same trace, and the Tempo trace read by id carrying all five; then a synthetic fake-key span read back from Tempo with `[REDACTED]` |
 | 7 | Eight handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no Secret: error names `Secret control-plane/agentarch-board-ws-nosecret`; a pre-pinning run with no ConfigMap: the fallback error names `ConfigMap control-plane/agentarch-board-ws-unconfigured`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
 | 8 | A bad definition names its file and field; an undefined agent is rejected before a Sandbox | validator and sync exit 1 naming `unknown_field`; the pointer digest is unchanged; create returns `422` naming the agent, the snapshot, and its version, and the Sandbox count does not change |
 | 9 | A run without `model` uses the agent's default and records `model_source=agent` | `config_version` equals the pointer digest; the pod carries `AGENTARCH_MODEL=deepseek-flash`, `AGENTARCH_CONFIG_VERSION`, `AGENTARCH_INSTRUCTIONS`, and `AGENTARCH_SKILLS`; the read echoes `model_source=agent` |
@@ -480,7 +477,10 @@ never gets one. That assertion is not one of the eleven checks.
 Check 7 runs the handoff against `cmd/board-stub`, a host process built from
 this tree that answers the same GraphQL shapes the adapter sends to GitHub. It
 exercises the platform's path, not GitHub's semantics; no live GitHub project
-is involved.
+is involved. When the optional observability release is installed, the check
+also port-forwards Grafana and asserts the successful run's comment links
+`<GRAFANA_URL>/explore?left=…` with the `tempo` datasource and the run's trace
+id; without that release it records that the link is unchecked.
 
 Check 7 does not drive `budget_exhausted`. The workflow classifies only a
 failed pod as budget exhaustion, and the shell runner makes one model call;
@@ -498,25 +498,26 @@ the run key to the evidence: the evidence records the alias and a key shape
 Check 6 has two parts, and they use two different traces on purpose:
 
 - **The run's own trace.** The run pod emits an `agentarch.run` span with the four
-  run identifiers, the key alias, the model, the run id, and the usage it read
-  from the completion. The check queries ClickHouse for that span by the key
-  alias, asserts the trace id equals the one the pod logged, and asserts every
-  dimension and the usage. It then counts LiteLLM spans in the same trace that
-  carry the alias, which only holds if the runner's `traceparent` survived
-  agentgateway. Finally it asks Langfuse's v2 observations API for the trace
-  under the promise's five dimensions: workspace, project, agent, model (a span
-  attribute, `attributes.gen_ai.request.model`), and key alias. `spec` is
-  recorded in ClickHouse but is not one of the promise's five.
+  run identifiers, the key alias, the model, the run id, the prompt, the
+  completion, and the usage it read. The check reads that trace from Tempo's
+  HTTP API by the id the pod logged and asserts every dimension and the usage.
+  It counts LiteLLM spans in the same trace that carry the alias, which only
+  holds if the runner's `traceparent` survived agentgateway. The trace read by
+  id carries the promise's five dimensions: workspace, project, agent, model
+  (the span attribute `gen_ai.request.model`), and key alias. `spec` is
+  recorded but is not one of the promise's five.
 - **The redaction clause.** A synthetic span in its own trace, emitted through
   `scripts/dev/emit-span.sh` and the in-cluster Collector, carries a fake `sk-`
   value in `gen_ai.prompt`, `gen_ai.completion`, and `mcp.tool.arguments`. The
-  check asserts ClickHouse stored `[REDACTED]` and that the fake key is absent.
-  The synthetic trace is explicitly compared against the run's trace so the
-  redaction proof cannot be mistaken for the run-attribution proof.
+  check asserts Tempo stored `[REDACTED]` in all three and that the fake key is
+  absent. The synthetic trace is explicitly compared against the run's trace so
+  the redaction proof cannot be mistaken for the run-attribution proof.
 
-Prompt and completion bodies are not recorded for the run's own span; the
-runner does not emit them and LiteLLM's spans do not carry them. The redaction
-boundary is documented in the telemetry evidence kept outside this repository.
+The attribute names are a contract: `internal/telemetry/attributes.go` names
+them, and `internal/telemetry/attributes_test.go` fails a unit test if one is
+renamed. The Grafana generations dashboard queries the same names. The
+redaction boundary is documented in the telemetry evidence kept outside this
+repository.
 
 ## Retention, scale, and durability
 
@@ -576,7 +577,7 @@ The control plane reads:
 | `RUNTIME_MODE` | `sandbox` | Runtime adapter. `kagent` is accepted by parsing but not implemented. |
 | `BOARD_PROVIDER` | empty | Board handoff provider. Empty lands no cards. `github` is the only accepted value; any other value fails startup. |
 | `BOARD_API_URL` | `https://api.github.com` | Board API base. The adapter appends `/graphql`, and the App token source appends its installation token path. A stub endpoint works the same way. |
-| `LANGFUSE_URL` | empty | Langfuse web UI base for the card comment's trace link. Empty omits the link. Chart key `control-plane.langfuseURL` (subchart `langfuseURL`). |
+| `GRAFANA_URL` | empty | Grafana web UI base for the card comment's trace link. The link opens the provisioned Tempo datasource (uid `tempo`). Empty omits the link. Chart key `control-plane.grafanaURL` (subchart `grafanaURL`). |
 | `SANDBOX_NAMESPACE` | `control-plane` | Namespace for the run Sandbox and its Secret. |
 | `SANDBOX_TEMPLATE` | `agent-run` | SandboxTemplate blueprint for a run. |
 | `GATEWAY_URL` | `http://agentgateway.agentgateway-system.svc/v1` | The gateway the control plane itself calls, for a leader turn. |

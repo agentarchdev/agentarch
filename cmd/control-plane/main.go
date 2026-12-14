@@ -187,7 +187,7 @@ func buildHandoff(logger *slog.Logger, namespace string) (*handoff.Service, erro
 	if apiURL == "" {
 		apiURL = "https://api.github.com"
 	}
-	langfuseURL, err := config.LangfuseURL()
+	grafanaURL, err := config.GrafanaURL()
 	if err != nil {
 		return nil, err
 	}
@@ -203,13 +203,13 @@ func buildHandoff(logger *slog.Logger, namespace string) (*handoff.Service, erro
 	graphqlURL := apiURL + "/graphql"
 	boardSecrets := boardconfig.K8s{Client: typed, Namespace: namespace}
 	runner := &handoff.Service{
-		Configs:     boardSecrets,
-		Secrets:     boardSecrets,
-		Tokens:      githubapp.New(apiURL, nil),
-		Namespace:   namespace,
-		Logs:        handoff.PodLogs{Client: typed, Namespace: namespace},
-		LangfuseURL: langfuseURL,
-		Logger:      logger,
+		Configs:    boardSecrets,
+		Secrets:    boardSecrets,
+		Tokens:     githubapp.New(apiURL, nil),
+		Namespace:  namespace,
+		Logs:       handoff.PodLogs{Client: typed, Namespace: namespace},
+		GrafanaURL: grafanaURL,
+		Logger:     logger,
 		NewBoard: func(_ boardconfig.Workspace, token string) board.Board {
 			return boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil)
 		},

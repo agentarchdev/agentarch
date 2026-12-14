@@ -82,9 +82,9 @@ data:
       stage.cri {}
       {{- end }}
 
-      // LiteLLM virtual keys and Langfuse project keys both start with sk-,
-      // and the sk_ spelling appears in some SDKs. The pattern stops at the
-      // first character a key cannot contain.
+      // LiteLLM virtual keys start with sk-, and the sk_ spelling appears in
+      // some SDKs. The pattern stops at the first character a key cannot
+      // contain.
       //
       // The outer parentheses matter: stage.replace substitutes the captured
       // groups, not the whole match, so an uncaptured pattern is a silent

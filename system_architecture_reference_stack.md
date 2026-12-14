@@ -32,8 +32,8 @@ The platform is structured into five decoupled planes running on Kubernetes:
 +-------------------------------v-----------------------------------------+
 | 4. OBSERVABILITY & ANALYTICS PLANE                                      |
 |   [Willow OTLP Router] (PII Scrubbing & Fan-Out)                        |
-|        +---> [Langfuse] (4D Traces, Costs, Tool Calls, Evals)           |
-|        +---> [Prometheus + Grafana] (Real-Time Metrics & SLOs)          |
+|        +---> [Tempo] (4D Traces, Tool Calls)                             |
+|        +---> [Prometheus + Grafana] (Metrics, Traces, Logs & SLOs)      |
 +-------------------------------+-----------------------------------------+
                                 | (Post-Run Trace Event)
 +-------------------------------v-----------------------------------------+
@@ -72,7 +72,7 @@ Each row carries one status:
 | **Event Wakeups** | `khook` | Apache 2.0 | Deploy via Helm; triggers agent wakeups on K8s events. | `design only` |
 | **Identity & OAuth** | `Keycloak` (user auth is a static dev bearer token) | Apache 2.0 | Deploy via Helm; federates Google/GitHub/SAML into unified OIDC. | `design only` |
 | **Telemetry Router** | `Willow OTLP Router` (the OpenTelemetry Collector scrubs and fans out spans) | Apache 2.0 | Deploy via Helm; scrubs PII/secrets and routes OTLP spans. | `contradicted` |
-| **Analytics & Evals** | `Langfuse` | MIT | Deploy via Helm; stores traces, tool calls, costs, and eval scores. | `runs` |
+| **Analytics & Evals** | `Tempo` (traces and tool calls; prompt management, datasets, and evals are not shipped; costs come from LiteLLM's spend log) | Apache 2.0 | Deploy via Helm; stores and queries traces by workspace, project, agent, model, and key alias. | `runs` |
 | | `Prometheus + Grafana` (separate optional release; alerting and default rules off, so no SLO is evaluated) | Apache 2.0 | Deploy via Helm; real-time metrics and SLOs. | `partial` |
 | **Regression & Optimization** | `Promptfoo` | MIT | Run as containerized jobs inside the Meta-Agent Temporal workflow. | `design only` |
 | | `DSPy` | MIT | Optimizer that proposes diffs. | `design only` |
@@ -80,18 +80,18 @@ Each row carries one status:
 
 ## 3. Core Data Flows
 
-Target flow. What ships today is control plane → agentgateway/LiteLLM → agent-sandbox → OpenTelemetry Collector → Langfuse, plus the GitHub Projects handoff. Keycloak, Paperclip, kagent, Willow, the meta-loop, DSPy, Promptfoo, and ArgoCD are not built.
+Target flow. What ships today is control plane → agentgateway/LiteLLM → agent-sandbox → OpenTelemetry Collector → Tempo, plus the GitHub Projects handoff; Grafana, Prometheus, Loki, and Alloy are the optional observability release. Keycloak, Paperclip, kagent, Willow, the meta-loop, DSPy, Promptfoo, and ArgoCD are not built.
 
 ### 3.1 User-Scoped `sk_...` Execution Flow
 1. User authenticates via **Keycloak** (Google/corporate SSO) and creates a spec in **Paperclip**.
 2. Control plane calls **LiteLLM Proxy** to mint/fetch a scoped virtual key (`sk_run_...`) tagged with `user_id`, `workspace_id`, `project_id`, `agent_id`, and `spec_id`.
 3. Control plane spawns an isolated pod via **kagent** / **agent-sandbox**, injecting only the `sk_run_...` key and internal `agentgateway` URL.
 4. All LLM and MCP tool calls route through **agentgateway** (which validates RBAC/CEL policies) and **LiteLLM Proxy** (which validates the `sk_...` budget and injects the real upstream key at egress).
-5. **Willow OTLP Router** scrubs PII from spans and forwards them to **Langfuse** and **Prometheus**.
+5. **Willow OTLP Router** scrubs PII from spans and forwards them to **Tempo** and **Prometheus**.
 
 ### 3.2 Meta-Agent Post-Run Loop
 1. Run completion or stall triggers a **Temporal** workflow with the `trace_id`.
-2. Workflow fetches the trace from **Langfuse** and runs deterministic + LLM-as-a-judge evaluators.
+2. Workflow fetches the trace from **Tempo** and runs deterministic + LLM-as-a-judge evaluators.
 3. If below threshold, a **Meta-Agent** (or **DSPy** optimizer) generates a diff against the agent's `SKILL.md` or `AgentTemplate`.
 4. **Promptfoo** executes the diff against a golden regression dataset.
 5. Low-risk passing diffs auto-commit to Git; high-risk diffs open a PR / **Paperclip Review Gate** for human approval before **ArgoCD** rolls out the update.
@@ -102,7 +102,8 @@ Target flow. What ships today is control plane → agentgateway/LiteLLM → agen
 - **GitHub Projects handoff and GitHub App/token auth** — the board mechanism behind the Paperclip role.
 - **Control-plane run API and run store** — create, read, cancel, and revoke, and the only writer of run status.
 - **Team-owned factory definitions** — `factory/` source, `factoryctl validate/sync`, digest-versioned ConfigMaps, and a per-run version pin.
-- **Shared Postgres and Langfuse storage** — one LiteLLM-bundled Postgres for LiteLLM and Temporal; Langfuse adds Postgres, Redis, ClickHouse, and S3.
+- **Tempo** — the trace store behind the Collector's OTLP exporter, one StatefulSet with a local volume and a 72h retention.
+- **Shared Postgres and Tempo storage** — one LiteLLM-bundled Postgres for LiteLLM and Temporal; Tempo adds a local trace volume, with no extra Postgres, Redis, ClickHouse, or object store.
 - **Loki and Alloy** — cluster log aggregation and the redaction check.
-- **Cluster prerequisites** — Gateway API CRDs, cert-manager, and the ClickHouse operator.
+- **Cluster prerequisites** — Gateway API and agentgateway CRDs.
 - **Pod-level isolation** — non-root uid 65534, `seccompProfile: RuntimeDefault`, no service-account token, one per-run Secret, and Sandbox `shutdownPolicy: Delete`.

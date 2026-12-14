@@ -556,7 +556,7 @@ func TestHandoffPostsTheRunOutput(t *testing.T) {
 	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
 	logs := &fakeLogs{log: stubLog}
 	svc.Logs = logs
-	svc.LangfuseURL = "http://localhost:3000"
+	svc.GrafanaURL = "http://localhost:3000"
 
 	if _, err := svc.Handoff(context.Background(), request()); err != nil {
 		t.Fatalf("handoff: %v", err)
@@ -570,7 +570,7 @@ func TestHandoffPostsTheRunOutput(t *testing.T) {
 		"<summary>Run output</summary>",
 		"```text",
 		"agentarch is running locally",
-		"http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1",
+		"http://localhost:3000/explore?left=",
 		"- Run: `run-1`",
 		"- Workspace: `ws-1`",
 		"- Budget: $1.5000",
@@ -610,7 +610,7 @@ func TestHandoffPostsALongAnswerTruncatedThroughTheReadPath(t *testing.T) {
 	b := &fakeBoard{item: board.Item{Column: "Review"}}
 	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
 	svc.Logs = &fakeLogs{log: log, tailLines: 200}
-	svc.LangfuseURL = "http://localhost:3000"
+	svc.GrafanaURL = "http://localhost:3000"
 
 	if _, err := svc.Handoff(context.Background(), request()); err != nil {
 		t.Fatalf("handoff: %v", err)
@@ -625,7 +625,7 @@ func TestHandoffPostsALongAnswerTruncatedThroughTheReadPath(t *testing.T) {
 	if !strings.Contains(body, "long answer") {
 		t.Fatalf("comment does not carry the answer: %q", body)
 	}
-	if !strings.Contains(body, "http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1") {
+	if !strings.Contains(body, "http://localhost:3000/explore?left=") {
 		t.Fatalf("comment does not carry the trace link: %q", body)
 	}
 }
@@ -643,7 +643,7 @@ func TestHandoffFindsTheTraceLineBeyondTheTailWindow(t *testing.T) {
 	b := &fakeBoard{item: board.Item{Column: "Review"}}
 	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
 	svc.Logs = &fakeLogs{log: log.String(), tailLines: 200}
-	svc.LangfuseURL = "http://localhost:3000"
+	svc.GrafanaURL = "http://localhost:3000"
 
 	if _, err := svc.Handoff(context.Background(), request()); err != nil {
 		t.Fatalf("handoff: %v", err)
@@ -652,7 +652,7 @@ func TestHandoffFindsTheTraceLineBeyondTheTailWindow(t *testing.T) {
 	if !strings.Contains(body, "after many lines") {
 		t.Fatalf("comment does not carry the answer: %q", body)
 	}
-	if !strings.Contains(body, "http://localhost:3000/trace/e01994ca4ecbe48460b72b371920cce1") {
+	if !strings.Contains(body, "http://localhost:3000/explore?left=") {
 		t.Fatalf("comment does not carry the trace link: %q", body)
 	}
 }
@@ -698,7 +698,7 @@ func TestHandoffReportsAGenuinelyMissingCompletion(t *testing.T) {
 	}
 }
 
-func TestHandoffOmitsTheTraceLinkWithoutLangfuse(t *testing.T) {
+func TestHandoffOmitsTheTraceLinkWithoutGrafana(t *testing.T) {
 	b := &fakeBoard{item: board.Item{Column: "Review"}}
 	svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
 	svc.Logs = &fakeLogs{log: stubLog}
@@ -711,7 +711,7 @@ func TestHandoffOmitsTheTraceLinkWithoutLangfuse(t *testing.T) {
 		t.Fatalf("comment = %q, want the answer", body)
 	}
 	if strings.Contains(body, "Trace: <") || strings.Contains(body, "/trace/") {
-		t.Fatalf("comment = %q, want no trace link without LANGFUSE_URL", body)
+		t.Fatalf("comment = %q, want no trace link without GRAFANA_URL", body)
 	}
 }
 

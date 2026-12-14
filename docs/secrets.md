@@ -41,14 +41,13 @@ would.
 | --- | --- | --- |
 | `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey` and `githubWebhookSecret` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true` (`deploy/charts/control-plane/templates/deployment.yaml:96-103`). `githubWebhookSecret` signs board deliveries and is absent in local development, where acceptance supplies it directly. |
 | `agentarch-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
-| `langfuse-init` | `LANGFUSE_INIT_ORG_*`, `LANGFUSE_INIT_PROJECT_*`, `LANGFUSE_INIT_USER_*` | Generated once (`pk-lf-`/`sk-lf-` keys). Langfuse's headless init consumes it through `langfuse.additionalEnvFrom`. |
-| `langfuse-otel-auth` | `LANGFUSE_OTLP_AUTH` | Always derived from `langfuse-init` as `base64(public:secret)`, so deleting this Secret repairs the exporter instead of leaving a stale pair. |
 | `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
 
-The provider and Langfuse Secrets are created only when missing, so re-running
-the install keeps the running deployment's credentials stable. The first run
-needs `DEEPSEEK_API_KEY`; copy `dev/.env.example` to `dev/.env.local` and fill
-it in. No script prints a secret value.
+The provider Secret is created only when missing, so re-running the install keeps
+the running deployment's credentials stable. The first run needs
+`DEEPSEEK_API_KEY`; copy `dev/.env.example` to `dev/.env.local` and fill it in.
+No script prints a secret value. Tempo needs no Secret: it stores traces on a
+local volume and has no authentication in the local stack.
 
 The optional `claimsPrivateKey` is the exception to "generated once": when it
 is absent the binary generates an ephemeral P-256 key at startup, which is what
@@ -83,14 +82,9 @@ snapshot's name embeds a content digest the sync computes; `resourceNames`
 cannot scope an object that does not exist yet. The sync's code, not RBAC,
 bounds creation to `agentarch-factory-*` objects.
 
-If `langfuse-init` is missing while the Langfuse Postgres volume still exists,
-the bootstrap script stops instead of generating new keys: that database keeps
-the keys it was seeded with, so the Collector's exporter would fail with a 401
-while every pod stayed healthy. Restore the original Secret, delete the Langfuse
-data (or the namespace), or set `ALLOW_LANGFUSE_REINIT=1` to proceed
-deliberately. The acceptance preflight separately authenticates the
-`langfuse-init` pair against Langfuse (`GET /api/public/projects`) before any
-run starts.
+The board pair is re-applied on every run, like `agentarch-control-plane`: the
+stub accepts any token, so there is nothing to preserve. A workspace's objects
+are named `agentarch-board-<workspace_id>` in the platform namespace. The
 
 ## Control-plane environment
 
@@ -134,9 +128,9 @@ declares MCP servers:
 
 The pod template never contains the key value. `OPENAI_API_KEY` and
 `AGENTARCH_CLAIMS_JWT` are `secretKeyRef`s; there is no provider key
-(`DEEPSEEK_API_KEY`, `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`,
-`LANGFUSE_SECRET_KEY`) in the pod spec. Provider credentials are mounted only
-by LiteLLM in the control-plane namespace, not by the run pod.
+(`DEEPSEEK_API_KEY`, `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`) in the pod spec.
+Provider credentials are mounted only by LiteLLM in the control-plane
+namespace, not by the run pod.
 
 The adapter sets `shutdownPolicy: Delete` with a `shutdownTime` equal to the
 Sandbox lifetime — the startup budget + `timeout_seconds` + the 3m
