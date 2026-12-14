@@ -679,7 +679,7 @@ Preflight:
   the script fails before starting the control plane if either object is
   missing.
 
-The eleven checks, in order:
+The nineteen checks, in order:
 
 | # | Result | What the script records |
 | --- | --- | --- |
@@ -694,15 +694,27 @@ The eleven checks, in order:
 | 9 | A run without `model` uses the agent's default and records `model_source=agent` | `config_version` equals the pointer digest; the pod carries `AGENTARCH_MODEL=deepseek-flash`, `AGENTARCH_CONFIG_VERSION`, `AGENTARCH_INSTRUCTIONS`, and `AGENTARCH_SKILLS`; the read echoes `model_source=agent` |
 | 10 | An explicit model records `model_source=request` | create and read `model_source=request`; the pod's `AGENTARCH_MODEL` is the requested model |
 | 11 | A definition change versions the next run while the first run stays pinned | the pointer moves after the source edit; the second run's `config_version` and instructions are the new ones; the first run still reads its original version; the control plane was not restarted |
+| 12 | A signed board delivery claims one card and starts exactly one run | signed delivery `202`; claim and run ids; replay starts no second run; unsigned `401`; unrouted board `202` |
+| 13 | A leader turn plans one task and materializes one child card and run | plan applied; one board child with marker; child run reaches `succeeded`; redelivery starts no second child |
+| 14 | A human gate requires the named approver and refuses other actors | gate parks the card; strangers and bots refused; named approver passes |
+| 15 | A failed attempt reworks and stops at the attempt cap | failure edge returns the card; rejection reworks; cap records `rework_stop` |
+| 16 | A pull-request review creates one signal and rejection record; ignored events create none | signed review with body and inline comment records run, stage, role, reviewer and reason; replay adds nothing; `COMMENTED`, `APPROVED`, stale head, bot, merged close and unknown run add no signal; commented close records; reasonless close comments once |
+| 17 | A lesson turn produces one candidate and exactly one draft lesson PR | publisher branch has one file; PR body names run, review URL, reviewer, evidence digest, model and turn key; no ready/approve/merge call; poison rejected, noop writes none, `429` fails once with no retry; existing open candidate returns `already_open`; dismissal retires before and after publish |
+| 18 | Lesson files publish a new snapshot and reach leader and coding selection | snapshot digest matches each file; leader turn records the lesson ref and source URL with changed `brief_digest`; matching coding run records `lessons`; conflicting, expired and superseded lessons are omitted and logged |
+| 19 | Card text and missing role cannot start the lesson loop | card text asking to skip tests creates no signal, candidate or PR; a workspace without a squad records `role_unresolved` and proposes nothing |
 
 The preflight, before the numbered checks, also waits for the six listed
 workspace pointers and asserts that a valid but unlisted folder (`ws-unlisted`)
-never gets one. That assertion is not one of the eleven checks.
+never gets one. That assertion is not one of the nineteen checks.
 
 Check 7 runs the handoff against `cmd/board-stub`, a host process built from
 this tree that answers the same GraphQL shapes the adapter sends to GitHub. It
+also serves the deterministic GitHub REST surface checks 16-17 need (install
+tokens, pull reviews/comments/files, and the configuration repository). It
 exercises the platform's path, not GitHub's semantics; no live GitHub project
-is involved. When the optional observability release is installed, the check
+is involved. Checks 16-17 drive lesson turns through the local lesson gateway
+stub instead of a real model; checks 18-19 drive leader turns through the
+in-cluster model gateway. When the optional observability release is installed, the check
 also port-forwards Grafana and asserts the successful run's comment links
 `<GRAFANA_URL>/explore?left=…` with the `tempo` datasource and the run's trace
 id; without that release it records that the link is unchecked.

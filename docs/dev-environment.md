@@ -166,8 +166,9 @@ Temporal, and Tempo on free local ports, builds `cmd/control-plane` and
 `cmd/factoryctl`, and starts the control plane on `:18080` with the run worker.
 It writes a temporary factory source tree (the repository's `factory/` plus
 workspaces for the board-failure and configuration checks), starts the control
-plane's sync loop against it, creates a run, and checks the eleven results in
-order: the seven run-slice results and four for team-owned configuration. The
+plane's sync loop against it, creates a run, and checks the nineteen results in
+order: the run slice, team-owned configuration, card control, and lesson-loop
+boundaries. The
 generated transcript is `ledger/evidence/acceptance-<timestamp>.md`; it records
 observed values, not only PASS. The host process is stopped, the run's Sandbox
 and Secret are deleted, and the test-only factory snapshots are removed on exit
