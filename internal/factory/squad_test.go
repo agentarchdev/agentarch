@@ -297,7 +297,7 @@ func TestLoadSquadRejections(t *testing.T) {
 
 // The rework cap is defaulted and ceilinged, so a squad that says nothing and a
 // squad that asks for too much are both bounded.
-func TestTheAttemptCapDefaultsAndCeilings(t *testing.T) {
+func TestMaxAttemptsDefaultAndCeiling(t *testing.T) {
 	cases := []struct {
 		declared int
 		want     int
@@ -315,6 +315,78 @@ func TestTheAttemptCapDefaultsAndCeilings(t *testing.T) {
 	}
 	if MaxAttemptsDefault > MaxAttemptsCeiling {
 		t.Fatalf("default %d is above the ceiling %d", MaxAttemptsDefault, MaxAttemptsCeiling)
+	}
+}
+
+// Each of these is a squad an author can write and the loader must refuse, with
+// the file and field it names.
+func TestSquadRefusesOnFailureToANonWorkingStage(t *testing.T) {
+	// A gate has no run to fail, so an edge into it parks the card with nothing
+	// to pick it up.
+	squad := strings.Replace(validSquad, "on_failure: development", "on_failure: review", 1)
+	root := writeTree(t, squadFiles(squad))
+	_, err := Load(root, LoadOptions{})
+	if err == nil {
+		t.Fatal("Load() accepted an on_failure edge into a human stage")
+	}
+	if !strings.Contains(err.Error(), "stages[2].on_failure") || !strings.Contains(err.Error(), "does not start work") {
+		t.Fatalf("error does not name the edge into a non-working stage:\n%v", err)
+	}
+}
+
+func TestSquadRefusesOnFailureOnAHumanStage(t *testing.T) {
+	squad := strings.Replace(validSquad,
+		"    approvers:\n      - alice\n",
+		"    approvers:\n      - alice\n    on_failure: development\n", 1)
+	root := writeTree(t, squadFiles(squad))
+	_, err := Load(root, LoadOptions{})
+	if err == nil {
+		t.Fatal("Load() accepted an on_failure on a human stage")
+	}
+	if !strings.Contains(err.Error(), "stages[3].on_failure") ||
+		!strings.Contains(err.Error(), "only for an agent or leader stage") {
+		t.Fatalf("error does not name the gate's edge:\n%v", err)
+	}
+}
+
+func TestSquadRefusesASelfFailureEdge(t *testing.T) {
+	squad := strings.Replace(validSquad, `  - column: qa
+    action: agent
+    role: writer
+    priority: 20
+    on_failure: development`, `  - column: qa
+    action: agent
+    role: writer
+    priority: 20
+    on_failure: qa`, 1)
+	root := writeTree(t, squadFiles(squad))
+	_, err := Load(root, LoadOptions{})
+	if err == nil {
+		t.Fatal("Load() accepted a stage that fails into its own column")
+	}
+	if !strings.Contains(err.Error(), "stages[2].on_failure") || !strings.Contains(err.Error(), "own column") {
+		t.Fatalf("error does not name the self edge:\n%v", err)
+	}
+}
+
+func TestSquadRefusesApproversOnANonHumanStage(t *testing.T) {
+	squad := strings.Replace(validSquad, `  - column: development
+    action: agent
+    role: writer
+    priority: 20`, `  - column: development
+    action: agent
+    role: writer
+    priority: 20
+    approvers:
+      - alice`, 1)
+	root := writeTree(t, squadFiles(squad))
+	_, err := Load(root, LoadOptions{})
+	if err == nil {
+		t.Fatal("Load() accepted an approvers list on an agent stage")
+	}
+	if !strings.Contains(err.Error(), "stages[1].approvers") ||
+		!strings.Contains(err.Error(), "only for a human stage") {
+		t.Fatalf("error does not name the ignored approvers list:\n%v", err)
 	}
 }
 

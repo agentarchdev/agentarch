@@ -22,7 +22,7 @@ func reworkInput() Input {
 // A run that fails moves the card on its stage's failure edge, and that move is
 // a rework: the card runs the new stage under attempt 2, so its run key does
 // not collide with the run it replaced.
-func TestAFailedRunSendsTheCardBackForRework(t *testing.T) {
+func TestReworkFollowsTheFailureColumn(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 
@@ -61,7 +61,7 @@ func TestAFailedRunSendsTheCardBackForRework(t *testing.T) {
 
 // A person moving the card back to a stage this attempt already ran is a
 // rejection: the same stage runs again under the next attempt.
-func TestARejectionStartsANewAttemptUnderANewKey(t *testing.T) {
+func TestRejectionToAnAlreadyRunStageIsARework(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 
@@ -93,7 +93,7 @@ func TestARejectionStartsANewAttemptUnderANewKey(t *testing.T) {
 
 // The cap refuses before any side effect: the run that asked for the rework has
 // already been paid for, and nothing new starts.
-func TestTheAttemptCapStopsTheReworkBeforeAnyRun(t *testing.T) {
+func TestReworkPastTheCapCommentsAndStartsNothing(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 	in := reworkInput()
@@ -171,7 +171,7 @@ func TestAStoppedCardDoesNotReworkAgain(t *testing.T) {
 // Attempt keys: a record written before this slice has the bare column key and
 // must read as the first attempt, while a reworked card writes the numbered
 // form. Nothing is rewritten, so an old card and a new one read the same way.
-func TestABareKeyReadsAsTheFirstAttempt(t *testing.T) {
+func TestAttemptZeroAndBareStageKeysReadAsAttemptOne(t *testing.T) {
 	runs := map[string]string{"development": "run-legacy"}
 	if got, ok := attemptValue(runs, "development", 1); !ok || got != "run-legacy" {
 		t.Fatalf("attemptValue(bare, 1) = %q, %v, want the legacy run", got, ok)
@@ -218,6 +218,180 @@ func TestChildMarkersCarryTheAttempt(t *testing.T) {
 	}
 	if got := ChildMarker("card-ws-7-PVTI_1", 2, "impl"); got != MarkerPrefix+"card-ws-7-PVTI_1/2/impl" {
 		t.Fatalf("marker for attempt 2 = %q, want the attempt after the claim", got)
+	}
+}
+
+// The failure edge beats the run set: a failure may point at a stage this
+// attempt never ran, and the delivery is still a rework rather than an advance.
+func TestFailureEdgeBeatsTheRunSet(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+
+	// "blocked" has run nothing and holds no leader turn, so only the failure
+	// edge can make this delivery a rework.
+	state := runQueryCard(t, reworkInput(), []CardEvent{
+		gateEvent("d1", "intake", "development", "pm", "User"),
+		gateEvent("d2", "development", "blocked", "pm", "User"),
+	}, acts)
+
+	if len(state.Reworks) != 1 || state.Reworks[0].Trigger != TriggerFailure {
+		t.Fatalf("reworks = %+v, want the failure edge to win", state.Reworks)
+	}
+	if state.Attempt != 2 {
+		t.Fatalf("attempt = %d, want the rework to bump it", state.Attempt)
+	}
+	if creator.count() != 2 {
+		t.Fatalf("started %d runs, want the failure's new stage", creator.count())
+	}
+}
+
+// A stage that declares no on_failure uses the workspace's failure_column, and
+// the card reads that same column when it classifies the delivery.
+func TestEffectiveFailureColumnFallsBackToTheBoard(t *testing.T) {
+	in := reworkInput()
+	in.FailureColumn = "blocked"
+
+	if got, ok := failureColumn(in, "later"); !ok || got != "blocked" {
+		t.Fatalf("failureColumn(later) = %q, %v, want the workspace column", got, ok)
+	}
+	// A human stage has no run to fail, so it has no edge at all.
+	if got, ok := failureColumn(in, "review"); ok {
+		t.Fatalf("failureColumn(review) = %q, want no edge from a gate", got)
+	}
+}
+
+// The old behaviour is the fallback: a run whose stage names no on_failure
+// lands on the workspace's failure column, and that delivery is a rework.
+func TestFailureWithoutAnOnFailureUsesTheWorkspaceColumn(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := reworkInput()
+	in.FailureColumn = "blocked"
+	// "later" is an agent stage that names no on_failure of its own.
+	plain := in.Columns["later"].Stage
+	plain.OnFailure = ""
+	in.Columns["later"] = Column{OptionID: "OPT_later", Stage: plain}
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "intake", "later", "pm", "User"),
+		gateEvent("d2", "later", "blocked", "pm", "User"),
+	}, acts)
+
+	if len(state.Reworks) != 1 || state.Reworks[0].Trigger != TriggerFailure {
+		t.Fatalf("reworks = %+v, want the workspace failure column read as the edge", state.Reworks)
+	}
+	if state.Attempt != 2 {
+		t.Fatalf("attempt = %d, want the rework to bump it", state.Attempt)
+	}
+	if creator.count() != 2 {
+		t.Fatalf("started %d runs, want the second stage", creator.count())
+	}
+}
+
+// An advance into a stage this attempt has not run is not a rework: the attempt
+// stays where it is.
+func TestAdvanceToAnUnrunStageDoesNotBumpTheAttempt(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+
+	state := runQueryCard(t, reworkInput(), []CardEvent{
+		gateEvent("d1", "intake", "development", "pm", "User"),
+		gateEvent("d2", "development", "later", "pm", "User"),
+	}, acts)
+
+	if state.Attempt != 0 || currentAttempt(state) != 1 {
+		t.Fatalf("attempt = %d, want the first attempt", state.Attempt)
+	}
+	if len(state.Reworks) != 0 || state.ReworkStop != nil {
+		t.Fatalf("reworks = %+v stop = %+v, want an advance", state.Reworks, state.ReworkStop)
+	}
+	if creator.count() != 2 {
+		t.Fatalf("started %d runs, want one per advance", creator.count())
+	}
+	if state.Runs["later"] == "" {
+		t.Fatalf("runs = %+v, want the advanced stage under its bare key", state.Runs)
+	}
+}
+
+// A rework really starts a second run: its key carries the attempt, so it does
+// not collide with the run it replaces.
+func TestReworkBumpsTheAttemptAndStartsANewRun(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+
+	// The first stage's run is recorded under its bare key. The rework that
+	// follows starts attempt 2's run under a numbered one.
+	state := runQueryCard(t, reworkInput(), []CardEvent{
+		gateEvent("d1", "intake", "blocked", "pm", "User"),
+		gateEvent("d2", "blocked", "development", "pm", "User"),
+	}, acts)
+
+	if state.Attempt != 2 {
+		t.Fatalf("attempt = %d, want attempt 2", state.Attempt)
+	}
+	if state.Runs["blocked"] == "" {
+		t.Fatalf("runs = %+v, want the first attempt's run", state.Runs)
+	}
+	if state.Runs["development/2"] == "" {
+		t.Fatalf("runs = %+v, want the rework under development/2", state.Runs)
+	}
+	if state.Runs["blocked"] == state.Runs["development/2"] {
+		t.Fatalf("runs = %+v, want two distinct runs", state.Runs)
+	}
+	if creator.count() != 2 {
+		t.Fatalf("started %d runs, want the first stage and its rework", creator.count())
+	}
+}
+
+// The same rework delivery twice starts one run: the durable record answers the
+// duplicate before the classification runs again.
+func TestReplayedReworkStartsNoSecondRun(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	rework := gateEvent("d2", "development", "blocked", "pm", "User")
+
+	state := runQueryCard(t, reworkInput(), []CardEvent{
+		gateEvent("d1", "intake", "development", "pm", "User"),
+		rework,
+		rework,
+	}, acts)
+
+	if len(state.Reworks) != 1 {
+		t.Fatalf("reworks = %+v, want one", state.Reworks)
+	}
+	if creator.count() != 2 {
+		t.Fatalf("started %d runs, want one for the replay too", creator.count())
+	}
+	if state.Attempt != 2 {
+		t.Fatalf("attempt = %d, want the single rework's attempt", state.Attempt)
+	}
+}
+
+// The cap bounds rework, not the card's life: a move to a stage this attempt
+// never ran still advances and starts its run.
+func TestCappedCardStillAdvancesToANewStage(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := reworkInput()
+	in.Squad.Limits.MaxAttempts = 1
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "intake", "development", "pm", "User"),
+		gateEvent("d2", "development", "blocked", "pm", "User"),
+		gateEvent("d3", "blocked", "later", "pm", "User"),
+	}, acts)
+
+	if state.ReworkStop == nil {
+		t.Fatal("rework stop = nil, want the cap recorded")
+	}
+	if creator.count() != 2 {
+		t.Fatalf("started %d runs, want the first stage and the advance", creator.count())
+	}
+	if state.Runs["later"] == "" {
+		t.Fatalf("runs = %+v, want the new stage's run", state.Runs)
+	}
+	if state.Stage != "later" {
+		t.Fatalf("stage = %q, want the card at the new stage", state.Stage)
 	}
 }
 

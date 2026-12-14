@@ -176,13 +176,14 @@ func TestApproveGate(t *testing.T) {
 
 // A human stage starts nothing. It parks the card and posts the one comment that
 // names who can let it through.
-func TestAHumanStageParksTheCardAndNamesItsApprovers(t *testing.T) {
+func TestGateParksAndCommentsOnce(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
+	// The same delivery twice, in one card: the durable record answers the
+	// second before anything else runs, so it is one park and one comment.
+	park := gateEvent("d1", "intake", "review", "pm", "User")
 
-	state := runQueryCard(t, gateInput(), []CardEvent{
-		gateEvent("d1", "intake", "review", "pm", "User"),
-	}, acts)
+	state := runQueryCard(t, gateInput(), []CardEvent{park, park}, acts)
 
 	if state.Gate == nil {
 		t.Fatal("gate = nil, want the card parked at review")
@@ -196,6 +197,9 @@ func TestAHumanStageParksTheCardAndNamesItsApprovers(t *testing.T) {
 	if !card.has("gate-park:review/1") {
 		t.Fatalf("markers = %v, want the park marker", card.markers)
 	}
+	if got := len(card.bodies()); got != 1 {
+		t.Fatalf("posted %d comments for one delivery twice, want one", got)
+	}
 	body := strings.Join(card.bodies(), "\n")
 	if !strings.Contains(body, "alice") || !strings.Contains(body, "waiting at the \"review\" stage") {
 		t.Fatalf("park comment does not name the approvers:\n%s", body)
@@ -204,7 +208,7 @@ func TestAHumanStageParksTheCardAndNamesItsApprovers(t *testing.T) {
 
 // The approval is the move out: it starts the stage the card landed on and
 // records who let it through.
-func TestAnApproversMoveStartsTheStageAndRecordsTheApprover(t *testing.T) {
+func TestGateApprovesAnAllowedHuman(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 
@@ -232,7 +236,7 @@ func TestAnApproversMoveStartsTheStageAndRecordsTheApprover(t *testing.T) {
 
 // A move by someone the gate does not accept posts one refusal and leaves the
 // card parked.
-func TestANonApproversMoveIsRefusedAndTheCardStaysParked(t *testing.T) {
+func TestGateRefusesANonApprover(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 
@@ -255,57 +259,64 @@ func TestANonApproversMoveIsRefusedAndTheCardStaysParked(t *testing.T) {
 	}
 }
 
-// A bot is a sender like any other: it crosses only when the gate names it.
-func TestABotCrossesAGateOnlyWhenTheGateNamesIt(t *testing.T) {
-	t.Run("refused", func(t *testing.T) {
-		card := newGateBoard()
-		acts, creator := gateActivities(card)
+// A bot cannot cross a gate by default: an empty approver list means any
+// person with write access, not any sender.
+func TestGateRefusesABotWithAnEmptyApproverList(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	open := in.Columns["review"].Stage
+	open.Approvers = nil
+	in.Columns["review"] = Column{OptionID: "OPT_review", Stage: open}
 
-		state := runQueryCard(t, gateInput(), []CardEvent{
-			gateEvent("d1", "intake", "review", "pm", "User"),
-			gateEvent("d2", "review", "development", "dependabot[bot]", "Bot"),
-		}, acts)
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "intake", "review", "pm", "User"),
+		gateEvent("d2", "review", "development", "dependabot[bot]", "Bot"),
+	}, acts)
 
-		if state.Gate == nil {
-			t.Fatal("gate = nil, want a bot's move to leave the card parked")
-		}
-		if creator.count() != 0 {
-			t.Fatalf("started %d runs, want none", creator.count())
-		}
-		body := strings.Join(card.bodies(), "\n")
-		if !strings.Contains(body, "bot") {
-			t.Fatalf("refusal does not say why a bot was refused:\n%s", body)
-		}
-	})
+	if state.Gate == nil {
+		t.Fatal("gate = nil, want a bot's move to leave the card parked")
+	}
+	if creator.count() != 0 {
+		t.Fatalf("started %d runs, want none: a bot crossed a gate nobody opened for it", creator.count())
+	}
+	body := strings.Join(card.bodies(), "\n")
+	if !strings.Contains(body, "bot account") {
+		t.Fatalf("the refusal does not say why a bot was refused:\n%s", body)
+	}
+}
 
-	t.Run("approved when named", func(t *testing.T) {
-		card := newGateBoard()
-		acts, creator := gateActivities(card)
-		in := gateInput()
-		named := in.Columns["review"].Stage
-		named.Approvers = []string{"dependabot[bot]"}
-		in.Columns["review"] = Column{OptionID: "OPT_review", Stage: named}
+// The recommended exception: a bot the gate names crosses, and is recorded.
+func TestGateAllowsAListedBot(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	named := in.Columns["review"].Stage
+	named.Approvers = []string{"dependabot[bot]"}
+	in.Columns["review"] = Column{OptionID: "OPT_review", Stage: named}
 
-		state := runQueryCard(t, in, []CardEvent{
-			gateEvent("d1", "intake", "review", "pm", "User"),
-			gateEvent("d2", "review", "development", "dependabot[bot]", "Bot"),
-		}, acts)
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "intake", "review", "pm", "User"),
+		gateEvent("d2", "review", "development", "dependabot[bot]", "Bot"),
+	}, acts)
 
-		if state.Gate != nil {
-			t.Fatalf("gate = %+v, want the named bot's move to clear the park", *state.Gate)
-		}
-		if creator.count() != 1 {
-			t.Fatalf("started %d runs, want one", creator.count())
-		}
-		if got := creator.requests[0].ApprovedBy; got != "dependabot[bot]" {
-			t.Fatalf("run approved_by = %q, want the bot", got)
-		}
-	})
+	if state.Gate != nil {
+		t.Fatalf("gate = %+v, want the named bot's move to clear the park", *state.Gate)
+	}
+	if len(state.Approvals) != 1 || state.Approvals[0].ActorType != "Bot" {
+		t.Fatalf("approvals = %+v, want the bot recorded as one", state.Approvals)
+	}
+	if creator.count() != 1 {
+		t.Fatalf("started %d runs, want one", creator.count())
+	}
+	if got := creator.requests[0].ApprovedBy; got != "dependabot[bot]" {
+		t.Fatalf("run approved_by = %q, want the bot", got)
+	}
 }
 
 // An empty approver list means any person with write access, and a delivery
 // that names nobody cannot prove one.
-func TestAParkedCardWithNoSenderAsksAndStaysParked(t *testing.T) {
+func TestGateRefusesAnAbsentActor(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 	in := gateInput()
@@ -331,7 +342,7 @@ func TestAParkedCardWithNoSenderAsksAndStaysParked(t *testing.T) {
 
 // A move that does not start at the parked gate is refused: the card is waiting
 // for the gate column to be left, not for any delivery to arrive.
-func TestAMoveFromAnotherColumnIsRefusedAtTheGate(t *testing.T) {
+func TestGateStaysParkedWhenTheBoardMovedOn(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 
@@ -367,6 +378,48 @@ func TestARefusedGateMoveWritesNothingToTheBoard(t *testing.T) {
 	}
 	if state.Stage != "review" {
 		t.Fatalf("stage = %q, want the card read as still at review", state.Stage)
+	}
+}
+
+// An approval is recorded against the attempt it unlocked. A card parked on
+// attempt 2 records attempt 2, and a later attempt does not inherit it.
+func TestGateApprovalIsScopedToTheAttempt(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	in.State = &CardState{
+		ChildSettlement: 1,
+		GatePatch:       1,
+		ReworkPatch:     1,
+		ClaimID:         "card-ws-7-PVTI_1",
+		Stage:           "review",
+		Attempt:         2,
+		Gate:            &GateState{Column: "review", Attempt: 2, Since: time.Now().UTC()},
+		Runs:            map[string]string{"blocked": "run-first", "development/2": "run-second"},
+		Options:         map[string]string{"development": "option-development"},
+	}
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "review", "blocked", "alice", "User"),
+	}, acts)
+
+	if len(state.Approvals) != 1 {
+		t.Fatalf("approvals = %+v, want one", state.Approvals)
+	}
+	if got := state.Approvals[0].Attempt; got != 2 {
+		t.Fatalf("approval attempt = %d, want the parked attempt 2", got)
+	}
+	if state.Attempt != 2 {
+		t.Fatalf("attempt = %d, want the approval to leave the attempt alone", state.Attempt)
+	}
+	if creator.count() != 1 {
+		t.Fatalf("started %d runs, want the blocked stage's run", creator.count())
+	}
+	if got := creator.requests[0].Attempt; got != 2 {
+		t.Fatalf("run attempt = %d, want 2", got)
+	}
+	if got := creator.requests[0].ApprovedBy; got != "alice" {
+		t.Fatalf("run approved_by = %q, want alice", got)
 	}
 }
 
@@ -426,7 +479,7 @@ func TestAGateWithNoTimeoutNeverReminds(t *testing.T) {
 
 // A pre-slice card has no gate: a human stage records the move and starts
 // nothing, which is what it did before this change.
-func TestACardRecordedBeforeTheGateParksNothing(t *testing.T) {
+func TestOldHistoryTakesThePreGateBranch(t *testing.T) {
 	withLegacyPatches(t)
 	card := newGateBoard()
 	acts, creator := gateActivities(card)

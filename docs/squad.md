@@ -158,6 +158,14 @@ that stopped stays stopped: later deliveries start nothing and say nothing new.
 A person raises `limits.max_attempts` in `squad.yaml` or moves the card on to a
 stage this attempt has not run.
 
+The card learns a run's outcome from the board, not from the run store. A run
+that ends without succeeding is moved to its stage's failure column by the run's
+own handoff, and that delivery is what the card reads. A board that cannot
+deliver `projects_v2_item` events to the platform therefore never tells the
+card: the run record and the card's comment still say what happened, but nothing
+reworks until a person moves the card. The same is true of an approval — the
+move is the only evidence the card accepts.
+
 ## Children
 
 `children.enabled` decides whether the tasks in a leader plan become child

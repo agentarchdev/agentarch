@@ -258,6 +258,15 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 			valid = false
 		}
 
+		// An approvers list on anything but a human stage is a list nobody
+		// reads. Refusing it keeps a gate from being configured in a place that
+		// silently has none.
+		if len(stage.Approvers) > 0 && action != SquadActionHuman {
+			errs = append(errs, fieldError(file, field+".approvers",
+				"is only for a human stage; action %q starts work instead of waiting for a person", action))
+			valid = false
+		}
+
 		switch action {
 		case SquadActionLeader, SquadActionNone:
 			if stage.Role != "" {
