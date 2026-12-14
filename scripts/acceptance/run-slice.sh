@@ -3016,7 +3016,7 @@ check_rework() {
   # so the park alone says nothing about this delivery: wait for the stage to
   # have moved into the human column, which is what this delivery does.
   if ! wait_card_state "$BOARD_REWORK_ITEM" \
-    ".stage == \"$BOARD_SUCCESS_COLUMN\" and .gate.column == \"$BOARD_SUCCESS_COLUMN\""; then
+    "select(.stage == \"$BOARD_SUCCESS_COLUMN\" and .gate.column == \"$BOARD_SUCCESS_COLUMN\") | .stage"; then
     fail "the card never parked at $BOARD_SUCCESS_COLUMN after the rework"
     return 1
   fi
