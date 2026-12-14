@@ -30,6 +30,9 @@ type Watcher struct {
 	MCPHosts                []string
 	PolicyMaxTimeoutSeconds int
 	PolicyMaxBudgetUSD      float64
+	// Now supplies the clock lesson timestamps are checked against. Nil uses
+	// time.Now; tests inject a fixed time.
+	Now func() time.Time
 	// Syncer writes the snapshots.
 	Syncer Syncer
 	// Interval is the reload period. Zero uses DefaultSyncInterval.
@@ -99,6 +102,7 @@ func (w Watcher) SyncOnce(ctx context.Context) (SyncResult, error) {
 		MCPHosts:                w.MCPHosts,
 		PolicyMaxTimeoutSeconds: w.PolicyMaxTimeoutSeconds,
 		PolicyMaxBudgetUSD:      w.PolicyMaxBudgetUSD,
+		Now:                     w.Now,
 	})
 	if err != nil {
 		return SyncResult{}, err

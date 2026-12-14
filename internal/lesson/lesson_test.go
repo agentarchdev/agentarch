@@ -69,7 +69,7 @@ func TestCheckAuthor(t *testing.T) {
 			t.Fatalf("CheckAuthor(%q) = %v, want valid", author, err)
 		}
 	}
-	for _, author := range []string{"", "lesson", "human:", "human:al ice", "human:a\tb", "bot"} {
+	for _, author := range []string{"", "lesson", "human:", "human:al ice", "human:a\tb", "bot", "human:ghp_" + strings.Repeat("a", 30)} {
 		if err := CheckAuthor(author); err == nil {
 			t.Fatalf("CheckAuthor(%q) succeeded, want invalid", author)
 		}
@@ -82,7 +82,7 @@ func TestCheckPath(t *testing.T) {
 			t.Fatalf("CheckPath(%q) = %v, want valid", pattern, err)
 		}
 	}
-	for _, pattern := range []string{"", "/etc/passwd", `internal\factory\*.go`, "..", "a/../b", "C:/x", "a//b", "[bad", "a\nb"} {
+	for _, pattern := range []string{"", "/etc/passwd", `internal\factory\*.go`, "..", "a/../b", "C:/x", "a//b", "[bad", "a\nb", "ghp_" + strings.Repeat("a", 30)} {
 		if err := CheckPath(pattern); err == nil {
 			t.Fatalf("CheckPath(%q) succeeded, want invalid", pattern)
 		}
@@ -116,29 +116,117 @@ func TestCheckRoleAndStage(t *testing.T) {
 }
 
 func TestCheckSource(t *testing.T) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
 	source := baseLesson().Sources[0]
-	if got := CheckSource(0, source); len(got) != 0 {
+	if got := CheckSource(0, source, now); len(got) != 0 {
 		t.Fatalf("CheckSource(valid) = %v, want none", got)
 	}
-	if got := CheckSource(0, Source{ReviewID: "1"}); len(got) != 3 {
+	if got := CheckSource(0, Source{ReviewID: "1"}, now); len(got) != 3 {
 		t.Fatalf("CheckSource(missing run/reviewer/time) = %v, want 3 findings", got)
 	}
 	// review_url or review_id is required.
 	noReview := source
 	noReview.ReviewURL = ""
 	noReview.ReviewID = ""
-	got := CheckSource(2, noReview)
+	got := CheckSource(2, noReview, now)
 	if len(got) != 1 || got[0].Field != "sources[2]" {
 		t.Fatalf("CheckSource(no review) = %+v, want sources[2]", got)
 	}
 }
 
+func TestCheckSourceRejectsMalformedFields(t *testing.T) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	valid := baseLesson().Sources[0]
+	cases := []struct {
+		name      string
+		mutate    func(*Source)
+		wantField string
+		wantRule  string
+	}{
+		{
+			name:      "garbage review_url",
+			mutate:    func(s *Source) { s.ReviewURL = "not a url at all" },
+			wantField: "sources[0].review_url", wantRule: "url",
+		},
+		{
+			name:      "http github review_url",
+			mutate:    func(s *Source) { s.ReviewURL = "http://github.com/agentarchdev/agentarch/pull/1#pullrequestreview-1" },
+			wantField: "sources[0].review_url", wantRule: "url",
+		},
+		{
+			name:      "garbage pull_request",
+			mutate:    func(s *Source) { s.PullRequest = "not-a-url" },
+			wantField: "sources[0].pull_request", wantRule: "url",
+		},
+		{
+			name:      "garbage card_url",
+			mutate:    func(s *Source) { s.CardURL = "//example.test/card" },
+			wantField: "sources[0].card_url", wantRule: "url",
+		},
+		{
+			name:      "credential in review_url",
+			mutate:    func(s *Source) { s.ReviewURL = "https://github.com/org/repo/pull/1?token=" + strings.Repeat("a", 20) },
+			wantField: "sources[0].review_url", wantRule: "credential",
+		},
+		{
+			name:      "userinfo in review_url",
+			mutate:    func(s *Source) { s.ReviewURL = "https://alice:secret@github.com/org/repo/pull/1" },
+			wantField: "sources[0].review_url", wantRule: "url",
+		},
+		{
+			name:      "future reviewed_at",
+			mutate:    func(s *Source) { s.ReviewedAt = now.Add(MaxClockSkew + time.Second) },
+			wantField: "sources[0].reviewed_at", wantRule: "future",
+		},
+		{
+			name:      "invalid reviewed_by login",
+			mutate:    func(s *Source) { s.ReviewedBy = "not a login" },
+			wantField: "sources[0].reviewed_by", wantRule: "reviewed_by",
+		},
+		{
+			name:      "credential shaped reviewed_by",
+			mutate:    func(s *Source) { s.ReviewedBy = "ghp_" + strings.Repeat("a", 30) },
+			wantField: "sources[0].reviewed_by", wantRule: "credential",
+		},
+		{
+			name:      "credential in review_id",
+			mutate:    func(s *Source) { s.ReviewID = "ghp_" + strings.Repeat("a", 30) },
+			wantField: "sources[0].review_id", wantRule: "credential",
+		},
+		{
+			name:      "control char in run_id",
+			mutate:    func(s *Source) { s.RunID = "run-1\tbad" },
+			wantField: "sources[0].run_id", wantRule: "control_char",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			source := valid
+			tt.mutate(&source)
+			got := CheckSource(0, source, now)
+			for _, violation := range got {
+				if violation.Field == tt.wantField && violation.Rule == tt.wantRule {
+					return
+				}
+			}
+			t.Fatalf("CheckSource() = %+v, want field %q rule %q", got, tt.wantField, tt.wantRule)
+		})
+	}
+	// A timestamp inside the clock-skew window is accepted.
+	skewed := valid
+	skewed.ReviewedAt = now.Add(MaxClockSkew)
+	if got := CheckSource(0, skewed, now); len(got) != 0 {
+		t.Fatalf("CheckSource(within clock skew) = %+v, want none", got)
+	}
+}
+
 func TestCheckTimes(t *testing.T) {
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
 	created := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	if got := CheckTimes(created, created.Add(90*24*time.Hour)); len(got) != 0 {
+	if got := CheckTimes(created, created.Add(90*24*time.Hour), now); len(got) != 0 {
 		t.Fatalf("CheckTimes(valid) = %v, want none", got)
 	}
-	if got := CheckTimes(created, created.Add(MaxExpiryDays*24*time.Hour)); len(got) != 0 {
+	if got := CheckTimes(created, created.Add(MaxExpiryDays*24*time.Hour), now); len(got) != 0 {
 		t.Fatalf("CheckTimes(365 days) = %v, want allowed", got)
 	}
 	cases := []struct {
@@ -149,17 +237,23 @@ func TestCheckTimes(t *testing.T) {
 	}{
 		{"missing created", time.Time{}, created, "required"},
 		{"missing expires", created, time.Time{}, "required"},
+		{"created in future", now.Add(MaxClockSkew + time.Second), now.Add(90 * 24 * time.Hour), "future"},
 		{"expires before created", created, created.Add(-time.Hour), "order"},
 		{"expires equals created", created, created, "order"},
 		{"expires over 365 days", created, created.Add(MaxExpiryDays*24*time.Hour + time.Second), "max_expiry"},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			got := CheckTimes(tt.created, tt.expires)
+			got := CheckTimes(tt.created, tt.expires, now)
 			if len(got) == 0 || got[0].Rule != tt.wantRule {
 				t.Fatalf("CheckTimes() = %+v, want rule %q", got, tt.wantRule)
 			}
 		})
+	}
+	// A timestamp inside the clock-skew window loads normally.
+	skewed := now.Add(MaxClockSkew)
+	if got := CheckTimes(skewed, skewed.Add(90*24*time.Hour), now); len(got) != 0 {
+		t.Fatalf("CheckTimes(within clock skew) = %+v, want none", got)
 	}
 }
 

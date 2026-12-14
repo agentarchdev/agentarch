@@ -52,8 +52,8 @@ type Snapshot struct {
 	// Squad is the workspace's stage and roster policy. Nil keeps today's
 	// behavior: no column starts work.
 	Squad *Squad
-	// Lessons are the workspace's lessons, sorted by id. Nil keeps today's
-	// behavior and the snapshot digest.
+	// Lessons are the workspace's lessons, sorted by id, with each file digest.
+	// Nil keeps today's behavior and the snapshot digest.
 	Lessons    []lesson.Lesson
 	Agents     map[string]SnapshotAgent
 	Provenance Provenance
@@ -95,9 +95,10 @@ type snapshotPayload struct {
 	Skills map[string]string `json:"skills,omitempty"`
 	// MCPServers is nil for the same reason.
 	MCPServers map[string]MCPServer `json:"mcp_servers,omitempty"`
-	// Lessons is nil for the same reason. Digest is excluded from this
-	// canonical payload, so a comment-only lesson edit does not move the
-	// version; LessonRef uses the file digest carried in snapshot data.
+	// Lessons is nil for the same reason. Each lesson's Digest (sha256 of the
+	// raw file bytes) is part of this canonical payload, so any byte change to
+	// a lesson file, including a comment-only edit, publishes a new immutable
+	// snapshot version and a new read-back digest.
 	Lessons []lesson.Lesson `json:"lessons,omitempty"`
 }
 
@@ -131,7 +132,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Agents:     agents,
 		Skills:     skillDigests,
 		MCPServers: workspace.MCPServers,
-		Lessons:    canonicalLessons(lessons),
+		Lessons:    lessons,
 	})
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("canonicalise workspace %q: %w", workspace.Name, err)
@@ -181,21 +182,6 @@ func snapshotLessons(lessons []lesson.Lesson) []lesson.Lesson {
 	copied := append([]lesson.Lesson(nil), lessons...)
 	sort.Slice(copied, func(i, j int) bool { return copied[i].ID < copied[j].ID })
 	return copied
-}
-
-// canonicalLessons drops the file digest from the snapshot payload. A
-// comment-only edit changes the digest carried in snapshot data and in future
-// LessonRef values without moving the configuration version.
-func canonicalLessons(lessons []lesson.Lesson) []lesson.Lesson {
-	if len(lessons) == 0 {
-		return nil
-	}
-	canonical := make([]lesson.Lesson, len(lessons))
-	for index, item := range lessons {
-		item.Digest = ""
-		canonical[index] = item
-	}
-	return canonical
 }
 
 // data renders the ConfigMap entries for reading back at create time. Each

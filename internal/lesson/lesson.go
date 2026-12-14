@@ -10,12 +10,12 @@ package lesson
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // Bounds and defaults from the specification.
@@ -40,6 +40,10 @@ const (
 	MaxBriefTotalChars = 4000
 )
 
+// MaxClockSkew is how far a lesson or review timestamp may sit ahead of the
+// loader's clock before validation rejects it as future-dated.
+const MaxClockSkew = 5 * time.Minute
+
 // The triggers a lesson may name.
 const (
 	TriggerPRChangesRequested = "pr_changes_requested"
@@ -61,9 +65,10 @@ const (
 var idPattern = regexp.MustCompile(`^L-[A-Z0-9]{10,32}$`)
 
 // Lesson is one validated lesson. Digest is the sha256 of the raw lesson file;
-// it is kept for LessonRef and deliberately left out of the canonical snapshot
-// payload, so a comment-only edit changes the ref digest without moving the
-// configuration version.
+// it is carried on the lesson, written in snapshot data and included in the
+// canonical snapshot payload, so any byte change to the file (including a
+// comment-only edit) publishes a new immutable snapshot version and a new
+// LessonRef digest.
 type Lesson struct {
 	ID         string    `yaml:"id" json:"id"`
 	Workspace  string    `yaml:"workspace" json:"workspace"`
@@ -201,10 +206,11 @@ func CheckAuthor(author string) error {
 		if login == "" {
 			return errors.New("human:<login> requires a login")
 		}
-		for _, r := range login {
-			if unicode.IsSpace(r) || unicode.IsControl(r) {
-				return fmt.Errorf("human login %q must not contain whitespace or control characters", login)
-			}
+		if err := CheckGitHubLogin(login); err != nil {
+			return fmt.Errorf("human login %s", err)
+		}
+		if hasCredential(login) {
+			return fmt.Errorf("human login %q must not contain a credential pattern", login)
 		}
 		return nil
 	default:
@@ -212,15 +218,79 @@ func CheckAuthor(author string) error {
 	}
 }
 
+// CheckGitHubLogin validates a plausible GitHub login: 1 to 39 ASCII letters,
+// digits or single hyphens, starting and ending with a letter or digit. The
+// optional [bot] suffix is accepted for app actors. Credential-shaped values
+// are rejected separately by the shared scalar lint.
+func CheckGitHubLogin(login string) error {
+	if login == "" {
+		return errors.New("is required")
+	}
+	base := strings.TrimSuffix(login, "[bot]")
+	if base == "" || len(base) > 39 {
+		return fmt.Errorf("must be a GitHub login of 1 to 39 letters, digits or hyphens, got %q", login)
+	}
+	previousHyphen := false
+	for index, r := range base {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9':
+			previousHyphen = false
+		case r == '-':
+			if index == 0 || index == len(base)-1 || previousHyphen {
+				return fmt.Errorf("must be a GitHub login of 1 to 39 letters, digits or single hyphens, got %q", login)
+			}
+			previousHyphen = true
+		default:
+			return fmt.Errorf("must be a GitHub login of 1 to 39 letters, digits or single hyphens, got %q", login)
+		}
+	}
+	return nil
+}
+
+// CheckURL validates a source URL: an absolute http or https URL with a host,
+// no embedded credentials, and https for GitHub hosts. Source fields are
+// copied into snapshot data, so garbage and credential-bearing URLs are
+// refused at load time.
+func CheckURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Hostname() == "" {
+		return errors.New("must be an absolute http or https URL")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("must be an absolute http or https URL")
+	}
+	if parsed.User != nil {
+		return errors.New("must not contain credentials")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if (host == "github.com" || strings.HasSuffix(host, ".github.com")) && scheme != "https" {
+		return errors.New("GitHub URLs must use https")
+	}
+	return nil
+}
+
+// ParseTimestamp parses a strict RFC 3339 timestamp. Go's YAML decoder accepts
+// date-only values as midnight UTC; the loader runs this parser over the raw
+// scalar so a date without a time or offset is refused.
+func ParseTimestamp(value string) (time.Time, error) {
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, errors.New("must be an RFC 3339 timestamp such as 2026-12-01T12:05:00Z")
+	}
+	return parsed, nil
+}
+
 // CheckPath validates one repository-relative path glob.
 func CheckPath(pattern string) error {
 	if pattern == "" {
 		return errors.New("is required")
 	}
-	for _, r := range pattern {
-		if unicode.IsControl(r) {
-			return errors.New("must not contain control characters")
-		}
+	if hasUnsafeChars(pattern, true) {
+		return errors.New("must not contain control characters or invisible Unicode characters")
+	}
+	if hasCredential(pattern) {
+		return errors.New("must not contain a credential pattern")
 	}
 	if strings.Contains(pattern, `\`) {
 		return errors.New("must use forward slashes")
@@ -274,10 +344,43 @@ func CheckStage(stage string, stages map[string]bool) error {
 	return nil
 }
 
-// CheckSource validates one source entry. index is used to name the field.
-func CheckSource(index int, source Source) []Violation {
+// CheckSource validates one source entry. index is used to name the field and
+// now is the clock the review timestamp is checked against.
+func CheckSource(index int, source Source, now time.Time) []Violation {
 	prefix := fmt.Sprintf("sources[%d]", index)
 	var violations []Violation
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"review_url", source.ReviewURL},
+		{"pull_request", source.PullRequest},
+		{"card_url", source.CardURL},
+	} {
+		if field.value == "" {
+			continue
+		}
+		if err := CheckURL(field.value); err != nil {
+			violations = append(violations, Violation{
+				Rule: "url", Field: prefix + "." + field.name, Message: err.Error(),
+			})
+		}
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"run_id", source.RunID},
+		{"claim_id", source.ClaimID},
+		{"card_url", source.CardURL},
+		{"pull_request", source.PullRequest},
+		{"review_id", source.ReviewID},
+		{"review_url", source.ReviewURL},
+		{"delivery_id", source.DeliveryID},
+		{"reviewed_by", source.ReviewedBy},
+	} {
+		violations = append(violations, CheckString(prefix+"."+field.name, field.value, false)...)
+	}
 	if strings.TrimSpace(source.RunID) == "" {
 		violations = append(violations, Violation{
 			Rule: "required", Field: prefix + ".run_id", Message: "run_id is required",
@@ -287,10 +390,20 @@ func CheckSource(index int, source Source) []Violation {
 		violations = append(violations, Violation{
 			Rule: "required", Field: prefix + ".reviewed_by", Message: "reviewed_by is required",
 		})
+	} else if err := CheckGitHubLogin(source.ReviewedBy); err != nil {
+		violations = append(violations, Violation{
+			Rule: "reviewed_by", Field: prefix + ".reviewed_by", Message: err.Error(),
+		})
 	}
 	if source.ReviewedAt.IsZero() {
 		violations = append(violations, Violation{
 			Rule: "required", Field: prefix + ".reviewed_at", Message: "reviewed_at is required",
+		})
+	} else if source.ReviewedAt.After(now.Add(MaxClockSkew)) {
+		violations = append(violations, Violation{
+			Rule: "future", Field: prefix + ".reviewed_at",
+			Message: fmt.Sprintf("must not be more than %d minutes in the future",
+				int(MaxClockSkew/time.Minute)),
 		})
 	}
 	if strings.TrimSpace(source.ReviewURL) == "" && strings.TrimSpace(source.ReviewID) == "" {
@@ -301,13 +414,21 @@ func CheckSource(index int, source Source) []Violation {
 	return violations
 }
 
-// CheckTimes validates the lesson's lifetime: expires_at must be after
-// created_at and at most MaxExpiryDays later.
-func CheckTimes(createdAt, expiresAt time.Time) []Violation {
+// CheckTimes validates the lesson's lifetime: created_at must not be in the
+// future beyond MaxClockSkew, and expires_at must be after created_at and at
+// most MaxExpiryDays later. Expiry itself is evaluated at selection time, so
+// an already expired lesson still loads for audit.
+func CheckTimes(createdAt, expiresAt, now time.Time) []Violation {
 	var violations []Violation
 	if createdAt.IsZero() {
 		violations = append(violations, Violation{
 			Rule: "required", Field: "created_at", Message: "is required",
+		})
+	} else if createdAt.After(now.Add(MaxClockSkew)) {
+		violations = append(violations, Violation{
+			Rule: "future", Field: "created_at",
+			Message: fmt.Sprintf("must not be more than %d minutes in the future",
+				int(MaxClockSkew/time.Minute)),
 		})
 	}
 	if expiresAt.IsZero() {
@@ -315,7 +436,7 @@ func CheckTimes(createdAt, expiresAt time.Time) []Violation {
 			Rule: "required", Field: "expires_at", Message: "is required",
 		})
 	}
-	if violations != nil {
+	if createdAt.IsZero() || expiresAt.IsZero() {
 		return violations
 	}
 	switch {

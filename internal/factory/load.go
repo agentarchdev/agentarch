@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	yaml "go.yaml.in/yaml/v3"
 )
@@ -42,6 +43,18 @@ type LoadOptions struct {
 	// PolicyMaxBudgetUSD is the platform ceiling on a workspace's budget
 	// policy. Zero uses DefaultPolicyMaxBudgetUSD.
 	PolicyMaxBudgetUSD float64
+	// Now supplies the clock lesson timestamps are validated against. Nil
+	// uses time.Now, so production checks the real clock while tests inject a
+	// fixed time.
+	Now func() time.Time
+}
+
+// now returns the loader's current time.
+func (o LoadOptions) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
 }
 
 // maxTimeoutSeconds is the effective platform timeout ceiling.
@@ -236,7 +249,7 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 	})
 
 	// Lessons reference the squad's roles and columns, so they load after it.
-	lessons, lessonErrs := loadLessons(dir, name, workspace.Squad)
+	lessons, lessonErrs := loadLessons(dir, name, workspace.Squad, opts.now())
 	workspace.Lessons = lessons
 	errs = append(errs, lessonErrs...)
 	return workspace, errs

@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
+
+	yaml "go.yaml.in/yaml/v3"
 
 	"github.com/agentarchdev/agentarch/internal/lesson"
 )
@@ -16,7 +19,7 @@ import (
 // file holds one lesson named after its id. Every finding names the file and
 // field; the file cap uses the specification's publish message so pruning is
 // the instructed fix.
-func loadLessons(dir, workspace string, squad *Squad) ([]lesson.Lesson, []error) {
+func loadLessons(dir, workspace string, squad *Squad, now time.Time) ([]lesson.Lesson, []error) {
 	lessonsDir := filepath.Join(dir, "lessons")
 	entries, err := os.ReadDir(lessonsDir)
 	if err != nil {
@@ -87,7 +90,8 @@ func loadLessons(dir, workspace string, squad *Squad) ([]lesson.Lesson, []error)
 			continue
 		}
 		fileID := strings.TrimSuffix(filepath.Base(path), ".yaml")
-		errs = append(errs, validateLessonFile(path, fileID, workspace, roles, stages, &decoded)...)
+		errs = append(errs, validateLessonTimestampSyntax(path, raw)...)
+		errs = append(errs, validateLessonFile(path, fileID, workspace, roles, stages, &decoded, now)...)
 		if decoded.ID != "" {
 			if first, ok := origin[decoded.ID]; ok {
 				errs = append(errs, fieldError(path, "id",
@@ -138,9 +142,32 @@ func loadLessons(dir, workspace string, squad *Squad) ([]lesson.Lesson, []error)
 	return lessons, errs
 }
 
-// validateLessonFile applies every schema rule to one decoded lesson.
-func validateLessonFile(path, fileID, workspace string, roles, stages map[string]bool, item *lesson.Lesson) []error {
+// validateLessonFile applies every schema rule to one decoded lesson. now is
+// the loader's clock for future-timestamp checks.
+func validateLessonFile(path, fileID, workspace string, roles, stages map[string]bool, item *lesson.Lesson, now time.Time) []error {
 	var errs []error
+	for _, field := range []struct {
+		name       string
+		value      string
+		allowSpace bool
+	}{
+		{"id", item.ID, false},
+		{"workspace", item.Workspace, false},
+		{"role", item.Role, true},
+		{"trigger", item.Trigger, false},
+		{"author", item.Author, false},
+		{"supersedes", item.Supersedes, false},
+	} {
+		for _, violation := range lesson.CheckString(field.name, field.value, field.allowSpace) {
+			errs = append(errs, fieldError(path, violation.Field, "%s", violation.Message))
+		}
+	}
+	for index, stage := range item.AppliesTo.Stages {
+		field := fmt.Sprintf("applies_to.stages[%d]", index)
+		for _, violation := range lesson.CheckString(field, stage, true) {
+			errs = append(errs, fieldError(path, violation.Field, "%s", violation.Message))
+		}
+	}
 	if err := lesson.CheckID(item.ID); err != nil {
 		errs = append(errs, fieldError(path, "id", "%s", err))
 	} else if item.ID != fileID {
@@ -176,14 +203,14 @@ func validateLessonFile(path, fileID, workspace string, roles, stages map[string
 		errs = append(errs, fieldError(path, "sources", "must contain at least one source"))
 	}
 	for index, source := range item.Sources {
-		for _, violation := range lesson.CheckSource(index, source) {
+		for _, violation := range lesson.CheckSource(index, source, now) {
 			errs = append(errs, fieldError(path, violation.Field, "%s", violation.Message))
 		}
 	}
 	for _, violation := range lesson.LintText(item.Text) {
 		errs = append(errs, fieldError(path, violation.Field, "%s", violation.Message))
 	}
-	for _, violation := range lesson.CheckTimes(item.CreatedAt, item.ExpiresAt) {
+	for _, violation := range lesson.CheckTimes(item.CreatedAt, item.ExpiresAt, now) {
 		errs = append(errs, fieldError(path, violation.Field, "%s", violation.Message))
 	}
 	if err := lesson.CheckAuthor(item.Author); err != nil {
@@ -196,8 +223,97 @@ func validateLessonFile(path, fileID, workspace string, roles, stages map[string
 }
 
 // lessonDigest is the sha256 of the raw lesson file, carried on the Lesson for
-// LessonRef and kept out of the snapshot version payload.
+// LessonRef and included in the snapshot payload, so any byte change to the
+// file publishes a new immutable snapshot version.
 func lessonDigest(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// validateLessonTimestampSyntax enforces RFC 3339 on the raw YAML scalars for
+// created_at, expires_at and sources[].reviewed_at. The YAML decoder accepts a
+// date-only value such as 2026-12-01 as midnight UTC, so the raw scalar is
+// checked before trusting the decoded time.Time. Missing fields are left to
+// the required-field validators.
+func validateLessonTimestampSyntax(path string, raw []byte) []error {
+	var document yaml.Node
+	if err := yaml.Unmarshal(raw, &document); err != nil || len(document.Content) == 0 {
+		return nil
+	}
+	root := resolveAlias(document.Content[0])
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil
+	}
+	var errs []error
+	check := func(field string, node *yaml.Node) {
+		node = resolveAlias(node)
+		if node == nil || node.Kind != yaml.ScalarNode || node.Value == "" || node.Tag == "!!null" {
+			return
+		}
+		if _, err := lesson.ParseTimestamp(node.Value); err != nil {
+			errs = append(errs, fieldError(path, field, "%s", err))
+		}
+	}
+	for _, node := range mappingValues(root, "created_at", 0) {
+		check("created_at", node)
+	}
+	for _, node := range mappingValues(root, "expires_at", 0) {
+		check("expires_at", node)
+	}
+	for _, list := range mappingValues(root, "sources", 0) {
+		list = resolveAlias(list)
+		if list == nil || list.Kind != yaml.SequenceNode {
+			continue
+		}
+		for index, item := range list.Content {
+			for _, node := range mappingValues(item, "reviewed_at", 0) {
+				check(fmt.Sprintf("sources[%d].reviewed_at", index), node)
+			}
+		}
+	}
+	return errs
+}
+
+// resolveAlias follows a YAML alias to its anchored node.
+func resolveAlias(node *yaml.Node) *yaml.Node {
+	for depth := 0; node != nil && node.Kind == yaml.AliasNode && depth < 8; depth++ {
+		node = node.Alias
+	}
+	if node != nil && node.Kind == yaml.AliasNode {
+		return nil
+	}
+	return node
+}
+
+// mappingValues returns every value for key in a mapping node, including
+// entries inherited through a YAML merge key.
+func mappingValues(node *yaml.Node, key string, depth int) []*yaml.Node {
+	node = resolveAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode || depth > 8 {
+		return nil
+	}
+	var values []*yaml.Node
+	for index := 0; index+1 < len(node.Content); index += 2 {
+		name, value := node.Content[index], node.Content[index+1]
+		if name.Value == key {
+			values = append(values, value)
+			continue
+		}
+		if name.Value != "<<" {
+			continue
+		}
+		merged := resolveAlias(value)
+		if merged == nil {
+			continue
+		}
+		switch merged.Kind {
+		case yaml.MappingNode:
+			values = append(values, mappingValues(merged, key, depth+1)...)
+		case yaml.SequenceNode:
+			for _, item := range merged.Content {
+				values = append(values, mappingValues(item, key, depth+1)...)
+			}
+		}
+	}
+	return values
 }

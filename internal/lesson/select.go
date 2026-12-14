@@ -252,9 +252,11 @@ var (
 
 // PolicyConflicts reports a lesson text that names a timeout or budget value
 // differing from the workspace's current policy. Naming either the declared
-// default or the declared max is allowed.
+// default or the declared max is allowed. The text is normalized first so
+// invisible Unicode whitespace cannot hide a contradictory value.
 func PolicyConflicts(text string, policy Policy) []Violation {
 	var violations []Violation
+	text, _ = sanitizeForMatch(text)
 	if policy.TimeoutDefaultSeconds != nil || policy.TimeoutMaxSeconds != nil {
 		conflict := false
 		for _, match := range timeoutValuePattern.FindAllStringSubmatch(text, -1) {

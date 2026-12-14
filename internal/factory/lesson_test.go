@@ -26,6 +26,14 @@ const lessonID = "L-01J9Z6K3Q8"
 
 const defaultLessonText = "When a loader change adds a key, add the unknown-key test beside it."
 
+// lessonNow is the fixed clock lesson tests validate timestamps against, so
+// the fixtures do not depend on the wall clock.
+var lessonNow = time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+
+func lessonOptions() LoadOptions {
+	return LoadOptions{Now: func() time.Time { return lessonNow }}
+}
+
 func lessonYAML(id, workspace, role, stage, text string) string {
 	applies := "applies_to:\n"
 	if stage != "" {
@@ -79,7 +87,7 @@ func TestLoadLessonResolvesAndCarriesDigest(t *testing.T) {
 	root := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + lessonID + ".yaml": content,
 	}))
-	tree, err := Load(root, LoadOptions{})
+	tree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load() unexpected error: %v", err)
 	}
@@ -357,6 +365,130 @@ func TestLoadLessonRejectsInvalidFiles(t *testing.T) {
 			wantFile: lessonPath, wantField: "author", wantText: []string{"lesson-turn", "human:"},
 		},
 		{
+			name: "future created_at",
+			files: func() map[string]string {
+				content := strings.Replace(base(), "created_at: 2026-12-01T12:05:00Z", "created_at: 2099-01-01T00:00:00Z", 1)
+				content = strings.Replace(content, "expires_at: 2027-02-01T12:05:00Z", "expires_at: 2099-04-01T00:00:00Z", 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "created_at", wantText: []string{"future"},
+		},
+		{
+			name: "date-only created_at",
+			files: func() map[string]string {
+				content := strings.Replace(base(), "created_at: 2026-12-01T12:05:00Z", "created_at: 2026-12-01", 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "created_at", wantText: []string{"RFC 3339"},
+		},
+		{
+			name: "date-only expires_at",
+			files: func() map[string]string {
+				content := strings.Replace(base(), "expires_at: 2027-02-01T12:05:00Z", "expires_at: 2027-02-01", 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "expires_at", wantText: []string{"RFC 3339"},
+		},
+		{
+			name: "date-only reviewed_at",
+			files: func() map[string]string {
+				content := strings.Replace(base(), "reviewed_at: 2026-12-01T12:00:00Z", "reviewed_at: 2026-12-01", 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].reviewed_at", wantText: []string{"RFC 3339"},
+		},
+		{
+			name: "future reviewed_at",
+			files: func() map[string]string {
+				content := strings.Replace(base(), "reviewed_at: 2026-12-01T12:00:00Z", "reviewed_at: 2099-01-01T00:00:00Z", 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].reviewed_at", wantText: []string{"future"},
+		},
+		{
+			name: "garbage review_url",
+			files: func() map[string]string {
+				content := strings.Replace(base(),
+					"review_url: https://github.com/agentarchdev/agentarch/pull/123#pullrequestreview-456",
+					"review_url: not a url at all", 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].review_url", wantText: []string{"absolute http or https URL"},
+		},
+		{
+			name: "garbage pull_request",
+			files: func() map[string]string {
+				content := strings.Replace(base(),
+					"pull_request: https://github.com/agentarchdev/agentarch/pull/123",
+					"pull_request: not-a-url", 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].pull_request", wantText: []string{"absolute http or https URL"},
+		},
+		{
+			name: "garbage card_url",
+			files: func() map[string]string {
+				content := strings.Replace(base(),
+					"    pull_request: https://github.com/agentarchdev/agentarch/pull/123\n",
+					"    pull_request: https://github.com/agentarchdev/agentarch/pull/123\n    card_url: not-a-url\n", 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].card_url", wantText: []string{"absolute http or https URL"},
+		},
+		{
+			name: "http github review_url",
+			files: func() map[string]string {
+				content := strings.Replace(base(),
+					"review_url: https://github.com",
+					"review_url: http://github.com", 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].review_url", wantText: []string{"https"},
+		},
+		{
+			name: "credential shaped reviewed_by",
+			files: func() map[string]string {
+				content := strings.Replace(base(), "reviewed_by: alice",
+					"reviewed_by: ghp_"+strings.Repeat("a", 30), 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].reviewed_by", wantText: []string{"credential pattern"},
+		},
+		{
+			name: "invalid reviewed_by login",
+			files: func() map[string]string {
+				content := strings.Replace(base(), "reviewed_by: alice", `reviewed_by: "-bad"`, 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].reviewed_by", wantText: []string{"GitHub login"},
+		},
+		{
+			name: "secret in source review_id",
+			files: func() map[string]string {
+				content := strings.Replace(base(), "review_id: 456",
+					"review_id: ghp_"+strings.Repeat("a", 30), 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].review_id", wantText: []string{"credential pattern"},
+		},
+		{
+			name: "secret in applies_to path",
+			files: func() map[string]string {
+				content := strings.Replace(base(), `- "internal/factory/**"`,
+					`- "ghp_`+strings.Repeat("a", 30)+`"`, 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "applies_to.paths[0]", wantText: []string{"credential pattern"},
+		},
+		{
+			name: "control char in source run_id",
+			files: func() map[string]string {
+				content := strings.Replace(base(), "run_id: run-1", `run_id: "run-1\tbad"`, 1)
+				return lessonFiles(map[string]string{lessonPath: content})
+			},
+			wantFile: lessonPath, wantField: "sources[0].run_id", wantText: []string{"control characters"},
+		},
+		{
 			name: "non-yaml lesson file",
 			files: func() map[string]string {
 				return lessonFiles(map[string]string{"ws/lessons/notes.txt": "scratch\n"})
@@ -375,7 +507,7 @@ func TestLoadLessonRejectsInvalidFiles(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			root := writeTree(t, tt.files())
-			_, err := Load(root, LoadOptions{})
+			_, err := Load(root, lessonOptions())
 			if err == nil {
 				t.Fatal("Load() succeeded, want an error")
 			}
@@ -395,7 +527,7 @@ func TestLoadLessonRejectsInvalidFiles(t *testing.T) {
 func TestLoadLessonAllowsLeaderRole(t *testing.T) {
 	content := lessonYAML(lessonID, "ws", "leader", "development", defaultLessonText)
 	root := writeTree(t, lessonFiles(map[string]string{"ws/lessons/" + lessonID + ".yaml": content}))
-	if _, err := Load(root, LoadOptions{}); err != nil {
+	if _, err := Load(root, lessonOptions()); err != nil {
 		t.Fatalf("Load() with role leader unexpected error: %v", err)
 	}
 }
@@ -405,7 +537,7 @@ func TestLoadLessonRejectsDuplicateID(t *testing.T) {
 		"ws/lessons/" + lessonID + ".yaml": lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText),
 		"ws/lessons/L-01J9Z6K3Q9.yaml":     lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText),
 	}))
-	_, err := Load(root, LoadOptions{})
+	_, err := Load(root, lessonOptions())
 	if err == nil {
 		t.Fatal("Load() succeeded, want a duplicate-id error")
 	}
@@ -434,7 +566,7 @@ func TestLoadLessonRejectsSupersedesCycle(t *testing.T) {
 		"ws/lessons/" + b + ".yaml": strings.Replace(
 			lessonYAML(b, "ws", "writer", "development", defaultLessonText), `supersedes: ""`, "supersedes: "+a, 1),
 	}))
-	_, err := Load(root, LoadOptions{})
+	_, err := Load(root, lessonOptions())
 	if err == nil {
 		t.Fatal("Load() succeeded, want a cycle error")
 	}
@@ -462,7 +594,7 @@ func TestLoadLessonFileCountCap(t *testing.T) {
 		files["ws/lessons/"+id+".yaml"] = lessonYAML(id, "ws", "writer", "development", defaultLessonText)
 	}
 	root := writeTree(t, files)
-	tree, err := Load(root, LoadOptions{})
+	tree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load() with %d lessons unexpected error: %v", lesson.MaxFiles, err)
 	}
@@ -473,7 +605,7 @@ func TestLoadLessonFileCountCap(t *testing.T) {
 	extraID := fmt.Sprintf("L-%010d", lesson.MaxFiles)
 	files["ws/lessons/"+extraID+".yaml"] = lessonYAML(extraID, "ws", "writer", "development", defaultLessonText)
 	root = writeTree(t, files)
-	_, err = Load(root, LoadOptions{})
+	_, err = Load(root, lessonOptions())
 	if err == nil {
 		t.Fatal("Load() with 65 lessons succeeded, want the cap error")
 	}
@@ -497,7 +629,7 @@ func TestLoadLessonFileByteCap(t *testing.T) {
 	root := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + lessonID + ".yaml": content,
 	}))
-	_, err := Load(root, LoadOptions{})
+	_, err := Load(root, lessonOptions())
 	if err == nil {
 		t.Fatal("Load() succeeded, want the 4 KiB cap error")
 	}
@@ -533,7 +665,7 @@ func TestLoadLessonWorkspaceByteCap(t *testing.T) {
 		t.Fatalf("fixture total = %d, want over %d", total, lesson.MaxWorkspaceBytes)
 	}
 	root := writeTree(t, files)
-	_, err := Load(root, LoadOptions{})
+	_, err := Load(root, lessonOptions())
 	if err == nil {
 		t.Fatal("Load() succeeded, want the 128 KiB workspace cap error")
 	}
@@ -570,7 +702,7 @@ stages:
 		"agentarch/lessons/L-01J9Z6K3Q8.yaml": lessonYAML("L-01J9Z6K3Q8", "agentarch", "implementation", "review", defaultLessonText),
 	}
 	root := writeTree(t, files)
-	tree, err := Load(root, LoadOptions{})
+	tree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load() unexpected error: %v", err)
 	}
@@ -584,7 +716,7 @@ stages:
 
 func TestSnapshotCarriesLessonsAndDigestChanges(t *testing.T) {
 	withoutRoot := writeTree(t, lessonFiles(map[string]string{}))
-	withoutTree, err := Load(withoutRoot, LoadOptions{})
+	withoutTree, err := Load(withoutRoot, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load(without lessons) unexpected error: %v", err)
 	}
@@ -606,7 +738,7 @@ func TestSnapshotCarriesLessonsAndDigestChanges(t *testing.T) {
 	withRoot := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + lessonID + ".yaml": lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText),
 	}))
-	withTree, err := Load(withRoot, LoadOptions{})
+	withTree, err := Load(withRoot, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load(with lessons) unexpected error: %v", err)
 	}
@@ -633,19 +765,56 @@ func TestSnapshotCarriesLessonsAndDigestChanges(t *testing.T) {
 	}
 }
 
-// A comment-only edit changes the file digest but not the snapshot version.
-func TestLessonCommentOnlyEditKeepsVersionAndChangesDigest(t *testing.T) {
-	root := writeTree(t, lessonFiles(map[string]string{
-		"ws/lessons/" + lessonID + ".yaml": lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText),
-	}))
-	firstTree, err := Load(root, LoadOptions{})
+// A workspace without lessons must reproduce the exact snapshot version it had
+// before lessons existed.
+func TestNoLessonsSnapshotGoldenVersion(t *testing.T) {
+	const want = "ddcf76a02f0197f9d6d3f53a30af036c8f1dd76239a608a6a20bf5c2ef943b26"
+	root := writeTree(t, lessonFiles(map[string]string{}))
+	tree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load() unexpected error: %v", err)
 	}
-	first, err := BuildSnapshot(firstTree.Workspaces[0])
+	snapshot, err := BuildSnapshot(tree.Workspaces[0])
 	if err != nil {
 		t.Fatalf("BuildSnapshot() unexpected error: %v", err)
 	}
+	if snapshot.Version != want {
+		t.Fatalf("snapshot version = %s, want the pre-lessons golden %s", snapshot.Version, want)
+	}
+	data, err := snapshot.data()
+	if err != nil {
+		t.Fatalf("data() unexpected error: %v", err)
+	}
+	if _, ok := data[DataLessons]; ok {
+		t.Fatalf("data() has %q key without lessons", DataLessons)
+	}
+}
+
+// A comment-only edit changes the raw file digest, which is included in the
+// snapshot payload: Sync publishes a new immutable version and Reader.Current
+// reads the new digest back, while the old version stays pinned.
+func TestLessonCommentOnlyEditPublishesNewVersionAndDigest(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	root := writeTree(t, lessonFiles(map[string]string{
+		"ws/lessons/" + lessonID + ".yaml": lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText),
+	}))
+	firstTree, err := Load(root, lessonOptions())
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	syncer := Syncer{Client: client, Namespace: testNamespace}
+	reader := Reader{Client: client, Namespace: testNamespace}
+	if _, err := syncer.Sync(context.Background(), firstTree, false); err != nil {
+		t.Fatalf("first Sync() unexpected error: %v", err)
+	}
+	first, err := reader.Current(context.Background(), "ws")
+	if err != nil {
+		t.Fatalf("first Current() unexpected error: %v", err)
+	}
+	if len(first.Lessons) != 1 {
+		t.Fatalf("first lessons = %+v, want one", first.Lessons)
+	}
+	firstDigest := first.Lessons[0].Digest
 
 	path := filepath.Join(root, "ws", "lessons", lessonID+".yaml")
 	content, err := os.ReadFile(path)
@@ -656,23 +825,80 @@ func TestLessonCommentOnlyEditKeepsVersionAndChangesDigest(t *testing.T) {
 	if err := os.WriteFile(path, []byte(commented), 0o644); err != nil {
 		t.Fatalf("WriteFile() unexpected error: %v", err)
 	}
-	secondTree, err := Load(root, LoadOptions{})
+	sum := sha256.Sum256([]byte(commented))
+	wantDigest := hex.EncodeToString(sum[:])
+
+	secondTree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load(commented) unexpected error: %v", err)
 	}
-	second, err := BuildSnapshot(secondTree.Workspaces[0])
+	secondSnapshot, err := BuildSnapshot(secondTree.Workspaces[0])
 	if err != nil {
 		t.Fatalf("BuildSnapshot(commented) unexpected error: %v", err)
 	}
-	if first.Version != second.Version {
-		t.Fatalf("comment-only edit changed the version: %s -> %s", first.Version, second.Version)
+	if secondSnapshot.Version == first.Version {
+		t.Fatalf("comment-only edit kept snapshot version %s; want a new version", first.Version)
 	}
-	if first.Lessons[0].Digest == second.Lessons[0].Digest {
-		t.Fatal("comment-only edit did not change the lesson file digest")
+	if secondSnapshot.Lessons[0].Digest != wantDigest {
+		t.Fatalf("in-memory digest = %q, want %q", secondSnapshot.Lessons[0].Digest, wantDigest)
 	}
-	sum := sha256.Sum256([]byte(commented))
-	if want := hex.EncodeToString(sum[:]); second.Lessons[0].Digest != want {
-		t.Fatalf("digest = %q, want %q", second.Lessons[0].Digest, want)
+	result, err := syncer.Sync(context.Background(), secondTree, false)
+	if err != nil {
+		t.Fatalf("second Sync() unexpected error: %v", err)
+	}
+	if len(result.Written) == 0 || len(result.Unchanged) != 0 {
+		t.Fatalf("second Sync() = %+v, want the new version written", result)
+	}
+
+	second, err := reader.Current(context.Background(), "ws")
+	if err != nil {
+		t.Fatalf("second Current() unexpected error: %v", err)
+	}
+	if second.Version != secondSnapshot.Version {
+		t.Fatalf("read-back version = %s, want %s", second.Version, secondSnapshot.Version)
+	}
+	if len(second.Lessons) != 1 || second.Lessons[0].Digest != wantDigest || second.Lessons[0].Digest == firstDigest {
+		t.Fatalf("read-back lessons = %+v, want new digest %q (old %q)", second.Lessons, wantDigest, firstDigest)
+	}
+	object, err := client.CoreV1().ConfigMaps(testNamespace).Get(
+		context.Background(), second.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get(snapshot) unexpected error: %v", err)
+	}
+	var stored []lesson.Lesson
+	if err := json.Unmarshal([]byte(object.Data[DataLessons]), &stored); err != nil {
+		t.Fatalf("lessons data is not JSON: %v", err)
+	}
+	if len(stored) != 1 || stored[0].Digest != wantDigest {
+		t.Fatalf("stored lessons = %+v, want digest %q", stored, wantDigest)
+	}
+	pinned, err := reader.ByVersion(context.Background(), "ws", first.Version)
+	if err != nil {
+		t.Fatalf("ByVersion(first) unexpected error: %v", err)
+	}
+	if len(pinned.Lessons) != 1 || pinned.Lessons[0].Digest != firstDigest {
+		t.Fatalf("pinned lessons = %+v, want first digest %q", pinned.Lessons, firstDigest)
+	}
+}
+
+// The loader validates lesson timestamps against the injected clock rather
+// than the wall clock.
+func TestLoadLessonUsesInjectedClock(t *testing.T) {
+	content := lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText)
+	content = strings.Replace(content, "created_at: 2026-12-01T12:05:00Z", "created_at: 2099-01-01T12:05:00Z", 1)
+	content = strings.Replace(content, "expires_at: 2027-02-01T12:05:00Z", "expires_at: 2099-04-01T12:05:00Z", 1)
+	content = strings.Replace(content, "reviewed_at: 2026-12-01T12:00:00Z", "reviewed_at: 2099-01-01T12:00:00Z", 1)
+	root := writeTree(t, lessonFiles(map[string]string{"ws/lessons/" + lessonID + ".yaml": content}))
+	if _, err := Load(root, lessonOptions()); err == nil {
+		t.Fatal("Load() with the fixed 2026 clock succeeded, want future created_at")
+	}
+	future := time.Date(2099, 2, 1, 0, 0, 0, 0, time.UTC)
+	tree, err := Load(root, LoadOptions{Now: func() time.Time { return future }})
+	if err != nil {
+		t.Fatalf("Load() with injected 2099 clock unexpected error: %v", err)
+	}
+	if got := len(tree.Workspaces[0].Lessons); got != 1 {
+		t.Fatalf("lessons = %d, want one", got)
 	}
 }
 
@@ -683,7 +909,7 @@ func TestLessonExpiryIsSelectionTimeNotDigestTime(t *testing.T) {
 	root := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + lessonID + ".yaml": expired,
 	}))
-	tree, err := Load(root, LoadOptions{})
+	tree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load() rejected an expired lesson for audit: %v", err)
 	}
@@ -694,7 +920,7 @@ func TestLessonExpiryIsSelectionTimeNotDigestTime(t *testing.T) {
 	if len(snapshot.Lessons) != 1 || snapshot.Lessons[0].ID != lessonID {
 		t.Fatalf("snapshot lessons = %+v, want the expired lesson kept for audit", snapshot.Lessons)
 	}
-	reloaded, err := Load(root, LoadOptions{})
+	reloaded, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load(reload) unexpected error: %v", err)
 	}
@@ -710,7 +936,7 @@ func TestLessonExpiryIsSelectionTimeNotDigestTime(t *testing.T) {
 	otherRoot := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + lessonID + ".yaml": unexpired,
 	}))
-	otherTree, err := Load(otherRoot, LoadOptions{})
+	otherTree, err := Load(otherRoot, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load(unexpired) unexpected error: %v", err)
 	}
@@ -744,7 +970,7 @@ func TestSnapshotSupersedesKeepsBothAndSelectionRetiresOld(t *testing.T) {
 			lessonYAML(b, "ws", "writer", "development", "Add the regression test beside the fix."),
 			`supersedes: ""`, "supersedes: "+a, 1),
 	}))
-	tree, err := Load(root, LoadOptions{})
+	tree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load() unexpected error: %v", err)
 	}
@@ -758,7 +984,7 @@ func TestSnapshotSupersedesKeepsBothAndSelectionRetiresOld(t *testing.T) {
 	onlyRoot := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + a + ".yaml": lessonYAML(a, "ws", "writer", "development", defaultLessonText),
 	}))
-	onlyTree, err := Load(onlyRoot, LoadOptions{})
+	onlyTree, err := Load(onlyRoot, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load(only) unexpected error: %v", err)
 	}
@@ -789,7 +1015,7 @@ func TestReaderCurrentReadsLessons(t *testing.T) {
 	root := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + lessonID + ".yaml": content,
 	}))
-	withLessons, err := Load(root, LoadOptions{})
+	withLessons, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load() unexpected error: %v", err)
 	}
@@ -826,7 +1052,7 @@ func TestReaderByVersionReadsPinnedAndRollback(t *testing.T) {
 	root := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + lessonID + ".yaml": lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText),
 	}))
-	firstTree, err := Load(root, LoadOptions{})
+	firstTree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load(first) unexpected error: %v", err)
 	}
@@ -840,7 +1066,7 @@ func TestReaderByVersionReadsPinnedAndRollback(t *testing.T) {
 		t.Fatalf("first Sync() unexpected error: %v", err)
 	}
 
-	secondTree, err := Load(root, LoadOptions{})
+	secondTree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load(second) unexpected error: %v", err)
 	}
@@ -935,7 +1161,7 @@ func TestRetentionPrunesPinnedSnapshotForByVersion(t *testing.T) {
 	root := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + lessonID + ".yaml": lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText),
 	}))
-	tree, err := Load(root, LoadOptions{})
+	tree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load() unexpected error: %v", err)
 	}
@@ -971,7 +1197,7 @@ func TestWatcherInvalidLessonLeavesPointerUntouched(t *testing.T) {
 	root := writeTree(t, lessonFiles(map[string]string{
 		"ws/lessons/" + lessonID + ".yaml": lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText),
 	}))
-	tree, err := Load(root, LoadOptions{})
+	tree, err := Load(root, lessonOptions())
 	if err != nil {
 		t.Fatalf("Load() unexpected error: %v", err)
 	}
@@ -989,7 +1215,8 @@ func TestWatcherInvalidLessonLeavesPointerUntouched(t *testing.T) {
 	if err := os.WriteFile(broken, []byte(badLesson), 0o644); err != nil {
 		t.Fatalf("WriteFile() unexpected error: %v", err)
 	}
-	watcher := Watcher{SourceDir: root, Syncer: syncer, Workspaces: []string{"ws"}}
+	watcher := Watcher{SourceDir: root, Syncer: syncer, Workspaces: []string{"ws"},
+		Now: func() time.Time { return lessonNow }}
 	if _, err := watcher.SyncOnce(context.Background()); err == nil {
 		t.Fatal("SyncOnce() succeeded on an invalid lesson tree")
 	}
