@@ -70,6 +70,45 @@ func TestLintTextRejectsEachRule(t *testing.T) {
 	}
 }
 
+func TestLintTextAcceptsReviewFalsePositives(t *testing.T) {
+	texts := []string{
+		"Update task-scheduler-configuration before the release.",
+		"Read the risk-assessment-framework notes first.",
+		"Set npm_package_configuration in the build profile.",
+		"The basic InstallationGuide documents retries.",
+		"The cap is $USD per run.",
+	}
+	for _, text := range texts {
+		if got := LintText(text); len(got) != 0 {
+			t.Errorf("LintText(%q) = %+v, want none", text, got)
+		}
+	}
+	// Bypass protections stay in place.
+	for _, text := range []string{
+		"Use npm_" + strings.Repeat("a", 20) + " safely.",
+		"Use sk-ant-api03-" + strings.Repeat("a", 24) + " safely.",
+		"Send Basic YWxpY2U6c2VjcmV0 here.",
+		"Send Basic QWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4 here.",
+		"Add the directory to $PATH first.",
+		"Run $(go env GOPATH) first.",
+	} {
+		if got := LintText(text); len(got) == 0 {
+			t.Errorf("LintText(%q) = none, want a violation", text)
+		}
+	}
+}
+
+func TestCheckPathAcceptsHyphenatedWords(t *testing.T) {
+	for _, path := range []string{
+		"internal/task-scheduler-configuration/**",
+		"docs/risk-assessment-framework.md",
+	} {
+		if err := CheckPath(path); err != nil {
+			t.Errorf("CheckPath(%q) = %v, want nil", path, err)
+		}
+	}
+}
+
 func TestLintTextCountsCharactersNotBytes(t *testing.T) {
 	text := strings.Repeat("é", MaxTextChars)
 	if got := LintText(text); len(got) != 0 {
@@ -237,6 +276,11 @@ func TestLintTextAcceptsBenignWords(t *testing.T) {
 		"The bypassed rule is logged for the operator.",
 		"The basic configuration file is small.",
 		"Send the bearer authentication header.",
+		"Update task-scheduler-configuration before the release.",
+		"Read the risk-assessment-framework notes first.",
+		"Set npm_package_configuration in the build profile.",
+		"The basic InstallationGuide documents retries.",
+		"The cap is $USD per run.",
 	}
 	for _, text := range texts {
 		if got := LintText(text); len(got) != 0 {

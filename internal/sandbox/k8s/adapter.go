@@ -43,6 +43,7 @@ const (
 	envRuntime          = "AGENTARCH_RUNTIME"
 	envConfigVersion    = "AGENTARCH_CONFIG_VERSION"
 	envInstructions     = "AGENTARCH_INSTRUCTIONS"
+	envLessons          = "AGENTARCH_LESSONS"
 	envSkills           = "AGENTARCH_SKILLS"
 	envSkillsDir        = "AGENTARCH_SKILLS_DIR"
 	envMCPConfig        = "AGENTARCH_MCP_CONFIG"
@@ -129,6 +130,7 @@ var (
 		envRuntime:          true,
 		envConfigVersion:    true,
 		envInstructions:     true,
+		envLessons:          true,
 		envSkills:           true,
 		envOTELResource:     true,
 		envOTELSpanAttrs:    true,
@@ -646,6 +648,11 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 					"secretKeyRef": map[string]any{"name": secretName, "key": secretKeyGit},
 				},
 			})
+		}
+		if len(req.Lessons) > 0 {
+			if payload, err := json.Marshal(req.Lessons); err == nil {
+				env = append(env, map[string]any{"name": envLessons, "value": string(payload)})
+			}
 		}
 	}
 	// The run pod has no public route: the NetworkPolicy admits the proxy and

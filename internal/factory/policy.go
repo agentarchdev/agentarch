@@ -2,7 +2,27 @@ package factory
 
 import (
 	"strconv"
+
+	"github.com/agentarchdev/agentarch/internal/lesson"
 )
+
+// LessonPolicy converts the workspace policy into the subset lesson selection
+// checks against. A nil policy declares no bounds.
+func (p *Policy) LessonPolicy() lesson.Policy {
+	var out lesson.Policy
+	if p == nil {
+		return out
+	}
+	if p.Timeout != nil {
+		out.TimeoutDefaultSeconds = p.Timeout.DefaultSeconds
+		out.TimeoutMaxSeconds = p.Timeout.MaxSeconds
+	}
+	if p.BudgetUSD != nil {
+		out.BudgetDefaultUSD = p.BudgetUSD.Default
+		out.BudgetMaxUSD = p.BudgetUSD.Max
+	}
+	return out
+}
 
 // Platform ceilings on a workspace's policy. A team cap above these is a
 // publish error, so a configuration pull request cannot grant itself an

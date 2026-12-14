@@ -85,6 +85,13 @@ type StartRunRequest struct {
 	// delivery and this create cannot make the run land somewhere the card does
 	// not recognize as failure.
 	FailureColumn string
+	// PlanSummary, TaskTitles, BriefDigest and TurnReason are bounded plan
+	// context copied from CardState at StartRun. They are stored in run metadata
+	// from P3 and never appear in the public run read.
+	PlanSummary string
+	TaskTitles  []string
+	BriefDigest string
+	TurnReason  string
 }
 
 // Start states. A start reports what exists, not what an error suggests.
@@ -208,6 +215,10 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		Attempt:       req.Attempt,
 		ApprovedBy:    req.ApprovedBy,
 		FailureColumn: req.FailureColumn,
+		PlanSummary:   req.PlanSummary,
+		TaskTitles:    append([]string(nil), req.TaskTitles...),
+		BriefDigest:   req.BriefDigest,
+		TurnReason:    req.TurnReason,
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {

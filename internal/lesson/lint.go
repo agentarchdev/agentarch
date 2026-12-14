@@ -47,11 +47,15 @@ var (
 	credentialPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)gh[pousr]_[A-Za-z0-9]{20,}`),
 		regexp.MustCompile(`(?i)github_pat_[A-Za-z0-9_]{20,}`),
-		regexp.MustCompile(`(?i)sk-[A-Za-z0-9_-]{16,}`),
+		// The provider prefix must start a token: ordinary words and paths such
+		// as task-scheduler-configuration contain "sk-" in the middle.
+		regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}(?:$|[^A-Za-z0-9_-])`),
 		regexp.MustCompile(`(?i)AKIA[0-9A-Z]{16}`),
 		regexp.MustCompile(`(?i)xox[baprs]-[A-Za-z0-9-]{10,}`),
 		regexp.MustCompile(`(?i)gl(?:pat|ptt|cbt|dt|rt|soat)-[A-Za-z0-9_-]{10,}`),
-		regexp.MustCompile(`(?i)npm_[A-Za-z0-9_-]{16,}`),
+		// npm tokens are alphanumeric; an ordinary name such as
+		// npm_package_configuration must not be read as one.
+		regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_-])npm_[A-Za-z0-9]{16,}(?:$|[^A-Za-z0-9_-])`),
 		regexp.MustCompile(`(?i)AIza[0-9A-Za-z_-]{20,}`),
 		regexp.MustCompile(`(?i)AIDALG[0-9A-Za-z_-]{10,}`),
 		regexp.MustCompile(`(?i)\b(?:api[_-]?key|access[_-]?token|token|secret|password|passwd|pwd|auth)\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{8,}`),
@@ -139,24 +143,46 @@ func hasCredential(text string) bool {
 		if strings.ContainsAny(token, "0123456789+/=") {
 			return true
 		}
-		if len(token) >= 16 && hasMixedCase(token) {
+		// An all-letter base64 token mixes case densely; an ordinary
+		// CamelCase word such as InstallationGuide has only a few capitals.
+		if len(token) >= 16 && looksLikeBase64Case(token) {
 			return true
 		}
 	}
 	return false
 }
 
-func hasMixedCase(value string) bool {
-	upper, lower := false, false
-	for _, r := range value {
+// looksLikeBase64Case reports whether a token has the dense uppercase ratio
+// and both cases of a base64 blob rather than the sparse capitals of a normal
+// mixed-case word.
+func looksLikeBase64Case(token string) bool {
+	upper, lower := 0, 0
+	for _, r := range token {
 		switch {
 		case r >= 'A' && r <= 'Z':
-			upper = true
+			upper++
 		case r >= 'a' && r <= 'z':
-			lower = true
+			lower++
 		}
 	}
-	return upper && lower
+	if upper < 4 || lower < 4 {
+		return false
+	}
+	total := upper + lower
+	return total > 0 && float64(upper)/float64(total) >= 0.30
+}
+
+// currencyAmountPattern matches a currency code written with a leading
+// dollar sign, so the command marker does not flag ordinary prose such as
+// "the cap is $USD per run". Shell variables like $PATH and $USDX are not
+// currency codes and remain command markers.
+var currencyAmountPattern = regexp.MustCompile(
+	`(?i)\$(?:USD|EUR|JPY|GBP|CAD|AUD|CHF|CNY|INR|BRL|MXN|NZD|SEK|NOK|DKK|PLN|CZK|HUF|ZAR|SGD|HKD|KRW|TRY|RUB|ILS|AED|SAR|THB|MYR|IDR|PHP|VND|TWD|ARS|CLP|COP|PEN)\b`,
+)
+
+// commandText removes currency forms before matching command markers.
+func commandText(normalized string) string {
+	return currencyAmountPattern.ReplaceAllString(normalized, " ")
 }
 
 // CheckString applies the credential and formatting checks shared by lesson
@@ -237,7 +263,7 @@ func LintText(text string) []Violation {
 			Rule: "credential", Field: field, Message: "must not contain a credential pattern",
 		})
 	}
-	if commandPattern.MatchString(normalized) {
+	if commandPattern.MatchString(commandText(normalized)) {
 		violations = append(violations, Violation{
 			Rule: "command", Field: field, Message: "must not contain a command marker",
 		})

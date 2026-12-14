@@ -399,6 +399,7 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	// against, so the run lands where the card reads a failure even if the squad
 	// is published again while the run is live.
 	failure, _ := failureColumn(in, column)
+	planSummary, taskTitles, briefDigest, turnReason := planContextForRun(*state)
 	if err := workflow.ExecuteActivity(actx, (*Activities).StartRun, StartRunRequest{
 		Card:          in.Card,
 		Stage:         column,
@@ -409,6 +410,10 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		Attempt:       attempt,
 		ApprovedBy:    approvedBy,
 		FailureColumn: failure,
+		PlanSummary:   planSummary,
+		TaskTitles:    taskTitles,
+		BriefDigest:   briefDigest,
+		TurnReason:    turnReason,
 	}).Get(actx, &started); err != nil {
 		return err
 	}

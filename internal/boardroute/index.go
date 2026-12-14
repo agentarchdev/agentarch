@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 )
 
 // Key is one board on one provider.
@@ -39,6 +40,12 @@ type Entry struct {
 	// card needs it to read a failed move: a stage's own on_failure wins, and
 	// this is the column the run's own handoff falls back to.
 	FailureColumn string
+	// Lessons are the workspace's validated lessons from the same snapshot.
+	// A card carries them to both leader turns and coding runs.
+	Lessons []lesson.Lesson
+	// Policy is the workspace's run policy from the same snapshot, used to
+	// check lesson text for contradictions with the current bounds.
+	Policy *factory.Policy
 }
 
 // Index is a read model from a board to its workspace. It is safe for
@@ -108,12 +115,15 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 		}
 		owners[key] = snapshot.Workspace
 		squad := *snapshot.Squad
+		lessons := append([]lesson.Lesson(nil), snapshot.Lessons...)
 		index.entries[key] = Entry{
 			Workspace:     snapshot.Workspace,
 			PolicyVersion: snapshot.Version,
 			Squad:         &squad,
 			Leader:        leader,
 			FailureColumn: board.FailureColumn,
+			Lessons:       lessons,
+			Policy:        snapshot.Settings.Policy,
 		}
 	}
 	return index, nil

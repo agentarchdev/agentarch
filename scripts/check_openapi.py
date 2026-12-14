@@ -426,6 +426,40 @@ def check(doc) -> list[str]:
         if not any(param.get("$ref") == "#/components/parameters/RunID" for param in parameters):
             errors.append("POST /v1/runs/{run_id}/approval must declare the RunID parameter")
 
+    # 11. Lesson refs are a closed read-only schema, Run.lessons is read-only,
+    # and RunCreate rejects lessons input.
+    lesson_ref = schemas.get("LessonRef")
+    if lesson_ref is None:
+        errors.append("components.schemas must define LessonRef")
+    else:
+        if lesson_ref.get("readOnly") is not True:
+            errors.append("LessonRef must be readOnly")
+        if lesson_ref.get("additionalProperties") is not False:
+            errors.append("LessonRef must be closed (additionalProperties: false)")
+        lesson_properties, lesson_required = _collect(lesson_ref, doc)
+        for member in ("id", "digest", "source_url", "run_id", "review_id", "reviewed_by"):
+            if member not in lesson_properties:
+                errors.append(f"LessonRef does not define {member}")
+        for member in ("id", "digest", "source_url"):
+            if member not in lesson_required:
+                errors.append(f"LessonRef must require {member}")
+    lessons_property = run_properties.get("lessons")
+    if lessons_property is None:
+        errors.append("Run does not define lessons")
+    else:
+        if lessons_property.get("readOnly") is not True:
+            errors.append("Run.lessons must be readOnly")
+        if lessons_property.get("type") != "array":
+            errors.append("Run.lessons must be an array")
+        items = lessons_property.get("items", {})
+        if items.get("$ref") != "#/components/schemas/LessonRef":
+            errors.append("Run.lessons items must reference #/components/schemas/LessonRef")
+    run_create_schema = schemas.get("RunCreate", {})
+    if run_create_schema.get("additionalProperties") is not False:
+        errors.append("RunCreate must be closed (additionalProperties: false)")
+    if "lessons" in run_create_properties:
+        errors.append("RunCreate must reject lessons input")
+
     return errors
 
 
@@ -444,7 +478,7 @@ def main() -> int:
             print(f"  - {error}", file=sys.stderr)
         return 1
 
-    print("check_openapi: ok (10 invariant groups)")
+    print("check_openapi: ok (11 invariant groups)")
     return 0
 
 

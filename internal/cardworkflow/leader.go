@@ -10,6 +10,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 )
 
 // leaderTurnTimeout bounds one leader turn: the card read, one model call and
@@ -78,6 +79,10 @@ func leaderStage(
 		Plan:      state.Plan,
 		Decisions: decisionLog(*state),
 		Notebook:  state.Notebook,
+		Lessons:   in.Lessons,
+		Stage:     column,
+		Policy:    in.Policy.LessonPolicy(),
+		Now:       workflow.Now(ctx),
 	}
 
 	var result leaderturn.TurnResult
@@ -91,6 +96,8 @@ func leaderStage(
 	turn.PromptTokens = result.PromptTokens
 	turn.CompletionTokens = result.CompletionTokens
 	turn.BriefDigest = result.BriefDigest
+	turn.Lessons = append([]lesson.LessonRef(nil), result.Lessons...)
+	turn.LessonsDigest = result.LessonsDigest
 	turn.Kind = result.Decision.Kind
 	// A zero reading from the key is the proxy not having priced the call yet,
 	// not a free call. The priced row appears a few seconds later, so the stage
@@ -312,6 +319,28 @@ func decisionLog(state CardState) []string {
 		log = append(log, line)
 	}
 	return log
+}
+
+// planContextForRun extracts the bounded plan context a started run records in
+// its metadata from P3. The summary and task titles come from the card's plan,
+// and the digest and reason from its newest turn. Every field is bounded before
+// it leaves the workflow.
+func planContextForRun(state CardState) (planSummary string, taskTitles []string, briefDigest, turnReason string) {
+	if state.Plan != nil {
+		planSummary = cutText(state.Plan.Summary, leaderturn.MaxSummaryChars)
+		for _, task := range state.Plan.Tasks {
+			if len(taskTitles) >= leaderturn.MaxBriefedTasks {
+				break
+			}
+			taskTitles = append(taskTitles, cutText(task.Title, leaderturn.MaxTaskTitleChars))
+		}
+	}
+	if len(state.Turns) > 0 {
+		last := state.Turns[len(state.Turns)-1]
+		briefDigest = cutText(last.BriefDigest, 64)
+		turnReason = cutText(last.Reason, leaderturn.MaxReasonChars)
+	}
+	return planSummary, taskTitles, briefDigest, turnReason
 }
 
 // cutText bounds a recorded reason. It is a rune-safe cut, so a message with

@@ -2,11 +2,13 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
 
@@ -76,6 +78,9 @@ func TestCreateRunsTheCodingHarness(t *testing.T) {
 	if _, ok := mounts[workspacePath]; !ok {
 		t.Fatalf("mounts = %v, want %s", mounts, workspacePath)
 	}
+	if _, found := env[envLessons]; found {
+		t.Fatal("coding run without lessons carried AGENTARCH_LESSONS")
+	}
 	volumes := volumesByName(t, object)
 	workspace, ok := volumes[volumeWorkspace]
 	if !ok {
@@ -103,6 +108,71 @@ func TestCreateWritesTheGitTokenOnlyToTheRunSecret(t *testing.T) {
 	stringData, _, _ := unstructured.NestedStringMap(secret.Object, "stringData")
 	if stringData[secretKeyGit] != "ghs_theinstallationtoken" {
 		t.Fatalf("Secret %s = %q, want the run token", secretKeyGit, stringData[secretKeyGit])
+	}
+}
+
+func testSelectedLesson() lesson.Selected {
+	return lesson.Selected{
+		Lesson: lesson.Lesson{
+			ID: "L-01J9Z6K3Q8", Workspace: "ws", Role: "writer",
+			Text: "Add the unknown-key test beside the loader change.",
+		},
+		Ref: lesson.LessonRef{
+			ID: "L-01J9Z6K3Q8", Digest: "digest-1",
+			SourceURL: "https://github.com/agentarchdev/agentarch/pull/1", ReviewedBy: "alice",
+		},
+		Text: "Add the unknown-key test beside the loader change.",
+	}
+}
+
+func TestCreateInjectsLessonsIntoACodingRun(t *testing.T) {
+	client := newFakeClient(t, templateObject())
+	adapter := newTestAdapter(t, client)
+	ctx := context.Background()
+	req := codingRequest()
+	req.Lessons = []lesson.Selected{testSelectedLesson()}
+	// A bundle environment entry with the reserved name must not shadow the
+	// adapter's injected value.
+	req.Env = append(req.Env, sandbox.EnvVar{Name: envLessons, Value: "bundle-value"})
+
+	if _, err := adapter.Create(ctx, req); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	object := mustGetSandbox(t, client)
+	env := envByName(t, agentContainer(t, object))
+	entry, ok := env[envLessons]
+	if !ok {
+		t.Fatal("coding run env has no AGENTARCH_LESSONS")
+	}
+	value, _ := entry["value"].(string)
+	if value == "" || value == "bundle-value" {
+		t.Fatalf("AGENTARCH_LESSONS = %q, want the adapter's JSON injection", value)
+	}
+	var decoded []lesson.Selected
+	if err := json.Unmarshal([]byte(value), &decoded); err != nil {
+		t.Fatalf("AGENTARCH_LESSONS is not valid JSON: %v (%q)", err, value)
+	}
+	if len(decoded) != 1 || decoded[0].Ref.ID != "L-01J9Z6K3Q8" ||
+		decoded[0].Text != testSelectedLesson().Text {
+		t.Fatalf("AGENTARCH_LESSONS = %+v, want the selected lesson", decoded)
+	}
+}
+
+func TestCreateOmitsLessonsForAShellRun(t *testing.T) {
+	client := newFakeClient(t, templateObject())
+	adapter := newTestAdapter(t, client)
+	ctx := context.Background()
+	req := codingRequest()
+	req.Kind = ""
+	req.Lessons = []lesson.Selected{testSelectedLesson()}
+
+	if _, err := adapter.Create(ctx, req); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	object := mustGetSandbox(t, client)
+	env := envByName(t, agentContainer(t, object))
+	if _, found := env[envLessons]; found {
+		t.Fatal("shell run carried AGENTARCH_LESSONS")
 	}
 }
 

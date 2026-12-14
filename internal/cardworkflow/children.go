@@ -389,16 +389,21 @@ func startChild(
 	})
 
 	var outcome StartRunOutcome
+	planSummary, taskTitles, briefDigest, turnReason := planContextForRun(*state)
 	err = workflow.ExecuteActivity(actx, (*Activities).StartRun, StartRunRequest{
-		Card:      childCard(in.Card, attached.Item),
-		Stage:     childStage(task, state.Stage, in),
-		Role:      task.Role,
-		Agent:     agent,
-		ClaimID:   state.ClaimID,
-		Parent:    state.ClaimID,
-		TaskKey:   task.Key,
-		BudgetUSD: amount,
-		Attempt:   currentAttempt(*state),
+		Card:        childCard(in.Card, attached.Item),
+		Stage:       childStage(task, state.Stage, in),
+		Role:        task.Role,
+		Agent:       agent,
+		ClaimID:     state.ClaimID,
+		Parent:      state.ClaimID,
+		TaskKey:     task.Key,
+		BudgetUSD:   amount,
+		Attempt:     currentAttempt(*state),
+		PlanSummary: planSummary,
+		TaskTitles:  taskTitles,
+		BriefDigest: briefDigest,
+		TurnReason:  turnReason,
 	}).Get(actx, &outcome)
 	if err != nil {
 		// Nothing is known: not a refusal, not a fact about what exists. The

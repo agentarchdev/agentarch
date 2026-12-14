@@ -6,11 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 )
 
@@ -185,6 +187,66 @@ func TestTurnRecordsItsSpendAndRevokesItsKey(t *testing.T) {
 	}
 	if result.Model != "deepseek-flash" {
 		t.Fatalf("model = %q, want the pinned model", result.Model)
+	}
+}
+
+// Lessons are user-message context: the user JSON carries the refs and text,
+// the system prompt and trusted instructions never contain them, and the turn
+// result records the cited refs and the lesson digest.
+func TestTurnPlacesLessonsInTheUserMessageOnly(t *testing.T) {
+	payload, _ := json.Marshal(validDecision())
+	server, seen := capturingServer(t, string(payload))
+	model, err := NewModel(ModelConfig{BaseURL: server.URL + "/v1", Client: server.Client()})
+	if err != nil {
+		t.Fatalf("NewModel() unexpected error: %v", err)
+	}
+	keys := &fakeKeys{spend: 0.005}
+	turn := &Turn{
+		Model: model, Keys: keys,
+		Boards: func(context.Context, string) (board.Board, error) {
+			return adapterBoard{fakeCardBoard{card: board.Card{Title: "Move the widget"}}}, nil
+		},
+	}
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	guidance := testLesson("L-GUIDANCE01", lesson.RoleLeader, "intake",
+		"Add the unknown-key test beside the loader change.")
+	req := testRequest()
+	req.Stage = "intake"
+	req.Lessons = []lesson.Lesson{guidance}
+	req.Now = now
+
+	result, err := turn.Run(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if result.Failure != FailureNone {
+		t.Fatalf("turn failed: %s: %s", result.Failure, result.Detail)
+	}
+	if len(seen.messages) != 2 {
+		t.Fatalf("messages = %+v, want system and user", seen.messages)
+	}
+	system, user := seen.messages[0], seen.messages[1]
+	if system.Role != "system" || !strings.Contains(system.Content, "workspace prompt: plan small") {
+		t.Fatalf("system message = %+v, want the trusted instructions", system)
+	}
+	if strings.Contains(system.Content, guidance.Text) || strings.Contains(system.Content, guidance.ID) {
+		t.Fatalf("lesson leaked into the system prompt: %s", system.Content)
+	}
+	if user.Role != "user" || !strings.Contains(user.Content, guidance.ID) ||
+		!strings.Contains(user.Content, guidance.Text) || !strings.Contains(user.Content, "alice") {
+		t.Fatalf("user message = %+v, want the lesson ref and text", user)
+	}
+	if len(result.Lessons) != 1 || result.Lessons[0].ID != guidance.ID ||
+		result.Lessons[0].Digest != guidance.Digest || result.Lessons[0].ReviewedBy != "alice" {
+		t.Fatalf("result lessons = %+v, want the cited ref", result.Lessons)
+	}
+	if result.LessonsDigest != lessonsDigest(NewBrief(BriefInput{
+		Lessons: req.Lessons, Role: lesson.RoleLeader, Stage: req.Stage, Now: now,
+	}).Lessons) {
+		t.Fatalf("lessons digest = %q, want the digest of the selected lessons", result.LessonsDigest)
+	}
+	if result.BriefDigest == "" || result.LessonsDigest == "" {
+		t.Fatalf("digests = brief %q lessons %q, want both recorded", result.BriefDigest, result.LessonsDigest)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 )
 
@@ -84,6 +85,12 @@ type TurnRequest struct {
 	Plan       *Plan
 	Decisions  []string
 	Notebook   []string
+	// Lessons is the pinned snapshot's lesson list. Stage, Policy and Now are
+	// the selection inputs the card workflow pins for this turn.
+	Lessons []lesson.Lesson
+	Stage   string
+	Policy  lesson.Policy
+	Now     time.Time
 }
 
 // Failure kinds a completed turn can report. They are values, not Go errors,
@@ -104,13 +111,15 @@ const (
 // TurnResult is what the workflow records. A turn that failed still reports its
 // spend, so an unreadable plan never hides a billable call.
 type TurnResult struct {
-	Decision    Decision
-	BriefDigest string
-	Model       string
-	KeyAlias    string
-	SpendUSD    float64
-	SpendKnown  bool
-	KeyRevoked  bool
+	Decision      Decision
+	BriefDigest   string
+	Lessons       []lesson.LessonRef
+	LessonsDigest string
+	Model         string
+	KeyAlias      string
+	SpendUSD      float64
+	SpendKnown    bool
+	KeyRevoked    bool
 	// SpendSource says where the priced figure came from: the key's own total,
 	// or the proxy's spend log once it booked the request.
 	SpendSource string
@@ -174,6 +183,10 @@ func (t *Turn) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 		return result, nil
 	}
 
+	stage := req.Stage
+	if stage == "" {
+		stage = req.Column
+	}
 	brief := NewBrief(BriefInput{
 		Charter: Charter{
 			Workspace:     req.Workspace,
@@ -195,8 +208,16 @@ func (t *Turn) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 		Budget:    req.Budget,
 		Decisions: req.Decisions,
 		Notebook:  req.Notebook,
+		Lessons:   req.Lessons,
+		Role:      lesson.RoleLeader,
+		Stage:     stage,
+		Now:       req.Now,
+		Policy:    req.Policy,
+		Logger:    t.Logger,
 	})
 	result.BriefDigest = digestOf(brief)
+	result.Lessons = briefRefs(brief.Lessons)
+	result.LessonsDigest = lessonsDigest(brief.Lessons)
 
 	if t.Keys == nil {
 		result.Failure = FailureKeys
@@ -343,6 +364,34 @@ func KeyAlias(claimID string, turnNumber int) string {
 // turns of one card apart without storing what the model read.
 func digestOf(brief Brief) string {
 	payload, err := json.Marshal(brief)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// briefRefs extracts the traceability references from the selected brief
+// lessons in selection order.
+func briefRefs(lessons []BriefLesson) []lesson.LessonRef {
+	if len(lessons) == 0 {
+		return nil
+	}
+	refs := make([]lesson.LessonRef, 0, len(lessons))
+	for _, item := range lessons {
+		refs = append(refs, item.Ref())
+	}
+	return refs
+}
+
+// lessonsDigest is a stable digest of the selected lessons and their text. It
+// is empty when the brief cited none, so a turn records no citation digest
+// when it had no lessons.
+func lessonsDigest(lessons []BriefLesson) string {
+	if len(lessons) == 0 {
+		return ""
+	}
+	payload, err := json.Marshal(lessons)
 	if err != nil {
 		return ""
 	}

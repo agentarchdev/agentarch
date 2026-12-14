@@ -36,6 +36,10 @@ const (
 	pullRequestPrefix = "agentarch-run: pull-request "
 	branchPrefix      = "agentarch-run: branch "
 	baseCommitPrefix  = "agentarch-run: base-commit "
+	// lessonsPrefix is the coding wrapper's traceability line, naming the
+	// lesson ids whose advisory section the wrapper rendered into the task
+	// file. The ids are comma-separated.
+	lessonsPrefix = "agentarch-run: lessons "
 	// artifactReadBound names the tail bound in the comment, so a reader
 	// knows the output exists but was too far back to read.
 	artifactReadBound = "1 MiB"
@@ -72,6 +76,9 @@ type Artifact struct {
 	// PullRequest is the draft pull request a coding run opened. It is nil
 	// for a shell run and for a coding run that produced none.
 	PullRequest *PullRequest
+	// Lessons are the lesson ids the coding wrapper printed in its traceability
+	// marker, in the order printed.
+	Lessons []string
 }
 
 // BuildArtifact extracts the final answer and the trace id from one pod log.
@@ -97,6 +104,7 @@ func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Art
 	// present on a failed run whose checks went red, so it is read before any
 	// answer handling.
 	artifact.PullRequest = pullRequestFromLog(head, tail)
+	artifact.Lessons = lessonsFromLog(head, tail)
 	if strings.TrimSpace(tail) == "" {
 		artifact.Absent = "the run pod's log is empty"
 		return artifact
@@ -169,6 +177,29 @@ func pullRequestFromLog(head, tail string) *PullRequest {
 		}
 	}
 	return pull
+}
+
+// lessonsFromLog reads the last lessons marker and splits its comma-separated
+// ids, dropping blanks and duplicates while keeping the printed order.
+func lessonsFromLog(head, tail string) []string {
+	value := lastMarker(tail, lessonsPrefix)
+	if value == "" {
+		value = lastMarker(head, lessonsPrefix)
+	}
+	if value == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var ids []string
+	for _, part := range strings.Split(value, ",") {
+		id := strings.TrimSpace(part)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 // lastMarker returns the last non-empty value of a `prefix value` line.

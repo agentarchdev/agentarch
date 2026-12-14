@@ -9,6 +9,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/handoff"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -48,6 +49,9 @@ type HandoffRequest struct {
 	// HumanColumns are the squad's human stage columns pinned at create. The
 	// handoff never moves a card out of one, whether the run started it or not.
 	HumanColumns []string `json:"human_columns,omitempty"`
+	// Lessons are the traceability refs the run cited, copied so the card
+	// comment and the API read agree.
+	Lessons []lesson.LessonRef `json:"lessons,omitempty"`
 }
 
 // HandoffOutcome is what the activity reports back, for the workflow log and
@@ -108,6 +112,16 @@ func handoffRequest(in Input, run runs.Run) HandoffRequest {
 	if len(in.HumanColumns) > 0 {
 		req.HumanColumns = append([]string(nil), in.HumanColumns...)
 	}
+	refs := run.Lessons
+	if len(refs) == 0 {
+		refs = in.LessonRefs
+	}
+	if len(refs) == 0 {
+		refs = lessonRefs(in.Lessons)
+	}
+	if len(refs) > 0 {
+		req.Lessons = append([]lesson.LessonRef(nil), refs...)
+	}
 	if in.Board != nil {
 		req.ProjectNumber = in.Board.ProjectNumber
 		req.SuccessColumn = in.Board.SuccessColumn
@@ -129,6 +143,7 @@ func (r HandoffRequest) toHandoff() handoff.Request {
 		PullRequest:   r.PullRequest,
 		StartedColumn: r.StartedColumn,
 		HumanColumns:  r.HumanColumns,
+		Lessons:       append([]lesson.LessonRef(nil), r.Lessons...),
 	}
 	// A run created before board settings were pinned has an empty project
 	// number and uses the deprecated ConfigMap fallback.
