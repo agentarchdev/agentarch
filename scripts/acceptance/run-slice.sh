@@ -2882,6 +2882,41 @@ retire_card() {
   delete_tracked_deliveries
 }
 
+# wait_boardroute_snapshot blocks until a delivery through the board-route index
+# starts a card pinned to the given snapshot version. The index follows the
+# published snapshots on the factory sync cadence, and each refresh reads every
+# allowed workspace over the shared Kubernetes client, so a fixed sleep stakes
+# the check on timing. The probe moves a throwaway item into a column the squad
+# does not configure: the card starts with the routed input and records a
+# comment, with no leader turn and no run. Each attempt needs a fresh item
+# because a card's input is fixed when its workflow first starts.
+wait_boardroute_snapshot() {
+  local want="$1" timeout="${2:-90}" deadline attempt=0
+  local item code version
+  deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    attempt=$((attempt + 1))
+    item="PVTI_routeprobe_${ACCEPT_STAMP}_${attempt}"
+    start_card_stub "$item" "routeprobe-$attempt" || return 1
+    code=$(deliver_move "$item" "Todo" "Done" "acceptance" "User" "routeprobe-$attempt")
+    if [ "$code" != 202 ]; then
+      fail "route probe delivery returned HTTP $code"
+      retire_card "$item"
+      return 1
+    fi
+    if wait_card_state "$item" '.policy_version // empty' 15; then
+      version=$(printf '%s' "$CARD_STATE" | jq -r '.policy_version // empty')
+      if [ "$version" = "$want" ]; then
+        retire_card "$item"
+        return 0
+      fi
+    fi
+    retire_card "$item"
+    sleep 1
+  done
+  return 1
+}
+
 # check_child_cards proves the materialization slice on a card the platform
 # itself turns into work: a delivery into the leader column, a plan, a child
 # card on the board, a child run that reaches succeeded through the gateway,
@@ -4397,7 +4432,7 @@ check_lesson_snapshot() {
   ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
   ensure_forward gateway agentgateway-system agentgateway "$GATEWAY_PORT:80" gateway || true
   local old_version base_brief base_lessons_digest child state coding_run code ids
-  local root="$ACCEPT_TMP/factory/ws-acceptance" tmpdir digest current lessons_json
+  local root="$ACCEPT_TMP/factory/ws-acceptance" tmpdir digest current lessons_json new_version
   local review_url="https://github.com/agentarchdev/agentarch/pull/101#pullrequestreview-501"
 
   # Baseline leader turn before any lesson exists in the source tree.
@@ -4491,8 +4526,15 @@ PY
     assert_eq "$(printf '%s' "$lessons_json" | jq -r --arg id "$lesson_name" '.[] | select(.id == $id) | .digest')" "$digest" \
       "snapshot digest of $lesson_name matches its file"
   done
-  # Let the board-route index reload the new snapshot.
-  sleep 4
+  # The board-route index follows the published snapshots on the sync cadence.
+  # Wait until a delivery through it is pinned to the new snapshot instead of
+  # assuming a fixed delay covers the refresh.
+  new_version=$(config_pointer_version "$WORKSPACE_ID")
+  if ! wait_boardroute_snapshot "$new_version" 120; then
+    fail "board-route index did not serve the lesson snapshot within 120s"
+    return 1
+  fi
+  pass "board-route index serves the lesson snapshot"
 
   # The next leader turn selects the leader lesson and records a changed brief.
   start_card_stub "$BOARD_LESSON_ITEM" lesson || return 1
