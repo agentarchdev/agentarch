@@ -266,6 +266,13 @@ func reserve(state *CardState, key string, usd float64, in Input, now time.Time)
 	if usd <= 0 {
 		return ChildRecord{}, false
 	}
+	// Fresh money means a fresh attempt: whatever a previous attempt left open
+	// is not this reservation's question.
+	if held := childByKey(*state, key); held != nil {
+		setChild(state, key, now, func(child *ChildRecord) {
+			child.Unresolved = false
+		})
+	}
 	if held := childByKey(*state, key); held != nil && held.countsCapacity() {
 		// The task already holds a reservation from an earlier attempt. Taking
 		// another would count the same money twice and let a second child spend
@@ -290,6 +297,8 @@ func charge(state *CardState, key, status, note string, spentUSD float64, now ti
 		child.Status = status
 		child.Released = true
 		child.ReservedUSD = 0
+		// The run answered: nothing is left for a person to reconcile.
+		child.Unresolved = false
 		child.SpentUSD += spentUSD
 		child.ReservedAt = time.Time{}
 		child.Deadline = time.Time{}
@@ -305,6 +314,8 @@ func release(state *CardState, key, status, note string, now time.Time) ChildRec
 		child.Status = status
 		child.Released = true
 		child.ReservedUSD = 0
+		// The money is back, so nothing is left for a person to reconcile.
+		child.Unresolved = false
 		child.ReservedAt = time.Time{}
 		child.Deadline = time.Time{}
 		child.Note = cutText(note, leaderturn.MaxReasonChars)

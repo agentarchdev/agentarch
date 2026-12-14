@@ -288,6 +288,82 @@ func TestAnUnreadableStartNeverReturnsItsReservedMoney(t *testing.T) {
 	}
 }
 
+// A start that lost its answer and then succeeded is a child like any other:
+// the flag the first failure set must clear when the start answers, or the card
+// skips the record forever and its finished run is never charged.
+func TestAFailedStartThatLaterSucceedsIsCharged(t *testing.T) {
+	previous := childPollInterval
+	childPollInterval = 5 * time.Second
+	t.Cleanup(func() { childPollInterval = previous })
+
+	card := newChildBoard()
+	projection := &fakeRuns{}
+	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
+	acts, creator, _ := childActivities(t, card, projection, decision)
+	in := childrenInput(4, 1)
+
+	// One full StartRun invocation fails: its five activity attempts each find
+	// a create that does not answer and a key that cannot be read.
+	creator.fail = activityRetries
+	creator.replayErr = errors.New("runcreate: the store is unavailable")
+	// The run the retry creates has already ended by the time the card reads it.
+	projection.set(helperRun(in, "impl"), runs.StatusSucceeded)
+
+	var sawHold bool
+	var samples []ChildRecord
+	queried := runQueryCardUntil(t, in, []CardEvent{event("d1", "intake")}, acts,
+		40*time.Second, 45*time.Second,
+		func(env *testsuite.TestWorkflowEnvironment) {
+			// The first invocation spends the activity's whole retry budget on
+			// failed creates before the card holds, so the hold sits between the
+			// first poll and the retry that succeeds.
+			for second := 6; second <= 14; second++ {
+				env.RegisterDelayedCallback(func() {
+					var state CardState
+					value, err := env.QueryWorkflow(QueryCard)
+					if err == nil {
+						err = value.Get(&state)
+					}
+					if err != nil {
+						t.Errorf("query during the hold: %v", err)
+						return
+					}
+					child := childByKey(state, "impl")
+					if child == nil {
+						return
+					}
+					samples = append(samples, *child)
+					if child.Unresolved && child.ReservedUSD == 0.1 {
+						sawHold = true
+					}
+				}, time.Duration(second)*time.Second)
+			}
+		})
+
+	if !sawHold {
+		t.Fatalf("the failed start never held, so the recovery was not exercised: %+v", samples)
+	}
+	child := childByKey(queried, "impl")
+	if child == nil {
+		t.Fatal("the child record was dropped")
+	}
+	if child.SpentUSD != 0.1 {
+		t.Fatalf("charged = %v, want the $0.10 reservation", child.SpentUSD)
+	}
+	if child.ReservedUSD != 0 || !child.Released {
+		t.Fatalf("child = %+v, want the reservation settled", child)
+	}
+	if child.Unresolved {
+		t.Fatalf("child = %+v, want the flag cleared once the start answered", child)
+	}
+	if child.Status != ChildSucceeded {
+		t.Fatalf("status = %q, want succeeded", child.Status)
+	}
+	if !strings.Contains(child.Note, "is charged") {
+		t.Fatalf("note = %q, want the charge recorded", child.Note)
+	}
+}
+
 // A record that is not marked running but names a live run is not an ended
 // child: the run is spending, so the reservation must survive the settlement
 // pass and the record is marked running so no second run starts for the task.

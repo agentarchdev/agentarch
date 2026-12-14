@@ -439,6 +439,9 @@ func startChild(
 			setChild(state, task.Key, now, func(record *ChildRecord) {
 				record.RunID = outcome.RunID
 				record.Status = ChildRunning
+				// The start answered: a person is no longer needed, and
+				// settlement must read this run when it ends.
+				record.Unresolved = false
 				record.Note = runHoldNote(*record, "run "+outcome.RunID+" started")
 			})
 			return nil
@@ -542,6 +545,9 @@ func holdUnresolved(state *CardState, key, runID, startKey, why string, now time
 func failStart(state *CardState, key, what string, err error, now time.Time) {
 	release(state, key, ChildWaiting, "", now)
 	setChild(state, key, now, func(record *ChildRecord) {
+		// A refusal or a failure with no run is an answer: nothing exists to
+		// reconcile, so the next attempt starts from a settled record.
+		record.Unresolved = false
 		record.Attempts++
 		switch {
 		case record.Attempts >= MaxChildStartAttempts:
