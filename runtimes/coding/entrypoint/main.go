@@ -13,7 +13,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 )
 
 func main() {
@@ -30,12 +32,22 @@ func main() {
 		fmt.Fprintf(os.Stderr, "coding harness: %v\n", err)
 		os.Exit(1)
 	}
+	writeResultMarkers(os.Stdout, result)
+}
+
+// writeResultMarkers prints the machine-readable lines the platform parses
+// from the pod log. The lessons marker is present only when the wrapper
+// rendered a lessons section.
+func writeResultMarkers(w io.Writer, result Result) {
 	if result.Summary != "" {
-		fmt.Fprintf(os.Stdout, "%s%s\n", ResultPrefix, result.Summary)
+		fmt.Fprintf(w, "%s%s\n", ResultPrefix, result.Summary)
 	}
-	fmt.Fprintf(os.Stdout, "%s%s\n", PullRequestPrefix, result.PullRequestURL)
-	fmt.Fprintf(os.Stdout, "%s%s\n", BranchPrefix, result.Branch)
-	fmt.Fprintf(os.Stdout, "%s%s\n", BaseCommitPrefix, result.BaseCommit)
+	fmt.Fprintf(w, "%s%s\n", PullRequestPrefix, result.PullRequestURL)
+	fmt.Fprintf(w, "%s%s\n", BranchPrefix, result.Branch)
+	fmt.Fprintf(w, "%s%s\n", BaseCommitPrefix, result.BaseCommit)
+	if len(result.Lessons) > 0 {
+		fmt.Fprintf(w, "%s%s\n", LessonsPrefix, strings.Join(result.Lessons, ","))
+	}
 }
 
 // Markers the platform parses from the pod log. They are the only channel
@@ -45,4 +57,5 @@ const (
 	PullRequestPrefix = "agentarch-run: pull-request "
 	BranchPrefix      = "agentarch-run: branch "
 	BaseCommitPrefix  = "agentarch-run: base-commit "
+	LessonsPrefix     = "agentarch-run: lessons "
 )

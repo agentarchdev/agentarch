@@ -13,6 +13,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 )
 
 // Signal names.
@@ -70,6 +71,12 @@ type Input struct {
 	// same snapshot as the squad, so the model that plans a card cannot change
 	// under it.
 	Leader LeaderSpec `json:"leader,omitempty"`
+	// Lessons is the pinned snapshot's validated lessons. It travels with the
+	// card so leader turns select from the same snapshot the card started on.
+	Lessons []lesson.Lesson `json:"lessons,omitempty"`
+	// Policy is the pinned workspace run policy, used to drop lesson text that
+	// contradicts the current bounds.
+	Policy *factory.Policy `json:"policy,omitempty"`
 	// State carries the bounded ledger across a ContinueAsNew handoff. The
 	// starter leaves it nil; only the workflow fills it in.
 	State *CardState `json:"state,omitempty"`
@@ -285,9 +292,11 @@ type TurnRecord struct {
 	SpendSource string `json:"spend_source,omitempty"`
 	// PromptTokens and CompletionTokens are what the provider reported. They
 	// stand in for the priced spend when the proxy has not booked it yet.
-	PromptTokens     int    `json:"prompt_tokens,omitempty"`
-	CompletionTokens int    `json:"completion_tokens,omitempty"`
-	BriefDigest      string `json:"brief_digest,omitempty"`
+	PromptTokens     int                `json:"prompt_tokens,omitempty"`
+	CompletionTokens int                `json:"completion_tokens,omitempty"`
+	BriefDigest      string             `json:"brief_digest,omitempty"`
+	Lessons          []lesson.LessonRef `json:"lessons,omitempty"`
+	LessonsDigest    string             `json:"lessons_digest,omitempty"`
 
 	PlanVersion int       `json:"plan_version,omitempty"`
 	Mirror      string    `json:"mirror,omitempty"`

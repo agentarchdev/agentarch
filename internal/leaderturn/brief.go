@@ -9,7 +9,13 @@
 // produces is carried by a workflow that may live for days.
 package leaderturn
 
-import "strings"
+import (
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/agentarchdev/agentarch/internal/lesson"
+)
 
 // Caps on the brief. Every field is cut to its cap before the call, so a large
 // card body or a long notebook cannot grow the prompt without a bound.
@@ -108,17 +114,43 @@ type TaskBrief struct {
 	Status string `json:"status,omitempty"`
 }
 
+// BriefLesson is one selected lesson as the leader sees it: the traceability
+// reference and the bounded advisory text. It is user-message context, never
+// part of the system prompt or the trusted instructions.
+type BriefLesson struct {
+	ID         string `json:"id"`
+	Digest     string `json:"digest"`
+	SourceURL  string `json:"source_url"`
+	RunID      string `json:"run_id,omitempty"`
+	ReviewID   string `json:"review_id,omitempty"`
+	ReviewedBy string `json:"reviewed_by,omitempty"`
+	Text       string `json:"text"`
+}
+
+// Ref returns the traceability reference carried by the brief lesson.
+func (l BriefLesson) Ref() lesson.LessonRef {
+	return lesson.LessonRef{
+		ID:         l.ID,
+		Digest:     l.Digest,
+		SourceURL:  l.SourceURL,
+		RunID:      l.RunID,
+		ReviewID:   l.ReviewID,
+		ReviewedBy: l.ReviewedBy,
+	}
+}
+
 // Brief is the whole context of one leader turn. It is a value: the turn builds
 // it, sends it, and keeps nothing.
 type Brief struct {
-	Charter   Charter    `json:"charter"`
-	Card      Card       `json:"card"`
-	Plan      *PlanBrief `json:"plan,omitempty"`
-	Roster    []Role     `json:"roster,omitempty"`
-	Limits    Limits     `json:"limits"`
-	Budget    Budget     `json:"budget"`
-	Decisions []string   `json:"decisions,omitempty"`
-	Notebook  []string   `json:"notebook,omitempty"`
+	Charter   Charter       `json:"charter"`
+	Card      Card          `json:"card"`
+	Plan      *PlanBrief    `json:"plan,omitempty"`
+	Roster    []Role        `json:"roster,omitempty"`
+	Limits    Limits        `json:"limits"`
+	Budget    Budget        `json:"budget"`
+	Decisions []string      `json:"decisions,omitempty"`
+	Notebook  []string      `json:"notebook,omitempty"`
+	Lessons   []BriefLesson `json:"lessons,omitempty"`
 }
 
 // BriefInput is what the workflow's ledger and one card read supply.
@@ -131,6 +163,19 @@ type BriefInput struct {
 	Budget    Budget
 	Decisions []string
 	Notebook  []string
+	// Lessons is the pinned snapshot's lesson list. NewBrief selects the
+	// eligible ones for Role, Stage, Policy and Now.
+	Lessons []lesson.Lesson
+	// Role is the role the turn serves; empty means the built-in leader role.
+	Role string
+	// Stage is the stage the turn serves, such as a configured column.
+	Stage string
+	// Now is the selection clock. Zero falls back to the current UTC time.
+	Now time.Time
+	// Policy carries the workspace bounds lesson texts are checked against.
+	Policy lesson.Policy
+	// Logger receives one line per dropped lesson for this brief. Nil is quiet.
+	Logger *slog.Logger
 }
 
 // NewBrief assembles a brief, cutting every field that came from a person or a
@@ -201,6 +246,46 @@ func NewBrief(in BriefInput) Brief {
 	}
 	for _, note := range in.Notebook[start:] {
 		brief.Notebook = append(brief.Notebook, cut(note, MaxReasonChars))
+	}
+
+	role := in.Role
+	if role == "" {
+		role = lesson.RoleLeader
+	}
+	stage := in.Stage
+	if stage == "" {
+		stage = in.Charter.Stage
+	}
+	now := in.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	selection := lesson.Select(lesson.Input{
+		Lessons: in.Lessons,
+		Role:    role,
+		Stage:   stage,
+		Now:     now,
+		Policy:  in.Policy,
+	})
+	logger := in.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	for _, dropped := range selection.Dropped {
+		logger.Info("lesson selection dropped a lesson",
+			"lesson_id", dropped.ID, "rule", dropped.Rule, "detail", dropped.Detail)
+	}
+	for _, selected := range selection.Lessons {
+		ref := selected.Ref
+		brief.Lessons = append(brief.Lessons, BriefLesson{
+			ID:         ref.ID,
+			Digest:     ref.Digest,
+			SourceURL:  ref.SourceURL,
+			RunID:      ref.RunID,
+			ReviewID:   ref.ReviewID,
+			ReviewedBy: ref.ReviewedBy,
+			Text:       selected.Text,
+		})
 	}
 	return brief
 }

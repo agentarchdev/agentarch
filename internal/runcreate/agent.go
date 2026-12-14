@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -38,6 +40,10 @@ type resolvedAgent struct {
 	// squad is the same snapshot's stage policy. A stage's on_failure is read
 	// from it at create, so the failure target is pinned with everything else.
 	squad *factory.Squad
+	// lessons and lessonRefs are the selected lessons from the pinned snapshot.
+	// The full selections travel to the wrapper; only the refs are public.
+	lessons    []lesson.Selected
+	lessonRefs []lesson.LessonRef
 }
 
 // boardConfig copies the workspace's board mapping into the run's start
@@ -164,12 +170,60 @@ func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent,
 			)}
 		}
 		resolved.repository = repository
+		resolved.lessons, resolved.lessonRefs = s.selectLessons(snapshot, req)
+		resolved.definition.Lessons = append([]lesson.Selected(nil), resolved.lessons...)
 	}
 	if req.Model != nil {
 		resolved.model = *req.Model
 		resolved.modelSource = "request"
 	}
 	return resolved, nil
+}
+
+// selectLessons chooses the coding run's lessons from the pinned snapshot.
+// The role comes from the request when the card supplied one, otherwise from
+// the unique squad member for the agent. A missing or ambiguous role selects
+// nothing: an empty squad must not fail a public create.
+func (s *Service) selectLessons(snapshot factory.Snapshot, req Request) ([]lesson.Selected, []lesson.LessonRef) {
+	if len(snapshot.Lessons) == 0 {
+		return nil, nil
+	}
+	role := strings.TrimSpace(req.Role)
+	if role == "" && snapshot.Squad != nil {
+		roles := make(map[string]bool)
+		for _, member := range snapshot.Squad.Members {
+			if member.Agent == req.Agent && strings.TrimSpace(member.Role) != "" {
+				roles[member.Role] = true
+			}
+		}
+		if len(roles) == 1 {
+			for only := range roles {
+				role = only
+			}
+		}
+	}
+	if role == "" {
+		return nil, nil
+	}
+	selection := lesson.Select(lesson.Input{
+		Lessons: snapshot.Lessons,
+		Role:    role,
+		Stage:   req.Stage,
+		Now:     time.Now().UTC(),
+		Policy:  snapshot.Settings.Policy.LessonPolicy(),
+	})
+	if s.deps.Logger != nil {
+		for _, dropped := range selection.Dropped {
+			s.deps.Logger.Info("lesson selection dropped a lesson",
+				"workspace_id", req.WorkspaceID,
+				"lesson_id", dropped.ID, "rule", dropped.Rule, "detail", dropped.Detail)
+		}
+	}
+	refs := make([]lesson.LessonRef, 0, len(selection.Lessons))
+	for _, selected := range selection.Lessons {
+		refs = append(refs, selected.Ref)
+	}
+	return selection.Lessons, refs
 }
 
 // resourcesFromFactory copies a bundle's resource profile into the run's

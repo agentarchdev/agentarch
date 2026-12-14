@@ -11,6 +11,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/claims"
 	"github.com/agentarchdev/agentarch/internal/handoff"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -115,6 +116,10 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		}
 		gitToken = token
 	}
+	lessons := in.Lessons
+	if len(lessons) == 0 {
+		lessons = in.Definition.Lessons
+	}
 	started := time.Now()
 	ref, err := a.Runtime.Create(ctx, sandbox.RunRequest{
 		RunID:           in.RunID,
@@ -140,6 +145,7 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		Repository:      in.Repository,
 		SkillsConfigMap: in.SkillsConfigMap,
 		MCPServers:      in.MCPServers,
+		Lessons:         append([]lesson.Selected(nil), lessons...),
 		Attributes: sandbox.Attributes{
 			WorkspaceID: in.WorkspaceID,
 			ProjectID:   in.ProjectID,

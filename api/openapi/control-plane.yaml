@@ -393,6 +393,46 @@ components:
             "request" when RunCreate.model overrode it.
         pull_request:
           $ref: '#/components/schemas/PullRequest'
+        lessons:
+          type: array
+          readOnly: true
+          description: |
+            Traceability references for the lessons this run cited from its
+            pinned snapshot. Read-only and absent from RunCreate; it carries
+            only the refs, never the lesson text or full record.
+          items:
+            $ref: '#/components/schemas/LessonRef'
+    LessonRef:
+      type: object
+      readOnly: true
+      description: |
+        The traceability reference for one lesson cited by a leader turn or a
+        coding run. It links the run back to the review that produced the
+        lesson. No create input sets it.
+      additionalProperties: false
+      required:
+        - id
+        - digest
+        - source_url
+      properties:
+        id:
+          type: string
+          description: The lesson id, L- followed by uppercase letters or digits.
+        digest:
+          type: string
+          description: The sha256 digest of the lesson file.
+        source_url:
+          type: string
+          description: The review or approval URL the lesson came from.
+        run_id:
+          type: string
+          description: The run the source review was for.
+        review_id:
+          type: string
+          description: The review that produced the lesson.
+        reviewed_by:
+          type: string
+          description: The reviewer whose review produced the lesson.
     PullRequest:
       type: object
       readOnly: true

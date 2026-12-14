@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 )
 
 func snapshot(workspace, project string, withSquad bool) factory.Snapshot {
@@ -46,6 +48,43 @@ func TestBuildPinsTheLeaderAgent(t *testing.T) {
 	if entry.Leader.Name != "lead" || entry.Leader.Model != "deepseek-flash" ||
 		entry.Leader.Instructions != "plan the card" {
 		t.Fatalf("entry.Leader = %+v, want the pinned leader agent", entry.Leader)
+	}
+}
+
+// The snapshot's lessons and policy travel with the route to the card, and
+// the slice is copied so a later snapshot edit cannot change the index entry.
+func TestBuildCarriesLessonsAndPolicy(t *testing.T) {
+	snap := snapshot("ws-a", "7", true)
+	never := 2400
+	budget := 1.5
+	snap.Settings.Policy = &factory.Policy{
+		Timeout:   &factory.TimeoutPolicy{DefaultSeconds: &never, MaxSeconds: &never},
+		BudgetUSD: &factory.BudgetPolicy{Default: &budget, Max: &budget},
+	}
+	snap.Lessons = []lesson.Lesson{{
+		ID: "L-TEST000001", Workspace: "ws-a", Role: "leader",
+		Text: "Prefer a test beside the loader change.", CreatedAt: time.Now().UTC(),
+		ExpiresAt: time.Now().Add(time.Hour),
+	}}
+
+	index, err := Build("github", []factory.Snapshot{snap})
+	if err != nil {
+		t.Fatalf("Build() unexpected error: %v", err)
+	}
+	entry, ok := index.Lookup("github", "7")
+	if !ok {
+		t.Fatal("project 7 has no route")
+	}
+	if len(entry.Lessons) != 1 || entry.Lessons[0].ID != "L-TEST000001" {
+		t.Fatalf("entry.Lessons = %+v, want the snapshot's lesson", entry.Lessons)
+	}
+	if entry.Policy == nil || entry.Policy.Timeout == nil ||
+		*entry.Policy.Timeout.DefaultSeconds != 2400 {
+		t.Fatalf("entry.Policy = %+v, want the snapshot's policy", entry.Policy)
+	}
+	snap.Lessons[0].ID = "L-CHANGED001"
+	if entry.Lessons[0].ID != "L-TEST000001" {
+		t.Fatal("entry.Lessons aliases the snapshot slice")
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	sdkworkflow "go.temporal.io/sdk/workflow"
 
 	"github.com/agentarchdev/agentarch/internal/handoff"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -123,11 +124,24 @@ type Input struct {
 	CardTitle string `json:"card_title,omitempty"`
 	CardBody  string `json:"card_body,omitempty"`
 	CardURL   string `json:"card_url,omitempty"`
+	// Lessons are the full lessons selected at create, carried to CreateRun and
+	// the coding wrapper's AGENTARCH_LESSONS. LessonRefs are the traceability
+	// refs the public run read and handoff carry.
+	Lessons    []lesson.Selected  `json:"lessons,omitempty"`
+	LessonRefs []lesson.LessonRef `json:"lesson_refs,omitempty"`
 }
 
 // InputFromRequest builds the workflow input from the control plane's start
 // request.
 func InputFromRequest(req runs.StartRequest) Input {
+	lessons := req.Lessons
+	if len(lessons) == 0 {
+		lessons = req.Run.Definition.Lessons
+	}
+	refs := req.Run.Lessons
+	if len(refs) == 0 {
+		refs = lessonRefs(lessons)
+	}
 	return Input{
 		RunID:           req.Run.ID,
 		WorkspaceID:     req.Run.WorkspaceID,
@@ -159,7 +173,21 @@ func InputFromRequest(req runs.StartRequest) Input {
 		ClaimID:         req.Run.ClaimID,
 		Parent:          req.Run.Parent,
 		Attempt:         req.Run.Attempt,
+		Lessons:         append([]lesson.Selected(nil), lessons...),
+		LessonRefs:      append([]lesson.LessonRef(nil), refs...),
 	}
+}
+
+// lessonRefs extracts the refs from selected lessons in selection order.
+func lessonRefs(lessons []lesson.Selected) []lesson.LessonRef {
+	if len(lessons) == 0 {
+		return nil
+	}
+	refs := make([]lesson.LessonRef, 0, len(lessons))
+	for _, selected := range lessons {
+		refs = append(refs, selected.Ref)
+	}
+	return refs
 }
 
 // Lifetime bounds the Sandbox's life and its claims. The Sandbox and claims
@@ -172,6 +200,10 @@ func (in Input) Lifetime() time.Duration {
 }
 
 func (in Input) run() runs.Run {
+	refs := in.LessonRefs
+	if len(refs) == 0 {
+		refs = lessonRefs(in.Lessons)
+	}
 	return runs.Run{
 		ID:             in.RunID,
 		WorkspaceID:    in.WorkspaceID,
@@ -197,6 +229,7 @@ func (in Input) run() runs.Run {
 		ClaimID:        in.ClaimID,
 		Parent:         in.Parent,
 		Attempt:        in.Attempt,
+		Lessons:        append([]lesson.LessonRef(nil), refs...),
 	}
 }
 

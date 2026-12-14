@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 )
 
@@ -139,6 +140,10 @@ type AgentConfig struct {
 	// MaxExecutionSeconds is the platform-owned cap a coding bundle declares.
 	MaxExecutionSeconds int        `json:"max_execution_seconds,omitempty"`
 	Resources           *Resources `json:"resources,omitempty"`
+	// Lessons are the lessons selected for this run from the pinned snapshot.
+	// They travel to the coding wrapper as the advisory task-file section and
+	// AGENTARCH_LESSONS; they are not part of the public run read.
+	Lessons []lesson.Selected `json:"lessons,omitempty"`
 }
 
 // Coding reports whether the resolved agent runs a coding harness.
@@ -197,6 +202,17 @@ type Run struct {
 	// PullRequest is the draft pull request a coding run opened. It is
 	// read-only and absent until the run's artifact is read.
 	PullRequest *PullRequest `json:"pull_request,omitempty"`
+	// Lessons are the traceability references for the lessons this run cited.
+	// They are read-only: no create input sets them, and the public read shows
+	// the refs without the lesson text or full record.
+	Lessons []lesson.LessonRef `json:"lessons,omitempty"`
+	// PlanSummary, TaskTitles, BriefDigest and TurnReason are bounded plan
+	// context copied from CardState at StartRun. They are stored in run
+	// metadata from P3 and are never part of the public run read.
+	PlanSummary string   `json:"-"`
+	TaskTitles  []string `json:"-"`
+	BriefDigest string   `json:"-"`
+	TurnReason  string   `json:"-"`
 }
 
 // Creation is the outcome of a create attempt.
@@ -301,6 +317,10 @@ type StartRequest struct {
 	// Repository is the owner/name a coding run clones. It is platform
 	// configuration; a team file cannot name one.
 	Repository string
+	// Lessons are the full selected lessons for the run. The workflow copies
+	// them into sandbox.RunRequest.Lessons, and the run record carries only
+	// their refs in Run.Lessons.
+	Lessons []lesson.Selected
 }
 
 // BoardConfig is a workspace's board mapping copied into a run at create.

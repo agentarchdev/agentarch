@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 )
 
@@ -115,6 +116,10 @@ type RunRequest struct {
 	// Skills are the skill names the agent selected. Empty leaves the
 	// template's stub behavior.
 	Skills []string
+	// Lessons are the lessons selected for a coding run from the pinned
+	// snapshot. The adapter JSON-encodes them into the reserved
+	// AGENTARCH_LESSONS variable and only for coding runs.
+	Lessons []lesson.Selected
 	// SkillsConfigMap is the immutable ConfigMap mounted at /skills, already
 	// pinned to the run's snapshot version.
 	SkillsConfigMap string

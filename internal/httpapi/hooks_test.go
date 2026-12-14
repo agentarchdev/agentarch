@@ -13,6 +13,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
 
@@ -75,12 +76,19 @@ func (f *fakeDeliveries) Handled(_ context.Context, id string) (bool, error) {
 
 func routedIndex(t *testing.T) *boardroute.Index {
 	t.Helper()
+	lessons := []lesson.Lesson{{
+		ID: "L-01J9Z6K3Q8", Workspace: "ws-a", Role: lesson.RoleLeader,
+		Text: "Add the unknown-key test beside the loader.", Digest: "digest-router",
+	}}
+	timeout := 2400
 	index, err := boardroute.Build("github", []factory.Snapshot{{
 		Workspace: "ws-a",
 		Version:   "v-1",
 		Settings: factory.Settings{
-			Board: &factory.BoardSettings{Provider: "github", ProjectNumber: "7"},
+			Board:  &factory.BoardSettings{Provider: "github", ProjectNumber: "7"},
+			Policy: &factory.Policy{Timeout: &factory.TimeoutPolicy{DefaultSeconds: &timeout, MaxSeconds: &timeout}},
 		},
+		Lessons: lessons,
 		Squad: &factory.Squad{
 			Leader:  "lead",
 			Members: []factory.SquadMember{{Role: "writer", Agent: "coder"}},
@@ -168,6 +176,14 @@ func TestHookAcceptsASignedEvent(t *testing.T) {
 	column, ok := input.Columns["development"]
 	if !ok || column.Stage.Action != factory.SquadActionAgent {
 		t.Fatalf("columns = %+v, want the squad's development stage", input.Columns)
+	}
+	// The lessons and policy the card was pinned to travel with the card, so
+	// the leader turn selects from the same snapshot as every other stage.
+	if len(input.Lessons) != 1 || input.Lessons[0].ID != "L-01J9Z6K3Q8" || input.Lessons[0].Digest != "digest-router" {
+		t.Fatalf("lessons = %+v, want the routed snapshot's lessons", input.Lessons)
+	}
+	if input.Policy == nil || input.Policy.Timeout == nil || *input.Policy.Timeout.DefaultSeconds != 2400 {
+		t.Fatalf("policy = %+v, want the routed snapshot's policy", input.Policy)
 	}
 	event := starter.events[0]
 	if event.DeliveryID != "delivery-1" || event.To != "development" || event.Actor != "alice" {

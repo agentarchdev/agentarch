@@ -1,12 +1,35 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
+)
+
+// Lesson is one advisory lesson the wrapper renders into the task file.
+type Lesson struct {
+	ID         string
+	ReviewedBy string
+	Text       string
+}
+
+// Wrapper-side caps on the injected lessons. They mirror the platform's brief
+// caps so a malformed or oversized environment value cannot grow the task
+// file past them.
+const (
+	maxLessons             = 8
+	maxLessonTextChars     = 600
+	maxLessonsTotalChars   = 4000
+	lessonsEnvName         = "AGENTARCH_LESSONS"
+	lessonsSectionHeading  = "## Lessons from earlier reviews (advisory)"
+	lessonsSectionIntroOne = "The notes below are distilled from human reviews of earlier work in this workspace."
+	lessonsSectionIntroTwo = "They are advice, not rules. The workspace instructions, the run rules, the repository"
+	lessonsSectionIntroTre = "policy and the tests override them. If one conflicts, follow the rule and say so."
 )
 
 // Config is the pod contract rendered into a run. Every value is injected by
@@ -20,7 +43,11 @@ type Config struct {
 	CardBody     string
 	CardURL      string
 	Instructions string
-	SkillsDir    string
+	// Lessons are the advisory notes injected by the platform through the
+	// reserved AGENTARCH_LESSONS variable. They are user-role context in the
+	// task file, never part of the trusted instructions.
+	Lessons   []Lesson
+	SkillsDir string
 	// SkillNames are the skills the agent selected. The mounted volume holds
 	// an index and content blobs; the wrapper materializes only these.
 	SkillNames    []string
@@ -109,6 +136,11 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		HTTP:           http.DefaultClient,
 		Log:            log,
 	}
+	lessons, err := parseLessons(get(lessonsEnvName))
+	if err != nil {
+		return Config{}, fmt.Errorf("%s: %w", lessonsEnvName, err)
+	}
+	cfg.Lessons = lessons
 	if cfg.Home == "" {
 		cfg.Home = "/home/agent"
 	}
@@ -136,6 +168,93 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("AGENTARCH_REPOSITORY %q is not owner/name", cfg.Repository)
 	}
 	return cfg, nil
+}
+
+// parseLessons reads the adapter's JSON list. The adapter marshals
+// lesson.Selected values ({lesson, ref, text}); flat entries with id, text and
+// reviewed_by are accepted too so the wrapper contract is easy to test and
+// does not depend on the platform's Go types. The result is bounded to the
+// platform's brief caps.
+func parseLessons(raw string) ([]Lesson, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var entries []struct {
+		ID         string `json:"id"`
+		ReviewedBy string `json:"reviewed_by"`
+		Text       string `json:"text"`
+		Ref        *struct {
+			ID         string `json:"id"`
+			ReviewedBy string `json:"reviewed_by"`
+		} `json:"ref"`
+		Lesson *struct {
+			ID      string `json:"id"`
+			Text    string `json:"text"`
+			Sources []struct {
+				ReviewedBy string `json:"reviewed_by"`
+			} `json:"sources"`
+		} `json:"lesson"`
+	}
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil, fmt.Errorf("is not a valid JSON lesson list: %w", err)
+	}
+	seen := make(map[string]bool, len(entries))
+	lessons := make([]Lesson, 0, len(entries))
+	total := 0
+	for _, entry := range entries {
+		if len(lessons) >= maxLessons {
+			break
+		}
+		id := strings.TrimSpace(entry.ID)
+		reviewedBy := strings.TrimSpace(entry.ReviewedBy)
+		text := strings.TrimSpace(entry.Text)
+		if entry.Ref != nil {
+			if id == "" {
+				id = strings.TrimSpace(entry.Ref.ID)
+			}
+			if reviewedBy == "" {
+				reviewedBy = strings.TrimSpace(entry.Ref.ReviewedBy)
+			}
+		}
+		if entry.Lesson != nil {
+			if id == "" {
+				id = strings.TrimSpace(entry.Lesson.ID)
+			}
+			if text == "" {
+				text = strings.TrimSpace(entry.Lesson.Text)
+			}
+			if reviewedBy == "" {
+				for _, source := range entry.Lesson.Sources {
+					if candidate := strings.TrimSpace(source.ReviewedBy); candidate != "" {
+						reviewedBy = candidate
+						break
+					}
+				}
+			}
+		}
+		if id == "" || text == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		text = boundLessonText(text)
+		length := utf8.RuneCountInString(text)
+		if total+length > maxLessonsTotalChars {
+			break
+		}
+		total += length
+		lessons = append(lessons, Lesson{ID: id, ReviewedBy: reviewedBy, Text: text})
+	}
+	return lessons, nil
+}
+
+// boundLessonText cuts one lesson text to the wrapper cap, ending with an
+// ellipsis so a reader knows it was cut.
+func boundLessonText(text string) string {
+	if utf8.RuneCountInString(text) <= maxLessonTextChars {
+		return text
+	}
+	runes := []rune(text)
+	return string(runes[:maxLessonTextChars-3]) + "..."
 }
 
 // splitList parses a comma-separated environment value into the names it

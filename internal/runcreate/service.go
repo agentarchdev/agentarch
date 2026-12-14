@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -88,6 +89,13 @@ type Request struct {
 	// resolves the stage's on_failure from the current snapshot, which is what a
 	// public create gets.
 	FailureColumn string
+	// PlanSummary, TaskTitles, BriefDigest and TurnReason are bounded plan
+	// context the card workflow copies from CardState at StartRun. They are
+	// stored in run metadata from P3 and never appear in the public run read.
+	PlanSummary string
+	TaskTitles  []string
+	BriefDigest string
+	TurnReason  string
 }
 
 // Result is a created or replayed run and the metric label for it.
@@ -359,6 +367,13 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		ClaimID:    req.ClaimID,
 		Attempt:    req.Attempt,
 		ApprovedBy: req.ApprovedBy,
+		Lessons:    append([]lesson.LessonRef(nil), resolved.lessonRefs...),
+		// Bounded plan context is stored in run metadata from P3; the fields
+		// stay hidden from the public run read.
+		PlanSummary: req.PlanSummary,
+		TaskTitles:  append([]string(nil), req.TaskTitles...),
+		BriefDigest: req.BriefDigest,
+		TurnReason:  req.TurnReason,
 	}
 
 	// The key is minted before the pod exists, so it gets the Sandbox lifetime
@@ -432,6 +447,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			SkillsConfigMap: resolved.skillsConfigMap,
 			MCPServers:      resolved.mcpServers,
 			Repository:      resolved.repository,
+			Lessons:         append([]lesson.Selected(nil), resolved.lessons...),
 		}); err != nil {
 			// No workflow will own this key, so revoke it now. Only drop the
 			// record once the key is gone: an unrecovered key must stay

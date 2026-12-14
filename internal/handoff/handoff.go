@@ -21,6 +21,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/board/githubapp"
 	"github.com/agentarchdev/agentarch/internal/boardconfig"
+	"github.com/agentarchdev/agentarch/internal/lesson"
 )
 
 // ProviderGitHub is the only provider this slice supports.
@@ -72,6 +73,9 @@ type Request struct {
 	// Coding marks a run that implements a card and may open a pull request.
 	// It changes the "no pull request" sentence, not the move or the marker.
 	Coding bool
+	// Lessons are the traceability refs for the lessons the run cited. The
+	// workflow carries them so the comment names each id and reviewer.
+	Lessons []lesson.LessonRef
 	// PullRequest is the draft pull request the run opened, when one exists.
 	// It is read back from the wrapper's marker by the workflow.
 	PullRequest *PullRequest
@@ -211,6 +215,13 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 		// The workflow records the marker in Run.PullRequest; a caller that
 		// did not pass it still gets the line from the same log read.
 		req.PullRequest = req.Artifact.PullRequest
+	}
+	if len(req.Lessons) == 0 && len(req.Artifact.Lessons) > 0 {
+		// A caller that did not carry the refs still gets the ids from the
+		// marker. Reviewed-by is only known from the refs.
+		for _, id := range req.Artifact.Lessons {
+			req.Lessons = append(req.Lessons, lesson.LessonRef{ID: id})
+		}
 	}
 
 	// Credential minting stays retryable: GitHub answers 5xx for a busy
@@ -467,6 +478,9 @@ func Body(req Request) string {
 	if req.PullRequest != nil && req.PullRequest.URL != "" {
 		fmt.Fprintf(&b, "- Pull request: <%s>\n", req.PullRequest.URL)
 	}
+	if line := lessonsLine(req); line != "" {
+		fmt.Fprintf(&b, "- Lessons: %s\n", line)
+	}
 	if req.Artifact.Answer != "" {
 		b.WriteString("\n")
 		b.WriteString(artifactBlock(req.Artifact))
@@ -484,4 +498,28 @@ func Body(req Request) string {
 		fmt.Fprintf(&b, "- Trace: <%s>\n", req.Artifact.TraceURL)
 	}
 	return b.String()
+}
+
+// lessonsLine formats the cited lessons for the one-line comment trace. Each
+// entry names its id and, when the ref carries it, the reviewer.
+func lessonsLine(req Request) string {
+	refs := req.Lessons
+	if len(refs) == 0 {
+		for _, id := range req.Artifact.Lessons {
+			refs = append(refs, lesson.LessonRef{ID: id})
+		}
+	}
+	parts := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		id := strings.TrimSpace(ref.ID)
+		if id == "" {
+			continue
+		}
+		if reviewer := strings.TrimSpace(ref.ReviewedBy); reviewer != "" {
+			parts = append(parts, fmt.Sprintf("%s (reviewed by %s)", id, reviewer))
+		} else {
+			parts = append(parts, id)
+		}
+	}
+	return strings.Join(parts, ", ")
 }

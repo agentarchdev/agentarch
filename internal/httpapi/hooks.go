@@ -132,6 +132,8 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 			Model:        entry.Leader.Model,
 			Instructions: entry.Leader.Instructions,
 		},
+		Lessons: entry.Lessons,
+		Policy:  entry.Policy,
 	}
 	if err := deps.CardStarter.SignalWithStart(r.Context(), input, result.Event); err != nil {
 		h.hookError(r, "signal card workflow failed", err)

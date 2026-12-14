@@ -474,6 +474,13 @@ func TestRunStatusMatrix(t *testing.T) {
 			idempotent: "idem-1", wantStatus: http.StatusUnprocessableEntity,
 		},
 		{
+			name: "create with caller lessons returns 422", method: "POST", path: "/v1/runs",
+			token: userToken,
+			body: `{"workspace_id":"ws","project_id":"p","spec_id":"s","agent":"a","model":"m",` +
+				`"lessons":[{"id":"L-01J9Z6K3Q8","digest":"d","source_url":"https://example.test"}]}`,
+			idempotent: "idem-1", wantStatus: http.StatusUnprocessableEntity,
+		},
+		{
 			name: "create without workspace returns 422", method: "POST", path: "/v1/runs",
 			token:      userToken,
 			body:       `{"project_id":"p","spec_id":"s","agent":"a","model":"m"}`,
