@@ -10,11 +10,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
+
+// CardResolver resolves one workspace's read-only card reader, matching the
+// board.CardReader seam the lesson activities use. Nil is a conservative
+// fallback: the hook still writes the terminal record without fabricating a
+// card URL from refs.
+type CardResolver func(ctx context.Context, workspace string) (board.CardReader, error)
 
 // LessonStarter starts the lesson loop's workflows. Both methods must use a
 // deterministic workflow id derived from rejectionID:
@@ -242,7 +249,8 @@ func (h *handlers) githubPullHook(w http.ResponseWriter, r *http.Request) {
 
 	if resolveRole(meta, snapshot) == "" {
 		if writer, ok := deps.Rejections.(rejectionRecordWriter); ok {
-			record := buildRoleUnresolvedRecord(result, class, meta, signal)
+			cardURL := h.resolveUnresolvedCardURL(r.Context(), meta, signal.RejectionID)
+			record := buildRoleUnresolvedRecord(result, class, meta, signal, cardURL)
 			if _, err := writer.RecordRejection(r.Context(), record); err != nil {
 				h.hookError(r, "record role-unresolved rejection failed", err)
 				writeProblem(w, r, http.StatusInternalServerError, "could not record the rejection")
@@ -297,7 +305,19 @@ func dismissalRecorded(ctx context.Context, store RejectionSignalRecorder, signa
 		return false, nil
 	}
 	key := rejection.SignalKey(signal.EventKey(), rejection.SignalActionDismissed)
-	existing, err := reader.GetSignal(ctx, key)
+	var (
+		existing rejection.Signal
+		err      error
+	)
+	// Prefer the explicit action read so a stored submitted signal (which
+	// shares the rejection id) can never satisfy or hide the dismissal check.
+	if byAction, ok := store.(interface {
+		GetSignalForAction(ctx context.Context, eventKey, action string) (rejection.Signal, error)
+	}); ok {
+		existing, err = byAction.GetSignalForAction(ctx, signal.EventKey(), rejection.SignalActionDismissed)
+	} else {
+		existing, err = reader.GetSignal(ctx, key)
+	}
 	if errors.Is(err, rejection.ErrNotFound) {
 		return false, nil
 	}
@@ -368,24 +388,7 @@ func resolveRole(meta runmeta.Record, snapshot factory.Snapshot) string {
 	if role := strings.TrimSpace(meta.Role); role != "" {
 		return role
 	}
-	if snapshot.Squad == nil || strings.TrimSpace(meta.Agent) == "" {
-		return ""
-	}
-	roles := map[string]struct{}{}
-	for _, member := range snapshot.Squad.Members {
-		if strings.TrimSpace(member.Agent) == strings.TrimSpace(meta.Agent) {
-			if role := strings.TrimSpace(member.Role); role != "" {
-				roles[role] = struct{}{}
-			}
-		}
-	}
-	if len(roles) != 1 {
-		return ""
-	}
-	for only := range roles {
-		return only
-	}
-	return ""
+	return snapshot.RoleForAgent(meta.Agent)
 }
 
 func buildRoleUnresolvedRecord(
@@ -393,6 +396,7 @@ func buildRoleUnresolvedRecord(
 	class webhook.PullClassification,
 	meta runmeta.Record,
 	signal rejection.Signal,
+	cardURL string,
 ) rejection.Record {
 	trigger := rejection.TriggerPRChangesRequested
 	switch class.Kind {
@@ -410,7 +414,7 @@ func buildRoleUnresolvedRecord(
 		RunID:         meta.RunID,
 		ClaimID:       meta.ClaimID,
 		Stage:         meta.Stage,
-		Card:          cardString(meta),
+		Card:          rejection.SanitizeURL(cardURL),
 		PullRequest:   pullURL(result),
 		DeliveryID:    signal.DeliveryID,
 		ReviewedBy:    signal.Reviewer,
@@ -425,12 +429,59 @@ func buildRoleUnresolvedRecord(
 	return record
 }
 
-// cardString returns only a resolved card URL. Card references
-// (card_provider/card_project/card_item) are not URLs and are never fabricated
-// into one: P4 resolves the URL through CardReader from the run metadata refs
-// and records it on its rejection record/evidence.
-func cardString(meta runmeta.Record) string {
-	return strings.TrimSpace(meta.CardURL)
+// resolveUnresolvedCardURL resolves the card URL best-effort for the hook's
+// immediate role_unresolved record. Production run metadata stores card refs
+// with an empty URL, so the URL is read through the CardReader seam. A read
+// failure, missing resolver or malformed reference falls back to an already
+// resolved metadata URL (sanitized and bounded) and never invents a URL from
+// refs; the required terminal record and 202 response still happen.
+func (h *handlers) resolveUnresolvedCardURL(ctx context.Context, meta runmeta.Record, rejectionID string) string {
+	fallback := rejection.SanitizeURL(meta.CardURL)
+	provider := strings.TrimSpace(meta.CardProvider)
+	project := strings.TrimSpace(meta.CardProject)
+	item := strings.TrimSpace(meta.CardItem)
+	if provider == "" && project == "" && item == "" {
+		return fallback
+	}
+	if project == "" || item == "" {
+		h.logCardURLWarning("card reference is incomplete; card URL not resolved", rejectionID, meta.Workspace, nil)
+		return fallback
+	}
+	if provider != "" && !strings.EqualFold(provider, "github") {
+		h.logCardURLWarning("card provider has no reader; card URL not resolved", rejectionID, meta.Workspace, nil)
+		return fallback
+	}
+	if h == nil || h.deps.Cards == nil {
+		return fallback
+	}
+	reader, err := h.deps.Cards(ctx, meta.Workspace)
+	if err != nil {
+		h.logCardURLWarning("card reader could not be resolved", rejectionID, meta.Workspace, err)
+		return fallback
+	}
+	if reader == nil {
+		return fallback
+	}
+	card, err := reader.ReadCard(ctx, board.ItemRef{Board: project, Item: item})
+	if err != nil {
+		h.logCardURLWarning("card could not be read; card URL not resolved", rejectionID, meta.Workspace, err)
+		return fallback
+	}
+	if cardURL := rejection.SanitizeURL(card.URL); cardURL != "" {
+		return cardURL
+	}
+	return fallback
+}
+
+func (h *handlers) logCardURLWarning(message, rejectionID, workspace string, cause error) {
+	if h == nil || h.deps.Logger == nil {
+		return
+	}
+	attrs := []any{"rejection_id", rejectionID, "workspace", workspace}
+	if cause != nil {
+		attrs = append(attrs, "error", cause)
+	}
+	h.deps.Logger.Warn(message, attrs...)
 }
 
 func pullURL(result webhook.PullResult) string {

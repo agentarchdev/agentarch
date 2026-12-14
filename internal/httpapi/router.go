@@ -100,6 +100,10 @@ type Deps struct {
 	// account) that must never count as human reviewers, even when GitHub
 	// types them as User. Configured from GITHUB_BOARD_LOGINS.
 	BoardLogins []string
+	// Cards resolves a workspace's read-only card reader. The pull hook uses
+	// it best-effort to resolve the card URL on a role-unresolved rejection
+	// record; nil is a conservative fallback that never fabricates a URL.
+	Cards CardResolver
 }
 
 // New builds the run API router. Register /healthz and /version on the

@@ -426,3 +426,38 @@ func TestAppTokenSourceRequiresConfiguredCredentials(t *testing.T) {
 		t.Fatal("Token() accepted a malformed repository")
 	}
 }
+
+func TestClientReadsPullRequestWideReviewComments(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.RequestURI())
+		if r.URL.Path != "/repos/o/r/pulls/9/comments" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("page") {
+		case "1":
+			w.Header().Set("Link", fmt.Sprintf(`<%s%s?per_page=100&page=2>; rel="next"`, "http://"+r.Host, r.URL.Path))
+			_, _ = io.WriteString(w, `[{"id":11,"body":"old review comment","pull_request_review_id":100,"created_at":"2026-12-13T15:50:00Z","user":{"login":"alice","type":"User"}}]`)
+		case "2":
+			_, _ = io.WriteString(w, `[{"id":22,"body":"newer review comment","pull_request_review_id":200,"created_at":"2026-12-13T16:10:00Z","user":{"login":"bob","type":"User"}}]`)
+		default:
+			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := NewWithEndpoint(server.URL, &recordingTokenSource{token: "read-token"}, server.Client())
+	comments, err := client.PullRequestReviewComments(context.Background(), "ws", "o/r", 9)
+	if err != nil {
+		t.Fatalf("PullRequestReviewComments() unexpected error: %v", err)
+	}
+	if len(paths) != 2 || !strings.Contains(paths[1], "page=2") {
+		t.Fatalf("requested pages = %v, want two pages", paths)
+	}
+	if len(comments) != 2 || comments[0].ID != 11 || comments[0].PullRequestReviewID != 100 ||
+		comments[1].ID != 22 || comments[1].Body != "newer review comment" {
+		t.Fatalf("PullRequestReviewComments() = %+v", comments)
+	}
+}
