@@ -18,6 +18,15 @@ import (
 // the worker for a dismissed review's retirement.
 const LessonRetireWorkflowName = "LessonRetireWorkflow"
 
+// Retirement waits a bounded time for an in-flight LessonWorkflow to finish or
+// for a publish outcome to appear before deciding whether a draft PR exists.
+const (
+	retireWaitTimeout  = 4 * time.Minute
+	retirePollInterval = 5 * time.Second
+)
+
+var errLessonWorkflowStillRunning = errors.New("lesson workflow is still running")
+
 // RetireStore is the create-only retirement record seam. rejection.K8s
 // satisfies it; tests use an in-memory fake.
 type RetireStore interface {
@@ -73,10 +82,12 @@ type LessonRetireResult struct {
 }
 
 // LessonRetireWorkflow retires a lesson candidate after a review dismissal.
-// It reads the dismissal signal and prior outcomes, asks the publisher to
-// close an open unmerged draft PR if one exists, records one create-only
-// retire record, and ends. It never merges or deletes a file, and a replay
-// returns the first record without calling the publisher again.
+// It reads the dismissal signal and prior outcomes, waits (bounded) for an
+// in-flight lesson workflow, asks the publisher to close an open unmerged
+// draft PR if one exists, records one create-only retire record, and ends. It
+// never merges or deletes a file. A stored no_candidate or failed record is
+// re-checked on replay so it cannot hide a draft PR opened by a late publish;
+// a retired record returns without calling the publisher again.
 func LessonRetireWorkflow(ctx workflow.Context, input LessonWorkflowInput) (LessonRetireResult, error) {
 	id := strings.TrimSpace(input.RejectionID)
 	if id == "" {
@@ -92,18 +103,49 @@ func LessonRetireWorkflow(ctx workflow.Context, input LessonWorkflowInput) (Less
 			MaximumAttempts:    maxActivityAttempts,
 		},
 	})
+	retireCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout:    retireActivityStartToClose,
+		ScheduleToCloseTimeout: activityScheduleToClose,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    30 * time.Second,
+			MaximumAttempts:    maxActivityAttempts,
+		},
+	})
 
 	var acts *Activities
 	var existing ReadRetireResult
 	if err := workflow.ExecuteActivity(ctx, acts.GetLessonRetire, ReadRetireRequest{RejectionID: id}).Get(ctx, &existing); err != nil {
 		return LessonRetireResult{}, fmt.Errorf("lessonturn: read retire record for %q: %w", id, err)
 	}
-	if existing.Found {
+	if existing.Found && existing.Record.Status != rejection.RetireStatusNoCandidate &&
+		existing.Record.Status != rejection.RetireStatusFailed {
 		return retireResultFromRecord(id, existing.Record)
+	}
+	if existing.Found {
+		// A create-only no_candidate or failed record must not hide a draft PR
+		// that a racing publish opened after the first retirement check or a
+		// transient failure. Re-run the check without writing a second record;
+		// keep the original no_candidate result when nothing changed, otherwise
+		// return the healing result.
+		var healed RetireCandidateResult
+		if err := workflow.ExecuteActivity(retireCtx, acts.RetireLessonCandidate, RetireRequest{RejectionID: id}).Get(retireCtx, &healed); err != nil {
+			return LessonRetireResult{}, fmt.Errorf("lessonturn: recheck retire candidate %q: %w", id, err)
+		}
+		if healed.Record.RejectionID != id {
+			return LessonRetireResult{}, fmt.Errorf("lessonturn: retire activity returned rejection %q for %q",
+				healed.Record.RejectionID, id)
+		}
+		if healed.Record.Status == rejection.RetireStatusNoCandidate &&
+			existing.Record.Status == rejection.RetireStatusNoCandidate {
+			return retireResultFromRecord(id, existing.Record)
+		}
+		return retireResultFromRecord(id, healed.Record)
 	}
 
 	var retired RetireCandidateResult
-	if err := workflow.ExecuteActivity(ctx, acts.RetireLessonCandidate, RetireRequest{RejectionID: id}).Get(ctx, &retired); err != nil {
+	if err := workflow.ExecuteActivity(retireCtx, acts.RetireLessonCandidate, RetireRequest{RejectionID: id}).Get(retireCtx, &retired); err != nil {
 		return LessonRetireResult{}, fmt.Errorf("lessonturn: retire candidate %q: %w", id, err)
 	}
 	if retired.Record.RejectionID != id {
@@ -209,6 +251,23 @@ func (a *Activities) RetireLessonCandidate(ctx context.Context, req RetireReques
 	if a.Outcomes == nil {
 		return RetireCandidateResult{}, errors.New("lessonturn: outcome store is not configured")
 	}
+	if a.PublishOutcomes == nil {
+		return RetireCandidateResult{}, errors.New("lessonturn: publish outcome store is not configured")
+	}
+	// Do not conclude no_candidate while the lesson workflow for this
+	// rejection is still running. Wait (bounded) for that workflow to reach a
+	// terminal state or for a publish outcome to appear, then read the
+	// outcomes again so a draft PR created during the wait is retired.
+	if err := a.waitForLessonWorkflow(ctx, id); err != nil {
+		if errors.Is(err, errLessonWorkflowStillRunning) {
+			return a.retireRecordResult(id, reviewID, rejection.RetireStatusFailed, "",
+				fmt.Sprintf("lesson candidate for %s was not retired: the lesson workflow is still running", id),
+				a.now())
+		}
+		return RetireCandidateResult{}, fmt.Errorf("lessonturn: wait for lesson workflow %q: %w", id, err)
+	}
+	now = a.now()
+
 	turn, err := a.Outcomes.GetOutcome(ctx, id)
 	if err != nil && !errors.Is(err, rejection.ErrNotFound) {
 		return RetireCandidateResult{}, fmt.Errorf("lessonturn: read turn outcome %q: %w", id, err)
@@ -220,18 +279,11 @@ func (a *Activities) RetireLessonCandidate(ctx context.Context, req RetireReques
 
 	prNumber := 0
 	prURL := ""
-	if a.PublishOutcomes == nil {
-		return RetireCandidateResult{}, errors.New("lessonturn: publish outcome store is not configured")
+	publishOutcome, found, err := a.readPublishOutcome(ctx, id)
+	if err != nil {
+		return RetireCandidateResult{}, err
 	}
-	publishOutcome, err := a.PublishOutcomes.GetPublishOutcome(ctx, id)
-	if err != nil && !errors.Is(err, rejection.ErrNotFound) {
-		return RetireCandidateResult{}, fmt.Errorf("lessonturn: read publish outcome %q: %w", id, err)
-	}
-	if err == nil {
-		if publishOutcome.RejectionID != id {
-			return RetireCandidateResult{}, fmt.Errorf("lessonturn: publish outcome holds rejection %q for %q",
-				publishOutcome.RejectionID, id)
-		}
+	if found {
 		prNumber = publishOutcome.PRNumber
 		prURL = publishOutcome.PRURL
 	}
@@ -269,6 +321,84 @@ func (a *Activities) RetireLessonCandidate(ctx context.Context, req RetireReques
 		}
 	}
 	return a.retireRecordResult(id, reviewID, status, firstNonEmpty(retired.PRURL, prURL), message, now)
+}
+
+// waitForLessonWorkflow waits a bounded time for a running lesson workflow to
+// finish or for its publish outcome to appear. A missing workflow (dismissal
+// before submission) returns immediately. If the wait bound expires while the
+// workflow is still running it returns errLessonWorkflowStillRunning so the
+// caller records failed rather than a false no_candidate.
+func (a *Activities) waitForLessonWorkflow(ctx context.Context, id string) error {
+	if a.LessonWorkflowRunning == nil {
+		return errors.New("lessonturn: lesson workflow state reader is not configured")
+	}
+	timeout := a.RetireWaitTimeout
+	if timeout <= 0 {
+		timeout = retireWaitTimeout
+	}
+	interval := a.RetirePollInterval
+	if interval <= 0 {
+		interval = retirePollInterval
+	}
+	polls := int(timeout / interval)
+	if polls < 1 {
+		polls = 1
+	}
+	for i := 0; i <= polls; i++ {
+		_, found, err := a.readPublishOutcome(ctx, id)
+		if err != nil {
+			return err
+		}
+		if found {
+			return nil
+		}
+		running, err := a.LessonWorkflowRunning(ctx, id)
+		if err != nil {
+			return fmt.Errorf("lessonturn: read lesson workflow state for %q: %w", id, err)
+		}
+		if !running {
+			return nil
+		}
+		if i >= polls {
+			return errLessonWorkflowStillRunning
+		}
+		if err := a.sleep(ctx, interval); err != nil {
+			return err
+		}
+	}
+	return errLessonWorkflowStillRunning
+}
+
+func (a *Activities) readPublishOutcome(
+	ctx context.Context, id string,
+) (rejection.PublishOutcome, bool, error) {
+	outcome, err := a.PublishOutcomes.GetPublishOutcome(ctx, id)
+	if err != nil {
+		if errors.Is(err, rejection.ErrNotFound) {
+			return rejection.PublishOutcome{}, false, nil
+		}
+		return rejection.PublishOutcome{}, false,
+			fmt.Errorf("lessonturn: read publish outcome %q: %w", id, err)
+	}
+	if outcome.RejectionID != id {
+		return rejection.PublishOutcome{}, false,
+			fmt.Errorf("lessonturn: publish outcome holds rejection %q for %q", outcome.RejectionID, id)
+	}
+	return outcome, true, nil
+}
+
+func (a *Activities) sleep(ctx context.Context, d time.Duration) error {
+	if a.Sleep != nil {
+		return a.Sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (a *Activities) retireRecordResult(

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,11 +49,168 @@ func TestLessonRetireWorkflowBeforePublishRecordsNoCandidate(t *testing.T) {
 	if replay.Status != rejection.RetireStatusNoCandidate || replay.Message != result.Message {
 		t.Fatalf("replay = %+v, want original result %+v", replay, result)
 	}
-	if got := len(f.publisher.retireCalls()); got != 1 {
-		t.Fatalf("retire calls after replay = %d, want 1", got)
+	if got := len(f.publisher.retireCalls()); got != 2 {
+		t.Fatalf("retire calls after replay = %d, want 2 (stored no_candidate is rechecked)", got)
 	}
 	if f.retires.count() != 1 {
 		t.Fatalf("retire records after replay = %d, want 1", f.retires.count())
+	}
+}
+
+func TestLessonRetireWorkflowStoredNoCandidateRechecksLateDraft(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.store.putSignal(testDismissedSignal(signal, testNow.Add(-time.Minute)))
+	if _, err := f.retires.RecordRetire(context.Background(), rejection.RetireRecord{
+		RejectionID: signal.RejectionID, ReviewID: testReviewID,
+		Status: rejection.RetireStatusNoCandidate, Message: "earlier no candidate",
+		At: testNow.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("seed retire record: %v", err)
+	}
+	prURL := "https://github.com/agentarchdev/agentarch-config/pull/9"
+	if _, err := f.publishes.RecordPublishOutcome(context.Background(), rejection.PublishOutcome{
+		RejectionID: signal.RejectionID,
+		Status:      rejection.PublishStatusPublished,
+		Mode:        rejection.PublishModeCreated,
+		LessonID:    "L-0123456789ABCDEF",
+		Path:        testWorkspace + "/lessons/L-0123456789ABCDEF.yaml",
+		PRURL:       prURL,
+		PRNumber:    9,
+		Branch:      "agentarch/lesson-" + signal.RejectionID,
+		Message:     "published lesson in draft pull request #9",
+		At:          testNow.Add(-30 * time.Minute),
+	}); err != nil {
+		t.Fatalf("seed publish outcome: %v", err)
+	}
+	f.publisher.retireResult = lessonpublish.RetireResult{
+		Status:  lessonpublish.RetireStatusRetired,
+		PRURL:   prURL,
+		Message: lessonpublish.WithdrawnMessage,
+	}
+
+	result, err := executeLessonRetireWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonRetireWorkflow() error: %v", err)
+	}
+	if result.Status != rejection.RetireStatusRetired || result.PRURL != prURL ||
+		result.Message != lessonpublish.WithdrawnMessage {
+		t.Fatalf("result = %+v, want retired after healing a late draft", result)
+	}
+	calls := f.publisher.retireCalls()
+	if len(calls) != 1 || calls[0].PRNumber != 9 || calls[0].PRURL != prURL {
+		t.Fatalf("retire calls = %+v, want one close for PR #9", calls)
+	}
+	if f.retires.count() != 1 {
+		t.Fatalf("retire records = %d, want the create-only record unchanged", f.retires.count())
+	}
+}
+
+func TestLessonRetireWorkflowWaitsForPublishOutcomeBeforeClosing(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.store.putSignal(testDismissedSignal(signal, testNow.Add(-time.Minute)))
+	f.lessonState.running = true
+	prURL := "https://github.com/agentarchdev/agentarch-config/pull/9"
+	var once sync.Once
+	f.acts.Sleep = func(context.Context, time.Duration) error {
+		once.Do(func() {
+			if _, err := f.publishes.RecordPublishOutcome(context.Background(), rejection.PublishOutcome{
+				RejectionID: signal.RejectionID,
+				Status:      rejection.PublishStatusPublished,
+				Mode:        rejection.PublishModeCreated,
+				LessonID:    "L-0123456789ABCDEF",
+				Path:        testWorkspace + "/lessons/L-0123456789ABCDEF.yaml",
+				PRURL:       prURL,
+				PRNumber:    9,
+				Branch:      "agentarch/lesson-" + signal.RejectionID,
+				Message:     "published lesson in draft pull request #9",
+				At:          testNow,
+			}); err != nil {
+				t.Errorf("seed publish outcome: %v", err)
+			}
+		})
+		return nil
+	}
+	f.publisher.retireResult = lessonpublish.RetireResult{
+		Status:  lessonpublish.RetireStatusRetired,
+		PRURL:   prURL,
+		Message: lessonpublish.WithdrawnMessage,
+	}
+
+	result, err := executeLessonRetireWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonRetireWorkflow() error: %v", err)
+	}
+	if result.Status != rejection.RetireStatusRetired || result.PRURL != prURL {
+		t.Fatalf("result = %+v, want retired once the publish outcome appeared", result)
+	}
+	if f.lessonState.callCount() == 0 {
+		t.Fatal("retirement did not wait for the running lesson workflow")
+	}
+	calls := f.publisher.retireCalls()
+	if len(calls) != 1 || calls[0].PRNumber != 9 || calls[0].PRURL != prURL {
+		t.Fatalf("retire calls = %+v, want close for PR #9 from the appeared outcome", calls)
+	}
+}
+
+func TestLessonRetireWorkflowStoredFailedRechecksLateDraft(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.store.putSignal(testDismissedSignal(signal, testNow.Add(-time.Minute)))
+	if _, err := f.retires.RecordRetire(context.Background(), rejection.RetireRecord{
+		RejectionID: signal.RejectionID, ReviewID: testReviewID,
+		Status: rejection.RetireStatusFailed, Message: "earlier github error",
+		At: testNow.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("seed retire record: %v", err)
+	}
+	prURL := "https://github.com/agentarchdev/agentarch-config/pull/9"
+	f.publisher.retireResult = lessonpublish.RetireResult{
+		Status: lessonpublish.RetireStatusRetired, PRURL: prURL,
+		Message: lessonpublish.WithdrawnMessage,
+	}
+
+	result, err := executeLessonRetireWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonRetireWorkflow() error: %v", err)
+	}
+	if result.Status != rejection.RetireStatusRetired || result.PRURL != prURL {
+		t.Fatalf("result = %+v, want retired on recheck after stored failed", result)
+	}
+	if calls := f.publisher.retireCalls(); len(calls) != 1 {
+		t.Fatalf("retire calls = %d, want one recheck", len(calls))
+	}
+}
+
+func TestLessonRetireWorkflowStillRunningAfterBoundRecordsFailedNotNoCandidate(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.store.putSignal(testDismissedSignal(signal, testNow.Add(-time.Minute)))
+	f.lessonState.running = true
+
+	result, err := executeLessonRetireWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonRetireWorkflow() error: %v", err)
+	}
+	if result.Status != rejection.RetireStatusFailed ||
+		!strings.Contains(result.Message, "still running") {
+		t.Fatalf("result = %+v, want failed while lesson workflow still running", result)
+	}
+	if f.lessonState.callCount() == 0 {
+		t.Fatal("retirement did not poll the running lesson workflow")
+	}
+	if calls := f.publisher.retireCalls(); len(calls) != 0 {
+		t.Fatalf("retire calls = %+v, want none while lesson workflow still running", calls)
+	}
+	record, ok := f.retires.record(signal.RejectionID)
+	if !ok || record.Status != rejection.RetireStatusFailed ||
+		record.Status == rejection.RetireStatusNoCandidate {
+		t.Fatalf("retire record = %+v, want failed and never no_candidate", record)
 	}
 }
 

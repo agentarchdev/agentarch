@@ -1,6 +1,7 @@
 package lessonturn
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -16,22 +17,23 @@ import (
 )
 
 type workflowFixture struct {
-	store     *memRejections
-	outcomes  *memOutcomes
-	publishes *memPublishOutcomes
-	retires   *memRetires
-	publisher *fakePublisher
-	meta      *fakeRunMeta
-	fac       *fakeFactory
-	pr        *fakePR
-	cards     *fakeCards
-	board     *fakeBoard
-	acts      *Activities
-	turn      *Turn
-	keys      *fakeLessonKeys
-	capture   *lessonCapture
-	signal    rejection.Signal
-	card      runmeta.CardRef
+	store       *memRejections
+	outcomes    *memOutcomes
+	publishes   *memPublishOutcomes
+	retires     *memRetires
+	publisher   *fakePublisher
+	lessonState *fakeLessonWorkflowState
+	meta        *fakeRunMeta
+	fac         *fakeFactory
+	pr          *fakePR
+	cards       *fakeCards
+	board       *fakeBoard
+	acts        *Activities
+	turn        *Turn
+	keys        *fakeLessonKeys
+	capture     *lessonCapture
+	signal      rejection.Signal
+	card        runmeta.CardRef
 }
 
 func newWorkflowFixture(t *testing.T, signal rejection.Signal, meta runmeta.Record, snap *factory.Snapshot) *workflowFixture {
@@ -55,25 +57,30 @@ func newWorkflowFixture(t *testing.T, signal rejection.Signal, meta runmeta.Reco
 	publishes := newMemPublishOutcomes()
 	retires := newMemRetires()
 	publisher := newFakePublisher()
+	lessonState := &fakeLessonWorkflowState{}
 	acts := &Activities{
-		Rejections:      store,
-		Outcomes:        outcomes,
-		RunMeta:         metaStore,
-		Factory:         factoryStore,
-		PRRead:          pr,
-		Boards:          boardResolverFor(boardAdapter, nil),
-		Cards:           cardResolverFor(cards, nil),
-		BoardLogins:     []string{"agentarch-board"},
-		Publisher:       publisher,
-		PublishOutcomes: publishes,
-		RetireOutcomes:  retires,
-		Now:             func() time.Time { return testNow },
+		Rejections:            store,
+		Outcomes:              outcomes,
+		RunMeta:               metaStore,
+		Factory:               factoryStore,
+		PRRead:                pr,
+		Boards:                boardResolverFor(boardAdapter, nil),
+		Cards:                 cardResolverFor(cards, nil),
+		BoardLogins:           []string{"agentarch-board"},
+		Publisher:             publisher,
+		PublishOutcomes:       publishes,
+		RetireOutcomes:        retires,
+		LessonWorkflowRunning: lessonState.Running,
+		RetireWaitTimeout:     100 * time.Millisecond,
+		RetirePollInterval:    10 * time.Millisecond,
+		Sleep:                 func(context.Context, time.Duration) error { return nil },
+		Now:                   func() time.Time { return testNow },
 	}
 	keys := &fakeLessonKeys{spend: 0.0123}
 	turn, capture := newTurnForTest(t, validNoopAnswer, keys, func() time.Time { return testNow })
 	return &workflowFixture{
 		store: store, outcomes: outcomes, publishes: publishes, retires: retires,
-		publisher: publisher, meta: metaStore, fac: factoryStore, pr: pr,
+		publisher: publisher, lessonState: lessonState, meta: metaStore, fac: factoryStore, pr: pr,
 		cards: cards, board: boardAdapter, acts: acts, turn: turn, keys: keys,
 		capture: capture, signal: signal, card: card,
 	}

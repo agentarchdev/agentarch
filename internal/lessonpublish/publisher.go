@@ -98,11 +98,19 @@ type RetireResult struct {
 	Message string `json:"message,omitempty"`
 }
 
+// DismissalCheck reports whether an explicit review dismissal is recorded for
+// a rejection. Publish re-reads it immediately before the first remote write
+// and again after creating the draft PR. A nil check fails closed.
+type DismissalCheck func(ctx context.Context, rejectionID string) (bool, error)
+
 // Publisher turns a validated candidate into at most one draft lesson PR.
 type Publisher struct {
 	Client     *Client
 	Repository string
 	Now        func() time.Time
+	// Dismissed is the explicit dismissal check used by Publish. It must be
+	// wired in production; a nil check fails closed before any write.
+	Dismissed DismissalCheck
 }
 
 func (p *Publisher) repository() string {
@@ -123,14 +131,32 @@ func (p *Publisher) now(input time.Time) time.Time {
 }
 
 func (p *Publisher) failure(lessonID string, err error) Result {
-	message := fmt.Sprintf("lesson candidate %s was not published: %v", lessonID, err)
-	if errors.Is(err, lessonapp.ErrNotConfigured) {
-		message = fmt.Sprintf(
-			"lesson candidate %s was not published: the configuration repository token is not configured",
-			lessonID,
-		)
+	return Result{
+		Status:   StatusFailed,
+		LessonID: lessonID,
+		Message:  fmt.Sprintf("lesson candidate %s was not published: %v", lessonID, err),
 	}
-	return Result{Status: StatusFailed, LessonID: lessonID, Message: message}
+}
+
+func (p *Publisher) dismissed(ctx context.Context, rejectionID string) (bool, error) {
+	if p == nil || p.Dismissed == nil {
+		return false, errors.New("lessonpublish: review dismissal check is not configured")
+	}
+	dismissed, err := p.Dismissed(ctx, rejectionID)
+	if err != nil {
+		return false, err
+	}
+	return dismissed, nil
+}
+
+func appendWithdrawn(body string) string {
+	if strings.Contains(body, WithdrawnMessage) {
+		return body
+	}
+	if strings.TrimSpace(body) == "" {
+		return WithdrawnMessage
+	}
+	return strings.TrimRight(body, "\n") + "\n\n" + WithdrawnMessage
 }
 
 // Publish validates the candidate against the configuration repository's
@@ -184,20 +210,83 @@ func (p *Publisher) Publish(ctx context.Context, in Input) (Result, error) {
 			Status: StatusRejected, LessonID: id, Path: plan.path, Message: rejectionMessage,
 		}, nil
 	}
+	// Re-read the explicit dismissal signal immediately before the first
+	// remote write. A dismissal that arrived during the reads stops the
+	// publish with no branch, file or pull request.
+	dismissed, err := p.dismissed(ctx, in.RejectionID)
+	if err != nil {
+		return p.failure(id, fmt.Errorf("check review dismissal: %w", err)), nil
+	}
+	if dismissed {
+		return Result{
+			Status:   StatusRejected,
+			LessonID: plan.lessonID,
+			Path:     plan.path,
+			Branch:   branch,
+			Message:  fmt.Sprintf("lesson candidate %s was not published: review was dismissed", plan.lessonID),
+		}, nil
+	}
 	if err := p.Client.CreateBranch(ctx, repository, branch, headSHA); err != nil {
 		return p.failure(id, err), nil
 	}
 	if err := p.Client.PutFile(ctx, repository, branch, plan.path, plan.commitMessage, plan.content, plan.sha); err != nil {
 		return p.failure(id, err), nil
 	}
+	body := BuildPRBody(in, plan.lessonID)
 	pr, err := p.Client.CreateDraftPR(ctx, repository, CreateDraftPRInput{
 		Title: PRTitle(in.Text),
-		Body:  BuildPRBody(in, plan.lessonID),
+		Body:  body,
 		Head:  branch,
 		Base:  defaultBranch,
 	})
 	if err != nil {
 		return p.failure(id, err), nil
+	}
+	// Re-read the dismissal after creating the draft PR. A dismissal that
+	// raced the write closes the just-created draft instead of leaving an
+	// open orphan for a dismissed review.
+	dismissed, err = p.dismissed(ctx, in.RejectionID)
+	if err != nil {
+		return Result{
+			Status:   StatusFailed,
+			LessonID: plan.lessonID,
+			Path:     plan.path,
+			PRURL:    pr.HTMLURL,
+			PRNumber: pr.Number,
+			Branch:   branch,
+			Message: fmt.Sprintf(
+				"lesson candidate %s was not published: check review dismissal after creating draft pull request #%d: %v",
+				plan.lessonID, pr.Number, err,
+			),
+		}, nil
+	}
+	if dismissed {
+		if closeErr := p.Client.CloseDraftPR(ctx, repository, pr.Number, appendWithdrawn(body)); closeErr != nil {
+			return Result{
+				Status:   StatusFailed,
+				LessonID: plan.lessonID,
+				Path:     plan.path,
+				PRURL:    pr.HTMLURL,
+				PRNumber: pr.Number,
+				Branch:   branch,
+				Message: fmt.Sprintf(
+					"lesson candidate %s was not published: review was dismissed but closing draft pull request #%d failed: %v",
+					plan.lessonID, pr.Number, closeErr,
+				),
+			}, nil
+		}
+		return Result{
+			Status:   StatusRejected,
+			LessonID: plan.lessonID,
+			Path:     plan.path,
+			PRURL:    pr.HTMLURL,
+			PRNumber: pr.Number,
+			Branch:   branch,
+			Message: fmt.Sprintf(
+				"lesson candidate %s was not published: review was dismissed and draft pull request #%d was closed",
+				plan.lessonID, pr.Number,
+			),
+		}, nil
 	}
 	return Result{
 		Status:   StatusPublished,
@@ -230,12 +319,6 @@ func (p *Publisher) Retire(ctx context.Context, in RetireInput) (RetireResult, e
 	}
 	open, err := p.Client.ListOpenPRs(ctx, p.repository())
 	if err != nil {
-		if errors.Is(err, lessonapp.ErrNotConfigured) {
-			return RetireResult{
-				Status:  RetireStatusFailed,
-				Message: fmt.Sprintf("lesson candidate for %s was not retired: the configuration repository token is not configured", id),
-			}, nil
-		}
 		return RetireResult{
 			Status:  RetireStatusFailed,
 			Message: fmt.Sprintf("lesson candidate for %s was not retired: %v", id, err),
@@ -246,6 +329,16 @@ func (p *Publisher) Retire(ctx context.Context, in RetireInput) (RetireResult, e
 	if in.PRNumber > 0 {
 		for i := range open {
 			if open[i].Number == in.PRNumber {
+				if !matchOpenPR(open[i], id, branch) {
+					return RetireResult{
+						Status: RetireStatusFailed,
+						PRURL:  open[i].HTMLURL,
+						Message: fmt.Sprintf(
+							"lesson candidate for %s was not retired: pull request #%d does not match the rejection",
+							id, in.PRNumber,
+						),
+					}, nil
+				}
 				target = &open[i]
 				break
 			}
@@ -286,14 +379,7 @@ func (p *Publisher) Retire(ctx context.Context, in RetireInput) (RetireResult, e
 			Message: fmt.Sprintf("pull request #%d is not a draft; left open", target.Number),
 		}, nil
 	}
-	body := target.Body
-	if !strings.Contains(body, WithdrawnMessage) {
-		if strings.TrimSpace(body) == "" {
-			body = WithdrawnMessage
-		} else {
-			body = strings.TrimRight(body, "\n") + "\n\n" + WithdrawnMessage
-		}
-	}
+	body := appendWithdrawn(target.Body)
 	if err := p.Client.CloseDraftPR(ctx, p.repository(), target.Number, body); err != nil {
 		return RetireResult{
 			Status:  RetireStatusFailed,

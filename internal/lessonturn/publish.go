@@ -83,6 +83,29 @@ func (a *Activities) PublishLesson(ctx context.Context, req PublishLessonRequest
 	if err != nil {
 		return PublishLessonResult{}, err
 	}
+	// Re-read the explicit dismissal before asking the publisher to write.
+	// The publisher repeats this check immediately before its first remote
+	// write and again after creating the draft PR; this early stop keeps a
+	// dismissal visible before publish from reaching the publisher at all.
+	if a.Rejections == nil {
+		return PublishLessonResult{}, errors.New("lessonturn: rejection store is not configured")
+	}
+	dismissed, err := DismissalChecker{Rejections: a.Rejections}.Dismissed(ctx, id)
+	if err != nil {
+		outcome, outcomeErr := failedPublishOutcome(id,
+			fmt.Sprintf("lesson candidate %s was not published: check review dismissal: %v", id, err), now)
+		if outcomeErr != nil {
+			return PublishLessonResult{}, outcomeErr
+		}
+		return PublishLessonResult{Outcome: outcome}, nil
+	}
+	if dismissed {
+		outcome, outcomeErr := dismissedPublishOutcome(id, now)
+		if outcomeErr != nil {
+			return PublishLessonResult{}, outcomeErr
+		}
+		return PublishLessonResult{Outcome: outcome}, nil
+	}
 	result, publishErr := a.Publisher.Publish(ctx, input)
 	if publishErr != nil {
 		outcome, outcomeErr := failedPublishOutcome(id,
@@ -202,6 +225,25 @@ func failedPublishOutcome(id, message string, at time.Time) (rejection.PublishOu
 	}
 	if err := outcome.Validate(); err != nil {
 		return rejection.PublishOutcome{}, fmt.Errorf("lessonturn: failed publish outcome for %q is invalid: %w", id, err)
+	}
+	return outcome, nil
+}
+
+func dismissedPublishOutcome(id string, at time.Time) (rejection.PublishOutcome, error) {
+	lessonID, err := lessonpublish.LessonID(id)
+	label := lessonID
+	if err != nil || strings.TrimSpace(label) == "" {
+		label = id
+	}
+	outcome := rejection.PublishOutcome{
+		RejectionID: id,
+		Status:      rejection.PublishStatusRejected,
+		LessonID:    lessonID,
+		Message:     sanitizeOutcomeText(fmt.Sprintf("lesson candidate %s was not published: review was dismissed", label)),
+		At:          at,
+	}
+	if err := outcome.Validate(); err != nil {
+		return rejection.PublishOutcome{}, fmt.Errorf("lessonturn: dismissed publish outcome for %q is invalid: %w", id, err)
 	}
 	return outcome, nil
 }

@@ -87,9 +87,16 @@ closes an open unmerged draft with `Review dismissed; lesson candidate
 withdrawn.` There is no merge or delete path in the platform.
 
 A missing Secret or key fails the publish with a message naming the Secret and
-the missing key, never a value: `lesson publisher credential is not configured:
-Secret control-plane/agentarch-lessons has no "private_key"`. The failure is
-recorded in the create-only publish outcome and is not retried automatically.
+the missing key, never a value: `lesson candidate <lesson id> was not
+published: lesson publisher credential is not configured: Secret
+control-plane/agentarch-lessons has no "private_key"`. The control plane also
+validates that `app_id` and `installation_id` are positive integers and that
+`private_key` is an RSA PEM key before minting; a malformed value fails with a
+message naming the Secret and key (for example `Secret
+control-plane/agentarch-lessons has invalid "app_id": must be a positive
+integer`) without printing the value or key material. Every credential failure
+keeps that Secret/key detail in the create-only publish outcome and is not
+retried automatically.
 
 **Rotation.** Create the replacement private key in the lesson GitHub App and
 update `private_key` in `agentarch-lessons` (and `app_id`/`installation_id` if

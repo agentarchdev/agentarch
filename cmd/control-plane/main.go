@@ -638,21 +638,23 @@ func run(logger *slog.Logger) error {
 		Tokens:      githubapp.New(lessonAPIURL, nil),
 	}
 	lessonPublisher := &lessonpublish.Publisher{
-		Client: lessonpublish.NewWithEndpoint(lessonAPIURL, lessonAppTokens, nil),
+		Client:    lessonpublish.NewWithEndpoint(lessonAPIURL, lessonAppTokens, nil),
+		Dismissed: lessonturn.DismissalChecker{Rejections: rejections}.Dismissed,
 	}
 	lessonActivities := &lessonturn.Activities{
-		Rejections:      rejections,
-		Outcomes:        rejections,
-		RunMeta:         runMeta,
-		Factory:         factoryReader,
-		PRRead:          lessonPRRead,
-		Boards:          lessonBoards,
-		Cards:           lessonCards,
-		BoardLogins:     boardLogins,
-		Publisher:       lessonPublisher,
-		PublishOutcomes: rejections,
-		RetireOutcomes:  rejections,
-		Logger:          logger,
+		Rejections:            rejections,
+		Outcomes:              rejections,
+		RunMeta:               runMeta,
+		Factory:               factoryReader,
+		PRRead:                lessonPRRead,
+		Boards:                lessonBoards,
+		Cards:                 lessonCards,
+		BoardLogins:           boardLogins,
+		Publisher:             lessonPublisher,
+		PublishOutcomes:       rejections,
+		RetireOutcomes:        rejections,
+		LessonWorkflowRunning: runworkflow.NewLessonStateReader(temporalClient).Running,
+		Logger:                logger,
 	}
 	lessonTurn := &lessonturn.Turn{
 		Model:  lessonTurnModel,

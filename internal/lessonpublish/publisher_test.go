@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -416,13 +418,16 @@ func TestPublishWorkspaceBytesCapRejectsWithoutWrites(t *testing.T) {
 	assertNoForbiddenRequests(t, f.snapshotRequests())
 }
 
-func TestPublishMissingTokenRecordsExactFailure(t *testing.T) {
+func TestPublishMissingTokenPreservesCredentialFailureDetail(t *testing.T) {
 	f := newFakeGitHub(t)
 	seedSquad(t, f)
+	credentialErr := fmt.Errorf("%w: Secret control-plane/agentarch-lessons has no %q",
+		lessonapp.ErrNotConfigured, lessonapp.KeyPrivateKey)
 	p := &Publisher{
 		Client: NewWithEndpoint(f.server.URL, TokenSourceFunc(func(context.Context) (string, error) {
-			return "", lessonapp.ErrNotConfigured
+			return "", credentialErr
 		}), f.server.Client()),
+		Dismissed: func(context.Context, string) (bool, error) { return false, nil },
 	}
 	input := testInput()
 	result, err := p.Publish(context.Background(), input)
@@ -430,12 +435,102 @@ func TestPublishMissingTokenRecordsExactFailure(t *testing.T) {
 		t.Fatalf("Publish() error: %v", err)
 	}
 	id, _ := LessonID(input.RejectionID)
-	want := fmt.Sprintf("lesson candidate %s was not published: the configuration repository token is not configured", id)
+	want := fmt.Sprintf("lesson candidate %s was not published: %v", id, credentialErr)
 	if result.Status != StatusFailed || result.Message != want {
 		t.Fatalf("result = %+v, want failed with %q", result, want)
 	}
+	if !strings.Contains(result.Message, `Secret control-plane/agentarch-lessons has no "private_key"`) {
+		t.Fatalf("result message = %q, want Secret and key detail", result.Message)
+	}
 	if writes := f.writes(); len(writes) != 0 {
 		t.Fatalf("missing token made writes: %+v", writes)
+	}
+}
+
+func TestPublishDismissedBeforeWriteStopsWithoutRemoteWrites(t *testing.T) {
+	f := newFakeGitHub(t)
+	seedSquad(t, f)
+	p := f.publisher()
+	p.Dismissed = func(context.Context, string) (bool, error) { return true, nil }
+	input := testInput()
+	result, err := p.Publish(context.Background(), input)
+	if err != nil {
+		t.Fatalf("Publish() error: %v", err)
+	}
+	id, _ := LessonID(input.RejectionID)
+	if result.Status != StatusRejected || !strings.Contains(result.Message, "review was dismissed") ||
+		!strings.Contains(result.Message, id) {
+		t.Fatalf("result = %+v, want rejected dismissal naming %s", result, id)
+	}
+	if writes := f.writes(); len(writes) != 0 {
+		t.Fatalf("dismissed publish made writes: %+v", writes)
+	}
+}
+
+func TestPublishDismissedBeforePRCreationClosesJustCreatedDraft(t *testing.T) {
+	for name, trigger := range map[string]string{
+		"during file write": http.MethodPut,
+		"during PR create":  http.MethodPost,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeGitHub(t)
+			seedSquad(t, f)
+			var dismissed atomic.Bool
+			f.onRequest = func(method, path string) {
+				switch {
+				case trigger == http.MethodPut && method == http.MethodPut:
+					dismissed.Store(true)
+				case trigger == http.MethodPost && method == http.MethodPost && path == "/repos/"+testRepo+"/pulls":
+					dismissed.Store(true)
+				}
+			}
+			p := f.publisher()
+			p.Dismissed = func(context.Context, string) (bool, error) {
+				return dismissed.Load(), nil
+			}
+			input := testInput()
+			result, err := p.Publish(context.Background(), input)
+			if err != nil {
+				t.Fatalf("Publish() error: %v", err)
+			}
+			if result.Status != StatusRejected || result.PRNumber <= 0 ||
+				!strings.Contains(result.Message, "was closed") ||
+				!strings.Contains(result.Message, "review was dismissed") {
+				t.Fatalf("result = %+v, want rejected dismissal with closed PR number", result)
+			}
+			prs := f.prsSnapshot()
+			if len(prs) != 1 {
+				t.Fatalf("PRs = %+v, want one just-created draft", prs)
+			}
+			if !strings.EqualFold(prs[0].State, "closed") || prs[0].Merged ||
+				!strings.Contains(prs[0].Body, WithdrawnMessage) {
+				t.Fatalf("PR = %+v, want closed draft carrying %q", prs[0], WithdrawnMessage)
+			}
+			writes := f.writes()
+			if len(writes) != 4 || writes[3].Method != http.MethodPatch {
+				t.Fatalf("writes = %+v, want branch, file, PR create and close PATCH", writes)
+			}
+			assertNoForbiddenRequests(t, f.snapshotRequests())
+		})
+	}
+}
+
+func TestPublishDismissalCheckErrorFailsClosedWithoutWrites(t *testing.T) {
+	f := newFakeGitHub(t)
+	seedSquad(t, f)
+	p := f.publisher()
+	p.Dismissed = func(context.Context, string) (bool, error) {
+		return false, errors.New("signal store unavailable")
+	}
+	result, err := p.Publish(context.Background(), testInput())
+	if err != nil {
+		t.Fatalf("Publish() error: %v", err)
+	}
+	if result.Status != StatusFailed || !strings.Contains(result.Message, "signal store unavailable") {
+		t.Fatalf("result = %+v, want failed dismissal-check result", result)
+	}
+	if writes := f.writes(); len(writes) != 0 {
+		t.Fatalf("dismissal check error made writes: %+v", writes)
 	}
 }
 
@@ -516,11 +611,23 @@ func TestRetireDoesNotTouchMergedOrNonDraftOrMissingPR(t *testing.T) {
 func TestRetireByPRNumberAndFailure(t *testing.T) {
 	f := newFakeGitHub(t)
 	input := testInput()
-	f.addOpenPR(fakePR{Number: 12, Draft: true, Body: "body"})
+	branch, _ := BranchForRejection(input.RejectionID)
+	f.addOpenPR(fakePR{Number: 12, Draft: true, HeadRef: branch, Body: "body"})
 	result, err := f.publisher().Retire(context.Background(),
 		RetireInput{RejectionID: input.RejectionID, PRNumber: 12})
 	if err != nil || result.Status != RetireStatusRetired {
 		t.Fatalf("Retire(by number) = %+v, %v; want retired", result, err)
+	}
+	// A stored number that points to another rejection's PR is not closed.
+	f.addOpenPR(fakePR{
+		Number: 13, Draft: true, HeadRef: "agentarch/lesson-other",
+		Body: "- Rejection: other-rejection",
+	})
+	mismatch, err := f.publisher().Retire(context.Background(),
+		RetireInput{RejectionID: input.RejectionID, PRNumber: 13})
+	if err != nil || mismatch.Status != RetireStatusFailed ||
+		!strings.Contains(mismatch.Message, "does not match the rejection") {
+		t.Fatalf("Retire(mismatched number) = %+v, %v; want failed identity mismatch", mismatch, err)
 	}
 	// A published PR number that is no longer open is not touched.
 	missing, err := f.publisher().Retire(context.Background(),
@@ -530,6 +637,11 @@ func TestRetireByPRNumberAndFailure(t *testing.T) {
 	}
 	if writes := f.writes(); len(writes) != 1 {
 		t.Fatalf("writes = %d, want only the first close", len(writes))
+	}
+	for _, pr := range f.prsSnapshot() {
+		if pr.Number == 13 && strings.EqualFold(pr.State, "closed") {
+			t.Fatal("mismatched PR was closed")
+		}
 	}
 	assertNoForbiddenRequests(t, f.snapshotRequests())
 }

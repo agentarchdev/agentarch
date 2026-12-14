@@ -57,6 +57,7 @@ type fakeGitHub struct {
 	requests     []recordedRequest
 	tokenCalls   int
 	defaultError int
+	onRequest    func(method, path string)
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
@@ -102,7 +103,16 @@ func (f *fakeGitHub) publisher() *Publisher {
 			return "test-token", nil
 		}), f.server.Client()),
 		Now: func() time.Time { return testNow },
+		Dismissed: func(context.Context, string) (bool, error) {
+			return false, nil
+		},
 	}
+}
+
+func (f *fakeGitHub) prsSnapshot() []fakePR {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakePR(nil), f.openPRs...)
 }
 
 func (f *fakeGitHub) snapshotRequests() []recordedRequest {
@@ -142,6 +152,9 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	f.requests = append(f.requests, recordedRequest{
 		Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Body: body,
 	})
+	if f.onRequest != nil {
+		f.onRequest(r.Method, r.URL.Path)
+	}
 	prefix := "/repos/" + testRepo
 	if !strings.HasPrefix(r.URL.Path, prefix) {
 		http.NotFound(w, r)

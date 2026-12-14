@@ -101,6 +101,18 @@ type Activities struct {
 	Publisher       Publisher
 	PublishOutcomes PublishOutcomeStore
 	RetireOutcomes  RetireStore
+	// LessonWorkflowRunning reports whether LessonWorkflow for a rejection is
+	// still running. Retirement waits (bounded) for it to finish or for a
+	// publish outcome to appear, so it never concludes no_candidate for an
+	// in-flight publish. Nil fails closed.
+	LessonWorkflowRunning func(ctx context.Context, rejectionID string) (bool, error)
+	// RetireWaitTimeout bounds that wait. Zero uses retireWaitTimeout.
+	RetireWaitTimeout time.Duration
+	// RetirePollInterval is the interval between checks. Zero uses
+	// retirePollInterval.
+	RetirePollInterval time.Duration
+	// Sleep waits between retirement polls. Nil uses a context-aware timer.
+	Sleep func(ctx context.Context, d time.Duration) error
 	// Now is the clock used for record creation and lesson expiry. Nil uses
 	// time.Now.
 	Now    func() time.Time

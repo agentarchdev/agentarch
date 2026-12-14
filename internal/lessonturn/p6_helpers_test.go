@@ -68,6 +68,33 @@ func (f *fakePublisher) retireCalls() []lessonpublish.RetireInput {
 	return append([]lessonpublish.RetireInput(nil), f.retireInputs...)
 }
 
+type fakeLessonWorkflowState struct {
+	mu      sync.Mutex
+	running bool
+	err     error
+	calls   int
+	onCall  func(call int) (bool, error)
+}
+
+func (s *fakeLessonWorkflowState) Running(_ context.Context, _ string) (bool, error) {
+	s.mu.Lock()
+	call := s.calls
+	s.calls++
+	hook := s.onCall
+	running, err := s.running, s.err
+	s.mu.Unlock()
+	if hook != nil {
+		return hook(call)
+	}
+	return running, err
+}
+
+func (s *fakeLessonWorkflowState) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
 type memPublishOutcomes struct {
 	mu       sync.Mutex
 	outcomes map[string]rejection.PublishOutcome

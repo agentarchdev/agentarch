@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -188,6 +189,115 @@ func TestLessonWorkflowValidCandidateRecordsOutcomePublishesAndRecordsOutcome(t 
 	if f.outcomes.count() != 1 || f.publishes.count() != 1 {
 		t.Fatalf("outcomes/publish outcomes after replay = %d/%d, want 1/1",
 			f.outcomes.count(), f.publishes.count())
+	}
+}
+
+func TestLessonWorkflowDismissalBeforeResolveStopsLesson(t *testing.T) {
+	signal := testReviewSignal() // submitted, ReceivedAt 15:30
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.store.putSignal(testDismissedSignal(signal, signal.ReceivedAt.Add(-10*time.Minute)))
+	f.useTurn(t, validLessonAnswer, &fakeLessonKeys{spend: 0.0123})
+
+	result, err := executeLessonWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow() error: %v", err)
+	}
+	if result.Status != rejection.StatusDismissed || result.PublishOutcome != nil {
+		t.Fatalf("result = %+v, want dismissed with no publish", result)
+	}
+	if got := len(f.publisher.publishCalls()); got != 0 {
+		t.Fatalf("publish calls = %d, want none for a dismissed review", got)
+	}
+	if got := f.capture.snapshot().calls; got != 0 {
+		t.Fatalf("model calls = %d, want none for a dismissed review", got)
+	}
+	if f.outcomes.count() != 0 || f.publishes.count() != 0 {
+		t.Fatalf("outcomes/publish outcomes = %d/%d, want 0/0", f.outcomes.count(), f.publishes.count())
+	}
+	record, ok := f.store.record(signal.RejectionID)
+	if !ok || record.Status != rejection.StatusDismissed {
+		t.Fatalf("rejection record = %+v, want dismissed", record)
+	}
+}
+
+func TestLessonWorkflowDismissalDuringTurnAbortsPublish(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.useTurn(t, validLessonAnswer, &fakeLessonKeys{spend: 0.0123})
+	var once sync.Once
+	f.store.onActionLookup = func(eventKey, action string) {
+		if action != rejection.SignalActionDismissed {
+			return
+		}
+		// ResolveRejection's lookup happens before the turn; make the
+		// dismissal visible just after it so the publish path must re-read it.
+		once.Do(func() {
+			f.store.putSignal(testDismissedSignal(signal, testNow.Add(time.Minute)))
+		})
+	}
+
+	result, err := executeLessonWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow() error: %v", err)
+	}
+	if result.Status != rejection.OutcomeCandidate || result.PublishOutcome == nil {
+		t.Fatalf("result = %+v, want candidate turn outcome with publish outcome", result)
+	}
+	if result.PublishOutcome.Status != rejection.PublishStatusRejected ||
+		!strings.Contains(result.PublishOutcome.Message, "review was dismissed") {
+		t.Fatalf("publish outcome = %+v, want non-published dismissal", result.PublishOutcome)
+	}
+	if got := len(f.publisher.publishCalls()); got != 0 {
+		t.Fatalf("publish calls = %d, want none after dismissal became visible", got)
+	}
+	if got := f.capture.snapshot().calls; got != 1 {
+		t.Fatalf("model calls = %d, want one turn before the dismissal aborted publish", got)
+	}
+	stored, ok := f.publishes.outcome(signal.RejectionID)
+	if !ok || stored.Status != rejection.PublishStatusRejected ||
+		!strings.Contains(stored.Message, "review was dismissed") {
+		t.Fatalf("stored publish outcome = %+v, want rejected dismissal", stored)
+	}
+	if err := stored.Validate(); err != nil {
+		t.Fatalf("stored publish outcome.Validate() = %v", err)
+	}
+	if f.outcomes.count() != 1 {
+		t.Fatalf("turn outcomes = %d, want one recorded candidate", f.outcomes.count())
+	}
+}
+
+func TestLessonWorkflowRecordsCredentialFailureDetailInPublishOutcome(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.useTurn(t, validLessonAnswer, &fakeLessonKeys{spend: 0.0123})
+	f.publisher.publishResult = lessonpublish.Result{
+		Status:   lessonpublish.StatusFailed,
+		LessonID: "L-0123456789ABCDEF",
+		Message: "lesson candidate L-0123456789ABCDEF was not published: " +
+			`lesson publisher credential is not configured: Secret control-plane/agentarch-lessons has no "private_key"`,
+	}
+
+	result, err := executeLessonWorkflow(t, f, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow() error: %v", err)
+	}
+	if result.PublishOutcome == nil || result.PublishOutcome.Status != rejection.PublishStatusFailed {
+		t.Fatalf("publish outcome = %+v, want failed", result.PublishOutcome)
+	}
+	for _, want := range []string{
+		"lesson publisher credential is not configured",
+		`Secret control-plane/agentarch-lessons has no "private_key"`,
+	} {
+		if !strings.Contains(result.PublishOutcome.Message, want) {
+			t.Fatalf("publish outcome message = %q, want %q preserved", result.PublishOutcome.Message, want)
+		}
+	}
+	stored, ok := f.publishes.outcome(signal.RejectionID)
+	if !ok || !strings.Contains(stored.Message, `Secret control-plane/agentarch-lessons has no "private_key"`) {
+		t.Fatalf("stored publish outcome = %+v, want credential detail preserved", stored)
 	}
 }
 

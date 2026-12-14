@@ -26,8 +26,15 @@ const (
 	// so the turn gets a timeout above that sum rather than the 2m used for
 	// single reads.
 	turnActivityStartToClose = 3 * time.Minute
-	activityScheduleToClose  = 10 * time.Minute
-	maxActivityAttempts      = 4
+	// publishActivityStartToClose covers validating against up to 64 lesson
+	// files with sequential reads on a slow GitHub, plus branch/file/PR
+	// writes. It is one attempt, so this is the full budget for the publish.
+	publishActivityStartToClose = 4 * time.Minute
+	// retireActivityStartToClose covers the bounded wait for an in-flight
+	// lesson workflow plus the publisher's open-PR lookup and close.
+	retireActivityStartToClose = 6 * time.Minute
+	activityScheduleToClose    = 10 * time.Minute
+	maxActivityAttempts        = 4
 )
 
 // LessonWorkflowName is the Temporal workflow type name. Registering
@@ -287,7 +294,7 @@ func publishCandidate(
 	// outcome, not retried automatically. The publisher itself checks for an
 	// open PR by rejection id, so a re-executed activity cannot open a second.
 	publishCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout:    activityStartToClose,
+		StartToCloseTimeout:    publishActivityStartToClose,
 		ScheduleToCloseTimeout: activityScheduleToClose,
 		RetryPolicy:            &temporal.RetryPolicy{MaximumAttempts: 1},
 	})

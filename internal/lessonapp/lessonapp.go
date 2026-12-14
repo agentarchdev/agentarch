@@ -10,8 +10,12 @@ package lessonapp
 
 import (
 	"context"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -103,7 +107,68 @@ func (k K8s) Credentials(ctx context.Context) (Credentials, error) {
 			creds.PrivateKey = value
 		}
 	}
+	if err := validateCredentials(creds, fmt.Sprintf("Secret %s/%s", k.Namespace, SecretName)); err != nil {
+		return Credentials{}, err
+	}
 	return creds, nil
+}
+
+// validateCredentials checks the required keys and their shapes without ever
+// formatting a value. secret is the display label used in the error.
+func validateCredentials(creds Credentials, secret string) error {
+	for _, field := range []struct {
+		key   string
+		value string
+	}{
+		{KeyAppID, creds.AppID},
+		{KeyInstallationID, creds.InstallationID},
+		{KeyPrivateKey, creds.PrivateKey},
+	} {
+		if strings.TrimSpace(field.value) == "" {
+			return fmt.Errorf("%w: %s has no %q", ErrNotConfigured, secret, field.key)
+		}
+	}
+	for _, field := range []struct {
+		key   string
+		value string
+	}{
+		{KeyAppID, creds.AppID},
+		{KeyInstallationID, creds.InstallationID},
+	} {
+		id, parseErr := strconv.ParseInt(field.value, 10, 64)
+		if parseErr != nil || id <= 0 {
+			return fmt.Errorf(
+				"%w: %s has invalid %q: must be a positive integer",
+				ErrNotConfigured, secret, field.key,
+			)
+		}
+	}
+	if !validRSAPrivateKey(creds.PrivateKey) {
+		return fmt.Errorf(
+			"%w: %s has invalid %q: must be an RSA private key in PEM form",
+			ErrNotConfigured, secret, KeyPrivateKey,
+		)
+	}
+	return nil
+}
+
+// validRSAPrivateKey accepts the PKCS#1 and PKCS#8 PEM forms GitHub hands out.
+// It deliberately does not return or format the key value or the parse error,
+// which could contain key bytes.
+func validRSAPrivateKey(raw string) bool {
+	block, _ := pem.Decode([]byte(raw))
+	if block == nil {
+		return false
+	}
+	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return key.Validate() == nil
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return false
+	}
+	key, ok := parsed.(*rsa.PrivateKey)
+	return ok && key.Validate() == nil
 }
 
 // Permissions is the complete token grant for the lesson publisher. It has no
@@ -132,6 +197,12 @@ func (s TokenSource) Token(ctx context.Context) (string, error) {
 	}
 	creds, err := s.Credentials.Credentials(ctx)
 	if err != nil {
+		return "", err
+	}
+	creds.AppID = strings.TrimSpace(creds.AppID)
+	creds.InstallationID = strings.TrimSpace(creds.InstallationID)
+	creds.PrivateKey = strings.TrimSpace(creds.PrivateKey)
+	if err := validateCredentials(creds, "Secret "+SecretName); err != nil {
 		return "", err
 	}
 	token, _, err := s.Tokens.ScopedToken(ctx, githubapp.Credentials{

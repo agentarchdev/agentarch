@@ -2,6 +2,8 @@ package lessonapp
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -42,10 +44,11 @@ func testPrivateKey(t *testing.T) string {
 }
 
 func TestCredentialsReadsTheLessonSecret(t *testing.T) {
+	key := testPrivateKey(t)
 	client := fake.NewClientset(testLessonSecret(map[string]string{
 		KeyAppID:          "1234",
 		KeyInstallationID: "5678",
-		KeyPrivateKey:     "-----BEGIN RSA PRIVATE KEY-----",
+		KeyPrivateKey:     key,
 	}))
 	reader := K8s{Client: client, Namespace: "control-plane"}
 
@@ -54,9 +57,65 @@ func TestCredentialsReadsTheLessonSecret(t *testing.T) {
 		t.Fatalf("Credentials() unexpected error: %v", err)
 	}
 	if creds.AppID != "1234" || creds.InstallationID != "5678" ||
-		creds.PrivateKey != "-----BEGIN RSA PRIVATE KEY-----" {
+		creds.PrivateKey != strings.TrimSpace(key) {
 		t.Fatalf("Credentials() = %+v, want the Secret values", creds)
 	}
+}
+
+func TestCredentialsRejectsMalformedValuesWithoutPrintingThem(t *testing.T) {
+	otherKey := testPrivateKey(t)
+	cases := map[string]struct {
+		key   string
+		value string
+	}{
+		"non-numeric app id":       {KeyAppID, "not-a-number"},
+		"negative app id":          {KeyAppID, "-12"},
+		"non-numeric installation": {KeyInstallationID, "install-abc"},
+		"no private key pem":       {KeyPrivateKey, "not-a-pem-private-key"},
+		"truncated private key":    {KeyPrivateKey, "-----BEGIN RSA PRIVATE KEY-----"},
+		"non-rsa private key":      {KeyPrivateKey, testECPrivateKey(t)},
+	}
+	for name, tt := range cases {
+		t.Run(name, func(t *testing.T) {
+			data := map[string]string{
+				KeyAppID:          "1234",
+				KeyInstallationID: "5678",
+				KeyPrivateKey:     otherKey,
+			}
+			data[tt.key] = tt.value
+			reader := K8s{Client: fake.NewClientset(testLessonSecret(data)), Namespace: "control-plane"}
+			_, err := reader.Credentials(context.Background())
+			if !errors.Is(err, ErrNotConfigured) {
+				t.Fatalf("Credentials() error = %v, want ErrNotConfigured", err)
+			}
+			if !strings.Contains(err.Error(), "control-plane/agentarch-lessons") ||
+				!strings.Contains(err.Error(), `"`+tt.key+`"`) {
+				t.Fatalf("Credentials() error = %v, want the Secret and %q named", err, tt.key)
+			}
+			if strings.Contains(err.Error(), tt.value) {
+				t.Fatalf("Credentials() error leaked the malformed value: %v", err)
+			}
+			for _, other := range []string{"1234", "5678"} {
+				if strings.Contains(err.Error(), other) {
+					t.Fatalf("Credentials() error leaked a Secret value: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func testECPrivateKey(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate EC key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal EC key: %v", err)
+	}
+	block := &pem.Block{Type: "PRIVATE KEY", Bytes: der}
+	return string(pem.EncodeToMemory(block))
 }
 
 func TestCredentialsNamesAMissingSecret(t *testing.T) {
@@ -163,6 +222,26 @@ func TestTokenSourceMintsOnlyTheConfigurationRepositoryGrant(t *testing.T) {
 		if _, exists := permissions[forbidden]; exists {
 			t.Fatalf("scope carries forbidden permission %q: %v", forbidden, permissions)
 		}
+	}
+}
+
+func TestTokenSourceValidatesProviderCredentialsWithoutLeakingValues(t *testing.T) {
+	source := TokenSource{
+		Credentials: staticLessonCredentials{creds: Credentials{
+			AppID: "not-an-app-id", InstallationID: "5678", PrivateKey: testPrivateKey(t),
+		}},
+		Tokens: githubapp.New("http://127.0.0.1:1", nil),
+	}
+	_, err := source.Token(context.Background())
+	if !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("Token() error = %v, want ErrNotConfigured", err)
+	}
+	if !strings.Contains(err.Error(), "agentarch-lessons") ||
+		!strings.Contains(err.Error(), `"app_id"`) {
+		t.Fatalf("Token() error = %v, want the Secret and app_id named", err)
+	}
+	if strings.Contains(err.Error(), "not-an-app-id") {
+		t.Fatalf("Token() error leaked the malformed value: %v", err)
 	}
 }
 
