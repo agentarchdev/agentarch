@@ -39,6 +39,8 @@ import (
 	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/lessonapp"
+	"github.com/agentarchdev/agentarch/internal/lessonpublish"
 	"github.com/agentarchdev/agentarch/internal/lessonturn"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
@@ -628,16 +630,32 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// The publisher uses the separate agentarch-lessons App credential scoped
+	// only to agentarch-config; the coding run credential never writes the
+	// configuration repository.
+	lessonAppTokens := lessonapp.TokenSource{
+		Credentials: lessonapp.K8s{Client: factoryClient, Namespace: namespace},
+		Tokens:      githubapp.New(lessonAPIURL, nil),
+		Namespace:   namespace,
+	}
+	lessonPublisher := &lessonpublish.Publisher{
+		Client:    lessonpublish.NewWithEndpoint(lessonAPIURL, lessonAppTokens, nil),
+		Dismissed: lessonturn.DismissalChecker{Rejections: rejections}.Dismissed,
+	}
 	lessonActivities := &lessonturn.Activities{
-		Rejections:  rejections,
-		Outcomes:    rejections,
-		RunMeta:     runMeta,
-		Factory:     factoryReader,
-		PRRead:      lessonPRRead,
-		Boards:      lessonBoards,
-		Cards:       lessonCards,
-		BoardLogins: boardLogins,
-		Logger:      logger,
+		Rejections:            rejections,
+		Outcomes:              rejections,
+		RunMeta:               runMeta,
+		Factory:               factoryReader,
+		PRRead:                lessonPRRead,
+		Boards:                lessonBoards,
+		Cards:                 lessonCards,
+		BoardLogins:           boardLogins,
+		Publisher:             lessonPublisher,
+		PublishOutcomes:       rejections,
+		RetireOutcomes:        rejections,
+		LessonWorkflowRunning: runworkflow.NewLessonStateReader(temporalClient).Running,
+		Logger:                logger,
 	}
 	lessonTurn := &lessonturn.Turn{
 		Model:  lessonTurnModel,

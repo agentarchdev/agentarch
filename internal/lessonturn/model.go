@@ -179,27 +179,30 @@ func (m *Model) Ask(ctx context.Context, bundle EvidenceBundle, apiKey string) (
 
 	var decoded chatResponse
 	decodeErr := json.Unmarshal(answer, &decoded)
+	// Keep whatever provider id and token usage decoded even when the call
+	// fails: the spend log may price the request by id, and dropping it would
+	// under-report a failed turn.
+	usage := Usage{
+		PromptTokens:     nonNegative(decoded.Usage.PromptTokens),
+		CompletionTokens: nonNegative(decoded.Usage.CompletionTokens),
+		RequestID:        decoded.ID,
+	}
 	if response.StatusCode != http.StatusOK {
 		detail := ""
 		if decodeErr == nil && decoded.Error != nil {
 			detail = ": " + clipString(decoded.Error.Message, 4000)
 		}
-		return nil, Usage{}, fmt.Errorf("lessonturn: the gateway answered %d%s", response.StatusCode, detail)
+		return nil, usage, fmt.Errorf("lessonturn: the gateway answered %d%s", response.StatusCode, detail)
 	}
 	if decodeErr != nil {
 		return nil, Usage{}, fmt.Errorf("%w: the answer is not JSON", ErrBadAnswer)
 	}
 	if decoded.Error != nil {
-		return nil, Usage{}, fmt.Errorf("lessonturn: the gateway answered an error: %s",
+		return nil, usage, fmt.Errorf("lessonturn: the gateway answered an error: %s",
 			clipString(decoded.Error.Message, 4000))
 	}
 	if len(decoded.Choices) == 0 || strings.TrimSpace(decoded.Choices[0].Message.Content) == "" {
-		return nil, Usage{}, fmt.Errorf("%w: the answer carried no content", ErrBadAnswer)
-	}
-	usage := Usage{
-		PromptTokens:     nonNegative(decoded.Usage.PromptTokens),
-		CompletionTokens: nonNegative(decoded.Usage.CompletionTokens),
-		RequestID:        decoded.ID,
+		return nil, usage, fmt.Errorf("%w: the answer carried no content", ErrBadAnswer)
 	}
 	raw, err := parseAnswerObject(decoded.Choices[0].Message.Content)
 	if err != nil {

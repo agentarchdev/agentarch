@@ -84,9 +84,9 @@ type BoardFor func(ctx context.Context, workspace string) (board.Board, error)
 // CardFor resolves one workspace's read-only card reader.
 type CardFor func(ctx context.Context, workspace string) (board.CardReader, error)
 
-// Activities are the lesson loop's pre-turn side effects and create-only
-// outcome record. The tool-free turn is the separate *Turn activity and the
-// publisher (P6) is deliberately absent here.
+// Activities are the lesson loop's pre-turn side effects, create-only
+// outcome records and the separate publish/retire activities. The tool-free
+// turn is the separate *Turn activity and holds none of these dependencies.
 type Activities struct {
 	Rejections  RejectionStore
 	Outcomes    OutcomeStore
@@ -96,6 +96,23 @@ type Activities struct {
 	Boards      BoardFor
 	Cards       CardFor
 	BoardLogins []string
+	// Publisher is the separate-credential configuration-repository client
+	// used only by PublishLesson and RetireLessonCandidate.
+	Publisher       Publisher
+	PublishOutcomes PublishOutcomeStore
+	RetireOutcomes  RetireStore
+	// LessonWorkflowRunning reports whether LessonWorkflow for a rejection is
+	// still running. Retirement waits (bounded) for it to finish or for a
+	// publish outcome to appear, so it never concludes no_candidate for an
+	// in-flight publish. Nil fails closed.
+	LessonWorkflowRunning func(ctx context.Context, rejectionID string) (bool, error)
+	// RetireWaitTimeout bounds that wait. Zero uses retireWaitTimeout.
+	RetireWaitTimeout time.Duration
+	// RetirePollInterval is the interval between checks. Zero uses
+	// retirePollInterval.
+	RetirePollInterval time.Duration
+	// Sleep waits between retirement polls. Nil uses a context-aware timer.
+	Sleep func(ctx context.Context, d time.Duration) error
 	// Now is the clock used for record creation and lesson expiry. Nil uses
 	// time.Now.
 	Now    func() time.Time

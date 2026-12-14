@@ -207,6 +207,136 @@ func TestOutcomeRecordCreateGetDuplicate(t *testing.T) {
 	}
 }
 
+func TestPublishOutcomeRecordCreateGetDuplicateAndValidation(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	recorder := K8s{Client: client, Namespace: testNamespace}
+	ctx := context.Background()
+	rejectionID := ID(SourcePullRequestReview, "456")
+	outcome := PublishOutcome{
+		RejectionID: rejectionID,
+		Status:      PublishStatusPublished,
+		Mode:        PublishModeCreated,
+		LessonID:    "L-0123456789ABCDEF",
+		Path:        "agentarch/lessons/L-0123456789ABCDEF.yaml",
+		PRURL:       "https://github.com/agentarchdev/agentarch-config/pull/1",
+		PRNumber:    1,
+		Branch:      "agentarch/lesson-" + rejectionID,
+		Message:     "published lesson in draft pull request #1",
+		At:          time.Date(2026, 12, 13, 15, 3, 0, 0, time.UTC),
+	}
+	first, err := recorder.RecordPublishOutcome(ctx, outcome)
+	if err != nil || !first {
+		t.Fatalf("RecordPublishOutcome() = %v, %v; want true, nil", first, err)
+	}
+	second, err := recorder.RecordPublishOutcome(ctx, outcome)
+	if err != nil || second {
+		t.Fatalf("duplicate RecordPublishOutcome() = %v, %v; want false, nil", second, err)
+	}
+	got, err := recorder.GetPublishOutcome(ctx, rejectionID)
+	if err != nil {
+		t.Fatalf("GetPublishOutcome() unexpected error: %v", err)
+	}
+	if got.Status != outcome.Status || got.Mode != outcome.Mode || got.LessonID != outcome.LessonID ||
+		got.Path != outcome.Path || got.PRURL != outcome.PRURL || got.PRNumber != outcome.PRNumber ||
+		got.Branch != outcome.Branch || got.Message != outcome.Message || !got.At.Equal(outcome.At) {
+		t.Fatalf("GetPublishOutcome() = %+v, want %+v", got, outcome)
+	}
+	if _, err := recorder.GetPublishOutcome(ctx, ID(SourcePullRequestReview, "999")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetPublishOutcome(missing) = %v, want ErrNotFound", err)
+	}
+	for name, mutate := range map[string]func(*PublishOutcome){
+		"missing id":         func(p *PublishOutcome) { p.RejectionID = "" },
+		"bad status":         func(p *PublishOutcome) { p.Status = "merged" },
+		"missing mode":       func(p *PublishOutcome) { p.Mode = "" },
+		"bad mode":           func(p *PublishOutcome) { p.Mode = "edited" },
+		"missing at":         func(p *PublishOutcome) { p.At = time.Time{} },
+		"negative number":    func(p *PublishOutcome) { p.PRNumber = -1 },
+		"credential message": func(p *PublishOutcome) { p.Message = "token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := outcome
+			bad.RejectionID = ID(SourcePullRequestReview, name)
+			mutate(&bad)
+			if err := bad.Validate(); err == nil {
+				t.Fatalf("PublishOutcome.Validate() accepted %s", name)
+			}
+		})
+	}
+}
+
+func TestRetireRecordCreateGetDuplicateAndValidation(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	recorder := K8s{Client: client, Namespace: testNamespace}
+	ctx := context.Background()
+	rejectionID := ID(SourcePullRequestReview, "456")
+	record := RetireRecord{
+		RejectionID: rejectionID,
+		ReviewID:    456,
+		Status:      RetireStatusRetired,
+		PRURL:       "https://github.com/agentarchdev/agentarch-config/pull/1",
+		Message:     "Review dismissed; lesson candidate withdrawn.",
+		At:          time.Date(2026, 12, 13, 15, 4, 0, 0, time.UTC),
+	}
+	first, err := recorder.RecordRetire(ctx, record)
+	if err != nil || !first {
+		t.Fatalf("RecordRetire() = %v, %v; want true, nil", first, err)
+	}
+	second, err := recorder.RecordRetireOutcome(ctx, record)
+	if err != nil || second {
+		t.Fatalf("duplicate RecordRetireOutcome() = %v, %v; want false, nil", second, err)
+	}
+	got, err := recorder.GetRetire(ctx, rejectionID)
+	if err != nil {
+		t.Fatalf("GetRetire() unexpected error: %v", err)
+	}
+	if got.ReviewID != record.ReviewID || got.Status != record.Status ||
+		got.PRURL != record.PRURL || got.Message != record.Message || !got.At.Equal(record.At) {
+		t.Fatalf("GetRetire() = %+v, want %+v", got, record)
+	}
+	if _, err := recorder.GetRetire(ctx, ID(SourcePullRequestReview, "999")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetRetire(missing) = %v, want ErrNotFound", err)
+	}
+	for name, mutate := range map[string]func(*RetireRecord){
+		"missing id":         func(r *RetireRecord) { r.RejectionID = "" },
+		"bad status":         func(r *RetireRecord) { r.Status = "merged" },
+		"negative review id": func(r *RetireRecord) { r.ReviewID = -1 },
+		"missing at":         func(r *RetireRecord) { r.At = time.Time{} },
+		"credential message": func(r *RetireRecord) { r.Message = "token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := record
+			bad.RejectionID = ID(SourcePullRequestReview, name)
+			mutate(&bad)
+			if err := bad.Validate(); err == nil {
+				t.Fatalf("RetireRecord.Validate() accepted %s", name)
+			}
+		})
+	}
+}
+
+func TestPruneDeletesOldPublishAndRetireRecords(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	now := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+	recorder := K8s{Client: client, Namespace: testNamespace}
+	ctx := context.Background()
+	old := now.Add(-Retention - time.Hour)
+	rejectionID := ID(SourcePullRequestReview, "old-publish")
+	if _, err := recorder.RecordPublishOutcome(ctx, PublishOutcome{
+		RejectionID: rejectionID, Status: PublishStatusFailed, Message: "failed", At: old,
+	}); err != nil {
+		t.Fatalf("RecordPublishOutcome(old): %v", err)
+	}
+	if _, err := recorder.RecordRetire(ctx, RetireRecord{
+		RejectionID: rejectionID, Status: RetireStatusNoCandidate, At: old,
+	}); err != nil {
+		t.Fatalf("RecordRetire(old): %v", err)
+	}
+	deleted, err := recorder.Prune(ctx, now)
+	if err != nil || deleted != 2 {
+		t.Fatalf("Prune() = %d, %v; want publish+retire (2), nil", deleted, err)
+	}
+}
+
 func TestPruneDeletesOldRejectionObjectsOnly(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	now := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
@@ -464,6 +594,22 @@ func TestNilClientAndMissingIdentifiers(t *testing.T) {
 	}
 	if _, err := full.GetOutcome(context.Background(), ""); err == nil {
 		t.Fatal("GetOutcome() accepted an empty id")
+	}
+	if _, err := recorder.RecordPublishOutcome(context.Background(), PublishOutcome{
+		RejectionID: "R-1", Status: PublishStatusFailed, At: time.Now(),
+	}); err == nil {
+		t.Fatal("RecordPublishOutcome() accepted a nil client")
+	}
+	if _, err := recorder.RecordRetire(context.Background(), RetireRecord{
+		RejectionID: "R-1", Status: RetireStatusFailed, At: time.Now(),
+	}); err == nil {
+		t.Fatal("RecordRetire() accepted a nil client")
+	}
+	if _, err := full.GetPublishOutcome(context.Background(), ""); err == nil {
+		t.Fatal("GetPublishOutcome() accepted an empty id")
+	}
+	if _, err := full.GetRetire(context.Background(), ""); err == nil {
+		t.Fatal("GetRetire() accepted an empty id")
 	}
 }
 

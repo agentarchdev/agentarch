@@ -147,8 +147,11 @@ func (s *Source) mint(ctx context.Context, creds Credentials, now time.Time, bod
 		return "", time.Time{}, err
 	}
 
-	if _, err := strconv.ParseInt(creds.AppID, 10, 64); err != nil {
-		return "", time.Time{}, fmt.Errorf("github app: app id %q is not a number", creds.AppID)
+	if id, err := strconv.ParseInt(creds.AppID, 10, 64); err != nil || id <= 0 {
+		return "", time.Time{}, errors.New("github app: app_id is not a positive integer")
+	}
+	if id, err := strconv.ParseInt(creds.InstallationID, 10, 64); err != nil || id <= 0 {
+		return "", time.Time{}, errors.New("github app: installation_id is not a positive integer")
 	}
 
 	url := fmt.Sprintf("%s/app/installations/%s/access_tokens", s.endpoint, creds.InstallationID)
@@ -226,18 +229,18 @@ func signJWT(key *rsa.PrivateKey, appID string, now time.Time) (string, error) {
 func parsePrivateKey(raw string) (*rsa.PrivateKey, error) {
 	block, _ := pem.Decode([]byte(raw))
 	if block == nil {
-		return nil, errors.New("github app: private key is not PEM")
+		return nil, errors.New("github app: private_key is not PEM")
 	}
 	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
 		return key, nil
 	}
 	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("github app: parse private key: %w", err)
+		return nil, errors.New("github app: private_key is not a valid RSA private key")
 	}
 	key, ok := parsed.(*rsa.PrivateKey)
 	if !ok {
-		return nil, errors.New("github app: private key is not RSA")
+		return nil, errors.New("github app: private_key is not RSA")
 	}
 	return key, nil
 }

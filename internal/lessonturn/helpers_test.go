@@ -167,6 +167,7 @@ type memRejections struct {
 	signalErr      error
 	recordErr      error
 	getSignalCalls int
+	onActionLookup func(eventKey, action string)
 }
 
 func newMemRejections() *memRejections {
@@ -239,8 +240,12 @@ func (m *memRejections) GetSignal(_ context.Context, identifier string) (rejecti
 
 func (m *memRejections) GetSignalForAction(_ context.Context, eventKey, action string) (rejection.Signal, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	signal, ok := m.signals[rejection.SignalKey(eventKey, action)]
+	hook := m.onActionLookup
+	m.mu.Unlock()
+	if hook != nil {
+		hook(eventKey, action)
+	}
 	if !ok {
 		return rejection.Signal{}, rejection.ErrNotFound
 	}

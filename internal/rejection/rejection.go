@@ -133,6 +133,25 @@ const (
 	OutcomeFailed    = "failed"
 )
 
+// Publish outcome statuses and modes.
+const (
+	PublishStatusPublished   = "published"
+	PublishStatusAlreadyOpen = "already_open"
+	PublishStatusRejected    = "rejected"
+	PublishStatusFailed      = "failed"
+
+	PublishModeCreated    = "created"
+	PublishModeReaffirmed = "reaffirmed"
+	PublishModeSuperseded = "superseded"
+)
+
+// Retirement record statuses.
+const (
+	RetireStatusRetired     = "retired"
+	RetireStatusNoCandidate = "no_candidate"
+	RetireStatusFailed      = "failed"
+)
+
 // EventKey is the canonical identity string hashed for a rejection: the
 // provider event source plus the stable provider event key. The provider event
 // key includes the canonical repository full name (for example
@@ -492,6 +511,117 @@ func (o Outcome) Validate() error {
 	}{
 		{"model", o.Model, 256}, {"key_alias", o.KeyAlias, 256},
 		{"evidence_digest", o.EvidenceDigest, 256},
+	} {
+		if err := boundedLine(f.name, f.value, f.max); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PublishOutcome is the create-only record of one candidate publish attempt.
+// It carries no token, raw request or response body; the message is bounded
+// human-facing text.
+type PublishOutcome struct {
+	RejectionID string    `json:"rejection_id"`
+	Status      string    `json:"status"`
+	Mode        string    `json:"mode,omitempty"`
+	LessonID    string    `json:"lesson_id,omitempty"`
+	Path        string    `json:"path,omitempty"`
+	PRURL       string    `json:"pr_url,omitempty"`
+	PRNumber    int       `json:"pr_number,omitempty"`
+	Branch      string    `json:"branch,omitempty"`
+	Message     string    `json:"message,omitempty"`
+	At          time.Time `json:"at"`
+}
+
+// Validate checks the record's identity, status and bounds.
+func (p PublishOutcome) Validate() error {
+	if err := required("rejection_id", p.RejectionID); err != nil {
+		return err
+	}
+	if err := boundedLine("rejection_id", p.RejectionID, 128); err != nil {
+		return err
+	}
+	switch p.Status {
+	case PublishStatusPublished, PublishStatusAlreadyOpen,
+		PublishStatusRejected, PublishStatusFailed:
+	default:
+		return fmt.Errorf("rejection: invalid publish outcome status %q", p.Status)
+	}
+	switch p.Mode {
+	case "", PublishModeCreated, PublishModeReaffirmed, PublishModeSuperseded:
+	default:
+		return fmt.Errorf("rejection: invalid publish mode %q", p.Mode)
+	}
+	if p.Status == PublishStatusPublished && p.Mode == "" {
+		return errors.New("rejection: published outcome requires a mode")
+	}
+	if p.At.IsZero() {
+		return errors.New("rejection: publish outcome at is required")
+	}
+	if p.PRNumber < 0 {
+		return errors.New("rejection: pr_number must not be negative")
+	}
+	for _, f := range []struct {
+		name  string
+		value string
+		max   int
+	}{
+		{"mode", p.Mode, 32},
+		{"lesson_id", p.LessonID, 64},
+		{"path", p.Path, 512},
+		{"pr_url", p.PRURL, MaxURLChars},
+		{"branch", p.Branch, 512},
+		{"message", p.Message, MaxReasonChars},
+	} {
+		if err := boundedLine(f.name, f.value, f.max); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RetireRecord is the create-only record of one candidate retirement.
+type RetireRecord struct {
+	RejectionID string    `json:"rejection_id"`
+	ReviewID    int64     `json:"review_id,omitempty"`
+	Status      string    `json:"status"`
+	PRURL       string    `json:"pr_url,omitempty"`
+	Message     string    `json:"message,omitempty"`
+	At          time.Time `json:"at"`
+}
+
+// RetireOutcome is an alias for RetireRecord for callers that speak of the
+// retirement outcome rather than the record object.
+type RetireOutcome = RetireRecord
+
+// Validate checks the record's identity, status and bounds.
+func (r RetireRecord) Validate() error {
+	if err := required("rejection_id", r.RejectionID); err != nil {
+		return err
+	}
+	if err := boundedLine("rejection_id", r.RejectionID, 128); err != nil {
+		return err
+	}
+	if r.ReviewID < 0 {
+		return errors.New("rejection: review_id must not be negative")
+	}
+	switch r.Status {
+	case RetireStatusRetired, RetireStatusNoCandidate, RetireStatusFailed:
+	default:
+		return fmt.Errorf("rejection: invalid retire status %q", r.Status)
+	}
+	if r.At.IsZero() {
+		return errors.New("rejection: retire record at is required")
+	}
+	for _, f := range []struct {
+		name  string
+		value string
+		max   int
+	}{
+		{"pr_url", r.PRURL, MaxURLChars},
+		{"message", r.Message, MaxReasonChars},
 	} {
 		if err := boundedLine(f.name, f.value, f.max); err != nil {
 			return err
@@ -975,6 +1105,123 @@ func (k K8s) GetOutcome(ctx context.Context, rejectionID string) (Outcome, error
 		return Outcome{}, fmt.Errorf("rejection: outcome %q holds rejection %q", id, outcome.RejectionID)
 	}
 	return outcome, nil
+}
+
+// RecordPublishOutcome creates the create-only publish outcome.
+func (k K8s) RecordPublishOutcome(ctx context.Context, outcome PublishOutcome) (bool, error) {
+	if err := outcome.Validate(); err != nil {
+		return false, err
+	}
+	raw, err := json.Marshal(outcome)
+	if err != nil {
+		return false, fmt.Errorf("rejection: encode publish outcome: %w", err)
+	}
+	object := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      PublishName(outcome.RejectionID),
+			Namespace: k.Namespace,
+			Labels:    map[string]string{LabelKind: LabelPublish},
+			Annotations: map[string]string{
+				AnnotationID:        outcome.RejectionID,
+				AnnotationKind:      LabelPublish,
+				AnnotationCreatedAt: outcome.At.UTC().Format(time.RFC3339Nano),
+			},
+		},
+		Data: map[string]string{DataRecord: string(raw)},
+	}
+	return k.create(ctx, object)
+}
+
+// GetPublishOutcome reads the publish outcome for a rejection id.
+func (k K8s) GetPublishOutcome(ctx context.Context, rejectionID string) (PublishOutcome, error) {
+	if k.Client == nil {
+		return PublishOutcome{}, errors.New("rejection: recorder has no Kubernetes client")
+	}
+	id := strings.TrimSpace(rejectionID)
+	if id == "" {
+		return PublishOutcome{}, errors.New("rejection: rejection id is required")
+	}
+	object, err := k.Client.CoreV1().ConfigMaps(k.Namespace).
+		Get(ctx, PublishName(id), metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return PublishOutcome{}, fmt.Errorf("%w: publish outcome for rejection %q", ErrNotFound, id)
+		}
+		return PublishOutcome{}, fmt.Errorf("rejection: read publish outcome %q: %w", id, err)
+	}
+	var outcome PublishOutcome
+	raw := strings.TrimSpace(object.Data[DataRecord])
+	if raw == "" {
+		return PublishOutcome{}, fmt.Errorf("rejection: publish outcome %q has no %s key", id, DataRecord)
+	}
+	if err := json.Unmarshal([]byte(raw), &outcome); err != nil {
+		return PublishOutcome{}, fmt.Errorf("rejection: decode publish outcome %q: %w", id, err)
+	}
+	if outcome.RejectionID != id {
+		return PublishOutcome{}, fmt.Errorf("rejection: publish outcome %q holds rejection %q", id, outcome.RejectionID)
+	}
+	return outcome, nil
+}
+
+// RecordRetire creates the create-only retirement record.
+func (k K8s) RecordRetire(ctx context.Context, record RetireRecord) (bool, error) {
+	if err := record.Validate(); err != nil {
+		return false, err
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		return false, fmt.Errorf("rejection: encode retire record: %w", err)
+	}
+	object := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      RetireName(record.RejectionID),
+			Namespace: k.Namespace,
+			Labels:    map[string]string{LabelKind: LabelRetire},
+			Annotations: map[string]string{
+				AnnotationID:        record.RejectionID,
+				AnnotationKind:      LabelRetire,
+				AnnotationCreatedAt: record.At.UTC().Format(time.RFC3339Nano),
+			},
+		},
+		Data: map[string]string{DataRecord: string(raw)},
+	}
+	return k.create(ctx, object)
+}
+
+// RecordRetireOutcome is an alias for RecordRetire.
+func (k K8s) RecordRetireOutcome(ctx context.Context, record RetireRecord) (bool, error) {
+	return k.RecordRetire(ctx, record)
+}
+
+// GetRetire reads the retirement record for a rejection id.
+func (k K8s) GetRetire(ctx context.Context, rejectionID string) (RetireRecord, error) {
+	if k.Client == nil {
+		return RetireRecord{}, errors.New("rejection: recorder has no Kubernetes client")
+	}
+	id := strings.TrimSpace(rejectionID)
+	if id == "" {
+		return RetireRecord{}, errors.New("rejection: rejection id is required")
+	}
+	object, err := k.Client.CoreV1().ConfigMaps(k.Namespace).
+		Get(ctx, RetireName(id), metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return RetireRecord{}, fmt.Errorf("%w: retire record for rejection %q", ErrNotFound, id)
+		}
+		return RetireRecord{}, fmt.Errorf("rejection: read retire record %q: %w", id, err)
+	}
+	var record RetireRecord
+	raw := strings.TrimSpace(object.Data[DataRecord])
+	if raw == "" {
+		return RetireRecord{}, fmt.Errorf("rejection: retire record %q has no %s key", id, DataRecord)
+	}
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		return RetireRecord{}, fmt.Errorf("rejection: decode retire record %q: %w", id, err)
+	}
+	if record.RejectionID != id {
+		return RetireRecord{}, fmt.Errorf("rejection: retire record %q holds rejection %q", id, record.RejectionID)
+	}
+	return record, nil
 }
 
 func (k K8s) create(ctx context.Context, object *corev1.ConfigMap) (bool, error) {

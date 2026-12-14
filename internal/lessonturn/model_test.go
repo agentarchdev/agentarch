@@ -154,7 +154,8 @@ func TestModelReportsHTTP429AsGatewayError(t *testing.T) {
 		calls++
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","type":"rate_limit"}}`))
+		_, _ = w.Write([]byte(`{"id":"req-429","usage":{"prompt_tokens":30,"completion_tokens":5},` +
+			`"error":{"message":"rate limit exceeded","type":"rate_limit"}}`))
 	}))
 	defer server.Close()
 	model, err := NewModel(ModelConfig{BaseURL: server.URL + "/v1", Client: server.Client()})
@@ -171,8 +172,36 @@ func TestModelReportsHTTP429AsGatewayError(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("gateway calls = %d, want one", calls)
 	}
-	if usage != (Usage{}) {
-		t.Fatalf("usage = %+v, want zero on a gateway error", usage)
+	wantUsage := Usage{PromptTokens: 30, CompletionTokens: 5, RequestID: "req-429"}
+	if usage != wantUsage {
+		t.Fatalf("usage = %+v, want decoded provider usage %+v on a gateway error", usage, wantUsage)
+	}
+}
+
+func TestModelKeepsUsageOn200ErrorAndEmptyContent(t *testing.T) {
+	for name, body := range map[string]string{
+		"error":        `{"id":"req-err","usage":{"prompt_tokens":11,"completion_tokens":2},"error":{"message":"upstream failed","type":"server_error"}}`,
+		"no choices":   `{"id":"req-empty","usage":{"prompt_tokens":7,"completion_tokens":0},"choices":[]}`,
+		"empty answer": `{"id":"req-empty","usage":{"prompt_tokens":7,"completion_tokens":0},"choices":[{"message":{"content":"   "}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+			model, err := NewModel(ModelConfig{BaseURL: server.URL + "/v1", Client: server.Client()})
+			if err != nil {
+				t.Fatalf("NewModel() error: %v", err)
+			}
+			_, usage, err := model.Ask(context.Background(), modelTestBundle(), "sk-key")
+			if err == nil {
+				t.Fatal("Ask() succeeded, want an error")
+			}
+			if usage.RequestID == "" || usage.PromptTokens == 0 {
+				t.Fatalf("usage = %+v, want provider request id and tokens preserved on error", usage)
+			}
+		})
 	}
 }
 
