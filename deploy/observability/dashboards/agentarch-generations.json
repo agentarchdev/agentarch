@@ -135,11 +135,11 @@
             "type": "tempo",
             "uid": "tempo"
           },
-          "limit": 100,
+          "limit": 20,
           "query": "{ trace:id = \"$trace_id\" && span.gen_ai.request.model != nil } | select(span.gen_ai.prompt, span.gen_ai.completion, span.gen_ai.request.model, span.gen_ai.usage.input_tokens, span.gen_ai.usage.output_tokens)",
           "queryType": "traceql",
           "refId": "A",
-          "spss": 50,
+          "spss": 10,
           "tableType": "spans"
         }
       ],
@@ -151,7 +151,7 @@
         "type": "tempo",
         "uid": "tempo"
       },
-      "description": "The default view: generation spans in the dashboard time range (72h, the local retention) with no trace filter. A runner that does not stamp gen_ai.request.model leaves no row; internal/telemetry/attributes_test.go pins the names this query depends on.",
+      "description": "The default view: generation spans in the dashboard time range (72h, the local retention) with no trace filter. It is a cross-run feed: every run's prompt and completion in the range is visible to anyone who can read this Tempo datasource. Enter a Trace ID to focus on one run. The page is bounded to 20 traces and 10 spans per trace; a 100-trace page with full content OOM-killed Tempo at its old 512Mi limit. A runner that does not stamp gen_ai.request.model leaves no row; internal/telemetry/attributes_test.go pins the names this query depends on.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -273,11 +273,11 @@
             "type": "tempo",
             "uid": "tempo"
           },
-          "limit": 100,
+          "limit": 20,
           "query": "{ span.gen_ai.request.model != nil } | select(span.gen_ai.prompt, span.gen_ai.completion, span.gen_ai.request.model, span.gen_ai.usage.input_tokens, span.gen_ai.usage.output_tokens)",
           "queryType": "traceql",
           "refId": "A",
-          "spss": 50,
+          "spss": 10,
           "tableType": "spans"
         }
       ],

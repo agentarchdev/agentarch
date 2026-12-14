@@ -342,6 +342,14 @@ A coding run is out of scope for these claims: its harness
 trace line, so it has no trace, no `trace_id`, and no card link. Its diff and
 pull request are still in the comment and the run record.
 
+A failed run can have a `trace_id` whose trace has no `agentarch.run` span. The
+runner prints the trace line before its model call; if the call fails, it exits
+before exporting the run span, while gateway and LiteLLM spans can still carry
+the same trace. The card link opens that partial trace as expected, and the
+Generations panel has no row for it. The run response exposes the id on every
+terminal path that could read the pod log, including cancellation and a failed
+wait, because the workflow reads it before publishing the terminal status.
+
 The artifact is best effort and never fails the handoff. If the log cannot be
 read, is empty, or carries no parseable completion, the comment still posts its
 move and facts and adds `- Output: not attached (<reason>)`. The run's status

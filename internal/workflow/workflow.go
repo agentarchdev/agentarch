@@ -228,11 +228,55 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		view.StatusHistory = append(view.StatusHistory, status)
 	}
 
+	// readArtifact fills the trace id and any pull request from the pod log.
+	// It is called before every terminal status that can have a pod, so a
+	// client that observes a terminal run also observes the id the runner
+	// printed. artifactRead records a successful read so the deferred cleanup
+	// does not repeat it.
+	artifactRead := false
+	readArtifact := func(readCtx sdkworkflow.Context) {
+		artifactCtx := sdkworkflow.WithActivityOptions(readCtx, sdkworkflow.ActivityOptions{
+			StartToCloseTimeout: 30 * time.Second,
+			RetryPolicy: &temporal.RetryPolicy{
+				InitialInterval:    time.Second,
+				BackoffCoefficient: 2,
+				MaximumInterval:    10 * time.Second,
+				MaximumAttempts:    3,
+			},
+		})
+		var artifact handoff.Artifact
+		if artifactErr := sdkworkflow.ExecuteActivity(
+			artifactCtx, (*Activities).ReadArtifact, in.RunID,
+		).Get(artifactCtx, &artifact); artifactErr != nil {
+			sdkworkflow.GetLogger(ctx).Warn("read run artifact", "error", artifactErr)
+			return
+		}
+		artifactRead = true
+		view.Run.TraceID = artifact.TraceID
+		if artifact.PullRequest != nil {
+			view.Run.PullRequest = &runs.PullRequest{
+				URL:        artifact.PullRequest.URL,
+				Number:     artifact.PullRequest.Number,
+				Branch:     artifact.PullRequest.Branch,
+				BaseCommit: artifact.PullRequest.BaseCommit,
+			}
+		}
+	}
+
 	var ref sandbox.RunRef
 	var canceled bool
 
 	defer func() {
 		if temporal.IsCanceledError(ctx.Err()) {
+			// A canceled workflow jumps here without reaching the normal
+			// artifact read. Read it with a disconnected context first so the
+			// canceled status is never published without a trace id the pod
+			// already printed.
+			if !artifactRead {
+				readCtx, cancelRead := sdkworkflow.NewDisconnectedContext(ctx)
+				readArtifact(readCtx)
+				cancelRead()
+			}
 			setStatus(runs.StatusCanceled)
 			canceled = true
 		}
@@ -430,6 +474,9 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		if temporal.IsCanceledError(ctx.Err()) {
 			return view, nil
 		}
+		// The pod exists even though it never became ready; read whatever it
+		// printed before the failure becomes public.
+		readArtifact(ctx)
 		setStatus(runs.StatusFailed)
 		if startupTimedOut(readyErr) {
 			recordStartup(ctx, "startup_timeout")
@@ -460,6 +507,9 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			if temporal.IsCanceledError(ctx.Err()) {
 				return view, nil
 			}
+			// The pod ran even though its state could not be read; report the
+			// trace id it printed before publishing the failure.
+			readArtifact(ctx)
 			setStatus(runs.StatusFailed)
 			view.Run.Error = errorPtr("could not observe the agent sandbox")
 			sdkworkflow.GetLogger(ctx).Error("await run sandbox", "error", finalErr)
@@ -475,31 +525,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	// read supplies the trace id on the run response, so a reader without the
 	// card still has a route to the trace; a coding harness prints no trace
 	// line and gets no id.
-	artifactCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
-		StartToCloseTimeout: 30 * time.Second,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:    time.Second,
-			BackoffCoefficient: 2,
-			MaximumInterval:    10 * time.Second,
-			MaximumAttempts:    3,
-		},
-	})
-	var artifact handoff.Artifact
-	if artifactErr := sdkworkflow.ExecuteActivity(
-		artifactCtx, (*Activities).ReadArtifact, in.RunID,
-	).Get(artifactCtx, &artifact); artifactErr != nil {
-		sdkworkflow.GetLogger(ctx).Warn("read run artifact", "error", artifactErr)
-	} else {
-		view.Run.TraceID = artifact.TraceID
-		if artifact.PullRequest != nil {
-			view.Run.PullRequest = &runs.PullRequest{
-				URL:        artifact.PullRequest.URL,
-				Number:     artifact.PullRequest.Number,
-				Branch:     artifact.PullRequest.Branch,
-				BaseCommit: artifact.PullRequest.BaseCommit,
-			}
-		}
-	}
+	readArtifact(ctx)
 
 	switch final {
 	case sandbox.RunSucceeded:

@@ -132,6 +132,15 @@ kubectl -n control-plane delete pvc \
 - **Tempo's data** lives in `storage-tempo-0` in the same namespace and is not
   touched by either command.
 
+## Traces from before the Tempo pivot
+
+Traces and Loki streams written before this branch lack the `k8s.namespace.name`
+and `k8s.pod.name` resource attributes, and their log streams are indexed as
+`service_name="agent"`. Their **Logs for this span** pivot can return no logs or
+another run's logs until they age out of the 72h retention. There is no
+backfill; new runs pivot correctly as soon as this chart and the observability
+release are installed.
+
 ## Checking a migrated install
 
 `make verify` is cluster-free and covers the loader, the variable names the

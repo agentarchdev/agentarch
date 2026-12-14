@@ -230,9 +230,11 @@ textbox variable (default empty) and two table panels:
   ```
 
 - **Generations in the run's trace** filters to the id in the variable. Tempo
-  2.9 rejects a regular expression on `trace:id` (`operator not supported for
-  IDs: =~` returns HTTP 500), so the match is exact and the query is empty when
-  the variable is empty:
+  2.9 rejects some `trace:id` regular expressions in its fetch path with HTTP
+  500 and `operator not supported for IDs: =~`; a full id passed to `=~`
+  triggers it, while a wildcard pattern can return 200. The old panel's
+  `=~` plus generation filter and `select` hit it on a populated dashboard, so
+  this panel uses exact `=`; the query is empty when the variable is empty:
 
   ```traceql
   { trace:id = "$trace_id" && span.gen_ai.request.model != nil }
@@ -248,6 +250,15 @@ than a guess. `internal/telemetry/attributes_test.go` pins the names the panels
 and acceptance check 6 share, and that check executes each panel's exact query
 string against live Tempo with the variable set and unset.
 
+The **Recent generations** panel is a cross-run feed. With no `Trace ID` it
+shows the latest generation rows from every run in the time range, not only the
+run a reader arrived from, so anyone who can read the Tempo datasource can read
+every run's prompt and completion there. That is the content decision, and
+access is the control; a deployment that needs per-run isolation must scope
+Grafana or the datasource, or use the trace-scoped panel. The default page is
+bounded at 20 traces and 10 spans per trace because a 100-trace page carrying
+full content OOM-killed Tempo at its old 512Mi limit.
+
 The Tempo datasource also joins a span to its logs. It maps `service.name`,
 `k8s.namespace.name`, and `k8s.pod.name` to Loki's `service_name`, `namespace`,
 and `pod` labels and uses a custom LogQL query built from `${__tags}`. The run
@@ -257,6 +268,12 @@ span carries its namespace and pod name, and the pod is unique to the run, so
 label, because the stream otherwise inherits the container name `agent` while
 the span says `agentarch-run`; that mismatch silently breaks the default tag
 mapping.
+
+Traces written before this change have no `k8s.namespace.name` or
+`k8s.pod.name`, and their Loki streams carry `service_name="agent"`. Their
+trace-to-logs pivot therefore returns no logs or another run's logs, depending
+on what is in the window. This heals as the old data ages out of the 72h
+retention; there is no backfill, and no migration is required.
 
 `make observability-verify` parses each dashboard and asserts that the rendered
 chart carries one labelled ConfigMap per file. After an install, the same
@@ -418,6 +435,7 @@ ingesting, Alloy replaying log files):
 | Prometheus | 429Mi | 1Gi |
 | Loki | 269Mi, plus 70Mi for the rules sidecar | 512Mi |
 | Alloy | 191Mi while replaying logs, 102Mi steady | 192Mi |
+| Tempo (platform release) | 137Mi after five default Generations queries in acceptance; a separate run read 225Mi | 1Gi |
 | kube-state-metrics | 18Mi | 256Mi |
 | Prometheus operator | 18Mi | 256Mi |
 | node-exporter | 10Mi | 128Mi |
@@ -436,6 +454,16 @@ the namespace, so Prometheus and Loki volumes and their data go with it; Loki's
 StatefulSet additionally sets `persistentVolumeClaimRetentionPolicy:
 whenDeleted: Delete`, so its claim also disappears if the StatefulSet alone is
 removed. Tempo's claim goes with the platform release's namespace or its PVC.
+
+The Tempo figure is from `kubectl top` on a fresh pod at the current limits
+(`500m`/`1Gi`), with five runs of the dashboard's exact default query (limit 20
+traces, 10 spans per trace) and zero restarts; one acceptance run read `137Mi`
+and a separate five-query run read `225Mi`. The earlier `512Mi` limit was too
+small: the same dashboard's then-default 100-trace page with full prompt and
+completion text OOM-killed the container (exit 137) after five restarts. The
+panel is bounded and the limit is doubled; acceptance check 6 reruns that
+default query five times and fails if the restart count moves or the last
+termination says `OOMKilled`.
 
 ## Limits
 

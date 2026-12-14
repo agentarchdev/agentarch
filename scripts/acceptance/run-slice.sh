@@ -1158,17 +1158,46 @@ tempo_trace() {
 
 # tempo_search runs one TraceQL string through Tempo's search API over the last
 # 72h (the local retention) and prints the HTTP status. The body goes to $2 so
-# the caller can read the matching trace ids.
+# the caller can read the matching trace ids. $3 and $4 are the page limit and
+# spans-per-spanset the dashboard target uses; passing them keeps the query the
+# panel runs and the query the check runs identical.
 tempo_search() {
-  local query="$1" body="$2" end start
+  local query="$1" body="$2" limit="${3:-100}" spss="${4:-50}" end start
   end=$(date +%s)
   start=$((end - 259200))
-  curl -sS --max-time 20 -G -o "$body" -w '%{http_code}' \
+  curl -sS --max-time 30 -G -o "$body" -w '%{http_code}' \
     --data-urlencode "q=$query" \
     --data-urlencode "start=$start" \
     --data-urlencode "end=$end" \
-    --data-urlencode "limit=100" \
+    --data-urlencode "limit=$limit" \
+    --data-urlencode "spss=$spss" \
     "$TEMPO_URL/api/search" 2>/dev/null || true
+}
+
+# tempo_restart_count and tempo_last_termination read the one Tempo pod's
+# container state. A restart while a search is running is a failed check even
+# when the query returned rows: the store dropped data and a dashboard open
+# must never do that.
+tempo_restart_count() {
+  kubectl -n control-plane get pod tempo-0 \
+    -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null || true
+}
+
+tempo_last_termination() {
+  kubectl -n control-plane get pod tempo-0 \
+    -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}/{.status.containerStatuses[0].lastState.terminated.exitCode}' 2>/dev/null || true
+}
+
+# tempo_working_set_mi prints the pod's current working set in Mi, or an empty
+# string when metrics are not available yet.
+tempo_working_set_mi() {
+  local raw
+  raw=$(kubectl top pod tempo-0 -n control-plane --no-headers 2>/dev/null | awk 'NR==1{print $3}')
+  case "$raw" in
+    *Gi) awk -v v="${raw%Gi}" 'BEGIN { printf "%.0f\n", v * 1024 }' ;;
+    *Mi) printf '%s\n' "${raw%Mi}" ;;
+    *) printf '' ;;
+  esac
 }
 
 # search_names_trace reports whether a Tempo search body contains $2, and fails
@@ -1176,6 +1205,24 @@ tempo_search() {
 search_names_trace() {
   local body="$1" trace_id="$2"
   jq -e --arg t "$trace_id" '(.traces // []) | any(.traceID == $t)' "$body" >/dev/null 2>&1
+}
+
+# search_has_selected_attributes checks the panel's SELECT projection against
+# the search response itself. A query that returns trace rows without the
+# selected attributes fails, so deleting the select cannot pass silently.
+search_has_selected_attributes() {
+  local body="$1" key
+  SEARCH_MISSING=""
+  for key in gen_ai.prompt gen_ai.completion gen_ai.request.model \
+    gen_ai.usage.input_tokens gen_ai.usage.output_tokens; do
+    if ! jq -e --arg k "$key" \
+      '[.traces[]?.spanSet.spans[]?.attributes[]?.key] | index($k) != null' \
+      "$body" >/dev/null 2>&1; then
+      SEARCH_MISSING="$key"
+      return 1
+    fi
+  done
+  return 0
 }
 
 # tempo_summary reduces one Tempo trace to the attributes the contract names.
@@ -1330,10 +1377,10 @@ check_telemetry() {
   # the 100-trace page cannot hide the run.
   SEARCH_LAST_CODE=""
   search_finds_trace() {
-    local query="$1" body="$2" want="$3" deadline
+    local query="$1" body="$2" want="$3" limit="${4:-100}" spss="${5:-50}" deadline
     deadline=$(( $(date +%s) + 90 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-      SEARCH_LAST_CODE=$(tempo_search "$query" "$body")
+      SEARCH_LAST_CODE=$(tempo_search "$query" "$body" "$limit" "$spss")
       if [ "$SEARCH_LAST_CODE" = 200 ] && search_names_trace "$body" "$want"; then
         return 0
       fi
@@ -1366,60 +1413,67 @@ check_telemetry() {
     fail "generations dashboard not found at $dash"
     return 1
   fi
-  local panel_set_query panel_unset_query panel_file panel_code
-  panel_set_query=$(python3 - "$dash" <<'PY'
+  local panel_set_json panel_unset_json panel_set_query panel_unset_query panel_file panel_code
+  local panel_set_limit panel_set_spss panel_unset_limit panel_unset_spss
+  panel_target() {
+    python3 - "$dash" "$1" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
+want_set = sys.argv[2] == "set"
 for p in d["panels"]:
-    q = p["targets"][0]["query"]
-    if "$trace_id" in q:
-        print(q)
+    t = p["targets"][0]
+    if ("$trace_id" in t["query"]) == want_set:
+        print(json.dumps(t))
         break
 PY
-)
-  panel_unset_query=$(python3 - "$dash" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-for p in d["panels"]:
-    q = p["targets"][0]["query"]
-    if "$trace_id" not in q:
-        print(q)
-        break
-PY
-)
+  }
+  panel_set_json=$(panel_target set)
+  panel_unset_json=$(panel_target unset)
+  panel_set_query=$(printf '%s' "$panel_set_json" | jq -r '.query // empty' 2>/dev/null)
+  panel_unset_query=$(printf '%s' "$panel_unset_json" | jq -r '.query // empty' 2>/dev/null)
+  panel_set_limit=$(printf '%s' "$panel_set_json" | jq -r '.limit // 100' 2>/dev/null)
+  panel_set_spss=$(printf '%s' "$panel_set_json" | jq -r '.spss // 50' 2>/dev/null)
+  panel_unset_limit=$(printf '%s' "$panel_unset_json" | jq -r '.limit // 100' 2>/dev/null)
+  panel_unset_spss=$(printf '%s' "$panel_unset_json" | jq -r '.spss // 50' 2>/dev/null)
   if [ -z "$panel_set_query" ] || [ -z "$panel_unset_query" ]; then
     fail "generations dashboard no longer has a trace-scoped and a default query"
     return 1
   fi
+  if [ "$panel_unset_limit" -gt 20 ] 2>/dev/null; then
+    fail "default generations panel limit is $panel_unset_limit; it must stay at or below 20 to bound memory"
+  fi
 
-  # Set: the query Grafana runs with the variable filled in. Retry because the
-  # search index can trail the trace-by-id read.
+  # Set: the query, limit, and spans-per-spanset Grafana runs with the variable
+  # filled in. Retry because the search index can trail the trace-by-id read.
   local set_query="${panel_set_query//\$trace_id/$trace}"
   panel_file="$ACCEPT_TMP/tempo-panel-set.json"
-  if search_finds_trace "$set_query" "$panel_file" "$trace"; then
+  if search_finds_trace "$set_query" "$panel_file" "$trace" "$panel_set_limit" "$panel_set_spss"; then
     pass "generations panel query with trace_id set returns the run's trace"
   else
     fail "generations panel query with trace_id set returned HTTP ${SEARCH_LAST_CODE:-none} without trace $trace"
   fi
-  # Search returns a trace-level span set, so the selected prompt and
-  # completion are not guaranteed to appear in that summary. The trace read by
-  # id above is the source for those attributes; this asserts the panel's
-  # SELECT columns are all present on the returned trace.
-  if [ -n "$prompt" ] && [ -n "$completion" ] && [ -n "$model" ]; then
-    pass "panel query with trace_id set has prompt, completion, and model attributes"
+  # The search response must itself carry the panel's selected attributes.
+  # Reading them from the trace-by-id call instead would pass even if the
+  # panel's select were deleted.
+  if search_has_selected_attributes "$panel_file"; then
+    pass "panel query with trace_id set returns prompt, completion, model, and both usage attributes"
   else
-    fail "panel query with trace_id set returned no generation attributes"
+    fail "panel query with trace_id set omitted selected attribute ${SEARCH_MISSING:-unknown} from the search response"
+  fi
+  if [ -n "$prompt" ] && [ -n "$completion" ] && [ -n "$model" ]; then
+    pass "the trace-by-id read carries the exact prompt, completion, and model"
+  else
+    fail "the trace-by-id read returned no generation attributes"
   fi
 
   # Unset: the default view. The dashboard must render with no variable, so its
   # query filters on the generation span itself and returns recent traces. The
-  # limit is 100, so the run's own trace is not required to be in that page;
-  # read a few returned traces by id and require one to carry the panel's
-  # selected attributes.
+  # page limit is not required to include the run's own trace; the response
+  # must carry the panel's selected attributes.
   panel_file="$ACCEPT_TMP/tempo-panel-unset.json"
   local unset_deadline=$(( $(date +%s) + 90 ))
   while [ "$(date +%s)" -lt "$unset_deadline" ]; do
-    panel_code=$(tempo_search "$panel_unset_query" "$panel_file")
+    panel_code=$(tempo_search "$panel_unset_query" "$panel_file" "$panel_unset_limit" "$panel_unset_spss")
     if [ "$panel_code" = 200 ] && jq -e '(.traces // []) | length > 0' "$panel_file" >/dev/null 2>&1; then
       break
     fi
@@ -1430,24 +1484,56 @@ PY
   else
     fail "generations panel query with trace_id unset returned HTTP ${panel_code:-none} or no traces"
   fi
-  local unset_attrs=false unset_trace unset_body unset_code unset_summary
-  for unset_trace in $(jq -r '.traces[0:20][].traceID' "$panel_file" 2>/dev/null); do
-    unset_body="$ACCEPT_TMP/tempo-panel-unset-trace.json"
-    unset_code=$(tempo_trace "$unset_trace" "$unset_body")
-    if [ "$unset_code" != 200 ]; then continue; fi
-    unset_summary=$(tempo_summary "$unset_body" agentarch.run "" 2>/dev/null || echo '{"found":false}')
-    if [ "$(printf '%s' "$unset_summary" | jq -r '.found // false')" = true ] &&
-      [ -n "$(printf '%s' "$unset_summary" | jq -r '.prompt')" ] &&
-      [ -n "$(printf '%s' "$unset_summary" | jq -r '.completion')" ] &&
-      [ -n "$(printf '%s' "$unset_summary" | jq -r '.model')" ]; then
-      unset_attrs=true
-      break
-    fi
-  done
-  if [ "$unset_attrs" = true ]; then
-    pass "panel query with trace_id unset returns a trace carrying prompt, completion, and model"
+  if search_has_selected_attributes "$panel_file"; then
+    pass "default panel query returns prompt, completion, model, and both usage attributes"
   else
-    fail "panel query with trace_id unset returned no trace carrying the generation attributes"
+    fail "default panel query omitted selected attribute ${SEARCH_MISSING:-unknown} from the search response"
+  fi
+
+  # Opening the default panel is the heaviest query a reader can run, and it
+  # used to OOM-kill Tempo at 512Mi. Run the exact shipped query five times,
+  # record the peak working set, and require the container to stay up: same
+  # restart count, no OOMKilled as its last termination.
+  local restarts_before last_before restarts_after last_after
+  local peak_file sampler_pid peak stress_code stress_failed=false i
+  restarts_before=$(tempo_restart_count)
+  last_before=$(tempo_last_termination)
+  if [ -z "$restarts_before" ]; then
+    fail "could not read tempo-0 restart count"
+    return 1
+  fi
+  note "tempo before default-query stress: restarts=$restarts_before last-termination=${last_before:-none}"
+  peak_file="$ACCEPT_TMP/tempo-mem.txt"
+  : >"$peak_file"
+  ( while :; do tempo_working_set_mi >>"$peak_file"; sleep 1; done ) &
+  sampler_pid=$!
+  for i in 1 2 3 4 5; do
+    stress_code=$(tempo_search "$panel_unset_query" "$ACCEPT_TMP/tempo-stress-$i.json" "$panel_unset_limit" "$panel_unset_spss")
+    if [ "$stress_code" != 200 ]; then
+      fail "default panel query repeat $i returned HTTP ${stress_code:-none}"
+      stress_failed=true
+    fi
+    sleep 2
+  done
+  kill "$sampler_pid" 2>/dev/null || true
+  wait "$sampler_pid" 2>/dev/null || true
+  peak=$(awk 'NF { n = $1 + 0; if (n > m) m = n } END { if (m) print m }' "$peak_file")
+  restarts_after=$(tempo_restart_count)
+  last_after=$(tempo_last_termination)
+  if [ -n "$peak" ] && [ "$peak" -gt 0 ] 2>/dev/null; then
+    note "default panel query x5: peak working set ${peak}Mi (limit 1Gi)"
+  else
+    fail "kubectl top returned no Tempo working set during the default-query stress"
+    stress_failed=true
+  fi
+  if [ "$restarts_after" = "$restarts_before" ] && ! printf '%s' "$last_after" | grep -q OOMKilled; then
+    pass "Tempo survived five default-panel queries: restarts stayed $restarts_after, last termination ${last_after:-none}"
+  else
+    fail "Tempo restarted under the default panel query: restarts $restarts_before -> ${restarts_after:-unknown}, last termination ${last_after:-none}"
+    stress_failed=true
+  fi
+  if [ "$stress_failed" = true ]; then
+    return 1
   fi
 
   # The join: the LiteLLM spans for this call must be in the same trace, which
@@ -1642,6 +1728,51 @@ await_run() {
   return 1
 }
 
+# assert_terminal_trace_id checks the trace id on a terminal run body. The
+# workflow reads the pod log before publishing every terminal status, so a
+# failed or canceled run whose runner printed a trace line must report it.
+# When the pod is already gone, the check still requires the id's shape; when
+# cancellation won the race before the runner printed, it says so.
+assert_terminal_trace_id() {
+  local label="$1" body="$2" pod logs logged reported
+  reported=$(jq -r '.trace_id // empty' "$body")
+  pod=$(jq -r '.pod_name // empty' "$body")
+  if [ -z "$pod" ]; then
+    note "$label: no pod was created before the terminal status; no trace id expected"
+    return 0
+  fi
+  logs=$(kubectl -n control-plane logs "$pod" 2>/dev/null || true)
+  logged=""
+  if [ -n "$logs" ]; then
+    logged=$(printf '%s\n' "$logs" |
+      sed -nE 's/^agentarch-run: trace ([0-9a-f]{32}) span [0-9a-f]{16}[[:space:]]*$/\1/p' |
+      tail -n 1)
+  fi
+  if [ -z "$reported" ]; then
+    if [ -n "$logged" ]; then
+      fail "$label: pod printed trace $logged but the run reported no trace_id"
+      return 1
+    fi
+    note "$label: pod $pod printed no trace line before it ended; no trace_id expected"
+    return 0
+  fi
+  if [[ "$reported" =~ ^[0-9a-f]{32}$ ]]; then
+    pass "$label: trace_id $reported"
+  else
+    fail "$label: trace_id is '$reported', want a 32-hex id from the pod log"
+    return 1
+  fi
+  if [ -z "$logs" ]; then
+    note "$label: pod $pod is gone; compared the id's shape only"
+    return 0
+  fi
+  if [ -z "$logged" ]; then
+    fail "$label: pod $pod log has no trace line to compare"
+    return 1
+  fi
+  assert_eq "$reported" "$logged" "$label: trace_id equals the pod log trace line"
+}
+
 # await_handoff_error polls the run until its error contains want. The workflow
 # sets the run's execution status before its deferred handoff runs, so a poll
 # that stops at the status can observe the error a moment later. This waits for
@@ -1722,6 +1853,7 @@ check_handoff() {
   assert_eq "$code" 202 "canceled run: cancel HTTP"
   await_run "$canceled_id" || return 1
   assert_eq "$LAST_STATUS" canceled "canceled run: status"
+  assert_terminal_trace_id "canceled run" "$LAST_BODY" || true
   await_card "$BOARD_FAILURE_COLUMN" 1 || fail "canceled run: card never reached $BOARD_FAILURE_COLUMN with one comment"
   assert_eq "$CARD_COLUMN" "$BOARD_FAILURE_COLUMN" "canceled run: card column"
   assert_eq "$CARD_COMMENTS" 1 "canceled run: comment count"
@@ -1741,6 +1873,7 @@ check_handoff() {
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $failed_id"
   await_run "$failed_id" || return 1
   assert_eq "$LAST_STATUS" failed "failed run: status"
+  assert_terminal_trace_id "failed run" "$LAST_BODY" || true
   assert_not_contains "$(jq -r '.error // empty' "$LAST_BODY")" "board_move_unconfirmed:" "failed run: handoff completed"
   await_card "$BOARD_FAILURE_COLUMN" 1 || fail "failed run: card never reached $BOARD_FAILURE_COLUMN with one comment"
   assert_eq "$CARD_COLUMN" "$BOARD_FAILURE_COLUMN" "failed run: card column"
