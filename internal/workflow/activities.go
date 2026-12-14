@@ -332,11 +332,12 @@ func (a *Activities) HandoffBoard(ctx context.Context, req HandoffRequest) (Hand
 		Column:    outcome.Column,
 		Moved:     outcome.Moved,
 		Commented: outcome.Commented,
-		// Kept and Found are the whole answer when the card moved while the run
-		// was live: the workflow logs them and a reader of the log needs to
-		// see that the move was declined and where the card was found.
-		Kept:  outcome.Kept,
-		Found: outcome.Found,
+		// Kept, KeptAtHuman and Found are the whole answer when the handoff left
+		// the card where it found it: the workflow logs them and a reader of the
+		// log needs to see that the move was declined, why, and where the card was.
+		Kept:        outcome.Kept,
+		KeptAtHuman: outcome.KeptAtHuman,
+		Found:       outcome.Found,
 	}
 	if err != nil {
 		if errors.Is(err, handoff.ErrPermanent) {

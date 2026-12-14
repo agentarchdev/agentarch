@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/sdk/workflow"
+
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
 )
@@ -579,18 +581,110 @@ func TestAGateWithNoTimeoutNeverReminds(t *testing.T) {
 	}
 }
 
-// A card recorded before this slice takes the branch its history recorded: the
-// human stage records the move and starts nothing, and the move out is an
-// ordinary delivery. That is not a gap in the gate, it is what makes the replay
-// of such a history deterministic - the old code posted no comment, so the new
-// one must not either. The next test covers where the card becomes gated.
-func TestACardRecordedBeforeTheGateTakesTheOldBranch(t *testing.T) {
+// A card recorded before this slice is gated on its next delivery. It is sitting
+// at a human column when the slice lands - the card the migration row was
+// written for - and its next move out is checked against that stage's
+// approvers: a person the gate does not name is refused and the card records
+// the park. The version question is asked per delivery, so the deliveries the
+// old history already holds keep the branch that history recorded (the next
+// test and the replay of the pre-slice capture cover that half).
+func TestAPreSliceCardIsGatedOnItsNextMoveOut(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)
 	in := gateInput()
 	in.State = preSliceState(t)
-	// The card is sitting at a human column when the slice lands, which is the
-	// card the migration row was written for.
+	in.State.Stage = "review"
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "review", "development", "mallory", "User"),
+	}, acts)
+
+	if state.Gate == nil || state.Gate.Column != "review" {
+		t.Fatalf("gate = %+v, want the refusal recorded as a park at review", state.Gate)
+	}
+	if creator.count() != 0 {
+		t.Fatalf("started %d runs, want none: the move out was not approved", creator.count())
+	}
+	if !card.has("gate-refuse:d1") {
+		t.Fatalf("markers = %v, want the refusal", card.markers)
+	}
+	if len(state.Approvals) != 0 {
+		t.Fatalf("approvals = %+v, want none", state.Approvals)
+	}
+}
+
+// The same move by a listed approver is the approval, even though the card was
+// recorded before the gate: the run the move starts names the approver.
+func TestAPreSliceCardAcceptsAListedApproverOnItsNextMoveOut(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	in.State = preSliceState(t)
+	in.State.Stage = "review"
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "review", "development", "alice", "User"),
+	}, acts)
+
+	if len(state.Approvals) != 1 || state.Approvals[0].By != "alice" {
+		t.Fatalf("approvals = %+v, want alice's", state.Approvals)
+	}
+	if state.Gate != nil {
+		t.Fatalf("gate = %+v, want the approval to leave no park", state.Gate)
+	}
+	if creator.count() != 1 {
+		t.Fatalf("started %d runs, want the development stage's", creator.count())
+	}
+	if got := creator.requests[0].ApprovedBy; got != "alice" {
+		t.Fatalf("run approved_by = %q, want the approver", got)
+	}
+}
+
+// A delivery into a human column arriving on a pre-slice card is a park like
+// any other: the card records the gate, names the approvers once, and starts
+// nothing.
+func TestAPreSliceCardParksOnANewDeliveryIntoAHumanColumn(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	in.State = preSliceState(t)
+	in.State.Stage = "development"
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "development", "review", "pm", "User"),
+	}, acts)
+
+	if state.Gate == nil || state.Gate.Column != "review" {
+		t.Fatalf("gate = %+v, want the card parked at review", state.Gate)
+	}
+	if state.Stage != "review" {
+		t.Fatalf("stage = %q, want the column the card moved into", state.Stage)
+	}
+	if creator.count() != 0 {
+		t.Fatalf("started %d runs, want none: a human stage parks the card", creator.count())
+	}
+	if !card.has("gate-park:review/1") {
+		t.Fatalf("markers = %v, want the park comment", card.markers)
+	}
+}
+
+// The other half of the migration: a delivery already in a history recorded
+// before the gate existed keeps the branch that history recorded - the stage
+// recorded, nothing posted, the move out an ordinary delivery. That is what
+// makes replaying the pre-slice capture deterministic (it has a park delivery
+// and a move out with no comment in it); TestAPreSliceHistoryReplaysUnderThisCode
+// replays that capture itself.
+func TestAHistoryRecordedBeforeTheGateKeepsItsOldBranch(t *testing.T) {
+	previous := getVersion
+	getVersion = func(_ workflow.Context, _ string, minSupported, _ workflow.Version) workflow.Version {
+		return minSupported
+	}
+	t.Cleanup(func() { getVersion = previous })
+
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	in.State = preSliceState(t)
 	in.State.Stage = "review"
 
 	state := runQueryCard(t, in, []CardEvent{
@@ -598,23 +692,21 @@ func TestACardRecordedBeforeTheGateTakesTheOldBranch(t *testing.T) {
 	}, acts)
 
 	if state.Gate != nil {
-		t.Fatalf("gate = %+v, want the pre-slice branch to record nothing", state.Gate)
+		t.Fatalf("gate = %+v, want the recorded branch to record nothing", state.Gate)
 	}
 	if len(card.bodies()) != 0 {
-		t.Fatalf("posted %d comments, want none: a pre-slice history has no comment to match", len(card.bodies()))
+		t.Fatalf("posted %d comments, want none: the recorded history has no comment to match", len(card.bodies()))
 	}
 	// The old branch starts the target stage's run, which is what its history
-	// already holds. This is the cost of the bit, not an accident.
+	// already holds.
 	if creator.count() != 1 {
 		t.Fatalf("started %d runs, want the one the old branch starts", creator.count())
 	}
 }
 
-// The handoff is where a card recorded before the gate acquires it: the next
-// execution's history is empty, so recording the answer there cannot diverge,
-// and every move after it is judged. This is the migration row, restated: a
-// pre-slice card is gated from its next execution rather than from its next
-// delivery.
+// A card recorded before the gate that reaches its next execution through a
+// handoff is gated from the start of that execution: the carried state says so,
+// and the gate judges the move out like any other.
 func TestACardIsGatedFromItsNextExecution(t *testing.T) {
 	card := newGateBoard()
 	acts, creator := gateActivities(card)

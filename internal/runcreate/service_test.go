@@ -97,10 +97,12 @@ type fakeStarter struct {
 	err     error
 	calls   int
 	cancels int
+	starts  []runs.StartRequest
 }
 
-func (f *fakeStarter) Start(context.Context, runs.StartRequest) error {
+func (f *fakeStarter) Start(_ context.Context, req runs.StartRequest) error {
 	f.calls++
+	f.starts = append(f.starts, req)
 	return f.err
 }
 
@@ -466,5 +468,54 @@ func TestAStagesFailureColumnIsPinnedOnTheRun(t *testing.T) {
 	}
 	if got := resolved.boardConfig("In Progress", "Blocked").FailureColumn; got != "Blocked" {
 		t.Fatalf("failure column = %q, want the card's pinned column, not the snapshot's", got)
+	}
+}
+
+// Every human stage column is pinned on the run at create, with or without
+// approvers, and a public create carries it although the create names no stage:
+// the handoff is told the workspace's human columns so that it never moves a
+// card out of one, whatever kind of run asked.
+func TestEveryHumanColumnIsPinnedOnTheRunWhateverItsApprovers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		approvers []string
+	}{
+		{"named approvers", []string{"alice"}},
+		{"no approvers", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := testSnapshot(factory.KindShell)
+			snapshot.Settings.Board = &factory.BoardSettings{
+				Provider:      "github",
+				ProjectNumber: "1",
+				SuccessColumn: "Done",
+				FailureColumn: "Todo",
+			}
+			snapshot.Squad = &factory.Squad{
+				Leader:  "coder",
+				Members: []factory.SquadMember{{Role: "writer", Agent: "coder"}},
+				Stages: []factory.SquadStage{
+					{Column: "In Progress", Action: factory.SquadActionAgent, Role: "writer"},
+					{Column: "Review", Action: factory.SquadActionHuman, Approvers: tc.approvers},
+					{Column: "Done", Action: factory.SquadActionNone},
+				},
+			}
+			starter := &fakeStarter{}
+			svc := newService(runs.NewMemoryStore(), &fakeKeys{}, starter, snapshot)
+
+			if _, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1"); err != nil {
+				t.Fatalf("Create() unexpected error: %v", err)
+			}
+			if len(starter.starts) != 1 {
+				t.Fatalf("started %d workflows, want 1", len(starter.starts))
+			}
+			start := starter.starts[0]
+			if start.Run.Stage != "" || start.Run.Parent != "" {
+				t.Fatalf("public create run = stage %q parent %q, want neither", start.Run.Stage, start.Run.Parent)
+			}
+			if len(start.HumanColumns) != 1 || start.HumanColumns[0] != "Review" {
+				t.Fatalf("human columns = %v, want the squad's human stage column", start.HumanColumns)
+			}
+		})
 	}
 }

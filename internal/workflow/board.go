@@ -41,8 +41,13 @@ type HandoffRequest struct {
 	Coding bool `json:"coding,omitempty"`
 	// StartedColumn is the card column the run started in, which is the stage
 	// the run served. Empty for a run that serves no card stage: a public create
-	// and a child run both leave the column alone.
+	// and a child run. Such a run still carries HumanColumns and leaves a card
+	// sitting at a human stage alone; in any other column it moves the card it
+	// was given.
 	StartedColumn string `json:"started_column,omitempty"`
+	// HumanColumns are the squad's human stage columns pinned at create. The
+	// handoff never moves a card out of one, whether the run started it or not.
+	HumanColumns []string `json:"human_columns,omitempty"`
 }
 
 // HandoffOutcome is what the activity reports back, for the workflow log and
@@ -51,10 +56,13 @@ type HandoffOutcome struct {
 	Column    string `json:"column"`
 	Moved     bool   `json:"moved"`
 	Commented bool   `json:"commented"`
-	// Kept reports that the card was moved by a person while the run was live,
-	// so the run left its column alone. Found is the column it found.
-	Kept  bool   `json:"kept,omitempty"`
-	Found string `json:"found,omitempty"`
+	// Kept reports that the run left the card where it found it: a person moved
+	// it away from the run's started column, or it sits at a human stage column
+	// the handoff never moves a card out of. KeptAtHuman says which, and Found
+	// is the column it found.
+	Kept        bool   `json:"kept,omitempty"`
+	KeptAtHuman bool   `json:"kept_at_human,omitempty"`
+	Found       string `json:"found,omitempty"`
 }
 
 // handoffRequest builds the activity input from the workflow input and the run
@@ -86,12 +94,19 @@ func handoffRequest(in Input, run runs.Run) HandoffRequest {
 	// card's stage, not a column the child card is in, so it carries no start
 	// column: the handoff moves the card it was given, which is the child's own.
 	//
-	// A run for a human stage never reaches here either: a human stage parks the
-	// card instead of starting work. That is what keeps the platform's own move
-	// from ever being a move out of a gate column, even though its board token
-	// belongs to a person's account.
+	// A run never starts in a human stage, because a human stage parks the card
+	// instead of starting work. That alone would not keep the platform's own
+	// move out of a gate column, since a public create and a child run carry no
+	// started column; the human columns pinned at create close that: the handoff
+	// leaves any card sitting in one exactly where it is, whoever the run is.
 	if strings.TrimSpace(in.Parent) == "" {
 		req.StartedColumn = strings.TrimSpace(in.Stage)
+	}
+	// Every run carries the workspace's human columns, whatever created it.
+	// They are copied for the length of the slice so the request's slice cannot
+	// alias workflow state.
+	if len(in.HumanColumns) > 0 {
+		req.HumanColumns = append([]string(nil), in.HumanColumns...)
 	}
 	if in.Board != nil {
 		req.ProjectNumber = in.Board.ProjectNumber
@@ -113,6 +128,7 @@ func (r HandoffRequest) toHandoff() handoff.Request {
 		Coding:        r.Coding,
 		PullRequest:   r.PullRequest,
 		StartedColumn: r.StartedColumn,
+		HumanColumns:  r.HumanColumns,
 	}
 	// A run created before board settings were pinned has an empty project
 	// number and uses the deprecated ConfigMap fallback.

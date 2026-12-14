@@ -25,6 +25,10 @@ const (
 	patchChildSettlement = "slice-3-child-settlement"
 	// patchGate gates parking at a human stage and judging the move out of it.
 	patchGate = "slice-4-gate"
+	// patchGateDelivery is the version question a card recorded before the gate
+	// existed asks for each of its deliveries, and its change id carries the
+	// delivery id. See gatedDelivery.
+	patchGateDelivery = "slice-4-gate-delivery:"
 	// patchRework gates the attempt keys and the failure-or-rejection rework.
 	patchRework = "slice-4-rework"
 )
@@ -34,11 +38,14 @@ const (
 // into such a column by recording the stage and starting nothing. The gate
 // answers the same delivery with a park and a comment, and a comment is a
 // command the old history does not have, so replaying that history under an
-// ungated gate fails the way it should - the card wedges. Everything the gate
-// decides for a card that is gated is unaffected by this; the cost of the bit is
-// that a card recorded before the slice is gated from its next execution, which
-// is a fresh, empty history where recording the answer cannot diverge. See
-// carryInput.
+// ungated gate fails the way it should - the card wedges.
+//
+// A card recorded before the slice therefore takes the branch its history
+// recorded for every delivery already in it, and is gated on every delivery
+// that arrives now: see gatedDelivery. A card created after the slice carries
+// the answer in its state (state.GatePatch); the bit is written on the first
+// execution and carried across every handoff, where a fresh and empty history
+// cannot diverge.
 
 // getVersion is workflow.GetVersion. It is a variable so a test can drive the
 // branch a pre-slice history takes: the test environment records the markers on
@@ -71,6 +78,36 @@ func storedPatches(state *CardState) cardPatches {
 		gate:            state.GatePatch == 1,
 		rework:          state.ReworkPatch == 1,
 	}
+}
+
+// gatedDelivery reports whether the gate judges one delivery.
+//
+// A card created after the gate carries its answer (patches.gate). A card
+// recorded before it asks a version question per delivery, with the delivery id
+// in the change id:
+//
+//   - A delivery already in the card's history was answered by the old code,
+//     and during replay GetVersion answers DefaultVersion, so it keeps the
+//     branch that history recorded. No comment is posted the history cannot
+//     match.
+//   - A delivery that arrives now is new work: GetVersion records the marker
+//     for this delivery, and the gate judges it - a move out of a human column
+//     is checked against that column's approvers, and a move into one parks the
+//     card and names them. Every later replay finds the marker and judges it
+//     the same.
+//
+// The change id carries the delivery id because GetVersion remembers one answer
+// per change id for the whole workflow task: with a single id, a history that
+// replays one old move out of a human column would answer every later delivery
+// in that task with the old branch too.
+func gatedDelivery(ctx workflow.Context, state CardState, in Input, event CardEvent, patches cardPatches) bool {
+	if patches.gate {
+		return true
+	}
+	if !gateReaches(state, in, event) {
+		return false
+	}
+	return askVersion(ctx, patchGateDelivery+event.DeliveryID) >= 1
 }
 
 // settlementPatched reports whether this card uses the charge-on-finish
@@ -129,7 +166,10 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if childrenTimer == nil && childrenLive(state) {
 			childrenTimer = workflow.NewTimer(ctx, childPollInterval)
 		}
-		if gateTimer == nil && patches.gate && reminderDue(state, in) {
+		// reminderDue needs a park record, and no history recorded before the
+		// gate existed has one, so a gated card and a pre-slice card parked by a
+		// new delivery both remind once and nothing else arms a timer.
+		if gateTimer == nil && reminderDue(state, in) {
 			gateTimer = workflow.NewTimer(ctx, reminderWait(ctx, state, in))
 		}
 		// A selector on the workflow's own cancellation lets the card retire
@@ -231,12 +271,15 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	// applies from the card's own stage, not from a park record, so a park a
 	// dropped delivery never posted is still a gate.
 	//
-	// A card recorded before the gate existed takes its old branch here - the
-	// stage recorded, nothing started, nothing said - because the history it
-	// carries has no comment in it and a comment would wedge the replay. It is
-	// gated from its next execution: carryInput sets the bit on every handoff.
+	// A card recorded before the gate existed takes its old branch for the
+	// deliveries its history already holds - the stage recorded, nothing
+	// started, nothing said - because that history has no comment in it and a
+	// comment would wedge the replay. A delivery that arrives now is judged
+	// (gatedDelivery), so such a card is gated from its next delivery, not from
+	// its next execution.
+	gated := gatedDelivery(ctx, *state, in, event, patches)
 	var approvedBy string
-	if patches.gate {
+	if gated {
 		approval, handled, err := gateMove(ctx, state, in, event)
 		if err != nil {
 			return err
@@ -296,10 +339,10 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 
 	switch policy.Stage.Action {
 	case factory.SquadActionHuman:
-		if !patches.gate {
-			// A card recorded before the gate existed recorded the stage and did
-			// nothing, and its history says so. Parking would add a comment the
-			// replay cannot match.
+		if !gated {
+			// A delivery already in a history recorded before the gate existed
+			// recorded the stage and did nothing, and that history says so.
+			// Parking would add a comment the replay cannot match.
 			return nil
 		}
 		// A gate parks the card and says who can let it through. It starts

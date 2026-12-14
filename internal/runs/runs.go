@@ -279,6 +279,12 @@ type StartRequest struct {
 	// the workspace declares none. The workflow carries it, so a merge during
 	// the run cannot change where the card lands.
 	Board *BoardConfig
+	// HumanColumns are the squad's human stage columns pinned at create. The
+	// handoff never moves a card out of one, whatever kind of run it is: a
+	// public create and a child run carry no started column, and a person
+	// still decides when a card leaves a human stage. A human stage column is
+	// named here whether or not it lists approvers.
+	HumanColumns []string
 	// ApprovalTimeout is how long the workflow waits for an approval decision
 	// before it cancels the run. Zero means the workspace has no approval
 	// gate. The window is a number, not the tree: a mid-run merge cannot

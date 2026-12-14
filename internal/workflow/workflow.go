@@ -69,10 +69,14 @@ type Input struct {
 	// Board is the workspace's board mapping pinned at create. The handoff
 	// reads it from workflow history, so a merge during the run cannot change
 	// where the card lands.
-	Board     *runs.BoardConfig `json:"board,omitempty"`
-	CreatedAt time.Time         `json:"created_at"`
-	Namespace string            `json:"namespace"`
-	Timeout   time.Duration     `json:"timeout"`
+	Board *runs.BoardConfig `json:"board,omitempty"`
+	// HumanColumns are the squad's human stage columns pinned at create. The
+	// handoff reads them from history so a run never moves a card out of a
+	// human stage, whatever the run was created with.
+	HumanColumns []string      `json:"human_columns,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
+	Namespace    string        `json:"namespace"`
+	Timeout      time.Duration `json:"timeout"`
 	// TimeoutSeconds is the execution window as the run record reports it.
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 	// ApprovalTimeout is the approval window pinned at create. Zero means
@@ -136,6 +140,7 @@ func InputFromRequest(req runs.StartRequest) Input {
 		BudgetUSD:       req.Run.BudgetUSD,
 		ExternalRef:     req.Run.ExternalRef,
 		Board:           req.Board,
+		HumanColumns:    req.HumanColumns,
 		CreatedAt:       req.Run.CreatedAt,
 		Namespace:       req.Namespace,
 		Timeout:         req.Timeout,
@@ -361,7 +366,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			} else {
 				sdkworkflow.GetLogger(ctx).Info("board handoff",
 					"column", outcome.Column, "moved", outcome.Moved, "commented", outcome.Commented,
-					"kept", outcome.Kept, "found", outcome.Found)
+					"kept", outcome.Kept, "kept_at_human", outcome.KeptAtHuman, "found", outcome.Found)
 			}
 		}
 

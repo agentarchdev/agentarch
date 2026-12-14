@@ -67,7 +67,9 @@ A column name is the board's, with one rule: it must not contain `/`. Every
 per-attempt record is keyed `<column>/<attempt>`, so a column called
 `Review/2` would be read as the second attempt of `Review`, and one of the two
 would answer for the other's run. `squad.yaml` refuses such a name when it is
-published, rather than letting a card find it at its first rework.
+published, rather than letting a card find it at its first rework. This refusal
+is new in this slice: a squad that published before with `/` in a column name
+fails to publish until the column is renamed.
 
 `approvers` names are compared without case, and a list that repeats a name
 (`alice`, `Alice`) is refused when the file is published: the file said the same
@@ -127,24 +129,29 @@ arrive.
 
 ### A card recorded before this slice
 
-The gate is versioned, and that version answer is why the migration promise is
-narrower than it looks. A card whose history was recorded before the gate
-existed keeps the behaviour that history recorded: a human column records the
-stage, starts nothing and says nothing, exactly as the old code did. It is gated
-from its next execution: the card's next handoff writes the answer into its
-state, on a fresh and empty history, and every move after that handoff is
-judged.
+A card whose history was recorded before the gate existed is gated from its
+next delivery. The version question is asked once per delivery: a delivery the
+history already holds was answered by the old code and keeps the branch that
+history recorded - a human column recorded the stage, started nothing and said
+nothing, and the move out was an ordinary delivery - while a delivery that
+arrives now gets the gate: a move out of a human column is checked against that
+column's approvers, and a move into one parks the card and names them.
 
-Why not judge it at once: the old history already holds a delivery into a human
-column with no comment after it, and a gate answering that same delivery would
-post a park comment the replay cannot find. The workflow would fail with a
-non-determinism error and the card would wedge with no way forward. Determinism
-wins, so the promise is "the next execution is gated", not "the next move is
-judged", and the cost is worth stating plainly: a card recorded before this
-slice that never hands off is not gated, and a move out of its human column
-before that handoff is accepted the way the old code accepted it. A workspace
-that wants the gate to hold such a card can take it through one handoff first;
-until then, treat an approval on it as advisory.
+Why per delivery: the old history already holds a delivery into a human column
+with no comment after it, and a gate answering that same delivery would post a
+park comment the replay cannot find. The workflow would fail with a
+non-determinism error and the card would wedge with no way forward. The
+per-delivery version marker is what lets the recorded deliveries replay exactly
+as they were recorded while a delivery no history holds yet is judged.
+Replaying `internal/cardworkflow/testdata/pre-slice-human-history.json` - a
+pre-slice capture of a card that entered and left a human column - is part of
+the test suite for that reason.
+
+So a card sitting at a human column when the slice lands is gated on its next
+move out, which is the migration row: a card whose `Stage` is a human column but
+has no `Gate` is read as parked. Its next handoff also writes the decision into
+the carried state, and from that execution on the gate is the bit every new
+card carries. A card that never moves again is not judged by anything.
 
 `limits.human_timeout_seconds` arms one reminder. The reminder is a status line
 in the card's comment thread: it never advances the card, never records an
@@ -167,19 +174,25 @@ What makes that safe is that the platform's own move never crosses a gate:
 
 - The only board writer in the platform is the run handoff. Nothing else calls
   the board's move.
-- A run's handoff moves a card only while the card is still in the column the
-  run started in. A card a person moved is left where the person put it, and the
-  comment says which column that was.
-- A run never starts in a human column, because a human stage parks the card
-  instead of starting work. So no handoff has a gate column as its start, and a
-  move out of a gate column is always a person's.
+- The handoff never moves a card out of a human stage column. Every run carries
+  the workspace's human columns, pinned at create - a run a card started, a
+  public create through the run API, and a child run - and a card sitting at a
+  human column is left where it is, whether or not the run carries a started
+  column. A run never starts in a human column either, because a human stage
+  parks the card instead of starting work.
+- For a run a card started, the handoff moves a card only while the card is
+  still in the column the run started in. A card a person moved is left where
+  the person put it, whatever column that is, and the comment says which column
+  that was. This holds in every workspace that serves a card stage, not only in
+  workspaces with human stages: before this slice the run's landing column won
+  a person's mid-run move, and now the person's column does.
 
-A person can read the same three facts off the card: the platform's move arrives
-with a comment on the card naming the run, its status and the column it moved
-the card to; a move the platform declined says "the run moved nothing" and names
-the column the person used; and a card that left the column its run started in
-has a comment from that run saying so. Anything else that moves a card is
-someone's own action on the board.
+A person can read those facts off the card: the platform's move arrives with a
+comment on the card naming the run, its status and the column it moved the card
+to; a move the platform declined says "the run moved nothing" and says why -
+the column a person used, or the human stage the card sits at; and a card that
+left the column its run started in has a comment from that run saying so.
+Anything else that moves a card is someone's own action on the board.
 
 The limit that follows: where the workspace's board credential is a person's
 token, the account a gate records is that person. A gate is then only as strong

@@ -64,8 +64,10 @@ type state struct {
 	// and therefore no comment target.
 	draft bool
 	// moves counts the successful column writes the stub has taken. A delivery
-	// is a report of a move that happened on the board, so the acceptance reads
-	// this to prove a step that should write nothing wrote nothing.
+	// is the board's report of a move that already happened, not a move, so the
+	// acceptance reads this counter to prove that a step which must move no
+	// column moved none: a park and a refusal post a comment and leave the
+	// column where it is.
 	moves int
 }
 

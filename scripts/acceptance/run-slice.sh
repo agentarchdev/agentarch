@@ -2766,11 +2766,11 @@ check_human_gate() {
   assert_eq "$(printf '%s' "$state" | jq -r '.gate.attempt')" 1 "parked attempt"
   assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a park starts"
   assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "approvals before anyone approves"
-  # A delivery is the board's own report of a move. Nothing about the park
-  # writes to the board, so the stub still shows the card where the person put
-  # it and the one write is still theirs.
+  # A delivery is the board's own report of a move. The park posts a comment and
+  # moves no column, so the stub still shows the card where the person put it
+  # and the one column write is still theirs.
   assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "the board is where the person moved the card"
-  assert_eq "$(board_field '.moves')" 1 "a park moves nothing on the board"
+  assert_eq "$(board_field '.moves')" 1 "a park moves no column on the board"
   if ! wait_board_comment_text "$BOARD_APPROVER"; then
     fail "the park posted no comment naming the approver"
     return 1
@@ -2786,7 +2786,7 @@ check_human_gate() {
   fi
   pass "a non-approver's move was refused"
   state=$(card_state "$BOARD_GATE_ITEM")
-  assert_eq "$(board_field '.moves')" 1 "a refused move writes nothing to the board"
+  assert_eq "$(board_field '.moves')" 1 "a refused move moves no column on the board"
   assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SUCCESS_COLUMN" "still parked after a stranger's move"
   assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a refused move starts"
   assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "approvals after a stranger's move"
@@ -2800,6 +2800,7 @@ check_human_gate() {
   fi
   pass "an unlisted bot's move was refused"
   state=$(card_state "$BOARD_GATE_ITEM")
+  assert_eq "$(board_field '.moves')" 1 "a refused bot move moves no column on the board"
   assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SUCCESS_COLUMN" "still parked after a bot's move"
   assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a bot's move starts"
 
@@ -2983,12 +2984,15 @@ check_rework() {
     return 1
   fi
   pass "the handoff kept a person's mid-run move and said it moved nothing"
-  stub_move "$BOARD_SUCCESS_COLUMN" || return 1
 
-  # The park delivery the success handoff produced was dropped: the card still
-  # reads the stage it ran. The move out of the gate column is judged against
-  # that column's approvers anyway, because the gate reads the column the card
-  # left rather than a park it recorded.
+  # A person moves the card on from $BOARD_FAILURE_COLUMN to the review column.
+  # The delivery that move posts is dropped here: the card still reads the stage
+  # it ran. The move out of the gate column is judged against that column's
+  # approvers anyway, because the gate reads the column the card left rather
+  # than a park it recorded.
+  stub_move "$BOARD_SUCCESS_COLUMN" || return 1
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" \
+    "a person's move of the card on to $BOARD_SUCCESS_COLUMN"
   code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_STAGE_COLUMN" "mallory" "User" rework-dropped-park)
   assert_eq "$code" 202 "a delivery out of a gate whose park was dropped HTTP"
   if ! wait_board_comment_text "waiting at the \"$BOARD_SUCCESS_COLUMN\" gate"; then
@@ -3004,31 +3008,30 @@ check_rework() {
   assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 1 "approvals a refused move out of a dropped park records"
   pass "a dropped park delivery did not skip the gate"
 
-  # The success move arrives as a delivery too, and the card advances into the
-  # human stage, where it parks. It stays on attempt 2.
-  if ! wait_board_column "$BOARD_SUCCESS_COLUMN"; then
-    fail "attempt 2's run never moved the card to $BOARD_SUCCESS_COLUMN"
-    return 1
-  fi
-  code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_STAGE_COLUMN" "$BOARD_SUCCESS_COLUMN" "$BOARD_PLATFORM_LOGIN" "User" rework-review)
-  assert_eq "$code" 202 "the success delivery HTTP"
+  # The delivery for the person's move on to $BOARD_SUCCESS_COLUMN arrives now,
+  # naming the column the board actually moved the card out of. The card records
+  # the stage the board shows and keeps the park; it stays on attempt 2.
+  code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_FAILURE_COLUMN" "$BOARD_SUCCESS_COLUMN" "acceptance" "User" rework-review)
+  assert_eq "$code" 202 "the delivery for the person's move into $BOARD_SUCCESS_COLUMN HTTP"
   # The card was already parked at this column from the dropped-park refusal,
   # so the park alone says nothing about this delivery: wait for the stage to
   # have moved into the human column, which is what this delivery does.
   if ! wait_card_state "$BOARD_REWORK_ITEM" \
     "select(.stage == \"$BOARD_SUCCESS_COLUMN\" and .gate.column == \"$BOARD_SUCCESS_COLUMN\") | .stage"; then
-    fail "the card never parked at $BOARD_SUCCESS_COLUMN after the rework"
+    fail "the card never read the move into $BOARD_SUCCESS_COLUMN"
     return 1
   fi
   state=$CARD_STATE
-  assert_eq "$(printf '%s' "$state" | jq -r '.stage')" "$BOARD_SUCCESS_COLUMN" "the card advanced into the human stage"
-  assert_eq "$(printf '%s' "$state" | jq -r '.attempt')" 2 "the advance kept attempt 2"
+  assert_eq "$(printf '%s' "$state" | jq -r '.stage')" "$BOARD_SUCCESS_COLUMN" "the card read the move into the human stage"
+  assert_eq "$(printf '%s' "$state" | jq -r '.attempt')" 2 "the move kept attempt 2"
   assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 2 "runs before the rejection"
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "the board is where the person moved the card"
 
   # A rejection at the cap. The approver's move out of the gate is accepted, and
   # the stage it points at already ran this attempt: that is a rejection. The
   # cap of 2 has no third attempt to give, so the card refuses before any side
   # effect and says so once.
+  moves_before=$(board_field '.moves')
   code=$(deliver_move "$BOARD_REWORK_ITEM" "$BOARD_SUCCESS_COLUMN" "$BOARD_STAGE_COLUMN" "$BOARD_APPROVER" "User" rework-cap)
   assert_eq "$code" 202 "the rejection delivery HTTP"
   if ! wait_card_state "$BOARD_REWORK_ITEM" '.rework_stop.attempt // empty'; then
@@ -3044,10 +3047,10 @@ check_rework() {
   assert_eq "$(printf '%s' "$state" | jq -r '.attempt')" 2 "the refused rework left the attempt alone"
   assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 2 "runs the refused rework started"
   # A delivery is the board's report of a move the board already made, and a
-  # refused rework writes nothing back. So the stub still shows where the last
-  # move the platform made on its own put the card: the successful run's
-  # handoff, not the column the refusal's delivery named.
-  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "a refused rework moves nothing on the board"
+  # refused rework moves no column: the stub's write counter does not move and
+  # the card stays where the person left it.
+  assert_eq "$(board_field '.moves')" "$moves_before" "a refused rework moves no column on the board"
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "the board is still where the person put the card"
   if ! wait_board_comment_text "Rework stopped at attempt 2 of 2"; then
     fail "the cap posted no comment saying why nothing started"
     return 1

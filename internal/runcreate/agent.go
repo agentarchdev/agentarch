@@ -68,6 +68,24 @@ func (r resolvedAgent) boardConfig(stage, pinned string) *runs.BoardConfig {
 	}
 }
 
+// humanColumns lists the squad's human stage columns from the snapshot pinned
+// at create. The handoff is given them so that no run, including a public
+// create or a child run with no started column, moves a card out of a human
+// stage. The list does not depend on approvers: a gate with an empty list
+// still waits for a person.
+func (r resolvedAgent) humanColumns() []string {
+	if r.squad == nil {
+		return nil
+	}
+	var columns []string
+	for _, stage := range r.squad.Stages {
+		if stage.Action == factory.SquadActionHuman && strings.TrimSpace(stage.Column) != "" {
+			columns = append(columns, stage.Column)
+		}
+	}
+	return columns
+}
+
 // failureColumn is the stage's own failure column, or empty when the stage is
 // unknown or names none.
 func (r resolvedAgent) failureColumn(stage string) string {

@@ -99,6 +99,31 @@ func approverNames(approvers []string) string {
 	return strings.Join(approvers, ", ")
 }
 
+// humanColumn reports whether column is one of the card's configured human
+// stages, from the squad pinned in its input.
+func humanColumn(in Input, column string) bool {
+	column = strings.TrimSpace(column)
+	if column == "" {
+		return false
+	}
+	policy, ok := in.Columns[column]
+	return ok && policy.Stage.Action == factory.SquadActionHuman
+}
+
+// gateReaches reports whether a delivery can be one the gate answers: it leaves
+// a human column, enters one, or arrives while the card records one as its
+// stage or its park. A delivery that cannot reach the gate keeps the branch it
+// always took and asks no version question.
+func gateReaches(state CardState, in Input, event CardEvent) bool {
+	if humanColumn(in, event.From) || humanColumn(in, event.To) {
+		return true
+	}
+	if state.Gate != nil && humanColumn(in, state.Gate.Column) {
+		return true
+	}
+	return humanColumn(in, state.Stage)
+}
+
 // gateColumn is the human stage one delivery is judged against: the recorded
 // park, else the stage the card itself records, else the column the move
 // leaves. The park record is evidence of what the card asked, not the condition
@@ -114,7 +139,7 @@ func gateColumn(state CardState, in Input, event CardEvent) string {
 		if candidate == "" || candidate == event.To {
 			continue
 		}
-		if policy, ok := in.Columns[candidate]; ok && policy.Stage.Action == factory.SquadActionHuman {
+		if humanColumn(in, candidate) {
 			return candidate
 		}
 	}
@@ -123,10 +148,12 @@ func gateColumn(state CardState, in Input, event CardEvent) string {
 
 // The platform writes to a card's board column with the run handoff and nothing
 // else (cmd/board-smoke/main.go moves a card too, but it is an operator's tool
-// run by hand, not a writer a card's delivery can come from). A handoff moves a
-// card only while the card is in the column its run started in, and a run never
-// starts in a human stage (a human stage parks the card instead of starting
-// work), so a move out of a gate column is never the platform's own. That is
+// run by hand, not a writer a card's delivery can come from). The handoff never
+// moves a card out of a human stage column - it is handed the workspace's human
+// columns, pinned at create, for every run it serves, including a public create
+// and a child run that carry no started column - and a run never starts in a
+// human stage either, because a human stage parks the card instead of starting
+// work. So a move out of a gate column is never the platform's own. That is
 // what lets the gate read a User sender's move as a person's even though the
 // platform's token belongs to the same account: the platform cannot produce the
 // delivery a gate waits for.
