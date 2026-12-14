@@ -1237,7 +1237,12 @@ check_telemetry() {
     code=$(tempo_trace "$trace" "$trace_file")
     if [ "$code" = 200 ]; then
       summary=$(tempo_summary "$trace_file" agentarch.run "$RUN_ALIAS" 2>/dev/null || echo '{"found":false}')
-      if [ "$(printf '%s' "$summary" | jq -r '.found // false')" = true ]; then break; fi
+      # LiteLLM exports its spans after it answers, so the run span can land
+      # first. Wait for both before deciding that traceparent was lost.
+      local spans
+      spans=$(printf '%s' "$summary" | jq -r '.litellm_spans // 0' 2>/dev/null || echo 0)
+      if [ "$(printf '%s' "$summary" | jq -r '.found // false')" = true ] &&
+        [ "${spans:-0}" -gt 0 ] 2>/dev/null; then break; fi
     fi
     sleep 2
   done
