@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+
+	"github.com/agentarchdev/agentarch/internal/lesson"
 )
 
 // SnapshotAgent is a resolved agent as a run reads it. It carries the
@@ -49,7 +51,10 @@ type Snapshot struct {
 	Settings  Settings
 	// Squad is the workspace's stage and roster policy. Nil keeps today's
 	// behavior: no column starts work.
-	Squad      *Squad
+	Squad *Squad
+	// Lessons are the workspace's lessons, sorted by id, with each file digest.
+	// Nil keeps today's behavior and the snapshot digest.
+	Lessons    []lesson.Lesson
 	Agents     map[string]SnapshotAgent
 	Provenance Provenance
 	// MCPServers are the workspace's declared MCP endpoints, as mcp.yaml
@@ -90,6 +95,11 @@ type snapshotPayload struct {
 	Skills map[string]string `json:"skills,omitempty"`
 	// MCPServers is nil for the same reason.
 	MCPServers map[string]MCPServer `json:"mcp_servers,omitempty"`
+	// Lessons is nil for the same reason. Each lesson's Digest (sha256 of the
+	// raw file bytes) is part of this canonical payload, so any byte change to
+	// a lesson file, including a comment-only edit, publishes a new immutable
+	// snapshot version and a new read-back digest.
+	Lessons []lesson.Lesson `json:"lessons,omitempty"`
 }
 
 // BuildSnapshot resolves one workspace into a deterministic, versioned
@@ -114,6 +124,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 	sort.Slice(agents, func(i, j int) bool { return agents[i].Name < agents[j].Name })
 
 	skillDigests := skillDigests(workspace.Skills)
+	lessons := snapshotLessons(workspace.Lessons)
 	encoded, err := json.Marshal(snapshotPayload{
 		Workspace:  workspace.Name,
 		Settings:   workspace.Settings,
@@ -121,6 +132,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Agents:     agents,
 		Skills:     skillDigests,
 		MCPServers: workspace.MCPServers,
+		Lessons:    lessons,
 	})
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("canonicalise workspace %q: %w", workspace.Name, err)
@@ -134,6 +146,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Version:    version,
 		Settings:   workspace.Settings,
 		Squad:      workspace.Squad,
+		Lessons:    lessons,
 		Agents:     make(map[string]SnapshotAgent, len(agents)),
 		MCPServers: workspace.MCPServers,
 	}
@@ -158,6 +171,17 @@ func snapshotKind(kind string) string {
 		return ""
 	}
 	return kind
+}
+
+// snapshotLessons returns a sorted copy of the workspace's lessons, or nil
+// when there are none so the payload's omitempty keeps the old digest.
+func snapshotLessons(lessons []lesson.Lesson) []lesson.Lesson {
+	if len(lessons) == 0 {
+		return nil
+	}
+	copied := append([]lesson.Lesson(nil), lessons...)
+	sort.Slice(copied, func(i, j int) bool { return copied[i].ID < copied[j].ID })
+	return copied
 }
 
 // data renders the ConfigMap entries for reading back at create time. Each
@@ -201,6 +225,13 @@ func (s Snapshot) data() (map[string]string, error) {
 			return nil, fmt.Errorf("encode workspace %q MCP servers: %w", s.Workspace, err)
 		}
 		data[DataMCP] = string(servers)
+	}
+	if len(s.Lessons) > 0 {
+		lessons, err := json.Marshal(s.Lessons)
+		if err != nil {
+			return nil, fmt.Errorf("encode workspace %q lessons: %w", s.Workspace, err)
+		}
+		data[DataLessons] = string(lessons)
 	}
 	return data, nil
 }

@@ -40,6 +40,10 @@ const (
 	// DataSquad carries the workspace's stage and roster policy on the
 	// snapshot. A snapshot written before squads existed has no such key.
 	DataSquad = "squad"
+	// DataLessons carries the workspace's validated lessons on the snapshot,
+	// including each lesson's file digest. A workspace without lessons has no
+	// such key.
+	DataLessons = "lessons"
 
 	// AgentKeyPrefix prefixes one ConfigMap data key per agent. Kubernetes
 	// forbids "/" in a ConfigMap key, so the key is agent.<name> rather than
@@ -138,18 +142,78 @@ func (r Reader) Current(ctx context.Context, workspace string) (Snapshot, error)
 			r.Namespace, current, err)
 	}
 
+	snapshot, err := r.snapshotFromConfigMap(workspace, object)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if snapshot.Version != pointerVersion {
+		return Snapshot{}, fmt.Errorf(
+			"%w: ConfigMap %s/%s has a different version %s than pointer %s names (%s)",
+			ErrNotConfigured, r.Namespace, current, snapshot.Version, pointerName, pointerVersion,
+		)
+	}
+	if err := r.preflight(ctx, snapshot); err != nil {
+		return Snapshot{}, err
+	}
+	return snapshot, nil
+}
+
+// ByVersion returns one immutable snapshot by its full version digest, without
+// consulting the workspace pointer. Evidence can therefore read the
+// configuration a review pinned even after a rollback to an earlier version.
+// A pruned or never-published version returns ErrNotConfigured naming the
+// snapshot ConfigMap; callers treat that as pinned config missing. Unlike
+// Current it does not preflight runtime objects: reading configuration for
+// evidence needs no skills volume or credential Secret.
+func (r Reader) ByVersion(ctx context.Context, workspace, version string) (Snapshot, error) {
+	if strings.TrimSpace(workspace) == "" {
+		return Snapshot{}, fmt.Errorf("%w: workspace id is empty", ErrNotConfigured)
+	}
+	if r.Client == nil {
+		return Snapshot{}, errors.New("factory config: no Kubernetes client configured")
+	}
+	version = strings.TrimSpace(version)
+	if version == "" {
+		return Snapshot{}, fmt.Errorf("%w: version is empty", ErrNotConfigured)
+	}
+	short := version
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	name := PointerName(workspace) + "-" + short
+	object, err := r.Client.CoreV1().ConfigMaps(r.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return Snapshot{}, fmt.Errorf(
+			"%w: snapshot ConfigMap %s/%s for version %s is missing; it may have been pruned",
+			ErrNotConfigured, r.Namespace, name, version,
+		)
+	}
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("factory config: read snapshot ConfigMap %s/%s: %w",
+			r.Namespace, name, err)
+	}
+	snapshot, err := r.snapshotFromConfigMap(workspace, object)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if snapshot.Version != version {
+		return Snapshot{}, fmt.Errorf(
+			"%w: ConfigMap %s/%s has a different version %s than requested version %s",
+			ErrNotConfigured, r.Namespace, name, snapshot.Version, version,
+		)
+	}
+	return snapshot, nil
+}
+
+// snapshotFromConfigMap decodes one immutable snapshot ConfigMap. Current and
+// ByVersion share it, so a pinned read parses exactly what a live read parses.
+func (r Reader) snapshotFromConfigMap(workspace string, object *corev1.ConfigMap) (Snapshot, error) {
+	current := object.Name
 	version := strings.TrimSpace(object.Data[DataVersion])
 	if version == "" {
 		return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s has no %q key",
 			ErrNotConfigured, r.Namespace, current, DataVersion)
 	}
-	if version != pointerVersion {
-		return Snapshot{}, fmt.Errorf(
-			"%w: ConfigMap %s/%s has a different version %s than pointer %s names (%s)",
-			ErrNotConfigured, r.Namespace, current, version, pointerName, pointerVersion,
-		)
-	}
-
 	snapshot := Snapshot{
 		Workspace: workspace,
 		Name:      current,
@@ -211,8 +275,13 @@ func (r Reader) Current(ctx context.Context, workspace string) (Snapshot, error)
 		}
 		snapshot.Squad = &squad
 	}
-	if err := r.preflight(ctx, snapshot); err != nil {
-		return Snapshot{}, err
+	// A snapshot written before lessons existed carries no lessons key, which
+	// reads as a workspace with no lessons.
+	if raw, ok := object.Data[DataLessons]; ok && strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &snapshot.Lessons); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
+				ErrNotConfigured, r.Namespace, current, DataLessons, err)
+		}
 	}
 	return snapshot, nil
 }

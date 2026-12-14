@@ -17,8 +17,9 @@ func TestLoadRejectsAnUnknownWorkspaceFile(t *testing.T) {
 		t.Fatal("Load() succeeded, want an unknown-file error")
 	}
 	if !strings.Contains(err.Error(), "factory.yml") ||
-		!strings.Contains(err.Error(), "is not a workspace file") {
-		t.Fatalf("error = %v, want the stray file named", err)
+		!strings.Contains(err.Error(), "is not a workspace file") ||
+		!strings.Contains(err.Error(), "lessons/") {
+		t.Fatalf("error = %v, want the stray file named and the allowed shape listed", err)
 	}
 }
 
