@@ -498,11 +498,13 @@ func (a *Activities) CommentNoStage(ctx context.Context, req UnconfiguredStageRe
 	if adapter == nil {
 		return nil
 	}
+	marker := "stage-unconfigured:" + req.Column
 	body := fmt.Sprintf(
-		"No stage is configured for column %q, so this move started nothing. A workspace configures stages in squad.yaml.",
-		req.Column,
+		"No stage is configured for column %q, so this move started nothing. A workspace configures stages in squad.yaml."+
+			"\n\n<!-- %s -->",
+		req.Column, marker,
 	)
-	return adapter.Comment(ctx, itemRef(req.Card), body, "stage-unconfigured:"+req.Column)
+	return adapter.Comment(ctx, itemRef(req.Card), body, marker)
 }
 
 // GateCommentRequest posts one line of gate or rework commentary. The marker
@@ -515,6 +517,11 @@ type GateCommentRequest struct {
 }
 
 // CommentGate posts one comment with a marker the board de-duplicates on.
+//
+// The marker is part of the body it posts: a board confirms a comment by
+// finding the marker in the thread it read back, so a marker that travels only
+// as an argument is a comment the board accepts and then reports unconfirmed.
+// An HTML comment keeps it invisible to a reader.
 func (a *Activities) CommentGate(ctx context.Context, req GateCommentRequest) error {
 	if a.Boards == nil {
 		return nil
@@ -526,7 +533,8 @@ func (a *Activities) CommentGate(ctx context.Context, req GateCommentRequest) er
 	if adapter == nil {
 		return nil
 	}
-	return adapter.Comment(ctx, itemRef(req.Card), req.Body, req.Marker)
+	body := req.Body + "\n\n<!-- " + req.Marker + " -->"
+	return adapter.Comment(ctx, itemRef(req.Card), body, req.Marker)
 }
 
 func itemRef(card CardRef) board.ItemRef {
