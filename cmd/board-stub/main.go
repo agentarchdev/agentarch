@@ -123,6 +123,19 @@ func (s *state) snapshot() map[string]any {
 	}
 }
 
+// unknownItem reports whether a mutation names something this board does not
+// serve. The stub holds one card, so a name it does not know is a card that is
+// not on the board: a real board answers that with an error rather than writing
+// to whatever item it happens to hold. A workflow left over from an earlier run
+// names a card from that run, and without this it would write to the current
+// one.
+func (s *state) unknownItem(nodeID string) (int, bool) {
+	if nodeID == "" || nodeID == s.item || nodeID == issueNodeID {
+		return 0, false
+	}
+	return http.StatusNotFound, true
+}
+
 // takeFault consumes one injected failure for op, if any is outstanding.
 func (s *state) takeFault(op string) (int, bool) {
 	s.mu.Lock()
@@ -352,6 +365,10 @@ func handleMove(logger *slog.Logger, st *state, w http.ResponseWriter, raw json.
 		writeGraphQLError(w, http.StatusBadRequest, "invalid variables")
 		return
 	}
+	if code, known := st.unknownItem(vars.Input.ItemID); known {
+		writeGraphQLError(w, code, "item not found")
+		return
+	}
 	column, ok := optionName(vars.Input.Value.SingleSelectOptionID)
 	if !ok {
 		writeGraphQLError(w, http.StatusUnprocessableEntity, "unknown option")
@@ -376,11 +393,16 @@ func handleComment(st *state, w http.ResponseWriter, raw json.RawMessage) {
 
 	var vars struct {
 		Input struct {
-			Body string `json:"body"`
+			SubjectID string `json:"subjectId"`
+			Body      string `json:"body"`
 		} `json:"input"`
 	}
 	if err := json.Unmarshal(raw, &vars); err != nil {
 		writeGraphQLError(w, http.StatusBadRequest, "invalid variables")
+		return
+	}
+	if code, known := st.unknownItem(vars.Input.SubjectID); known {
+		writeGraphQLError(w, code, "item not found")
 		return
 	}
 	if strings.TrimSpace(vars.Input.Body) == "" {

@@ -158,13 +158,33 @@ that stopped stays stopped: later deliveries start nothing and say nothing new.
 A person raises `limits.max_attempts` in `squad.yaml` or moves the card on to a
 stage this attempt has not run.
 
-The card learns a run's outcome from the board, not from the run store. A run
-that ends without succeeding is moved to its stage's failure column by the run's
-own handoff, and that delivery is what the card reads. A board that cannot
-deliver `projects_v2_item` events to the platform therefore never tells the
-card: the run record and the card's comment still say what happened, but nothing
-reworks until a person moves the card. The same is true of an approval — the
-move is the only evidence the card accepts.
+### The card reads its outcome from the board, not from the run store
+
+A child card's outcome is different: the card starts each child run, keeps its
+id in the children ledger, and reads that run's status from the run store
+(`children.go`, the ledger's `runs` entry). It knows how a child ended without
+asking the board.
+
+A card's own stage run is not like that. The card starts the run and stops
+watching; the run's handoff moves the card, and the delivery that move produces
+is the only thing the card ever reads. Nothing in the workflow polls the run it
+started, and no timer replaces that delivery.
+
+What follows, stated plainly, because it is a limit of the design as approved: a
+workspace whose webhook is down, misconfigured, or filtered to drop the
+platform's own actor leaves a finished run's card where it lies. The run record
+and the card comment both say what happened, the board shows the move, and the
+card still sits on the stage it ran — no rework, no failure classification, no
+`ReworkStop`, and no timer that would notice. It stays that way until a person
+moves the card, at which point the card classifies that move against the state it
+kept. The same is true of an approval: the move out of the gate column is the
+only evidence a gate accepts, and a filter that drops it leaves the card parked
+even though the board moved it.
+
+The delivery is also the board's *report* of a move, not the move itself: the
+card never writes the column a delivery names, so an arrival it has to record
+it records only in its own state. That is why an acceptance check asserts the
+board's column after a refusal, not the column the refused delivery named.
 
 ## Children
 

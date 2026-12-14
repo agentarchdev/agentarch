@@ -236,6 +236,7 @@ func TestInputPinsResolvedAgent(t *testing.T) {
 			Agent: "coder", Model: "deepseek-chat", ConfigVersion: "abc123",
 			ModelSource: "agent", Definition: definition,
 			Stage: "In Progress", Role: "writer", ClaimID: "claim-1", Parent: "run-parent",
+			Attempt: 2, ApprovedBy: "octocat",
 		},
 		Namespace: "control-plane",
 		Timeout:   time.Minute,
@@ -248,6 +249,12 @@ func TestInputPinsResolvedAgent(t *testing.T) {
 		t.Fatalf("input provenance = %q/%q/%q/%q, want the card's stage and claim",
 			in.Stage, in.Role, in.ClaimID, in.Parent)
 	}
+	// The attempt and the approval are what a card's run is judged by, and the
+	// view is where a reader sees them: a run that reports neither is a run
+	// nobody can tell a rework of the first from.
+	if in.Attempt != 2 || in.ApprovedBy != "octocat" {
+		t.Fatalf("input attempt/approver = %d/%q, want 2/octocat", in.Attempt, in.ApprovedBy)
+	}
 	if in.Definition.Name != definition.Name || in.Definition.Image != definition.Image ||
 		in.Definition.Instructions != definition.Instructions ||
 		len(in.Definition.Skills) != 1 || len(in.Definition.Env) != 1 {
@@ -257,6 +264,10 @@ func TestInputPinsResolvedAgent(t *testing.T) {
 	if view.ConfigVersion != "abc123" || view.ModelSource != "agent" ||
 		view.Definition.Name != "coder" || view.Definition.Instructions != definition.Instructions {
 		t.Fatalf("workflow state = %+v, want the pinned definition and version", view)
+	}
+	if view.Attempt != 2 || view.ApprovedBy != "octocat" {
+		t.Fatalf("workflow state attempt/approver = %d/%q, want 2/octocat; the view is "+
+			"what GET /v1/runs/{id} answers with", view.Attempt, view.ApprovedBy)
 	}
 }
 

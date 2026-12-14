@@ -191,6 +191,7 @@ func (in Input) run() runs.Run {
 		Role:           in.Role,
 		ClaimID:        in.ClaimID,
 		Parent:         in.Parent,
+		Attempt:        in.Attempt,
 	}
 }
 

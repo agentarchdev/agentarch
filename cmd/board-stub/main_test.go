@@ -76,6 +76,30 @@ func TestMoveRejectsAnUnknownOption(t *testing.T) {
 	}
 }
 
+// The stub serves one card, so a mutation that names another card is refused.
+// Without this a workflow left over from an earlier run writes to whatever card
+// the board happens to hold now, which is how a stale run's handoff once
+// commented on a check's card and broke the comment count it asserts.
+func TestMutationsForAnotherCardAreRefused(t *testing.T) {
+	handler, st := newTestHandler(t)
+
+	stale := strings.Replace(moveVars("OPT_review"), `"PVTI_stub"`, `"PVTI_other"`, 1)
+	if rec := graphql(t, handler, moveQuery, stale); rec.Code != http.StatusNotFound {
+		t.Fatalf("stale move HTTP = %d, want 404", rec.Code)
+	}
+	if got := card(t, st)["column"]; got != "Todo" {
+		t.Fatalf("column = %v, want Todo; a move for another card must write nothing", got)
+	}
+
+	staleComment := `{"input":{"subjectId":"ISSUE_other","body":"a stale run's handoff"}}`
+	if rec := graphql(t, handler, commentQuery, staleComment); rec.Code != http.StatusNotFound {
+		t.Fatalf("stale comment HTTP = %d, want 404", rec.Code)
+	}
+	if comments, _ := card(t, st)["comments"].([]string); len(comments) != 0 {
+		t.Fatalf("comments = %v, want none; a comment for another card must write nothing", comments)
+	}
+}
+
 func TestCommentAppendsOnce(t *testing.T) {
 	handler, st := newTestHandler(t)
 
