@@ -258,7 +258,9 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	// decides when the card leaves it. Keeping it here is what stops the
 	// platform's own delivery from ever being the move a gate reads as an
 	// approval, including for a public create or a child run that carries no
-	// started column.
+	// started column. The list is the one this run pinned when it was created; a
+	// human column that a later squad republish adds or renames is not in it
+	// (see the caveat on gate.go's trust argument and in docs/squad.md).
 	if item.Column != column && humanColumn(req.HumanColumns, item.Column) {
 		outcome.Kept = true
 		outcome.KeptAtHuman = true

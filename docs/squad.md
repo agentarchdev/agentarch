@@ -170,7 +170,8 @@ person's account, so the board reports the platform's move as
 `actor_type: User` under that login: the board alone cannot tell a person's move
 from the platform's, and neither can the gate.
 
-What makes that safe is that the platform's own move never crosses a gate:
+What makes that safe is that, within one pinned snapshot, the platform's own
+move never crosses a gate:
 
 - The only board writer in the platform is the run handoff. Nothing else calls
   the board's move.
@@ -186,6 +187,20 @@ What makes that safe is that the platform's own move never crosses a gate:
   that was. This holds in every workspace that serves a card stage, not only in
   workspaces with human stages: before this slice the run's landing column won
   a person's mid-run move, and now the person's column does.
+
+Both ends of that snapshot are pinned, at different moments: a run takes the
+workspace's human columns when it is created, and a card takes the squad - and
+so which columns are human stages - when its workflow starts. A squad
+republished to add or rename a human column while an older run is live leaves
+that run without the new column. The exposure is narrow: it takes a run with no
+started column (a public create through the run API, or a child run) created
+before the republish, a card that started after it and parked at the new
+column, and the older run's handoff running while the card sits there. On a
+token workspace that move arrives as the token's owner. A run a card started is
+not exposed this way: its started-column guard leaves any card a person moved,
+whatever column, so a card parked at a new human column is left where it is.
+Pinning both sides at create and start is what keeps a merge from changing
+where a live run may move a card; this cross-republish window is its cost.
 
 A person can read those facts off the card: the platform's move arrives with a
 comment on the card naming the run, its status and the column it moved the card
