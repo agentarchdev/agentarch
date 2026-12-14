@@ -1324,23 +1324,34 @@ check_telemetry() {
   # The five dimensions are proved against the trace read by id, then each one
   # is used as a real TraceQL filter against Tempo's search API. A passing
   # filter must select this trace; the promise's "sliceable" claim is only the
-  # query Tempo executes, not an unconditional pass.
+  # query Tempo executes, not an unconditional pass. Search is retried because
+  # the ingester can answer 200 before the freshly written trace reaches the
+  # search index, and each filter is combined with the run's unique key alias so
+  # the 100-trace page cannot hide the run.
+  SEARCH_LAST_CODE=""
+  search_finds_trace() {
+    local query="$1" body="$2" want="$3" deadline
+    deadline=$(( $(date +%s) + 90 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      SEARCH_LAST_CODE=$(tempo_search "$query" "$body")
+      if [ "$SEARCH_LAST_CODE" = 200 ] && search_names_trace "$body" "$want"; then
+        return 0
+      fi
+      sleep 2
+    done
+    return 1
+  }
   assert_sliceable() {
-    local label="$1" filter="$2" search_file="$ACCEPT_TMP/tempo-slice-$1.json" search_code
-    search_code=$(tempo_search "{ $filter }" "$search_file")
-    if [ "$search_code" != 200 ]; then
-      fail "TraceQL slice by $label returned HTTP ${search_code:-none}"
-      return 1
-    fi
-    if search_names_trace "$search_file" "$trace"; then
+    local label="$1" filter="$2" search_file="$ACCEPT_TMP/tempo-slice-$1.json"
+    if search_finds_trace "{ $filter }" "$search_file" "$trace"; then
       pass "TraceQL slice by $label selects trace $trace"
     else
-      fail "TraceQL slice by $label did not select trace $trace"
+      fail "TraceQL slice by $label did not select trace $trace (last HTTP ${SEARCH_LAST_CODE:-none})"
     fi
   }
-  assert_sliceable workspace "resource.org.workspace_id = \"$WORKSPACE_ID\""
-  assert_sliceable project "resource.app.project_id = \"$PROJECT_ID\""
-  assert_sliceable agent "resource.gen_ai.agent.name = \"$AGENT\""
+  assert_sliceable workspace "resource.org.workspace_id = \"$WORKSPACE_ID\" && resource.user_api_key_alias = \"$RUN_ALIAS\""
+  assert_sliceable project "resource.app.project_id = \"$PROJECT_ID\" && resource.user_api_key_alias = \"$RUN_ALIAS\""
+  assert_sliceable agent "resource.gen_ai.agent.name = \"$AGENT\" && resource.user_api_key_alias = \"$RUN_ALIAS\""
   assert_sliceable model "span.gen_ai.request.model = \"$MODEL\" && resource.user_api_key_alias = \"$RUN_ALIAS\""
   assert_sliceable alias "resource.user_api_key_alias = \"$RUN_ALIAS\""
   note "spec is recorded above, not part of the promise's five"
@@ -1381,14 +1392,14 @@ PY
     return 1
   fi
 
-  # Set: the query Grafana runs with the variable filled in.
+  # Set: the query Grafana runs with the variable filled in. Retry because the
+  # search index can trail the trace-by-id read.
   local set_query="${panel_set_query//\$trace_id/$trace}"
   panel_file="$ACCEPT_TMP/tempo-panel-set.json"
-  panel_code=$(tempo_search "$set_query" "$panel_file")
-  if [ "$panel_code" = 200 ] && search_names_trace "$panel_file" "$trace"; then
+  if search_finds_trace "$set_query" "$panel_file" "$trace"; then
     pass "generations panel query with trace_id set returns the run's trace"
   else
-    fail "generations panel query with trace_id set returned HTTP ${panel_code:-none} without trace $trace"
+    fail "generations panel query with trace_id set returned HTTP ${SEARCH_LAST_CODE:-none} without trace $trace"
   fi
   # Search returns a trace-level span set, so the selected prompt and
   # completion are not guaranteed to appear in that summary. The trace read by
@@ -1406,7 +1417,14 @@ PY
   # read a few returned traces by id and require one to carry the panel's
   # selected attributes.
   panel_file="$ACCEPT_TMP/tempo-panel-unset.json"
-  panel_code=$(tempo_search "$panel_unset_query" "$panel_file")
+  local unset_deadline=$(( $(date +%s) + 90 ))
+  while [ "$(date +%s)" -lt "$unset_deadline" ]; do
+    panel_code=$(tempo_search "$panel_unset_query" "$panel_file")
+    if [ "$panel_code" = 200 ] && jq -e '(.traces // []) | length > 0' "$panel_file" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 2
+  done
   if [ "$panel_code" = 200 ] && jq -e '(.traces // []) | length > 0' "$panel_file" >/dev/null 2>&1; then
     pass "generations panel query with trace_id unset returns recent generation traces"
   else
