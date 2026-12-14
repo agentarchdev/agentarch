@@ -248,6 +248,16 @@ than a guess. `internal/telemetry/attributes_test.go` pins the names the panels
 and acceptance check 6 share, and that check executes each panel's exact query
 string against live Tempo with the variable set and unset.
 
+The Tempo datasource also joins a span to its logs. It maps `service.name`,
+`k8s.namespace.name`, and `k8s.pod.name` to Loki's `service_name`, `namespace`,
+and `pod` labels and uses a custom LogQL query built from `${__tags}`. The run
+span carries its namespace and pod name, and the pod is unique to the run, so
+**Logs for this span** opens that run's whole stream. Alloy rewrites
+`service_name` to `agentarch-run` only for pods carrying the `agentarch-run`
+label, because the stream otherwise inherits the container name `agent` while
+the span says `agentarch-run`; that mismatch silently breaks the default tag
+mapping.
+
 `make observability-verify` parses each dashboard and asserts that the rendered
 chart carries one labelled ConfigMap per file. After an install, the same
 checks can be repeated against Grafana itself; the datasources are `prometheus`,
@@ -320,7 +330,9 @@ depend on.
 
 Loki streams carry `namespace`, `pod`, and `container`, plus the runtime's
 `stream` (stdout or stderr) and Alloy's `job`, `instance`, and `service_name`.
-The log file path is dropped because it changes on rotation.
+Run pods are relabeled to `service_name="agentarch-run"` to match their span;
+other pods keep the container-derived value. The log file path is dropped
+because it changes on rotation.
 
 The chart assumes Docker's JSON framing, which is what Colima's k3s writes
 (`/var/lib/docker/containers`): `alloy.alloy.mounts.dockercontainers` mounts
