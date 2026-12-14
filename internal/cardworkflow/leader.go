@@ -240,16 +240,22 @@ func priceTurn(ctx workflow.Context, requestID, alias, claimID string) (float64,
 // budget bounds the card; without one the bound is the decision log's depth,
 // because a card can run at most MaxTurns turns. Either way the number is a
 // cap a person can read off the turn record.
+//
+// The remainder subtracts everything the card has committed, not only what
+// leader turns spent: a live child's reservation and a finished child's charge
+// are money this card can no longer use. The turn's own key is minted from this
+// remainder, so the pre-turn view and the post-turn plan policy have to agree,
+// or a turn could be granted budget a child already holds.
 func leaderBudget(state CardState, in Input) leaderturn.Budget {
-	capUSD := in.Squad.Limits.BudgetUSD
-	ceiling := float64(MaxTurns) * leaderturn.DefaultTurnBudgetUSD
-	if capUSD <= 0 || capUSD > ceiling {
-		capUSD = ceiling
+	capUSD := cardCap(in)
+	remaining := capUSD - state.LeaderSpendUSD - committedUSD(state)
+	if remaining < 0 {
+		remaining = 0
 	}
 	return leaderturn.Budget{
 		CapUSD:       capUSD,
 		SpentUSD:     state.LeaderSpendUSD,
-		RemainingUSD: capUSD - state.LeaderSpendUSD,
+		RemainingUSD: remaining,
 	}
 }
 

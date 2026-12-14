@@ -33,6 +33,14 @@ type childBoard struct {
 	loseCreateResponse bool
 	// attachFails is how many add-item calls fail before one succeeds.
 	attachFails int
+	// linkFails is how many link calls fail before one succeeds.
+	linkFails int
+	// loseAddResponse adds the item and then reports the add lost, so a test
+	// can drive the one case the item record cannot cover.
+	loseAddResponse int
+	// adds counts add-item calls, so a test can prove an issue already on the
+	// project was not added a second time.
+	adds int
 }
 
 type fakeIssue struct {
@@ -84,6 +92,7 @@ func (b *childBoard) CreateIssue(_ context.Context, _ board.ItemRef, draft board
 func (b *childBoard) AddItemToProject(_ context.Context, parent board.ItemRef, issue board.IssueRef) (board.ItemRef, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.adds++
 	if b.attachFails > 0 {
 		b.attachFails--
 		return board.ItemRef{}, errors.New("board: add failed")
@@ -93,6 +102,11 @@ func (b *childBoard) AddItemToProject(_ context.Context, parent board.ItemRef, i
 			continue
 		}
 		b.issues[i].Item = "PVTI_" + issue.ID
+		if b.loseAddResponse > 0 {
+			// The item exists; the caller could not tell.
+			b.loseAddResponse--
+			return board.ItemRef{}, fmt.Errorf("%w: add response lost", board.ErrUnconfirmed)
+		}
 		return board.ItemRef{Board: parent.Board, Item: b.issues[i].Item}, nil
 	}
 	return board.ItemRef{}, board.ErrItemAbsent
@@ -101,8 +115,27 @@ func (b *childBoard) AddItemToProject(_ context.Context, parent board.ItemRef, i
 func (b *childBoard) LinkParent(_ context.Context, _ board.ItemRef, child board.IssueRef) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.linkFails > 0 {
+		b.linkFails--
+		return errors.New("board: link failed")
+	}
 	b.linked[child.ID] = true
 	return nil
+}
+
+// addCount is how many add-item calls the board saw.
+func (b *childBoard) addCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.adds
+}
+
+// seedIssue puts an issue on the board as if an earlier attempt had created
+// it, so a test can drive the adoption path.
+func (b *childBoard) seedIssue(issue fakeIssue) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.issues = append(b.issues, issue)
 }
 
 func (b *childBoard) issueCount() int {
@@ -191,6 +224,7 @@ func encode(t *testing.T, value any) string {
 func childrenInput(maxChildren int, budget float64) Input {
 	in := leaderInput()
 	in.Squad.Limits = factory.SquadLimits{MaxChildren: maxChildren, MaxDepth: 3, BudgetUSD: budget}
+	in.Squad.Children = &factory.SquadChildren{Enabled: true}
 	in.Squad.Members = []factory.SquadMember{
 		{Role: "writer", Agent: "coder"},
 		{Role: "reviewer", Agent: "reviewer"},
@@ -418,44 +452,9 @@ func TestChildrenStageBlocksAfterMaxStartAttempts(t *testing.T) {
 	}
 }
 
-// A child whose run the platform cannot read keeps its reservation until the
-// run must have ended, and is charged when it is reclaimed.
-func TestChildrenStageReclaimsADeadChildsReservation(t *testing.T) {
-	previous := childPollInterval
-	childPollInterval = time.Minute
-	t.Cleanup(func() { childPollInterval = previous })
-
-	card := newChildBoard()
-	projection := &fakeRuns{} // every run is unknown
-	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
-	acts, _, _ := childActivities(t, card, projection, decision)
-
-	// The fake run reports a zero execution window, so the deadline is the
-	// startup allowance and the reclaim is due after the grace period.
-	at := runStartupAllowance + reclaimGrace + time.Minute
-	state := runQueryCardUntil(t, childrenInput(4, 1), []CardEvent{event("d1", "intake")}, acts,
-		at, at+time.Minute)
-
-	child := childByKey(state, "impl")
-	if child == nil || child.Status != ChildReleased || !child.Released {
-		t.Fatalf("child = %+v, want it reclaimed after its deadline", child)
-	}
-	if child.ReservedUSD != 0 {
-		t.Fatalf("reserved = %v, want nothing held", child.ReservedUSD)
-	}
-	if child.SpentUSD != 0.1 {
-		t.Fatalf("charged = %v, want the reservation charged, since the card cannot prove it unspent", child.SpentUSD)
-	}
-	if !strings.Contains(child.Note, "charged") {
-		t.Fatalf("note = %q, want it to say the budget stays charged", child.Note)
-	}
-	if projection.pollCount() == 0 {
-		t.Fatal("no run status was read, so the reclaim was not driven by the timer")
-	}
-}
-
-// A read failure inside the run's window is not a dead child.
-func TestChildrenStageKeepsAReservationInsideTheWindow(t *testing.T) {
+// A run the platform cannot read is not a dead child: the reservation stays,
+// and the record names the run so a person can cancel it.
+func TestChildrenStageHoldsARunItCannotRead(t *testing.T) {
 	card := newChildBoard()
 	projection := &fakeRuns{err: errors.New("temporal: unavailable")}
 	decision := planJSON(t, leaderturn.Task{Key: "impl", Title: "Implement it", Role: "writer", BudgetUSD: 0.1})
@@ -466,10 +465,13 @@ func TestChildrenStageKeepsAReservationInsideTheWindow(t *testing.T) {
 
 	child := childByKey(state, "impl")
 	if child.Status != ChildRunning || child.Released {
-		t.Fatalf("child = %+v, want its reservation held inside the run's window", child)
+		t.Fatalf("child = %+v, want its reservation held", child)
 	}
 	if child.ReservedUSD != 0.1 {
 		t.Fatalf("reserved = %v, want 0.1", child.ReservedUSD)
+	}
+	if !strings.Contains(child.Note, "/v1/runs/"+child.RunID+"/cancel") {
+		t.Fatalf("note = %q, want the cancel call for run %s", child.Note, child.RunID)
 	}
 }
 
@@ -594,8 +596,13 @@ func TestReserveRefusesOverTheCap(t *testing.T) {
 	if reserved := reservedUSD(state); reserved != 0.2 {
 		t.Fatalf("reserved = %v, want only the accepted reservations", reserved)
 	}
-	if _, ok := reserve(&state, "one", 0.1, in, now); ok {
-		t.Fatal("reserve() accepted a second reservation for the same task")
+	// A task that already holds a reservation keeps it: the retry must not take
+	// a second one, and the total must not move.
+	if held, ok := reserve(&state, "one", 0.1, in, now); !ok || held.ReservedUSD != 0.1 {
+		t.Fatalf("reserve() = %+v, %v, want the reservation already held", held, ok)
+	}
+	if reserved := reservedUSD(state); reserved != 0.2 {
+		t.Fatalf("reserved = %v, want a duplicate reservation to add nothing", reserved)
 	}
 }
 
@@ -640,33 +647,6 @@ func TestReleaseReturnsUnusedCapacity(t *testing.T) {
 	}
 	if _, ok := reserve(&state, "two", 0.1, in, now.Add(2*time.Minute)); !ok {
 		t.Fatal("reserve() refused a reservation after capacity returned")
-	}
-}
-
-func TestReclaimDueHonoursTheRunDeadline(t *testing.T) {
-	now := time.Now()
-	child := ChildRecord{RunID: "run-1", Status: ChildRunning, ReservedAt: now,
-		Deadline: now.Add(40 * time.Minute)}
-
-	if reclaimDue(child, now.Add(45*time.Minute)) {
-		t.Fatal("reclaimDue() = true inside the run's own window")
-	}
-	if !reclaimDue(child, now.Add(40*time.Minute+reclaimGrace)) {
-		t.Fatal("reclaimDue() = false past the run's window and the grace period")
-	}
-	// A record carried from an older execution has no deadline; the floor is
-	// the only safe answer.
-	legacy := ChildRecord{RunID: "run-2", Status: ChildRunning, ReservedAt: now}
-	if reclaimDue(legacy, now.Add(ReclaimWindowFloor-time.Minute)) {
-		t.Fatal("reclaimDue() = true for a legacy reservation inside the floor")
-	}
-	if !reclaimDue(legacy, now.Add(ReclaimWindowFloor+reclaimGrace)) {
-		t.Fatal("reclaimDue() = false for a legacy reservation past the floor")
-	}
-	released := child
-	released.Released = true
-	if reclaimDue(released, now.Add(24*time.Hour)) {
-		t.Fatal("reclaimDue() = true for a released reservation")
 	}
 }
 

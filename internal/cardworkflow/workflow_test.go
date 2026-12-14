@@ -65,17 +65,56 @@ type fakeCreator struct {
 	mu       sync.Mutex
 	requests []runcreate.Request
 	keys     []string
+	// fail is how many creates fail before one succeeds. A create that fails
+	// is the case a reservation must not be handed back on blindly: the run
+	// service may have minted a key and started a run before the error.
+	fail int
+	// failure, when set, is what a create returns: the run service's own
+	// account of what it wrote, kept or refused.
+	failure *runcreate.Failure
+	// err, when set, is returned as-is: a card recorded before the patch holds
+	// an application error in its history rather than a classified outcome.
+	err error
+	// replay is what the idempotency key holds, when a test needs a start that
+	// lost its answer to adopt a run. Nil means the key is empty.
+	replay *runs.Creation
+	// replayErr makes the key unreadable, which is not evidence of absence.
+	replayErr error
+	replays   int
 }
 
 func (f *fakeCreator) Create(_ context.Context, req runcreate.Request, idempotencyKey, _ string) (runcreate.Result, error) {
+	if f.err != nil {
+		return runcreate.Result{}, f.err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req)
 	f.keys = append(f.keys, idempotencyKey)
+	if f.failure != nil {
+		return runcreate.Result{}, f.failure
+	}
+	if f.fail > 0 {
+		f.fail--
+		return runcreate.Result{}, errors.New("runcreate: start failed")
+	}
 	return runcreate.Result{
 		Creation: runs.Creation{Run: runs.Run{ID: "run-" + idempotencyKey}},
 		Outcome:  "created",
 	}, nil
+}
+
+func (f *fakeCreator) Replay(_ context.Context, _ string, _ string) (runs.Creation, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.replays++
+	if f.replayErr != nil {
+		return runs.Creation{}, false, f.replayErr
+	}
+	if f.replay == nil {
+		return runs.Creation{}, false, nil
+	}
+	return *f.replay, true, nil
 }
 
 func (f *fakeCreator) idempotencyKeys() []string {

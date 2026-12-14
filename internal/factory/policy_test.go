@@ -197,3 +197,19 @@ func TestPolicyChangeMovesTheDigest(t *testing.T) {
 		t.Fatal("a policy change did not change the digest")
 	}
 }
+
+// An approval wait is part of a run's lifespan, so a workspace may not declare
+// one longer than the platform allows: the reservation the card holds covers
+// that wait, and an unbounded wait would make every hold unbounded.
+func TestApprovalTimeoutCeiling(t *testing.T) {
+	allowed := MaxApprovalTimeoutSeconds
+	if errs := validateApprovalPolicy("factory.yaml", &ApprovalPolicy{TimeoutSeconds: &allowed}); len(errs) != 0 {
+		t.Fatalf("validateApprovalPolicy(%d) = %v, want the ceiling accepted", allowed, errs)
+	}
+	tooLong := MaxApprovalTimeoutSeconds + 1
+	errs := validateApprovalPolicy("factory.yaml", &ApprovalPolicy{TimeoutSeconds: &tooLong})
+	if len(errs) == 0 {
+		t.Fatalf("validateApprovalPolicy(%d) accepted a wait above the ceiling %d",
+			tooLong, MaxApprovalTimeoutSeconds)
+	}
+}

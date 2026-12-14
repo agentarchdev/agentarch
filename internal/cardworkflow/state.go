@@ -139,6 +139,12 @@ type CardState struct {
 	// ticks a live child arms. ContinueAsNew reads it, because both write
 	// history.
 	Events int `json:"events,omitempty"`
+	// ChildSettlement is the settlement rule this card was recorded with: the
+	// workflow.GetVersion answer, taken once on the execution the card started
+	// with and carried across every handoff. Zero — the field absent — is a
+	// history recorded before the change and means the pre-slice settlement;
+	// 1 is charge-on-finish. There is no third value.
+	ChildSettlement int `json:"child_settlement,omitempty"`
 }
 
 // Turn outcomes. A refused decision and a failed model call are both turns the

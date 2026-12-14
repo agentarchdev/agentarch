@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"go.temporal.io/sdk/temporal"
+
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
@@ -22,6 +24,9 @@ import (
 // through this interface so a test can decide what a run start returns.
 type RunCreator interface {
 	Create(ctx context.Context, req runcreate.Request, idempotencyKey, requestHash string) (runcreate.Result, error)
+	// Replay answers what an idempotency key already created, so a start that
+	// lost its answer can adopt the run instead of guessing.
+	Replay(ctx context.Context, idempotencyKey, requestHash string) (runs.Creation, bool, error)
 }
 
 // BoardFor resolves a workspace's board. The card workflow carries no
@@ -68,25 +73,43 @@ type StartRunRequest struct {
 	BudgetUSD float64
 }
 
-// StartRunResult names the run the stage started.
-type StartRunResult struct {
+// Start states. A start reports what exists, not what an error suggests.
+const (
+	// StartCreated is a run the create made and a workflow owns.
+	StartCreated = "created"
+	// StartRefused is a create the platform refused before writing anything:
+	// an invalid request, a policy refusal, a busy coding queue, a
+	// conflicting idempotency key.
+	StartRefused = "refused"
+	// StartFailedNoRun is a create that failed with no run left behind: the
+	// store wrote nothing, or a failed start was cleaned up.
+	StartFailedNoRun = "failed_no_run"
+	// StartKeptRun is a create that failed after a run record was written and
+	// kept, and whose start the cluster rejected before it could accept the
+	// execution. Nothing can spend it, so the card releases its reservation and
+	// says the record remains.
+	StartKeptRun = "kept_run"
+	// StartAmbiguous is a start that could not tell whether the run has a
+	// workflow: the key answered that a run exists, or the start request timed
+	// out after the cluster may have accepted it. The card holds the reservation
+	// and asks a person to reconcile.
+	StartAmbiguous = "ambiguous"
+)
+
+// StartRunOutcome is what one start did. It is a result rather than an error
+// because Temporal discards an activity's result when it fails: a domain
+// outcome travels as data, and only an unknown failure travels as an error.
+type StartRunOutcome struct {
+	State string
+	// RunID is the run the platform created, or the one it kept after a
+	// failed start. Empty when nothing exists.
 	RunID string
-	// TimeoutSeconds is the execution window the run was created with. The
-	// card uses it to know when a run must be over even if its status cannot
-	// be read.
+	// TimeoutSeconds is the run's execution window. The current settlement
+	// never reads it: a hold ends when the run does. It stays because a card
+	// recorded before the change replays its deadline from this number.
 	TimeoutSeconds int
-}
-
-// runStartupAllowanceSeconds is what a run's own window does not cover: pod
-// scheduling, the image pull, and the claim handshake. It is deliberately
-// larger than any startup timeout a deployment configures, because the card
-// uses the result to decide that a run cannot still be alive.
-const runStartupAllowanceSeconds = int(runStartupAllowance / time.Second)
-
-// Lifetime is the longest a started run can still be working, measured from
-// the moment the card started it.
-func (r StartRunResult) Lifetime() time.Duration {
-	return time.Duration(r.TimeoutSeconds+runStartupAllowanceSeconds) * time.Second
+	// Reason is why the start did not create a run, as the platform said it.
+	Reason string
 }
 
 // UnconfiguredStageRequest is the one-time comment for a column the squad does
@@ -137,9 +160,9 @@ func (a *Activities) RecordDelivery(ctx context.Context, deliveryID string) (boo
 // StartRun creates one run for a stage. The idempotency key is the claim plus
 // the stage, so a retried activity replays the run it already created instead
 // of creating a second one.
-func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRunResult, error) {
+func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRunOutcome, error) {
 	if a.Creator == nil {
-		return StartRunResult{}, errors.New("cardworkflow: no run creator")
+		return StartRunOutcome{}, errors.New("cardworkflow: no run creator")
 	}
 	reference := &runs.ExternalRef{
 		Provider: "github",
@@ -171,16 +194,116 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {
-		if a.Logger != nil {
-			a.Logger.Error("card stage could not start a run",
-				"claim_id", req.ClaimID, "stage", req.Stage, "error", err)
+		if _, legacy := legacyStartFailureOf(err); legacy {
+			// A card recorded before the change holds this payload in its
+			// history. Returning it unchanged lets the pre-slice branch read it;
+			// a current card treats it as an unknown and asks the key.
+			return StartRunOutcome{}, err
 		}
-		return StartRunResult{}, err
+		var failure *runcreate.Failure
+		if !errors.As(err, &failure) || failure.Unknown {
+			// The create said nothing about what exists. The key can: adopt the
+			// run it already made, or report an absence only when the key is
+			// definitively empty. An error from the key is not evidence of
+			// absence, so it is returned as one.
+			a.logStartFailure(req, failure, err)
+			return a.askTheKey(ctx, request, key, err)
+		}
+		a.logStartFailure(req, failure, err)
+		outcome := StartRunOutcome{RunID: failure.RunID, Reason: failure.Error()}
+		switch {
+		case failure.Refused:
+			outcome.State = StartRefused
+		case failure.RunExists() && failure.MayHaveStarted:
+			// The record was kept and the start was never refused: a timeout or
+			// a lost response may have been accepted, so a workflow may own the
+			// key. Hold, and ask a person rather than handing the money back.
+			outcome.State = StartAmbiguous
+		case failure.RunExists():
+			// Kept after a rejection the cluster answered before accepting the
+			// execution: no workflow exists to spend it.
+			outcome.State = StartKeptRun
+		default:
+			outcome.State = StartFailedNoRun
+		}
+		return outcome, nil
 	}
-	return StartRunResult{
+	return StartRunOutcome{
+		State:          StartCreated,
 		RunID:          result.Creation.Run.ID,
 		TimeoutSeconds: result.Creation.Run.TimeoutSeconds,
 	}, nil
+}
+
+// logStartFailure records a create the card could not act on, with the facts it
+// carried, so a stuck child can be traced without reading the card.
+func (a *Activities) logStartFailure(req StartRunRequest, failure *runcreate.Failure, err error) {
+	if a.Logger == nil {
+		return
+	}
+	attrs := []any{"claim_id", req.ClaimID, "stage", req.Stage, "task", req.TaskKey, "error", err}
+	if failure != nil {
+		attrs = append(attrs,
+			"refused", failure.Refused, "recorded", failure.Recorded,
+			"kept", failure.Kept, "unknown", failure.Unknown)
+	}
+	a.Logger.Error("card stage could not start a run", attrs...)
+}
+
+// askTheKey settles a start the create could not answer by asking the
+// idempotency key itself. A run under the key is adopted; a definitive absence
+// is reported as one; an error from the key is returned, because an error is
+// not evidence that a run is missing.
+func (a *Activities) askTheKey(
+	ctx context.Context, request runcreate.Request, key string, cause error,
+) (StartRunOutcome, error) {
+	creation, found, err := a.Creator.Replay(ctx, key, requestHash(request))
+	if err != nil {
+		return StartRunOutcome{}, fmt.Errorf(
+			"%w; the idempotency key %s could not be replayed: %v", cause, key, err)
+	}
+	if !found {
+		return StartRunOutcome{State: StartFailedNoRun, Reason: cause.Error()}, nil
+	}
+	// The key holds a run. Whether its workflow started is what the card cannot
+	// see, so it does not promise an action that may not answer.
+	return StartRunOutcome{
+		State:          StartAmbiguous,
+		RunID:          creation.Run.ID,
+		TimeoutSeconds: creation.Run.TimeoutSeconds,
+		Reason:         fmt.Sprintf("the create did not answer and key %s holds run %s", key, creation.Run.ID),
+	}, nil
+}
+
+// StartFailureType is the type a failed start carried before the patch. A card
+// recorded then holds that payload in its history, and a replay has to classify
+// it the way the worker that recorded it did, so the type stays readable.
+const StartFailureType = "child-run-start"
+
+// StartFailureDetails is what a pre-patch failed start told the card about what
+// it may have left behind. It is decoded from a replayed history and never
+// produced.
+type StartFailureDetails struct {
+	MayExist bool
+	RunID    string
+	Reason   string
+}
+
+// legacyStartFailureOf reads the classification a pre-patch failed start
+// carried on its error.
+func legacyStartFailureOf(err error) (StartFailureDetails, bool) {
+	var applicationErr *temporal.ApplicationError
+	if !errors.As(err, &applicationErr) {
+		return StartFailureDetails{}, false
+	}
+	if applicationErr.Type() != StartFailureType {
+		return StartFailureDetails{}, false
+	}
+	var details StartFailureDetails
+	if decodeErr := applicationErr.Details(&details); decodeErr != nil {
+		return StartFailureDetails{}, false
+	}
+	return details, true
 }
 
 // ChildStatusRequest asks for one child run's status.
@@ -193,10 +316,13 @@ type ChildStatusRequest struct {
 // ChildStatusResult is a child run's status.
 type ChildStatusResult struct {
 	// Found reports whether the platform still has the run. A run that is gone
-	// is not an error: the card reclaims its reservation.
+	// is not an error: the card holds the reservation and names the run.
 	Found    bool
 	Status   string
 	Terminal bool
+	// WindowSeconds is the execution window the run was created with. Only the
+	// pre-slice settlement reads it, to replay the deadline it recorded.
+	WindowSeconds int
 }
 
 // ChildRunStatus reads one child run's status. It is the same projection the
@@ -213,9 +339,10 @@ func (a *Activities) ChildRunStatus(ctx context.Context, req ChildStatusRequest)
 		return ChildStatusResult{}, err
 	}
 	return ChildStatusResult{
-		Found:    true,
-		Status:   string(run.Status),
-		Terminal: run.Status.Terminal(),
+		Found:         true,
+		Status:        string(run.Status),
+		Terminal:      run.Status.Terminal(),
+		WindowSeconds: run.TimeoutSeconds,
 	}, nil
 }
 

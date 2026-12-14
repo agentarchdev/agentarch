@@ -14,6 +14,8 @@ import (
 	"log/slog"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
+
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -83,14 +85,50 @@ type Result struct {
 	Outcome  string
 }
 
+// Replay answers what an idempotency key already created. A caller that lost a
+// create's answer asks the key instead of guessing whether a run exists.
+func (s *Service) Replay(ctx context.Context, idempotencyKey, requestHash string) (runs.Creation, bool, error) {
+	return s.deps.Store.Replay(ctx, idempotencyKey, requestHash)
+}
+
 // Failure is a create the platform refused or could not finish. Status and
 // Problem are the client-facing answer; Outcome is the metric label; Err is
 // the cause a handler logs instead of showing.
+//
+// The facts say what exists, so a caller holding budget never infers it from
+// an error type: RunID is the id the create allocated, Recorded says the store
+// wrote the record, and Kept says nothing removed it afterwards. A refusal is
+// a decision taken before anything was written.
 type Failure struct {
 	Status  int
 	Problem string
 	Outcome string
 	Err     error
+
+	// RunID is the id the create allocated, when it got that far.
+	RunID string
+	// Recorded reports that the store wrote the run record.
+	Recorded bool
+	// Kept reports that a recorded run was kept. It is false when a failed
+	// start was cleaned up: the key was revoked and the record discarded.
+	Kept bool
+	// Refused reports a decision taken before anything was written.
+	Refused bool
+	// MayHaveStarted reports that a failed start of a recorded run may have
+	// been accepted: a timeout or a lost response leaves the workflow possibly
+	// running. It is false only when the server rejected the start before it
+	// could accept the execution, which is what a caller needs to know before
+	// releasing the money a run would spend.
+	MayHaveStarted bool
+	// Unknown reports a create that could not learn what exists: the store
+	// could not say whether the key already holds a run. A caller must not read
+	// it as an absence — it holds its reservation and asks the key.
+	Unknown bool
+}
+
+// RunExists reports whether the failure left a run a caller must settle.
+func (f *Failure) RunExists() bool {
+	return f != nil && f.Recorded && f.Kept
 }
 
 func (f *Failure) Error() string {
@@ -122,6 +160,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				Problem: "Idempotency-Key was already used with a different request body",
 				Outcome: "conflict",
 				Err:     err,
+				// Nothing was written for this request: the key belongs to
+				// another body.
+				Refused: true,
 			}
 		}
 		s.logError("read idempotency outcome failed", err)
@@ -130,6 +171,10 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Problem: "could not create the run",
 			Outcome: "error",
 			Err:     err,
+			// The store could not say whether this key already holds a run, so
+			// this is not an absence: a caller holding budget must ask the key
+			// rather than hand the money back.
+			Unknown: true,
 		}
 	}
 	if found {
@@ -145,7 +190,13 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		var missing *factory.PreflightError
 		switch {
 		case errors.As(err, &declined), errors.As(err, &missing), errors.Is(err, factory.ErrNotConfigured):
-			return Result{}, &Failure{Status: 422, Problem: err.Error(), Outcome: "invalid", Err: err}
+			return Result{}, &Failure{
+				Status:  422,
+				Problem: err.Error(),
+				Outcome: "invalid",
+				Err:     err,
+				Refused: true,
+			}
 		default:
 			s.logErrorArgs("resolve run agent failed", err,
 				"workspace_id", req.WorkspaceID, "agent", req.Agent)
@@ -188,7 +239,13 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				"allowed", refused.allowed,
 			)
 		}
-		return Result{}, &Failure{Status: 422, Problem: refused.problem, Outcome: "policy_rejected", Err: err}
+		return Result{}, &Failure{
+			Status:  422,
+			Problem: refused.problem,
+			Outcome: "policy_rejected",
+			Err:     err,
+			Refused: true,
+		}
 	}
 
 	// A run's card must belong to the project the workspace is configured for.
@@ -204,6 +261,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 					req.WorkspaceID,
 				),
 				Outcome: "invalid",
+				Refused: true,
 			}
 		case resolved.board.ProjectNumber != req.ExternalRef.Board:
 			return Result{}, &Failure{
@@ -213,6 +271,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 					req.ExternalRef.Item, req.ExternalRef.Board, req.WorkspaceID, resolved.board.ProjectNumber,
 				),
 				Outcome: "invalid",
+				Refused: true,
 			}
 		}
 	}
@@ -239,6 +298,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 					req.WorkspaceID, activeID,
 				),
 				Outcome: "coding_busy",
+				// The refusal is decided before an id is allocated, so a
+				// caller's reservation may go back without settling anything.
+				Refused: true,
 			}
 		}
 	}
@@ -321,6 +383,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Problem: "Idempotency-Key was already used with a different request body",
 			Outcome: "conflict",
 			Err:     err,
+			// The store already held a different run under this id, so the
+			// run it returned is not this request's: no id to report.
+			Refused: true,
 		}
 	}
 	if err != nil {
@@ -330,6 +395,12 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Problem: "could not create the run",
 			Outcome: "error",
 			Err:     err,
+			// The id is reported for a log line, and Recorded is what the
+			// caller acts on: the store says whether its write landed, and a
+			// store that minted a key but failed the write left no run.
+			RunID:    run.ID,
+			Recorded: creation.Stored,
+			Kept:     creation.Stored,
 		}
 	}
 
@@ -357,17 +428,34 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			// The start failure is the response; a cleanup failure cannot be
 			// reported on top of it, so the key's audit trail and the logs are
 			// the record.
+			// The record is discarded when the key could be revoked, and kept
+			// when it could not. Whether the discard itself worked is the
+			// difference between "no run exists" and "a run exists that no
+			// workflow will finish", so it is reported rather than assumed.
+			kept := true
 			if revokeErr := s.deps.Keys.Delete(cleanupCtx, creation.Key); revokeErr == nil {
-				_ = s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey)
+				if discardErr := s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey); discardErr == nil {
+					kept = false
+				} else {
+					s.logErrorArgs("discard run record after a failed start failed",
+						discardErr, "run_id", creation.Run.ID)
+				}
 			} else {
 				_ = s.deps.Store.ReleaseIdempotency(cleanupCtx, creation.Run.ID, idempotencyKey)
 			}
 			s.logErrorArgs("start run workflow failed", err, "run_id", creation.Run.ID)
 			return Result{}, &Failure{
-				Status:  500,
-				Problem: "could not start the run workflow",
-				Outcome: "start_failed",
-				Err:     err,
+				Status:   500,
+				Problem:  "could not start the run workflow",
+				Outcome:  "start_failed",
+				Err:      err,
+				RunID:    creation.Run.ID,
+				Recorded: true,
+				Kept:     kept,
+				// A rejection the server answered before accepting the
+				// execution proves nothing is running; a timeout or a lost
+				// response does not, and the workflow may own the key.
+				MayHaveStarted: !startRejected(err),
 			}
 		}
 	}
@@ -377,6 +465,35 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		outcome = "replayed"
 	}
 	return Result{Creation: creation, Outcome: outcome}, nil
+}
+
+// startRejected reports a start the server refused before it could accept the
+// execution. The client cannot see the cluster's state, so only the error types
+// that are decided before acceptance count: a timeout, an unavailable service or
+// any other error leaves the workflow possibly running and must never be read as
+// a rejection.
+func startRejected(err error) bool {
+	var invalid *serviceerror.InvalidArgument
+	if errors.As(err, &invalid) {
+		return true
+	}
+	var missing *serviceerror.NotFound
+	if errors.As(err, &missing) {
+		return true
+	}
+	var denied *serviceerror.PermissionDenied
+	if errors.As(err, &denied) {
+		return true
+	}
+	var precondition *serviceerror.FailedPrecondition
+	if errors.As(err, &precondition) {
+		return true
+	}
+	var unimplemented *serviceerror.Unimplemented
+	if errors.As(err, &unimplemented) {
+		return true
+	}
+	return false
 }
 
 func (s *Service) logError(message string, err error) {
@@ -426,7 +543,11 @@ func (s *Service) activeCodingRun(ctx context.Context, workspace string) (string
 }
 
 // newID returns a random RFC 4122 version 4 UUID.
-func newID() (string, error) {
+// newID is a variable so a test can drive the allocation failure: it is the
+// one create step whose fault cannot be injected through a dependency.
+var newID = newRunID
+
+func newRunID() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err

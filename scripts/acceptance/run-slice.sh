@@ -434,6 +434,10 @@ stages:
   - column: $BOARD_SUCCESS_COLUMN
     action: none
     priority: 40
+# Children are off unless a workspace asks for them. Check 13 asserts a leader
+# plan becomes a child card and a run, so this workspace asks.
+children:
+  enabled: true
 EOF
   fi
   # The leader's prompt is pinned: check 13 asserts what the plan produces, so

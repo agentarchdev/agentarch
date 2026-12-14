@@ -34,6 +34,13 @@ type BudgetPolicy struct {
 	Max     *float64 `yaml:"max" json:"max,omitempty"`
 }
 
+// MaxApprovalTimeoutSeconds is the longest approval wait a workspace may
+// declare. A run's key is minted before it waits, so the wait is part of the
+// run's whole lifespan: a workspace that waits longer than an hour is describing
+// a stalled process, not an approval. It is checked at publication, which is the
+// only place it is used.
+const MaxApprovalTimeoutSeconds = 3600
+
 // ApprovalPolicy turns on the approval gate. When required is true the
 // approval window must be set: the key's lifetime includes it, and no default
 // window is invented here.
@@ -142,6 +149,10 @@ func validateApprovalPolicy(file string, approval *ApprovalPolicy) []error {
 	if approval.TimeoutSeconds != nil && *approval.TimeoutSeconds <= 0 {
 		errs = append(errs, fieldError(file, field+".timeout_seconds",
 			"must be greater than 0, got %d", *approval.TimeoutSeconds))
+	}
+	if approval.TimeoutSeconds != nil && *approval.TimeoutSeconds > MaxApprovalTimeoutSeconds {
+		errs = append(errs, fieldError(file, field+".timeout_seconds",
+			"%d exceeds the platform ceiling %d", *approval.TimeoutSeconds, MaxApprovalTimeoutSeconds))
 	}
 	return errs
 }

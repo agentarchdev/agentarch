@@ -88,6 +88,34 @@ func TestLoadSquadResolves(t *testing.T) {
 	if squad.Limits.MaxDepth != 1 || squad.Limits.BudgetUSD != 5 {
 		t.Fatalf("limits = %+v, want the file's values", squad.Limits)
 	}
+	// Children are opt-in: a squad that says nothing keeps them off.
+	if squad.ChildrenEnabled() {
+		t.Fatalf("children = %+v, want them off when the file does not ask", squad.Children)
+	}
+}
+
+// children.enabled is the switch that lets a leader plan become cards and runs.
+func TestLoadSquadChildrenAreOptIn(t *testing.T) {
+	withChildren := validSquad + "children:\n  enabled: true\n"
+	root := writeTree(t, squadFiles(withChildren))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !tree.Workspaces[0].Squad.ChildrenEnabled() {
+		t.Fatal("ChildrenEnabled() = false, want true for a squad that asks")
+	}
+	// An explicit false is the same as saying nothing, and adds nothing to the
+	// snapshot's JSON, so a published digest does not move for it.
+	explicit := validSquad + "children:\n  enabled: false\n"
+	root = writeTree(t, squadFiles(explicit))
+	tree, err = Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if tree.Workspaces[0].Squad.Children != nil {
+		t.Fatalf("children = %+v, want nil when the file disables them", tree.Workspaces[0].Squad.Children)
+	}
 }
 
 func TestLoadSquadRejections(t *testing.T) {
