@@ -153,10 +153,24 @@ func gateColumn(state CardState, in Input, event CardEvent) string {
 // columns, pinned at create, for every run it serves, including a public create
 // and a child run that carry no started column - and a run never starts in a
 // human stage either, because a human stage parks the card instead of starting
-// work. So a move out of a gate column is never the platform's own. That is
-// what lets the gate read a User sender's move as a person's even though the
-// platform's token belongs to the same account: the platform cannot produce the
-// delivery a gate waits for.
+// work. So within one pinned snapshot a move out of a gate column is never the
+// platform's own. That is what lets the gate read a User sender's move as a
+// person's even though the platform's token belongs to the same account: within
+// one snapshot the platform cannot produce the delivery a gate waits for.
+//
+// The snapshot is pinned at both ends and the two ends can differ. A run pins
+// the human columns when it is created; this card pins the squad, and so which
+// columns are human stages, when its workflow starts (humanColumn above reads
+// the card's input). A squad republish that adds or renames a human column
+// while an older run is live leaves that run without the new column. A run
+// with no started column - a public create or a child run - has only the list
+// to go on, so if a card started after the republish parks at the new column,
+// that older run's handoff can still move it out; on a token workspace that
+// move arrives as the token's owner. A run a card started is not exposed this
+// way: its started-column guard leaves any card a person moved. The exposure is
+// narrow (a mid-run republish, an older run, a card started after it) and it is
+// the cost of pinning the list at create, which is what keeps a merge from
+// changing where a live run may move a card.
 //
 // gateMove judges one delivery against the gate the card is at.
 //
