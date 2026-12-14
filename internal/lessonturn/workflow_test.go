@@ -1,0 +1,330 @@
+package lessonturn
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"go.temporal.io/sdk/testsuite"
+
+	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/prread"
+	"github.com/agentarchdev/agentarch/internal/rejection"
+	"github.com/agentarchdev/agentarch/internal/runmeta"
+)
+
+type workflowFixture struct {
+	store  *memRejections
+	meta   *fakeRunMeta
+	fac    *fakeFactory
+	pr     *fakePR
+	cards  *fakeCards
+	board  *fakeBoard
+	acts   *Activities
+	signal rejection.Signal
+	card   runmeta.CardRef
+}
+
+func newWorkflowFixture(t *testing.T, signal rejection.Signal, meta runmeta.Record, snap *factory.Snapshot) *workflowFixture {
+	t.Helper()
+	store := newMemRejections()
+	store.putSignal(signal)
+	metaStore := newFakeRunMeta(meta)
+	factoryStore := newFakeFactory()
+	if snap != nil {
+		factoryStore.snapshots[snap.Workspace+"@"+snap.Version] = *snap
+	}
+	pr := newFakePR()
+	cards := &fakeCards{}
+	card := meta.Card()
+	ref := board.ItemRef{Board: card.Project, Item: card.Item}
+	boardAdapter := newFakeBoard()
+	if card.Project != "" && card.Item != "" {
+		boardAdapter.items[ref] = board.Item{Ref: ref, Column: "review"}
+	}
+	acts := &Activities{
+		Rejections:  store,
+		RunMeta:     metaStore,
+		Factory:     factoryStore,
+		PRRead:      pr,
+		Boards:      boardResolverFor(boardAdapter, nil),
+		Cards:       cardResolverFor(cards, nil),
+		BoardLogins: []string{"agentarch-board"},
+		Now:         func() time.Time { return testNow },
+	}
+	return &workflowFixture{
+		store: store, meta: metaStore, fac: factoryStore, pr: pr,
+		cards: cards, board: boardAdapter, acts: acts, signal: signal, card: card,
+	}
+}
+
+func executeLessonWorkflow(t *testing.T, acts *Activities, rejectionID string) (LessonWorkflowResult, error) {
+	t.Helper()
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(LessonWorkflow)
+	env.RegisterActivity(acts)
+	env.ExecuteWorkflow(LessonWorkflow, LessonWorkflowInput{RejectionID: rejectionID})
+	workflowErr := env.GetWorkflowError()
+	var result LessonWorkflowResult
+	resultErr := env.GetWorkflowResult(&result)
+	if resultErr != nil {
+		return LessonWorkflowResult{}, resultErr
+	}
+	return result, workflowErr
+}
+
+func TestLessonWorkflowNameMatchesTheStarterType(t *testing.T) {
+	if LessonWorkflowName != "LessonWorkflow" {
+		t.Fatalf("LessonWorkflowName = %q, want LessonWorkflow", LessonWorkflowName)
+	}
+}
+
+func TestLessonWorkflowRecordsRejectionWithEvidenceDigest(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.cards.card = board.Card{
+		Title: "Implement evidence bundle",
+		Body:  "A card body that is untrusted.",
+		URL:   "https://github.com/agentarchdev/agentarch/issues/42",
+	}
+
+	result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow() error: %v", err)
+	}
+	if result.RejectionID != signal.RejectionID || result.Status != rejection.StatusRecorded {
+		t.Fatalf("result = %+v, want recorded for %s", result, signal.RejectionID)
+	}
+	if !strings.HasPrefix(result.EvidenceDigest, "sha256:") {
+		t.Fatalf("evidence digest = %q, want sha256:", result.EvidenceDigest)
+	}
+	record, ok := f.store.record(signal.RejectionID)
+	if !ok {
+		t.Fatalf("no rejection record was written for %s", signal.RejectionID)
+	}
+	if record.Status != rejection.StatusRecorded || !record.ReasonPresent ||
+		record.Reason != testReview().Body || record.EvidenceDigest != result.EvidenceDigest {
+		t.Fatalf("record = %+v, want recorded reason with digest %q", record, result.EvidenceDigest)
+	}
+	if record.Card != f.cards.card.URL {
+		t.Fatalf("record card = %q, want resolved URL %q", record.Card, f.cards.card.URL)
+	}
+	if err := record.Validate(); err != nil {
+		t.Fatalf("record.Validate() = %v", err)
+	}
+	if got := f.board.commentsFor(board.ItemRef{Board: "7", Item: "PVTI_1"}); len(got) != 0 {
+		t.Fatalf("recorded rejection posted a reasonless comment: %v", got)
+	}
+	if !f.pr.called("DiffSummary") {
+		t.Fatal("recorded rejection never assembled the diff evidence")
+	}
+
+	// Replaying the workflow leaves the create-only record untouched and
+	// produces the same digest.
+	replay, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow(replay) error: %v", err)
+	}
+	if replay.EvidenceDigest != result.EvidenceDigest {
+		t.Fatalf("replay digest = %q, want %q", replay.EvidenceDigest, result.EvidenceDigest)
+	}
+	if records := f.store.recordsSnapshot(); len(records) != 1 {
+		t.Fatalf("records after replay = %d, want 1", len(records))
+	}
+}
+
+func TestLessonWorkflowReasonlessPostsExactlyOneCommentOnReplay(t *testing.T) {
+	signal := testReviewSignal()
+	meta := testMeta(testConfigVer)
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, meta, &snap)
+	review := testReview()
+	review.Body = ""
+	f.pr.reviews = []prread.Review{review}
+
+	result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow() error: %v", err)
+	}
+	if result.Status != rejection.StatusReasonless || result.CommentOutcome != NotifyPosted {
+		t.Fatalf("result = %+v, want reasonless with posted comment", result)
+	}
+	record, ok := f.store.record(signal.RejectionID)
+	if !ok {
+		t.Fatal("reasonless rejection record was not written")
+	}
+	if record.Status != rejection.StatusReasonless || record.ReasonPresent || record.Reason != "" ||
+		record.EvidenceDigest != "" {
+		t.Fatalf("record = %+v, want reasonless without reason or digest", record)
+	}
+	ref := board.ItemRef{Board: meta.CardProject, Item: meta.CardItem}
+	comments := f.board.commentsFor(ref)
+	if len(comments) != 1 {
+		t.Fatalf("comments = %v, want exactly one", comments)
+	}
+	if comments[0] != ReasonlessBody(signal.RejectionID) {
+		t.Fatalf("comment = %q, want exact reasonless body", comments[0])
+	}
+	if f.pr.called("DiffSummary") {
+		t.Fatal("reasonless rejection assembled diff evidence")
+	}
+
+	replay, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow(replay) error: %v", err)
+	}
+	if replay.Status != rejection.StatusReasonless {
+		t.Fatalf("replay status = %q, want reasonless", replay.Status)
+	}
+	if comments := f.board.commentsFor(ref); len(comments) != 1 {
+		t.Fatalf("comments after replay = %d, want exactly one", len(comments))
+	}
+	if records := f.store.recordsSnapshot(); len(records) != 1 {
+		t.Fatalf("records after replay = %d, want 1", len(records))
+	}
+}
+
+func TestLessonWorkflowTerminalResolveStatusesWriteRecordsWithoutComment(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T) (*workflowFixture, rejection.Signal)
+		want  string
+	}{
+		{
+			name: "stale",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				signal.Disposition = rejection.DispositionStale
+				snap := testSnapshot(testConfigVer)
+				return newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap), signal
+			},
+			want: rejection.StatusStale,
+		},
+		{
+			name: "dismissed",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				signal.Disposition = rejection.DispositionReviewDismissed
+				snap := testSnapshot(testConfigVer)
+				return newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap), signal
+			},
+			want: rejection.StatusDismissed,
+		},
+		{
+			name: "role_unresolved",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				meta := testMeta(testConfigVer)
+				meta.Role = ""
+				meta.Agent = "unknown-agent"
+				snap := testSnapshot(testConfigVer)
+				return newWorkflowFixture(t, signal, meta, &snap), signal
+			},
+			want: rejection.StatusRoleUnresolved,
+		},
+		{
+			name: "reason_unavailable",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				snap := testSnapshot(testConfigVer)
+				f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+				f.pr.pullErr = &prread.APIError{StatusCode: 403, Path: "/repos/owner/repo/pulls/1"}
+				return f, signal
+			},
+			want: rejection.StatusReasonUnavailable,
+		},
+		{
+			name: "pinned_config_missing during role resolution",
+			setup: func(t *testing.T) (*workflowFixture, rejection.Signal) {
+				signal := testReviewSignal()
+				meta := testMeta(testConfigVer)
+				meta.Role = ""
+				return newWorkflowFixture(t, signal, meta, nil), signal
+			},
+			want: rejection.StatusPinnedConfigMissing,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			f, signal := tt.setup(t)
+			result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+			if err != nil {
+				t.Fatalf("LessonWorkflow() error: %v", err)
+			}
+			if result.Status != tt.want {
+				t.Fatalf("result status = %q, want %q", result.Status, tt.want)
+			}
+			record, ok := f.store.record(signal.RejectionID)
+			if !ok {
+				t.Fatalf("terminal rejection %s wrote no record", tt.want)
+			}
+			if record.Status != tt.want || record.EvidenceDigest != "" {
+				t.Fatalf("record = %+v, want status %q without digest", record, tt.want)
+			}
+			if record.ReasonPresent || record.Reason != "" {
+				t.Fatalf("terminal record carries a reason: %+v", record)
+			}
+			if len(f.board.commentsFor(board.ItemRef{Board: "7", Item: "PVTI_1"})) != 0 {
+				t.Fatal("terminal non-reasonless rejection posted a comment")
+			}
+		})
+	}
+}
+
+func TestLessonWorkflowPinnedConfigMissingStopsBeforeEvidenceTurn(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.fac.snapshots = map[string]factory.Snapshot{}
+
+	result, err := executeLessonWorkflow(t, f.acts, signal.RejectionID)
+	if err != nil {
+		t.Fatalf("LessonWorkflow() error: %v", err)
+	}
+	if result.Status != rejection.StatusPinnedConfigMissing {
+		t.Fatalf("result status = %q, want pinned_config_missing", result.Status)
+	}
+	record, ok := f.store.record(signal.RejectionID)
+	if !ok {
+		t.Fatal("pinned_config_missing did not write a rejection record")
+	}
+	if record.Status != rejection.StatusPinnedConfigMissing || record.EvidenceDigest != "" {
+		t.Fatalf("record = %+v, want pinned_config_missing without digest", record)
+	}
+	if f.pr.called("DiffSummary") {
+		t.Fatal("pinned_config_missing continued to diff evidence")
+	}
+	if comments := f.board.commentsFor(board.ItemRef{Board: "7", Item: "PVTI_1"}); len(comments) != 0 {
+		t.Fatalf("pinned_config_missing posted comments: %v", comments)
+	}
+}
+
+func TestLessonWorkflowActivityRetriesAreBounded(t *testing.T) {
+	signal := testReviewSignal()
+	snap := testSnapshot(testConfigVer)
+	f := newWorkflowFixture(t, signal, testMeta(testConfigVer), &snap)
+	f.store.signalErr = errors.New("apiserver down")
+	if _, err := executeLessonWorkflow(t, f.acts, signal.RejectionID); err == nil {
+		t.Fatal("LessonWorkflow() succeeded despite an unreadable signal")
+	}
+	f.store.mu.Lock()
+	attempts := f.store.getSignalCalls
+	f.store.mu.Unlock()
+	if attempts != maxActivityAttempts {
+		t.Fatalf("ResolveRejection attempts = %d, want bounded %d", attempts, maxActivityAttempts)
+	}
+	if len(f.store.recordsSnapshot()) != 0 {
+		t.Fatal("failed resolve wrote a rejection record")
+	}
+}
+
+func TestLessonWorkflowRequiresARejectionID(t *testing.T) {
+	f := newWorkflowFixture(t, testReviewSignal(), testMeta(testConfigVer), nil)
+	if _, err := executeLessonWorkflow(t, f.acts, " "); err == nil {
+		t.Fatal("LessonWorkflow() accepted an empty rejection id")
+	}
+}

@@ -39,8 +39,10 @@ import (
 	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/lessonturn"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/prread"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
@@ -573,6 +575,54 @@ func run(logger *slog.Logger) error {
 		},
 		Logger: logger,
 	}
+	boardLogins, err := config.GitHubBoardLogins()
+	if err != nil {
+		return err
+	}
+	if len(boardLogins) == 0 {
+		logger.Info("no platform board logins excluded from pull reviewers: GITHUB_BOARD_LOGINS is unset")
+	}
+	lessonAPIURL, err := config.BoardAPIURL()
+	if err != nil {
+		return err
+	}
+	if lessonAPIURL == "" {
+		lessonAPIURL = prread.DefaultBaseURL
+	}
+	// The lesson pre-turn reads public GitHub metadata with the workspace's
+	// existing coding App credentials narrowed to one repository read-only.
+	lessonPRRead := prread.NewWithEndpoint(lessonAPIURL, prread.AppTokenSource{
+		Credentials: gitcred.K8s{Client: factoryClient, Namespace: namespace},
+		Tokens:      githubapp.New(lessonAPIURL, nil),
+	}, nil)
+	var lessonCards lessonturn.CardFor
+	if cardBoards != nil {
+		lessonCards = func(ctx context.Context, workspace string) (board.CardReader, error) {
+			adapter, err := cardBoards(ctx, workspace)
+			if err != nil {
+				return nil, err
+			}
+			reader, ok := adapter.(board.CardReader)
+			if !ok {
+				return nil, nil
+			}
+			return reader, nil
+		}
+	}
+	var lessonBoards lessonturn.BoardFor
+	if cardBoards != nil {
+		lessonBoards = lessonturn.BoardFor(cardBoards)
+	}
+	lessonActivities := &lessonturn.Activities{
+		Rejections:  rejections,
+		RunMeta:     runMeta,
+		Factory:     factoryReader,
+		PRRead:      lessonPRRead,
+		Boards:      lessonBoards,
+		Cards:       lessonCards,
+		BoardLogins: boardLogins,
+		Logger:      logger,
+	}
 	gitTokens, err := buildGitTokens(logger, namespace, repositories)
 	if err != nil {
 		return err
@@ -600,10 +650,11 @@ func run(logger *slog.Logger) error {
 
 	if runWorker {
 		worker, err := runworkflow.NewWorker(runworkflow.WorkerConfig{
-			Client:         temporalClient,
-			TaskQueue:      taskQueue,
-			Activities:     activities,
-			CardActivities: cardActivities,
+			Client:           temporalClient,
+			TaskQueue:        taskQueue,
+			Activities:       activities,
+			CardActivities:   cardActivities,
+			LessonActivities: lessonActivities,
 		})
 		if err != nil {
 			return err
@@ -645,13 +696,6 @@ func run(logger *slog.Logger) error {
 	}
 	if pullHookSecret == "" {
 		logger.Info("github pull webhook disabled: GITHUB_PULL_WEBHOOK_SECRET is unset")
-	}
-	boardLogins, err := config.GitHubBoardLogins()
-	if err != nil {
-		return err
-	}
-	if len(boardLogins) == 0 {
-		logger.Info("no platform board logins excluded from pull reviewers: GITHUB_BOARD_LOGINS is unset")
 	}
 
 	mux := httpapi.New(httpapi.Deps{

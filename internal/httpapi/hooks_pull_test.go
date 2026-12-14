@@ -30,13 +30,14 @@ const (
 )
 
 type fakePullRejections struct {
-	mu         sync.Mutex
-	signals    map[string]rejection.Signal
-	signalList []rejection.Signal
-	records    map[string]rejection.Record
-	recordList []rejection.Record
-	signalErr  error
-	recordErr  error
+	mu             sync.Mutex
+	signals        map[string]rejection.Signal
+	signalList     []rejection.Signal
+	records        map[string]rejection.Record
+	recordList     []rejection.Record
+	actionRequests []string
+	signalErr      error
+	recordErr      error
 }
 
 func newFakePullRejections() *fakePullRejections {
@@ -109,6 +110,24 @@ func (f *fakePullRejections) GetSignal(_ context.Context, identifier string) (re
 		return rejection.Signal{}, rejection.ErrNotFound
 	}
 	return best, nil
+}
+
+func (f *fakePullRejections) GetSignalForAction(_ context.Context, eventKey, action string) (rejection.Signal, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := rejection.SignalKey(eventKey, action)
+	f.actionRequests = append(f.actionRequests, key)
+	signal, ok := f.signals[key]
+	if !ok {
+		return rejection.Signal{}, rejection.ErrNotFound
+	}
+	return signal, nil
+}
+
+func (f *fakePullRejections) actionLookups() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.actionRequests...)
 }
 
 func (f *fakePullRejections) signalCount() int {
@@ -825,6 +844,83 @@ func TestPullHookStaleReviewRecordsStaleSignalAndNoLesson(t *testing.T) {
 	wantLog := "review 456 targets commit " + oldCommit + ", the pull request head is " + pullHeadSHA + "; no lesson"
 	if !strings.Contains(h.logs.String(), wantLog) {
 		t.Fatalf("logs = %s, want stale message %q", h.logs.String(), wantLog)
+	}
+}
+
+func TestPullHookStaleRedeliveryAfterSubmissionDoesNotConflict(t *testing.T) {
+	h, rejections, starter := pullHarness(t, nil)
+	if response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-submit",
+		minimalReview(nil)); response.Code != http.StatusAccepted {
+		t.Fatalf("submitted status = %d, want 202: %s", response.Code, response.Body.String())
+	}
+	// The same review id arrives classified stale (for example after the PR
+	// head moved). It shares the rejection id but has its own action scope, so
+	// the create-only signal write must not conflict with the submitted one.
+	staleBody := minimalReview(map[string]string{"COMMIT": "0000000000000000000000000000000000000000"})
+	if response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-stale-after",
+		staleBody); response.Code != http.StatusAccepted {
+		t.Fatalf("stale status = %d, want 202 (not 500 conflict): %s", response.Code, response.Body.String())
+	}
+	// A redelivery of the stale event is also accepted as a duplicate.
+	if response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-stale-after",
+		staleBody); response.Code != http.StatusAccepted {
+		t.Fatalf("stale replay status = %d, want 202: %s", response.Code, response.Body.String())
+	}
+	signals := rejections.recordedSignals()
+	wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
+	if len(signals) != 2 {
+		t.Fatalf("signals = %+v, want submitted and stale signals", signals)
+	}
+	byAction := map[string]rejection.Signal{}
+	for _, signal := range signals {
+		if signal.RejectionID != wantID {
+			t.Fatalf("signal id = %q, want shared %s", signal.RejectionID, wantID)
+		}
+		byAction[signal.Action()] = signal
+	}
+	if byAction[rejection.SignalActionSubmitted].Disposition != rejection.DispositionReviewChangesRequested ||
+		byAction[rejection.SignalActionStale].Disposition != rejection.DispositionStale {
+		t.Fatalf("signals by action = %+v", byAction)
+	}
+	if byAction[rejection.SignalActionSubmitted].SignalKey() == byAction[rejection.SignalActionStale].SignalKey() {
+		t.Fatalf("stale and submitted share a signal key: %+v", byAction)
+	}
+	if got := starter.lesson(); len(got) != 1 || got[0] != "lesson-"+wantID {
+		t.Fatalf("lesson starts = %v, want one from the submitted delivery", got)
+	}
+}
+
+func TestPullHookDismissalChecksTheExplicitDismissalAction(t *testing.T) {
+	h, rejections, starter := pullHarness(t, nil)
+	// Dismissal first, then a later submitted delivery: the submitted signal is
+	// the most recent for the shared rejection id, so the hook must ask for the
+	// dismissal action explicitly and suppress the lesson.
+	if response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-dismiss-first",
+		readPullJSON(t, "pull_request_review.dismissed.json")); response.Code != http.StatusAccepted {
+		t.Fatalf("dismissed status = %d: %s", response.Code, response.Body.String())
+	}
+	if response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-submit-second",
+		readPullJSON(t, "pull_request_review.submitted.json")); response.Code != http.StatusAccepted {
+		t.Fatalf("submitted status = %d: %s", response.Code, response.Body.String())
+	}
+	wantKey := rejection.SignalKey(
+		rejection.EventKey(rejection.SourcePullRequestReview, pullReviewKey),
+		rejection.SignalActionDismissed,
+	)
+	found := false
+	for _, key := range rejections.actionLookups() {
+		if key == wantKey {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("dismissal lookups = %v, want explicit %q", rejections.actionLookups(), wantKey)
+	}
+	if got := starter.lesson(); len(got) != 0 {
+		t.Fatalf("submitted after dismissal started lessons: %v", got)
+	}
+	if got := starter.retire(); len(got) != 1 {
+		t.Fatalf("retire starts = %v, want one from the dismissal", got)
 	}
 }
 

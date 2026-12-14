@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/agentarchdev/agentarch/internal/lesson"
 )
@@ -75,6 +76,32 @@ type Snapshot struct {
 func (s Snapshot) Agent(name string) (SnapshotAgent, bool) {
 	agent, ok := s.Agents[name]
 	return agent, ok
+}
+
+// RoleForAgent returns the single role the snapshot's squad binds to agent.
+// It returns empty when there is no squad, no matching member, or more than
+// one role names the same agent; callers record role_unresolved rather than
+// inventing a role.
+func (s Snapshot) RoleForAgent(agent string) string {
+	agent = strings.TrimSpace(agent)
+	if s.Squad == nil || agent == "" {
+		return ""
+	}
+	roles := make(map[string]struct{})
+	for _, member := range s.Squad.Members {
+		if strings.TrimSpace(member.Agent) == agent {
+			if role := strings.TrimSpace(member.Role); role != "" {
+				roles[role] = struct{}{}
+			}
+		}
+	}
+	if len(roles) != 1 {
+		return ""
+	}
+	for only := range roles {
+		return only
+	}
+	return ""
 }
 
 // Coding reports whether the agent runs a coding harness. A snapshot written

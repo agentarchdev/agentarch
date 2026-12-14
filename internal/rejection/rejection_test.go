@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 const testNamespace = "control-plane"
@@ -489,6 +490,141 @@ func TestNamesAreStableBoundedAndSeparate(t *testing.T) {
 	}
 	if RecordName("R-1") == RecordName("R-2") {
 		t.Fatal("two rejection ids share a record name")
+	}
+}
+
+func TestActionScopedSignalMissDoesNotList(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	recorder := K8s{Client: client, Namespace: testNamespace}
+	ctx := context.Background()
+	signal := testSignal()
+	key := SignalKey(signal.EventKey(), SignalActionDismissed)
+	if _, err := recorder.GetSignal(ctx, key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSignal(action key) = %v, want ErrNotFound", err)
+	}
+	if got := listActionCount(client.Actions()); got != 0 {
+		t.Fatalf("action-scoped miss listed signals %d times, want 0", got)
+	}
+	if _, err := recorder.GetSignal(ctx, SignalPrefix+"missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSignal(explicit object) = %v, want ErrNotFound", err)
+	}
+	if got := listActionCount(client.Actions()); got != 0 {
+		t.Fatalf("explicit object miss listed signals %d times, want 0", got)
+	}
+	// A rejection id can name more than one action-scoped signal, so its miss
+	// still uses the label-scoped list.
+	if _, err := recorder.GetSignal(ctx, signal.RejectionID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSignal(rejection id) = %v, want ErrNotFound", err)
+	}
+	if got := listActionCount(client.Actions()); got != 1 {
+		t.Fatalf("rejection-id miss listed signals %d times, want 1", got)
+	}
+}
+
+func listActionCount(actions []k8stesting.Action) int {
+	lists := 0
+	for _, action := range actions {
+		if action.GetVerb() == "list" && action.GetResource().Resource == "configmaps" {
+			lists++
+		}
+	}
+	return lists
+}
+
+func TestStaleAndSubmittedSignalsUseSeparateActionKeys(t *testing.T) {
+	submitted := testSignal()
+	stale := submitted
+	stale.Disposition = DispositionStale
+	stale.DeliveryID = "delivery-stale"
+	stale.ReceivedAt = submitted.ReceivedAt.Add(time.Minute)
+
+	if ActionForDisposition(DispositionStale) != SignalActionStale {
+		t.Fatalf("ActionForDisposition(stale) = %q, want %q",
+			ActionForDisposition(DispositionStale), SignalActionStale)
+	}
+	if submitted.SignalKey() == stale.SignalKey() {
+		t.Fatalf("stale and submitted share signal key %q", submitted.SignalKey())
+	}
+	if submitted.ConfigMapName() == stale.ConfigMapName() {
+		t.Fatalf("stale and submitted share ConfigMap name %q", submitted.ConfigMapName())
+	}
+	if submitted.RejectionID != stale.RejectionID {
+		t.Fatalf("stale and submitted changed rejection id: %q vs %q", submitted.RejectionID, stale.RejectionID)
+	}
+	recorder := K8s{Client: fake.NewSimpleClientset(), Namespace: testNamespace}
+	ctx := context.Background()
+	if first, err := recorder.RecordSignal(ctx, submitted); err != nil || !first {
+		t.Fatalf("RecordSignal(submitted) = %v, %v; want first", first, err)
+	}
+	if first, err := recorder.RecordSignal(ctx, stale); err != nil || !first {
+		t.Fatalf("RecordSignal(stale after submitted) = %v, %v; want first, no conflict", first, err)
+	}
+	// Replaying either action is a duplicate, not a conflict.
+	if first, err := recorder.RecordSignal(ctx, stale); err != nil || first {
+		t.Fatalf("RecordSignal(stale replay) = %v, %v; want duplicate, nil", first, err)
+	}
+	if first, err := recorder.RecordSignal(ctx, submitted); err != nil || first {
+		t.Fatalf("RecordSignal(submitted replay) = %v, %v; want duplicate, nil", first, err)
+	}
+	got, err := recorder.GetSignalForAction(ctx, stale.EventKey(), SignalActionStale)
+	if err != nil || got.Disposition != DispositionStale {
+		t.Fatalf("GetSignalForAction(stale) = %+v, %v", got, err)
+	}
+	got, err = recorder.GetSignalForAction(ctx, submitted.EventKey(), SignalActionSubmitted)
+	if err != nil || got.Disposition != DispositionReviewChangesRequested {
+		t.Fatalf("GetSignalForAction(submitted) = %+v, %v", got, err)
+	}
+}
+
+func TestGetSignalForActionRequestsTheDismissalSignalExplicitly(t *testing.T) {
+	submitted := testSignal()
+	dismissed := submitted
+	dismissed.Disposition = DispositionReviewDismissed
+	dismissed.DeliveryID = "delivery-dismissed"
+	dismissed.Reviewer = "bob"
+	// A later submitted signal is the most recent for the shared rejection id;
+	// a lookup by rejection id would return it, so retirement must ask for the
+	// dismissal action explicitly.
+	dismissed.ReceivedAt = submitted.ReceivedAt.Add(-time.Minute)
+	submitted.ReceivedAt = submitted.ReceivedAt.Add(time.Minute)
+
+	recorder := K8s{Client: fake.NewSimpleClientset(), Namespace: testNamespace}
+	ctx := context.Background()
+	for _, signal := range []Signal{submitted, dismissed} {
+		if first, err := recorder.RecordSignal(ctx, signal); err != nil || !first {
+			t.Fatalf("RecordSignal(%s) = %v, %v; want first", signal.Action(), first, err)
+		}
+	}
+	latest, err := recorder.GetSignal(ctx, submitted.RejectionID)
+	if err != nil || latest.Disposition != DispositionReviewChangesRequested {
+		t.Fatalf("GetSignal(rejection id) = %+v, %v; want most recent submitted", latest, err)
+	}
+	explicit, err := recorder.GetSignalForAction(ctx, submitted.EventKey(), SignalActionDismissed)
+	if err != nil {
+		t.Fatalf("GetSignalForAction(dismissed) error: %v", err)
+	}
+	if explicit.Disposition != DispositionReviewDismissed || explicit.Reviewer != "bob" ||
+		explicit.SignalKey() != SignalKey(submitted.EventKey(), SignalActionDismissed) {
+		t.Fatalf("GetSignalForAction(dismissed) = %+v, want the dismissal signal", explicit)
+	}
+	if _, err := recorder.GetSignalForAction(ctx, submitted.EventKey(), SignalActionClosed); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSignalForAction(closed) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestConservativeLessonStatusesValidate(t *testing.T) {
+	for _, status := range []string{
+		StatusReasonUnavailable,
+		StatusPinnedConfigMissing,
+		StatusEvidenceUnavailable,
+	} {
+		record := testRecord()
+		record.Status = status
+		record.Reason = ""
+		record.ReasonPresent = false
+		if err := record.Validate(); err != nil {
+			t.Fatalf("Record.Validate() rejected status %q: %v", status, err)
+		}
 	}
 }
 

@@ -97,6 +97,7 @@ const (
 	SignalActionSubmitted = "submitted"
 	SignalActionDismissed = "dismissed"
 	SignalActionClosed    = "closed"
+	SignalActionStale     = "stale"
 )
 
 // Rejection record statuses.
@@ -107,6 +108,18 @@ const (
 	StatusDismissed      = "dismissed"
 	StatusRoleUnresolved = "role_unresolved"
 	StatusRetired        = "retired"
+	// StatusReasonUnavailable records a rejection whose reason could not be
+	// read from GitHub (for example a 403 or an unavailable API). The platform
+	// records it conservatively and proposes no lesson; it never invents a
+	// reason from the diff or card.
+	StatusReasonUnavailable = "reason_unavailable"
+	// StatusPinnedConfigMissing records a rejection whose pinned configuration
+	// snapshot was pruned or missing. Evidence never falls back to current
+	// configuration, so the record is kept and no lesson is proposed.
+	StatusPinnedConfigMissing = "pinned_config_missing"
+	// StatusEvidenceUnavailable records a rejection whose card or diff read
+	// failed before a complete evidence bundle could be assembled.
+	StatusEvidenceUnavailable = "evidence_unavailable"
 )
 
 // Turn outcome statuses.
@@ -152,12 +165,20 @@ func SignalKey(eventKey, action string) string {
 }
 
 // ActionForDisposition maps a signal disposition to its action scope.
+//
+// Stale reviews get their own action scope. A redelivery whose classification
+// changed from current to stale (or back) shares the rejection id with the
+// other action but must not collide with its create-only signal: the two are
+// separate provider facts, and treating stale as submitted turned a legitimate
+// redelivery into a 500 conflict.
 func ActionForDisposition(disposition string) string {
 	switch disposition {
 	case DispositionReviewDismissed:
 		return SignalActionDismissed
 	case DispositionPRClosedUnmerged:
 		return SignalActionClosed
+	case DispositionStale:
+		return SignalActionStale
 	default:
 		return SignalActionSubmitted
 	}
@@ -594,7 +615,8 @@ func validDisposition(disposition string) bool {
 func validStatus(status string) bool {
 	switch status {
 	case StatusRecorded, StatusReasonless, StatusStale, StatusDismissed,
-		StatusRoleUnresolved, StatusRetired:
+		StatusRoleUnresolved, StatusRetired, StatusReasonUnavailable,
+		StatusPinnedConfigMissing, StatusEvidenceUnavailable:
 		return true
 	}
 	return false
@@ -721,7 +743,9 @@ func (k K8s) GetSignal(ctx context.Context, identifier string) (Signal, error) {
 	if strings.HasPrefix(id, SignalPrefix) {
 		if signal, err := k.readSignalConfigMap(ctx, id); err == nil {
 			return signal, nil
-		} else if !apierrors.IsNotFound(err) {
+		} else if apierrors.IsNotFound(err) {
+			return Signal{}, fmt.Errorf("%w: signal %q", ErrNotFound, id)
+		} else {
 			return Signal{}, fmt.Errorf("rejection: read signal %q: %w", id, err)
 		}
 	}
@@ -734,6 +758,12 @@ func (k K8s) GetSignal(ctx context.Context, identifier string) (Signal, error) {
 	}
 	if !apierrors.IsNotFound(directErr) {
 		return Signal{}, fmt.Errorf("rejection: read signal %q: %w", id, directErr)
+	}
+	// An action-scoped key names exactly one object. A miss is already the
+	// final answer: listing every signal on each ordinary dismissal check or
+	// lookup would turn a bounded direct read into an unbounded scan.
+	if hasActionScope(id) {
+		return Signal{}, fmt.Errorf("%w: signal %q", ErrNotFound, id)
 	}
 	list, listErr := k.Client.CoreV1().ConfigMaps(k.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: LabelKind + "=" + LabelSignal,
@@ -765,6 +795,50 @@ func (k K8s) GetSignal(ctx context.Context, identifier string) (Signal, error) {
 		return Signal{}, fmt.Errorf("%w: signal %q", ErrNotFound, id)
 	}
 	return best, nil
+}
+
+// hasActionScope reports whether identifier ends with one of the known signal
+// actions. Such a key hashes directly to one object and must not fall back to
+// a label-selected list.
+func hasActionScope(identifier string) bool {
+	for _, action := range []string{
+		SignalActionSubmitted, SignalActionDismissed,
+		SignalActionClosed, SignalActionStale,
+	} {
+		if strings.HasSuffix(identifier, ":"+action) {
+			return true
+		}
+	}
+	return false
+}
+
+// GetSignalForAction reads one action-scoped signal explicitly. Callers that
+// need a specific fact - a dismissal or retirement, for example - use this
+// instead of GetSignal(rejectionID), because a submitted and a dismissed review
+// share the rejection id and the most recent one may be the other action.
+func (k K8s) GetSignalForAction(ctx context.Context, eventKey, action string) (Signal, error) {
+	if strings.TrimSpace(eventKey) == "" {
+		return Signal{}, errors.New("rejection: signal event key is required")
+	}
+	action = strings.TrimSpace(action)
+	if action == "" {
+		return Signal{}, errors.New("rejection: signal action is required")
+	}
+	key := SignalKey(eventKey, action)
+	if k.Client == nil {
+		return Signal{}, errors.New("rejection: recorder has no Kubernetes client")
+	}
+	signal, err := k.readSignalConfigMap(ctx, SignalNameFromKey(key))
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return Signal{}, fmt.Errorf("%w: signal %q", ErrNotFound, key)
+		}
+		return Signal{}, fmt.Errorf("rejection: read signal %q: %w", key, err)
+	}
+	if signal.SignalKey() != key {
+		return Signal{}, fmt.Errorf("rejection: signal %q holds key %q", key, signal.SignalKey())
+	}
+	return signal, nil
 }
 
 // RecordRejection creates the immutable rejection record. AlreadyExists is a

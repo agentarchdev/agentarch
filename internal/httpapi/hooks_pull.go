@@ -297,7 +297,19 @@ func dismissalRecorded(ctx context.Context, store RejectionSignalRecorder, signa
 		return false, nil
 	}
 	key := rejection.SignalKey(signal.EventKey(), rejection.SignalActionDismissed)
-	existing, err := reader.GetSignal(ctx, key)
+	var (
+		existing rejection.Signal
+		err      error
+	)
+	// Prefer the explicit action read so a stored submitted signal (which
+	// shares the rejection id) can never satisfy or hide the dismissal check.
+	if byAction, ok := store.(interface {
+		GetSignalForAction(ctx context.Context, eventKey, action string) (rejection.Signal, error)
+	}); ok {
+		existing, err = byAction.GetSignalForAction(ctx, signal.EventKey(), rejection.SignalActionDismissed)
+	} else {
+		existing, err = reader.GetSignal(ctx, key)
+	}
 	if errors.Is(err, rejection.ErrNotFound) {
 		return false, nil
 	}
@@ -368,24 +380,7 @@ func resolveRole(meta runmeta.Record, snapshot factory.Snapshot) string {
 	if role := strings.TrimSpace(meta.Role); role != "" {
 		return role
 	}
-	if snapshot.Squad == nil || strings.TrimSpace(meta.Agent) == "" {
-		return ""
-	}
-	roles := map[string]struct{}{}
-	for _, member := range snapshot.Squad.Members {
-		if strings.TrimSpace(member.Agent) == strings.TrimSpace(meta.Agent) {
-			if role := strings.TrimSpace(member.Role); role != "" {
-				roles[role] = struct{}{}
-			}
-		}
-	}
-	if len(roles) != 1 {
-		return ""
-	}
-	for only := range roles {
-		return only
-	}
-	return ""
+	return snapshot.RoleForAgent(meta.Agent)
 }
 
 func buildRoleUnresolvedRecord(
