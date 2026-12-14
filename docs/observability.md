@@ -435,7 +435,7 @@ ingesting, Alloy replaying log files):
 | Prometheus | 429Mi | 1Gi |
 | Loki | 269Mi, plus 70Mi for the rules sidecar | 512Mi |
 | Alloy | 191Mi while replaying logs, 102Mi steady | 192Mi |
-| Tempo (platform release) | 452Mi peak across the two final five-query acceptance passes; 137–304Mi on other runs | 1Gi |
+| Tempo (platform release) | 137–452Mi across repeated five-query runs (411Mi and 439Mi on the final-head passes) | 1Gi |
 | kube-state-metrics | 18Mi | 256Mi |
 | Prometheus operator | 18Mi | 256Mi |
 | node-exporter | 10Mi | 128Mi |
@@ -457,8 +457,8 @@ removed. Tempo's claim goes with the platform release's namespace or its PVC.
 
 The Tempo figure is from `kubectl top` on a fresh pod at the current limits
 (`500m`/`1Gi`), with five runs of the dashboard's exact default query (limit 20
-traces, 10 spans per trace) and zero restarts. The two final acceptance passes
-peaked at `304Mi` and `452Mi`; earlier five-query runs read `137Mi` and `225Mi`.
+traces, 10 spans per trace) and zero restarts. Repeated five-query runs observed
+`137Mi` to `452Mi`; the two passes on the final head read `411Mi` and `439Mi`.
 The earlier `512Mi` limit was too small: the same dashboard's then-default
 100-trace page with full prompt and completion text OOM-killed the container
 (exit 137) after five restarts. The panel is bounded and the limit is doubled;

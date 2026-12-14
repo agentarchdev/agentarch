@@ -40,9 +40,9 @@ colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.
   with `retention: 72h`; there is no ClickHouse, Postgres, Redis, or object
   store to wait for. It requests `100m`/`256Mi` and is limited to `500m`/`1Gi`.
   It measured about `33Mi` just after install and `137–452Mi` working set
-  across five runs of the dashboard's default query (20 traces, 10 spans per
-  trace), with zero restarts; the two final acceptance passes peaked at `304Mi`
-  and `452Mi`. The earlier `512Mi` limit was too small: the original 100-trace
+  across repeated five-query runs of the dashboard's default query (20 traces,
+  10 spans per trace), with zero restarts; the final-head passes read `411Mi`
+  and `439Mi`. The earlier `512Mi` limit was too small: the original 100-trace
   default page with full prompt and completion text OOM-killed the container
   (exit 137) through five restarts. Against roughly `3GiB` across Langfuse's
   seven pods before the swap, the 1Gi limit is still headroom rather than a
