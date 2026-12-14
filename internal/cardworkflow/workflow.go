@@ -336,6 +336,6 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	}).Get(actx, &started); err != nil {
 		return err
 	}
-	state.Runs[AttemptKey(column, attempt)] = started.RunID
+	state.Runs[stageScope(column, attempt)] = started.RunID
 	return nil
 }

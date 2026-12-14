@@ -133,6 +133,20 @@ life. A snapshot published before provenance existed has no annotations; the
 field is omitted rather than filled with invented values. Both fields are
 read-only and the create body never accepts them.
 
+## Card attempt and approval
+
+A run started by a card carries two read-only fields that say where in the
+card's life it sits:
+
+- `attempt` is the card attempt the run serves. The first round of work is 1 and
+  every accepted rework adds one, so two runs of the same stage are told apart by
+  their attempt rather than by their start time.
+- `approved_by` is the login of the person who moved the card out of a human
+  gate, when the card was waiting at one. A run no gate unlocked omits it.
+
+Both fields come from the card's own delivery and are never accepted on the
+create body. A run created directly through the API has neither.
+
 ## Workflow
 
 The Temporal workflow ID is the run ID. Its memo carries `pod_name` and

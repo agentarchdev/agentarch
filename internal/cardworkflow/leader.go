@@ -151,14 +151,14 @@ func leaderStage(
 		turn.Outcome = TurnRefused
 		turn.Reason = cutText(strings.Join(findings, "; "), leaderturn.MaxReasonChars)
 		appendTurn(state, turn)
-		state.LeaderTurns[AttemptKey(column, attempt)] = 0
+		state.LeaderTurns[stageScope(column, attempt)] = 0
 		return nil
 	}
 	if result.Decision.Kind != leaderturn.KindPlan {
 		turn.Outcome = TurnNoop
 		turn.Reason = cutText(result.Decision.Reason, leaderturn.MaxReasonChars)
 		appendTurn(state, turn)
-		state.LeaderTurns[AttemptKey(column, attempt)] = 0
+		state.LeaderTurns[stageScope(column, attempt)] = 0
 		return nil
 	}
 
@@ -168,7 +168,7 @@ func leaderStage(
 	plan.SourceTurn = fmt.Sprintf("%s/turn-%d", state.ClaimID, turn.Version)
 	state.Plan = &plan
 	state.PlanVersion = version
-	state.LeaderTurns[AttemptKey(column, attempt)] = version
+	state.LeaderTurns[stageScope(column, attempt)] = version
 	turn.Outcome = TurnApplied
 	turn.PlanVersion = version
 	turn.Reason = cutText(result.Decision.Reason, leaderturn.MaxReasonChars)

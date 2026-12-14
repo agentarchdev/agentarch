@@ -41,7 +41,7 @@ func TestAFailedRunSendsTheCardBackForRework(t *testing.T) {
 	if record.Trigger != TriggerFailure || record.From != "development" || record.To != "blocked" {
 		t.Fatalf("rework = %+v, want a failure from development to blocked", record)
 	}
-	if want := state.Runs["development/1"]; record.RunID != want || want == "" {
+	if want := state.Runs["development"]; record.RunID != want || want == "" {
 		t.Fatalf("rework run = %q, want the failed run %q", record.RunID, want)
 	}
 	if creator.count() != 2 {
@@ -86,7 +86,7 @@ func TestARejectionStartsANewAttemptUnderANewKey(t *testing.T) {
 	if state.Runs["later/2"] == "" {
 		t.Fatalf("runs = %+v, want the rejected stage's second attempt", state.Runs)
 	}
-	if state.Runs["later/1"] == "" || state.Runs["development/1"] == "" {
+	if state.Runs["later"] == "" || state.Runs["development"] == "" {
 		t.Fatalf("runs = %+v, want the replaced runs kept", state.Runs)
 	}
 }
@@ -282,11 +282,9 @@ func TestACardRecordedBeforeTheReworkAdvances(t *testing.T) {
 	if creator.count() != 2 {
 		t.Fatalf("started %d runs, want one per stage", creator.count())
 	}
-	// The bare key is what the pre-slice card would have written, and the
-	// numbered first-attempt key reads it back.
+	// The first attempt writes the bare key, which is the shape a card minted
+	// before attempts already has.
 	if state.Runs["blocked"] == "" {
-		if state.Runs["blocked/1"] == "" {
-			t.Fatalf("runs = %+v, want the second stage's run", state.Runs)
-		}
+		t.Fatalf("runs = %+v, want the second stage's run under the bare key", state.Runs)
 	}
 }

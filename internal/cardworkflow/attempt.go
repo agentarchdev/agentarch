@@ -73,9 +73,14 @@ func appendBounded[T any](log []T, record T, limit int) []T {
 	return log
 }
 
-// stageScope is the idempotency-key scope for one stage of one attempt. The
-// first attempt keeps the bare name, so a key minted before this slice replays
-// the run it minted rather than starting a second one.
+// stageScope is the scope one stage of one attempt is recorded under: the run
+// key, the leader-turn key, and the idempotency key's stage part.
+//
+// The first attempt keeps the bare name. A card minted before this slice has
+// bare keys, so its first attempt replays the run it already made instead of
+// starting a second one, and a reader that only knows the bare key still finds
+// the first attempt. From the second attempt on the scope carries the number,
+// which is what keeps a rework from colliding with the work it replaces.
 func stageScope(stage string, attempt int) string {
 	if attempt <= 1 {
 		return stage
