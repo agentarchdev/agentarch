@@ -407,3 +407,50 @@ func TestResolveKeepsTheDeclaredApprovalWait(t *testing.T) {
 		t.Fatalf("approval timeout = %v, want the declared %v", plan.ApprovalTimeout, want)
 	}
 }
+
+// A stage's own failure column is pinned on the run at create: the run's
+// handoff and the card's reading of the delivery that follows come from the
+// same two values, so they cannot disagree about where a failure goes.
+func TestAStagesFailureColumnIsPinnedOnTheRun(t *testing.T) {
+	snapshot := testSnapshot(factory.KindShell)
+	snapshot.Settings.Board = &factory.BoardSettings{
+		Provider:      "github",
+		ProjectNumber: "1",
+		SuccessColumn: "Done",
+		FailureColumn: "Blocked",
+	}
+	snapshot.Squad = &factory.Squad{
+		Leader:  "coder",
+		Members: []factory.SquadMember{{Role: "writer", Agent: "coder"}},
+		Stages: []factory.SquadStage{
+			{Column: "In Progress", Action: factory.SquadActionAgent, Role: "writer", OnFailure: "Needs a human"},
+			{Column: "Review", Action: factory.SquadActionAgent, Role: "writer"},
+		},
+	}
+	svc := newService(runs.NewMemoryStore(), &fakeKeys{}, &fakeStarter{}, snapshot)
+
+	resolved, err := svc.resolveAgent(context.Background(), Request{
+		WorkspaceID: "ws", Agent: "coder", Stage: "In Progress",
+	})
+	if err != nil {
+		t.Fatalf("resolveAgent() unexpected error: %v", err)
+	}
+	board := resolved.boardConfig("In Progress")
+	if board == nil {
+		t.Fatal("boardConfig() = nil, want the workspace's board")
+	}
+	if board.FailureColumn != "Needs a human" {
+		t.Fatalf("failure column = %q, want the stage's own on_failure", board.FailureColumn)
+	}
+
+	// A stage that names no on_failure uses the workspace's failure column.
+	resolved, err = svc.resolveAgent(context.Background(), Request{
+		WorkspaceID: "ws", Agent: "coder", Stage: "Review",
+	})
+	if err != nil {
+		t.Fatalf("resolveAgent() unexpected error: %v", err)
+	}
+	if got := resolved.boardConfig("Review").FailureColumn; got != "Blocked" {
+		t.Fatalf("failure column = %q, want the workspace's failure_column", got)
+	}
+}

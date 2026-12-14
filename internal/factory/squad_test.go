@@ -210,10 +210,47 @@ func TestLoadSquadRejections(t *testing.T) {
 			wantText:  []string{"cycle"},
 		},
 		{
+			name: "on_failure names its own column",
+			squad: replace(`  - column: development
+    action: agent
+    role: writer
+    priority: 20`, `  - column: development
+    action: agent
+    role: writer
+    priority: 20
+    on_failure: development`),
+			wantField: "stages[1].on_failure",
+			wantText:  []string{"own column"},
+		},
+		{
+			name:      "on_failure names a human stage",
+			squad:     replace("on_failure: development", "on_failure: review"),
+			wantField: "stages[2].on_failure",
+			wantText:  []string{"does not start work"},
+		},
+		{
+			name:      "on_failure on a human stage",
+			squad:     replace("    approvers:\n      - alice\n", "    approvers:\n      - alice\n    on_failure: development\n"),
+			wantField: "stages[3].on_failure",
+			wantText:  []string{"only for an agent or leader stage"},
+		},
+		{
 			name:      "negative limit",
 			squad:     replace("max_depth: 1", "max_depth: -1"),
 			wantField: "limits.max_depth",
 			wantText:  []string{"positive"},
+		},
+		{
+			name:      "attempt cap past the ceiling",
+			squad:     validSquad + "  max_attempts: 9\n",
+			wantField: "limits.max_attempts",
+			wantText:  []string{"at most 8"},
+		},
+		{
+			name:      "negative attempt cap",
+			squad:     validSquad + "  max_attempts: -1\n",
+			wantField: "limits.max_attempts",
+			wantText:  []string{"zero or positive"},
 		},
 		{
 			name:      "unknown key",
@@ -255,6 +292,45 @@ func TestLoadSquadRejections(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The rework cap is defaulted and ceilinged, so a squad that says nothing and a
+// squad that asks for too much are both bounded.
+func TestTheAttemptCapDefaultsAndCeilings(t *testing.T) {
+	cases := []struct {
+		declared int
+		want     int
+	}{
+		{declared: 0, want: MaxAttemptsDefault},
+		{declared: 1, want: 1},
+		{declared: 5, want: 5},
+		{declared: MaxAttemptsCeiling, want: MaxAttemptsCeiling},
+		{declared: MaxAttemptsCeiling + 1, want: MaxAttemptsCeiling},
+	}
+	for _, test := range cases {
+		if got := (SquadLimits{MaxAttempts: test.declared}).AttemptCap(); got != test.want {
+			t.Fatalf("AttemptCap(%d) = %d, want %d", test.declared, got, test.want)
+		}
+	}
+	if MaxAttemptsDefault > MaxAttemptsCeiling {
+		t.Fatalf("default %d is above the ceiling %d", MaxAttemptsDefault, MaxAttemptsCeiling)
+	}
+}
+
+// A squad may lower the cap, and the loaded value is what the card reads.
+func TestALowerAttemptCapResolves(t *testing.T) {
+	root := writeTree(t, squadFiles(validSquad+"  max_attempts: 2\n"))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	squad := tree.Workspaces[0].Squad
+	if squad == nil || squad.Limits.MaxAttempts != 2 {
+		t.Fatalf("limits = %+v, want max_attempts 2", squad.Limits)
+	}
+	if got := squad.Limits.AttemptCap(); got != 2 {
+		t.Fatalf("AttemptCap() = %d, want the declared 2", got)
 	}
 }
 

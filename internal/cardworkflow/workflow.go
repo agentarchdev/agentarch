@@ -107,6 +107,9 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 	// status timer and the retry timer in one: nothing else wakes a card whose
 	// children are still running.
 	var childrenTimer workflow.Future
+	// gateTimer is the one reminder a parked card arms. It never advances the
+	// card: a gate waits for a person, and a timeout is not one.
+	var gateTimer workflow.Future
 	for {
 		// Arm the poll from the state, not from the event that created it: a
 		// handoff starts a new execution with live children and no new board
@@ -114,6 +117,9 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		// never settle them.
 		if childrenTimer == nil && childrenLive(state) {
 			childrenTimer = workflow.NewTimer(ctx, childPollInterval)
+		}
+		if gateTimer == nil && patches.gate && reminderDue(state, in) {
+			gateTimer = workflow.NewTimer(ctx, reminderWait(ctx, state, in))
 		}
 		// A selector on the workflow's own cancellation lets the card retire
 		// cleanly instead of being killed mid-activity when an operator
@@ -130,11 +136,28 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if childrenTimer != nil {
 			selector.AddFuture(childrenTimer, func(workflow.Future) { ticked = true })
 		}
+		reminded := false
+		if gateTimer != nil {
+			selector.AddFuture(gateTimer, func(workflow.Future) { reminded = true })
+		}
 		selector.Select(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
 		childrenTimer = nil
+		gateTimer = nil
+		if reminded {
+			// The reminder is a history step like an event, so a card parked
+			// for a long time still hands off instead of growing forever.
+			state.Events++
+			if err := remindGate(ctx, &state, in); err != nil {
+				return err
+			}
+			if state.Events >= ContinueAsNewTrigger {
+				return continueAsNew(ctx, in, state)
+			}
+			continue
+		}
 		if ticked {
 			// A tick is a history step like an event: it counts against the
 			// handoff trigger so a card with a long-running child still hands

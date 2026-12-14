@@ -188,6 +188,9 @@ type GateState struct {
 	// DeliveryID is the delivery that parked the card, so a redelivery of it
 	// posts no second park comment.
 	DeliveryID string `json:"delivery_id,omitempty"`
+	// Reminded records that the one reminder went out. A gate reminder never
+	// advances the card, so the flag only stops a second reminder.
+	Reminded bool `json:"reminded,omitempty"`
 }
 
 // Approval is one person letting a card through a gate.

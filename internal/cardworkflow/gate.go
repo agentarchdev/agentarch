@@ -3,6 +3,7 @@ package cardworkflow
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"go.temporal.io/sdk/workflow"
 )
@@ -125,6 +126,57 @@ func parkGate(ctx workflow.Context, state *CardState, in Input, column string, e
 		column, approverNames(policy.Stage.Approvers), column,
 	)
 	return commentCard(ctx, in.Card, "gate-park:"+AttemptKey(column, attempt), body)
+}
+
+// gateReminder is how long a parked card waits before its one reminder. Zero
+// means the squad asked for none: a gate with no timeout waits quietly.
+func gateReminder(in Input) time.Duration {
+	seconds := in.Squad.Limits.HumanTimeoutSeconds
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// reminderDue reports whether the parked card still owes its reminder.
+func reminderDue(state CardState, in Input) bool {
+	return state.Gate != nil && !state.Gate.Reminded && gateReminder(in) > 0
+}
+
+// reminderWait is the time left before the reminder, never negative. Counting
+// from the park time in the state rather than from the timer keeps the answer
+// the same across a handoff: a card that hands off while parked still reminds
+// once, at the same moment.
+func reminderWait(ctx workflow.Context, state CardState, in Input) time.Duration {
+	if state.Gate == nil {
+		return 0
+	}
+	wait := state.Gate.Since.Add(gateReminder(in)).Sub(workflow.Now(ctx))
+	if wait < 0 {
+		return 0
+	}
+	return wait
+}
+
+// remindGate posts the one reminder a parked card gets. It is a status line,
+// not a decision: the card stays parked, nothing starts, and no approval is
+// recorded, because a timeout says the card is still waiting rather than that
+// someone said yes.
+func remindGate(ctx workflow.Context, state *CardState, in Input) error {
+	gate := state.Gate
+	if gate == nil || gate.Reminded {
+		return nil
+	}
+	gate.Reminded = true
+	policy := in.Columns[gate.Column]
+	body := fmt.Sprintf(
+		"This card has been waiting at the %q gate since %s.\n\nApprovers: %s.\n\n"+
+			"Nothing has started and nothing will until one of them moves the card out of %q. "+
+			"This is the only reminder, and the card stays parked after it.",
+		gate.Column, gate.Since.UTC().Format(time.RFC3339),
+		approverNames(policy.Stage.Approvers), gate.Column,
+	)
+	return commentCard(ctx, in.Card, "gate-remind:"+AttemptKey(gate.Column, gate.Attempt), body)
 }
 
 // commentGate posts the refusal for one delivery. The marker carries the
