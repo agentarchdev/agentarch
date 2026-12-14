@@ -237,6 +237,33 @@ checks can be repeated against Grafana itself; the datasources are `prometheus`,
 `loki`, and `tempo` (uids), and each panel query is a real PromQL, LogQL, or
 TraceQL expression over the stored data.
 
+## What the trace store holds
+
+A run's trace now holds the content of the run, not only its shape. The
+`agentarch.run` span carries `gen_ai.prompt` and `gen_ai.completion`: the
+instructions the run was given, which include the card text, and the model's
+answer. Before this change that content stayed in the run pod's log and on the
+card; Langfuse never received it. The generations dashboard renders both fields
+for whoever opens it.
+
+Anyone with access to this Grafana and its Tempo datasource can read that
+content. Access is the deployment's decision: Grafana authentication, the
+datasource's permissions, and who can reach the service. This repository's local
+profile has a single admin account, which is not a production access model.
+
+Redaction is narrow by design. The Collector replaces key-shaped strings
+(`sk-` and `sk_`) in `gen_ai.prompt`, `gen_ai.completion`, and
+`mcp.tool.arguments`; it does not classify, mask, or drop card text or model
+output. A secret pasted into a card body, a tool argument, or emitted by a model
+is stored the same as any other text. Read "scrubbed" here as "key-shaped
+strings replaced", not as "content safe to store".
+
+Retention is the deployment's setting: `tempo.retention` in the platform values,
+`72h` in this repository's local profile. There is no second copy of the content
+elsewhere in the chart, and nothing expires it ahead of that setting. A
+deployment that must keep content for a shorter or longer time changes the
+value; it should also confirm the volume is sized for that retention.
+
 ## Logs
 
 Alloy runs as a DaemonSet. It discovers every pod in every namespace, including

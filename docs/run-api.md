@@ -320,6 +320,16 @@ the head read, so a long log cannot push the trace line out of the tail. With
 the variable unset the comment omits the link rather than guessing an address;
 it also omits the link when the log has no trace line.
 
+The trace therefore holds what the run was asked and what it answered: the card
+text in `gen_ai.prompt` and the model output in `gen_ai.completion`. Anyone with
+access to this Grafana's Tempo datasource can read that content; the deployment
+decides who that is through Grafana authentication and datasource access.
+Redaction replaces key-shaped strings (`sk-`, `sk_`) in prompt, completion, and
+tool arguments, and nothing else, so a secret pasted into a card or emitted by a
+model is stored in clear. Retention is the deployment's setting
+(`tempo.retention`, `72h` in the local profile); the content lives as long as the
+deployment keeps it.
+
 The artifact is best effort and never fails the handoff. If the log cannot be
 read, is empty, or carries no parseable completion, the comment still posts its
 move and facts and adds `- Output: not attached (<reason>)`. The run's status
