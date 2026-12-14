@@ -211,6 +211,17 @@ cleanup() {
     # own state: a rerun must start from a card that has not been claimed.
     kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1
   fi
+  # A card workflow parks at a gate and stays running. Left on the task queue,
+  # its one-hour reminder timer fires during a later acceptance run and the
+  # reminder comment lands on that run's board stub. End the workflows this
+  # workspace's cards started before the forwards go down. A failure here is
+  # ignored: a run that died before Temporal was reachable has nothing to end,
+  # and cleanup must not turn that into a different exit status.
+  if [ -x "$ACCEPT_TMP/temporal-probe" ] && [ -n "${TEMPORAL_HOSTPORT:-}" ]; then
+    "$ACCEPT_TMP/temporal-probe" -hostport "$TEMPORAL_HOSTPORT" -namespace default \
+      -mode terminate-prefix -prefix "card-$WORKSPACE_ID-" -timeout 30s \
+      >"$ACCEPT_TMP/card-cleanup.log" 2>&1 || true
+  fi
   # Stop the control plane before deleting the test-only factory snapshots:
   # its sync loop would republish a snapshot it still sees in the source
   # directory. The repository's own ws-acceptance snapshots stay.

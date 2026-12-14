@@ -6,7 +6,9 @@
 //
 // Two more modes let acceptance inspect a card without a Temporal CLI: -mode
 // card prints one card workflow's state as JSON, and -mode terminate ends a
-// claim so the check that starts it can start it again.
+// claim so the check that starts it can start it again. -mode terminate-prefix
+// ends every running workflow whose id starts with a prefix, which cleanup uses
+// so a parked card's reminder timer does not outlive its acceptance run.
 package main
 
 import (
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 )
 
@@ -26,8 +29,9 @@ func main() {
 	hostport := flag.String("hostport", "127.0.0.1:7233", "Temporal frontend host:port")
 	namespace := flag.String("namespace", "default", "Temporal namespace")
 	timeout := flag.Duration("timeout", time.Minute, "how long to wait for the path")
-	mode := flag.String("mode", "ready", "ready, card, or terminate")
+	mode := flag.String("mode", "ready", "ready, card, terminate, or terminate-prefix")
 	workflowID := flag.String("workflow-id", "", "workflow id for card and terminate")
+	prefix := flag.String("prefix", "", "workflow id prefix for terminate-prefix")
 	queryType := flag.String("query-type", "card", "card workflow query name")
 	flag.Parse()
 
@@ -45,6 +49,8 @@ func main() {
 		printCard(c, *workflowID, *queryType, *timeout)
 	case "terminate":
 		terminate(c, *workflowID)
+	case "terminate-prefix":
+		terminatePrefix(c, *namespace, *prefix, *timeout)
 	default:
 		fmt.Fprintf(os.Stderr, "temporal probe: unknown mode %q\n", *mode)
 		os.Exit(1)
@@ -138,4 +144,53 @@ func terminate(c client.Client, workflowID string) {
 	}
 	fmt.Fprintf(os.Stderr, "temporal probe: terminate %q: %v\n", workflowID, err)
 	os.Exit(1)
+}
+
+// terminatePrefix ends every running workflow whose id starts with prefix and
+// prints one line per workflow. Acceptance calls it on exit: a card workflow
+// parks at a gate and stays running, so its reminder timer would otherwise fire
+// an hour later, during a later acceptance run on the same task queue.
+func terminatePrefix(c client.Client, namespace, prefix string, timeout time.Duration) {
+	if prefix == "" {
+		fmt.Fprintln(os.Stderr, "temporal probe: -prefix is required for -mode terminate-prefix")
+		os.Exit(2)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	query := fmt.Sprintf("WorkflowId STARTS_WITH %q AND ExecutionStatus = \"Running\"", prefix)
+	var token []byte
+	count := 0
+	for {
+		response, err := c.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+			Namespace:     namespace,
+			PageSize:      100,
+			NextPageToken: token,
+			Query:         query,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "temporal probe: list %q: %v\n", prefix, err)
+			os.Exit(1)
+		}
+		for _, info := range response.Executions {
+			id := info.Execution.GetWorkflowId()
+			if id == "" {
+				continue
+			}
+			if err := c.TerminateWorkflow(ctx, id, "", "acceptance cleanup"); err != nil {
+				var notFound *serviceerror.NotFound
+				if errors.As(err, &notFound) {
+					continue
+				}
+				fmt.Fprintf(os.Stderr, "temporal probe: terminate %q: %v\n", id, err)
+				os.Exit(1)
+			}
+			fmt.Printf("terminated %s\n", id)
+			count++
+		}
+		token = response.NextPageToken
+		if len(token) == 0 {
+			break
+		}
+	}
+	fmt.Printf("terminated %d workflows with prefix %s\n", count, prefix)
 }

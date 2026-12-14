@@ -128,6 +128,50 @@ func TestMutationsForAnotherCardAreRefused(t *testing.T) {
 	}
 }
 
+// The adapter reads a card before it comments on it, so a read for another
+// card must answer the null item GitHub answers for an id it does not know.
+// A card workflow left over from an earlier acceptance run reads its own old
+// item and, without this, was handed the card the new run holds: its reminder
+// then landed in the new run's comment count. The reads are the first half of
+// the guard; the mutation refusals above are the second.
+func TestReadsForAnotherCardAnswerANullItem(t *testing.T) {
+	handler, st := newTestHandler(t)
+	st.mu.Lock()
+	st.title = "This run's card"
+	st.mu.Unlock()
+
+	for _, query := range []string{
+		`query ProjectItem($item: ID!) { item: node(id: $item) { ... on ProjectV2Item { id } } }`,
+		`query ItemComments($item: ID!) { item: node(id: $item) { ... on ProjectV2Item { id } } }`,
+	} {
+		rec := graphql(t, handler, query, `{"item":"PVTI_older"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("stale read HTTP = %d, want 200", rec.Code)
+		}
+		var response struct {
+			Data struct {
+				Item any `json:"item"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatalf("decode stale read: %v", err)
+		}
+		if response.Data.Item != nil {
+			t.Fatalf("stale read answered %s, want a null item", rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "This run's card") {
+			t.Fatalf("stale read carries the card: %s", rec.Body.String())
+		}
+	}
+
+	// The card's own read still answers.
+	rec := graphql(t, handler, `query ProjectItem($item: ID!) { item: node(id: $item) { ... on ProjectV2Item { id } } }`,
+		`{"item":"PVTI_stub"}`)
+	if !strings.Contains(rec.Body.String(), "This run's card") {
+		t.Fatalf("the card's own read answered %s, want the card", rec.Body.String())
+	}
+}
+
 func TestCommentAppendsOnce(t *testing.T) {
 	handler, st := newTestHandler(t)
 

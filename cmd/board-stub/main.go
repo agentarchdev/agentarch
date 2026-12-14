@@ -139,12 +139,35 @@ func (s *state) snapshot() map[string]any {
 // not on the board: a real board answers that with an error rather than writing
 // to whatever item it happens to hold. A workflow left over from an earlier run
 // names a card from that run, and without this it would write to the current
-// one.
+// one. Reads are guarded the same way by requestedItem, which is what stops a
+// stale card workflow's comment: the adapter reads the card before it posts.
 func (s *state) unknownItem(nodeID string) (int, bool) {
 	if nodeID == "" || nodeID == s.item || nodeID == issueNodeID {
 		return 0, false
 	}
 	return http.StatusNotFound, true
+}
+
+// requestedItem decodes the item id a read names and reports whether this board
+// holds it. A read for another card answers a null item, the way GitHub answers
+// an id it does not know: a card workflow left over from an earlier acceptance
+// run reads its own old item, and before this check the stub handed it the card
+// this run holds, so its next gate reminder or comment landed on this run's
+// card.
+func requestedItem(st *state, raw json.RawMessage) (string, bool) {
+	var vars struct {
+		Item string `json:"item"`
+	}
+	if err := json.Unmarshal(raw, &vars); err != nil {
+		return "", false
+	}
+	st.mu.Lock()
+	held := st.item
+	st.mu.Unlock()
+	if vars.Item == "" || vars.Item != held {
+		return "", false
+	}
+	return vars.Item, true
 }
 
 // takeFault consumes one injected failure for op, if any is outstanding.
@@ -282,9 +305,9 @@ func serveGraphQL(logger *slog.Logger, st *state, w http.ResponseWriter, r *http
 	case strings.Contains(body.Query, "addComment"):
 		handleComment(st, w, body.Variables)
 	case strings.Contains(body.Query, "ItemComments"):
-		handleComments(st, w)
+		handleComments(st, w, body.Variables)
 	default:
-		handleItem(st, w)
+		handleItem(st, w, body.Variables)
 	}
 }
 
@@ -308,7 +331,11 @@ func (s *state) typename() string {
 	return "Issue"
 }
 
-func handleItem(st *state, w http.ResponseWriter) {
+func handleItem(st *state, w http.ResponseWriter, raw json.RawMessage) {
+	if _, known := requestedItem(st, raw); !known {
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"item": nil}})
+		return
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
@@ -332,7 +359,11 @@ func handleItem(st *state, w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
-func handleComments(st *state, w http.ResponseWriter) {
+func handleComments(st *state, w http.ResponseWriter, raw json.RawMessage) {
+	if _, known := requestedItem(st, raw); !known {
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"item": nil}})
+		return
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
