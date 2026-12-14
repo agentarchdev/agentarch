@@ -236,12 +236,29 @@ func TestTokenSourceValidatesProviderCredentialsWithoutLeakingValues(t *testing.
 	if !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("Token() error = %v, want ErrNotConfigured", err)
 	}
-	if !strings.Contains(err.Error(), "agentarch-lessons") ||
+	if !strings.Contains(err.Error(), "Secret control-plane/agentarch-lessons") ||
 		!strings.Contains(err.Error(), `"app_id"`) {
-		t.Fatalf("Token() error = %v, want the Secret and app_id named", err)
+		t.Fatalf("Token() error = %v, want the namespaced Secret and app_id named", err)
 	}
 	if strings.Contains(err.Error(), "not-an-app-id") {
 		t.Fatalf("Token() error leaked the malformed value: %v", err)
+	}
+}
+
+func TestTokenSourceUsesItsNamespaceInProviderValidationErrors(t *testing.T) {
+	source := TokenSource{
+		Credentials: staticLessonCredentials{creds: Credentials{
+			AppID: "1234", InstallationID: "5678", PrivateKey: "not-a-pem",
+		}},
+		Tokens:    githubapp.New("http://127.0.0.1:1", nil),
+		Namespace: "lesson-ops",
+	}
+	_, err := source.Token(context.Background())
+	if !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("Token() error = %v, want ErrNotConfigured", err)
+	}
+	if !strings.Contains(err.Error(), `Secret lesson-ops/agentarch-lessons has invalid "private_key"`) {
+		t.Fatalf("Token() error = %v, want the configured namespace and key named", err)
 	}
 }
 

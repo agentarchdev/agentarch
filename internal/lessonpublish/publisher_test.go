@@ -608,6 +608,25 @@ func TestRetireDoesNotTouchMergedOrNonDraftOrMissingPR(t *testing.T) {
 	}
 }
 
+func TestRetireIgnoresBodyOnlyMatchFromAnotherBranch(t *testing.T) {
+	f := newFakeGitHub(t)
+	input := testInput()
+	f.addOpenPR(fakePR{
+		Number: 15, Draft: true, HeadRef: "agentarch/lesson-human-draft",
+		Body: "A human draft.\n\n- Rejection: " + input.RejectionID,
+	})
+	result, err := f.publisher().Retire(context.Background(), RetireInput{RejectionID: input.RejectionID})
+	if err != nil {
+		t.Fatalf("Retire() error: %v", err)
+	}
+	if result.Status != RetireStatusNoCandidate {
+		t.Fatalf("result = %+v, want no_candidate for another branch's draft", result)
+	}
+	if writes := f.writes(); len(writes) != 0 {
+		t.Fatalf("body-only match was closed: %+v", writes)
+	}
+}
+
 func TestRetireByPRNumberAndFailure(t *testing.T) {
 	f := newFakeGitHub(t)
 	input := testInput()

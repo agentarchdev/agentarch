@@ -20,9 +20,12 @@ const LessonRetireWorkflowName = "LessonRetireWorkflow"
 
 // Retirement waits a bounded time for an in-flight LessonWorkflow to finish or
 // for a publish outcome to appear before deciding whether a draft PR exists.
+// The bound covers the full worst-case lesson workflow: a 3m turn activity
+// plus a 4m publish activity plus margin. The retire activity timeout and
+// schedule-to-close sit above the wait bound.
 const (
-	retireWaitTimeout  = 4 * time.Minute
-	retirePollInterval = 5 * time.Second
+	retireWaitTimeout  = 10 * time.Minute
+	retirePollInterval = 10 * time.Second
 )
 
 var errLessonWorkflowStillRunning = errors.New("lesson workflow is still running")
@@ -85,9 +88,11 @@ type LessonRetireResult struct {
 // It reads the dismissal signal and prior outcomes, waits (bounded) for an
 // in-flight lesson workflow, asks the publisher to close an open unmerged
 // draft PR if one exists, records one create-only retire record, and ends. It
-// never merges or deletes a file. A stored no_candidate or failed record is
-// re-checked on replay so it cannot hide a draft PR opened by a late publish;
-// a retired record returns without calling the publisher again.
+// never merges or deletes a file. Retire records are create-only and a
+// redelivered dismissal does not start a fresh execution, so an existing
+// record returns without calling the publisher again; the wait bound below
+// and the publisher's own pre-write and post-create dismissal checks are what
+// prevent or close a late draft, not replay healing.
 func LessonRetireWorkflow(ctx workflow.Context, input LessonWorkflowInput) (LessonRetireResult, error) {
 	id := strings.TrimSpace(input.RejectionID)
 	if id == "" {
@@ -105,7 +110,7 @@ func LessonRetireWorkflow(ctx workflow.Context, input LessonWorkflowInput) (Less
 	})
 	retireCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout:    retireActivityStartToClose,
-		ScheduleToCloseTimeout: activityScheduleToClose,
+		ScheduleToCloseTimeout: retireActivityScheduleToClose,
 		RetryPolicy: &temporal.RetryPolicy{
 			InitialInterval:    time.Second,
 			BackoffCoefficient: 2,
@@ -119,29 +124,8 @@ func LessonRetireWorkflow(ctx workflow.Context, input LessonWorkflowInput) (Less
 	if err := workflow.ExecuteActivity(ctx, acts.GetLessonRetire, ReadRetireRequest{RejectionID: id}).Get(ctx, &existing); err != nil {
 		return LessonRetireResult{}, fmt.Errorf("lessonturn: read retire record for %q: %w", id, err)
 	}
-	if existing.Found && existing.Record.Status != rejection.RetireStatusNoCandidate &&
-		existing.Record.Status != rejection.RetireStatusFailed {
-		return retireResultFromRecord(id, existing.Record)
-	}
 	if existing.Found {
-		// A create-only no_candidate or failed record must not hide a draft PR
-		// that a racing publish opened after the first retirement check or a
-		// transient failure. Re-run the check without writing a second record;
-		// keep the original no_candidate result when nothing changed, otherwise
-		// return the healing result.
-		var healed RetireCandidateResult
-		if err := workflow.ExecuteActivity(retireCtx, acts.RetireLessonCandidate, RetireRequest{RejectionID: id}).Get(retireCtx, &healed); err != nil {
-			return LessonRetireResult{}, fmt.Errorf("lessonturn: recheck retire candidate %q: %w", id, err)
-		}
-		if healed.Record.RejectionID != id {
-			return LessonRetireResult{}, fmt.Errorf("lessonturn: retire activity returned rejection %q for %q",
-				healed.Record.RejectionID, id)
-		}
-		if healed.Record.Status == rejection.RetireStatusNoCandidate &&
-			existing.Record.Status == rejection.RetireStatusNoCandidate {
-			return retireResultFromRecord(id, existing.Record)
-		}
-		return retireResultFromRecord(id, healed.Record)
+		return retireResultFromRecord(id, existing.Record)
 	}
 
 	var retired RetireCandidateResult
@@ -261,7 +245,7 @@ func (a *Activities) RetireLessonCandidate(ctx context.Context, req RetireReques
 	if err := a.waitForLessonWorkflow(ctx, id); err != nil {
 		if errors.Is(err, errLessonWorkflowStillRunning) {
 			return a.retireRecordResult(id, reviewID, rejection.RetireStatusFailed, "",
-				fmt.Sprintf("lesson candidate for %s was not retired: the lesson workflow is still running", id),
+				fmt.Sprintf("lesson candidate for %s was not retired: the lesson workflow is still running after the wait bound; operator must check the publish outcome and close any open draft lesson pull request", id),
 				a.now())
 		}
 		return RetireCandidateResult{}, fmt.Errorf("lessonturn: wait for lesson workflow %q: %w", id, err)

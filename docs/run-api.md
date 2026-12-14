@@ -557,22 +557,27 @@ number, branch, lesson id, path and message.
 
 On a `pull_request_review/dismissed` delivery, `LessonRetireWorkflow` reads the
 dismissal signal by its explicit `dismissed` action key (not the latest signal
-for the shared rejection id), and waits (bounded) while the rejection's
-`LessonWorkflow` is still running or until a publish outcome appears, so a
-dismissal racing an in-flight turn or publish cannot conclude `no_candidate`
-prematurely. It then reads the turn and publish outcomes and asks the publisher
-to close any open unmerged draft PR for the rejection (matching branch or
-rejection body; a stored PR number is re-checked against that identity). It
-appends `Review dismissed; lesson candidate withdrawn.` to the PR body and
-closes the draft; it never merges or deletes the lesson file. It records a
-create-only retire record keyed by the rejection id with status `retired`,
-`no_candidate` or `failed`, the review id, PR URL, message and time. A
-dismissal with no lesson workflow, candidate or PR records `no_candidate`; a PR
-that is already merged, closed or not a draft is left untouched and records
-`no_candidate`; a lesson workflow still running after the wait bound records
-`failed`, never `no_candidate`. Replaying a stored `no_candidate` or `failed`
-record re-checks for a late draft PR so the create-only record cannot hide it;
-a stored `retired` record returns without closing or checking again.
+for the shared rejection id), and waits (bounded, covering the 3m turn plus 4m
+publish worst case with margin) while the rejection's `LessonWorkflow` is still
+running or until a publish outcome appears, so a dismissal racing an in-flight
+turn or publish cannot conclude `no_candidate` prematurely. It then reads the
+turn and publish outcomes and asks the publisher to close any open unmerged
+draft PR for the rejection, matching the deterministic
+`agentarch/lesson-<rejection id>` branch; body text alone is not sufficient,
+and a stored PR number is re-checked against that identity. It appends
+`Review dismissed; lesson candidate withdrawn.` to the PR body and closes the
+draft; it never merges or deletes the lesson file. It records a create-only
+retire record keyed by the rejection id with status `retired`, `no_candidate`
+or `failed`, the review id, PR URL, message and time. A dismissal with no
+lesson workflow, candidate or PR records `no_candidate`; a PR that is already
+merged, closed or not a draft is left untouched and records `no_candidate`; a
+lesson workflow still running after the wait bound records `failed` with
+operator guidance to check the publish outcome and close any open draft lesson
+PR, never `no_candidate`. Retire records are create-only and a redelivered
+dismissal does not start a fresh execution, so a stored retire record is
+returned without closing or checking again. Late-publish protection is the
+publisher's own pre-write and post-create dismissal checks plus the retirement
+wait bound, not replay healing.
 
 The checked-in pull-delivery fixtures are synthetic/redacted GitHub-shaped
 payloads, not recorded live deliveries. No real signed pull delivery has been

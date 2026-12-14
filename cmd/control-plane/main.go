@@ -636,6 +636,7 @@ func run(logger *slog.Logger) error {
 	lessonAppTokens := lessonapp.TokenSource{
 		Credentials: lessonapp.K8s{Client: factoryClient, Namespace: namespace},
 		Tokens:      githubapp.New(lessonAPIURL, nil),
+		Namespace:   namespace,
 	}
 	lessonPublisher := &lessonpublish.Publisher{
 		Client:    lessonpublish.NewWithEndpoint(lessonAPIURL, lessonAppTokens, nil),

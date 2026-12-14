@@ -182,7 +182,7 @@ func (p *Publisher) Publish(ctx context.Context, in Input) (Result, error) {
 	if err != nil {
 		return p.failure(id, err), nil
 	}
-	if pr, ok := findOpenPR(open, in.RejectionID, branch); ok {
+	if pr, ok := findOpenPR(open, branch); ok {
 		return Result{
 			Status:   StatusAlreadyOpen,
 			LessonID: id,
@@ -329,7 +329,7 @@ func (p *Publisher) Retire(ctx context.Context, in RetireInput) (RetireResult, e
 	if in.PRNumber > 0 {
 		for i := range open {
 			if open[i].Number == in.PRNumber {
-				if !matchOpenPR(open[i], id, branch) {
+				if !matchOpenPR(open[i], branch) {
 					return RetireResult{
 						Status: RetireStatusFailed,
 						PRURL:  open[i].HTMLURL,
@@ -352,7 +352,7 @@ func (p *Publisher) Retire(ctx context.Context, in RetireInput) (RetireResult, e
 		}
 	} else {
 		for i := range open {
-			if matchOpenPR(open[i], id, branch) {
+			if matchOpenPR(open[i], branch) {
 				target = &open[i]
 				break
 			}
@@ -864,26 +864,20 @@ func planNewLesson(
 	}, ""
 }
 
-func findOpenPR(open []PullRequest, rejectionID, branch string) (PullRequest, bool) {
+func findOpenPR(open []PullRequest, branch string) (PullRequest, bool) {
 	sorted := append([]PullRequest(nil), open...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Number < sorted[j].Number })
 	for _, pr := range sorted {
-		if matchOpenPR(pr, rejectionID, branch) {
+		if matchOpenPR(pr, branch) {
 			return pr, true
 		}
 	}
 	return PullRequest{}, false
 }
 
-func matchOpenPR(pr PullRequest, rejectionID, branch string) bool {
-	if strings.TrimSpace(pr.Head.Ref) == branch {
-		return true
-	}
-	for _, line := range strings.Split(pr.Body, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "- Rejection: "+rejectionID || trimmed == "Rejection: "+rejectionID {
-			return true
-		}
-	}
-	return false
+// matchOpenPR requires the deterministic lesson branch. Matching body text
+// alone could close a human-created draft that merely references the
+// rejection.
+func matchOpenPR(pr PullRequest, branch string) bool {
+	return strings.TrimSpace(pr.Head.Ref) == branch
 }

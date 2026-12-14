@@ -31,10 +31,14 @@ const (
 	// writes. It is one attempt, so this is the full budget for the publish.
 	publishActivityStartToClose = 4 * time.Minute
 	// retireActivityStartToClose covers the bounded wait for an in-flight
-	// lesson workflow plus the publisher's open-PR lookup and close.
-	retireActivityStartToClose = 6 * time.Minute
-	activityScheduleToClose    = 10 * time.Minute
-	maxActivityAttempts        = 4
+	// lesson workflow plus the publisher's open-PR lookup and close. It sits
+	// above the 10m wait bound; the schedule-to-close sits above this timeout.
+	retireActivityStartToClose = 12 * time.Minute
+	// retireActivityScheduleToClose keeps a retirement attempt from being cut
+	// off by the shorter default schedule used by single reads.
+	retireActivityScheduleToClose = 15 * time.Minute
+	activityScheduleToClose       = 10 * time.Minute
+	maxActivityAttempts           = 4
 )
 
 // LessonWorkflowName is the Temporal workflow type name. Registering

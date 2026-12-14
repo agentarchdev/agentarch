@@ -188,6 +188,10 @@ func Permissions() map[string]string {
 type TokenSource struct {
 	Credentials CredentialProvider
 	Tokens      *githubapp.Source
+	// Namespace is the control-plane namespace used only to label credential
+	// validation errors from a custom provider; K8s validates with its own
+	// namespace first. Empty defaults to "control-plane".
+	Namespace string
 }
 
 // Token implements the publish client's token seam.
@@ -202,7 +206,11 @@ func (s TokenSource) Token(ctx context.Context) (string, error) {
 	creds.AppID = strings.TrimSpace(creds.AppID)
 	creds.InstallationID = strings.TrimSpace(creds.InstallationID)
 	creds.PrivateKey = strings.TrimSpace(creds.PrivateKey)
-	if err := validateCredentials(creds, "Secret "+SecretName); err != nil {
+	namespace := strings.TrimSpace(s.Namespace)
+	if namespace == "" {
+		namespace = "control-plane"
+	}
+	if err := validateCredentials(creds, fmt.Sprintf("Secret %s/%s", namespace, SecretName)); err != nil {
 		return "", err
 	}
 	token, _, err := s.Tokens.ScopedToken(ctx, githubapp.Credentials{
