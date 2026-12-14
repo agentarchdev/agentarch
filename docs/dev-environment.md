@@ -38,7 +38,9 @@ colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.
   matter.
 - **Tempo is the only workload added for traces.** It stores to a local volume
   with `retention: 72h`; there is no ClickHouse, Postgres, Redis, or object
-  store to wait for.
+  store to wait for. It requests `100m`/`192Mi` and is limited to `500m`/`512Mi`;
+  in the acceptance run `tempo-0` used about `35Mi`, against roughly `3GiB`
+  across Langfuse's seven pods before the swap.
 - **60 GB disk.** Tempo and Postgres grow during trace-heavy testing; 60 GB
   avoids a resize in the middle of a run.
 - **No UI flags.** The profile is CPU-only. GPU workloads need a host with a GPU runtime and are out of scope for local development.
