@@ -31,7 +31,7 @@ runs.
 | Attribution on a run | Claims carry run, workspace, project, spec, and agent; five telemetry attributes name the same fields plus the key alias | `internal/claims/jwt.go:42-46`, `internal/sandbox/k8s/adapter.go:353-373` |
 | A key that belongs to someone | One key per run, alias `run-<id>`; `GenerateRequest.UserID` exists and the caller leaves it empty | `internal/httpapi/runs.go:255`, `internal/httpapi/runs.go:298-303`, `internal/litellm/litellm.go:32-33` |
 | A state for "someone must answer" | `waiting_for_approval` is written while a workspace's approval gate waits before the Sandbox exists; no in-pod harness prompt maps to it | `internal/workflow/approval.go`, `api/openapi/control-plane.yaml`, `docs/run-api.md` |
-| Proof the handoff works | Eleven acceptance checks; the seventh runs the handoff against `cmd/board-stub` | `scripts/acceptance/run-slice.sh`, `docs/run-api.md`, End-to-end acceptance |
+| Proof the handoff works | Nineteen acceptance checks; the seventh runs the handoff against `cmd/board-stub` | `scripts/acceptance/run-slice.sh`, `docs/run-api.md`, End-to-end acceptance |
 
 The shape of the gap is narrow and specific. Everything the slice does is
 outbound: a run that already exists stamps a card. Nothing reads a card, so a
