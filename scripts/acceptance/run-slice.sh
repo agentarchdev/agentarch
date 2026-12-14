@@ -136,7 +136,14 @@ CREATED_ACCEPTANCE_SECRETS=""
 # records and in-flight workflows.
 TRACKED_REJECTION_IDS_FILE="$ACCEPT_TMP/tracked-rejection-ids"
 TRACKED_RUN_META_IDS_FILE="$ACCEPT_TMP/tracked-run-meta-ids"
+TRACKED_DELIVERY_IDS_FILE="$ACCEPT_TMP/tracked-delivery-ids"
 LESSON_FIXTURES_ADDED=0
+# The clean ws-acceptance pointer captured before check 18 adds fixture lessons.
+# If the watcher never publishes a clean snapshot after they are removed,
+# restore_factory_lessons puts the pointer back to these values as a best effort.
+LESSON_BASE_CURRENT=""
+LESSON_BASE_VERSION=""
+LESSON_BASE_SKILLS=""
 
 CP_PID=""
 LITELLM_PF_PID=""
@@ -270,16 +277,15 @@ cleanup() {
       kubectl -n control-plane delete secret "$extra" --ignore-not-found >/dev/null 2>&1
       kubectl -n control-plane delete configmap "$extra" --ignore-not-found >/dev/null 2>&1
     done
-    # The card workflow's durable delivery records. They are this acceptance's
-    # own state: a rerun must start from a card that has not been claimed.
-    kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1
-    # Delete only the rejection and run metadata records this acceptance
-    # created, tracked by their exact ids. Label-wide cleanup would delete
-    # durable records belonging to other runs on the shared cluster.
+    # Delete only the delivery, rejection, and run metadata records this
+    # acceptance created, tracked by their exact ids. Label-wide cleanup would
+    # delete durable records belonging to other cards and runs on the shared
+    # cluster, letting a redelivery start a duplicate workflow.
     track_run_meta_id "$RUN_ID"
     for extra in ${EXTRA_RUN_IDS:-}; do
       track_run_meta_id "$extra"
     done
+    delete_tracked_deliveries
     delete_tracked_rejections
     delete_tracked_run_metadata
     for extra in ${CREATED_ACCEPTANCE_SECRETS:-}; do
@@ -303,7 +309,9 @@ cleanup() {
   # Put the workspace back on its clean repository snapshot while the watcher
   # is still running, so no fixture lesson stays selectable after the run.
   if [ "${LESSON_FIXTURES_ADDED:-0}" = "1" ]; then
-    restore_factory_lessons >/dev/null 2>&1 || true
+    if ! restore_factory_lessons; then
+      fail "cleanup could not restore ws-acceptance fixture lessons to a clean snapshot"
+    fi
   fi
   # Stop the control plane before deleting the test-only factory snapshots:
   # its sync loop would republish a snapshot it still sees in the source
@@ -2531,6 +2539,9 @@ post_board_delivery() {
   local args=(-sS -o "$out" -w '%{http_code}' -X POST "$API/v1/hooks/github"
     -H 'Content-Type: application/json' -H "X-GitHub-Delivery: $delivery"
     -H 'X-GitHub-Event: projects_v2_item')
+  if [ -n "$delivery" ]; then
+    track_delivery_id "$delivery"
+  fi
   if [ -n "$signature" ]; then
     args+=(-H "X-Hub-Signature-256: $signature")
   fi
@@ -2573,7 +2584,7 @@ check_board_delivery() {
     fi
     sleep 1
   done
-  kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1 || true
+  delete_tracked_deliveries
   curl -sS -X POST "$BOARD_STUB_URL/_reset" >/dev/null 2>&1 || true
   assert_eq "$(board_field '.column')" "Todo" "stub card reset to Todo"
 
@@ -2694,10 +2705,24 @@ PY
   note "card comment: $(card_comment | cut -c1-200)"
 
   # The delivery was recorded durably: that record is what answers a
-  # redelivery before any signal is sent.
-  local records
-  records=$(kubectl -n control-plane get configmap -l agentarch/delivery=webhook -o json 2>/dev/null | jq '.items | length')
-  assert_eq "${records:-0}" 1 "durable delivery records"
+  # redelivery before any signal is sent. Check the exact record names for
+  # this delivery instead of counting every delivery record in the namespace,
+  # which may hold records from other cards on a shared cluster.
+  local delivery_cm absent_id absent_cm
+  delivery_cm=$(delivery_configmap_name "$signed_id")
+  if kubectl -n control-plane get configmap "$delivery_cm" >/dev/null 2>&1; then
+    pass "durable delivery record for the signed delivery"
+  else
+    fail "durable delivery record for the signed delivery is missing"
+  fi
+  for absent_id in "$unsigned_id" "$unknown_id"; do
+    absent_cm=$(delivery_configmap_name "$absent_id")
+    if kubectl -n control-plane get configmap "$absent_cm" >/dev/null 2>&1; then
+      fail "delivery $absent_id must not have a durable record"
+    else
+      pass "delivery $absent_id left no durable record"
+    fi
+  done
 
   # The same delivery again. It is acknowledged and starts nothing: the claim
   # still names one run, and it is the run it already started.
@@ -2759,16 +2784,19 @@ card_state() {
     -workflow-id "$(card_workflow_id "$1")" -timeout 15s 2>/dev/null || true
 }
 
-# wait_card_state polls one card until the jq filter prints something, and
-# leaves the state it read in CARD_STATE.
+# wait_card_state polls one card until the jq filter prints a real match, and
+# leaves the state it read in CARD_STATE. jq -e is required so a filter that
+# prints false or null is not mistaken for a match.
 wait_card_state() {
-  local item="$1" filter="$2" deadline=$(( $(date +%s) + ${3:-90} )) state
+  local item="$1" filter="$2" deadline=$(( $(date +%s) + ${3:-90} )) state result
   CARD_STATE=""
   while [ "$(date +%s)" -lt "$deadline" ]; do
     state=$(card_state "$item")
-    if [ -n "$state" ] && [ -n "$(printf '%s' "$state" | jq -r "$filter" 2>/dev/null)" ]; then
-      CARD_STATE="$state"
-      return 0
+    if [ -n "$state" ]; then
+      if result=$(printf '%s' "$state" | jq -er "$filter" 2>/dev/null) && [ -n "$result" ]; then
+        CARD_STATE="$state"
+        return 0
+      fi
     fi
     sleep 1
   done
@@ -2837,8 +2865,8 @@ start_card_stub() {
   board_reset
 }
 
-# retire_card ends a previous run's claim and clears the delivery records: the
-# state a rerun of a card check has to start from.
+# retire_card ends a previous run's claim and clears this run's tracked delivery
+# records: the state a rerun of a card check has to start from.
 retire_card() {
   local item="$1" card_key
   card_key=$(card_workflow_id "$item")
@@ -2851,7 +2879,7 @@ retire_card() {
     fi
     sleep 1
   done
-  kubectl -n control-plane delete configmap -l agentarch/delivery=webhook --ignore-not-found >/dev/null 2>&1 || true
+  delete_tracked_deliveries
 }
 
 # check_child_cards proves the materialization slice on a card the platform
@@ -3388,6 +3416,21 @@ track_run_meta_id() {
   fi
 }
 
+track_delivery_id() {
+  local delivery_id="$1" file="${TRACKED_DELIVERY_IDS_FILE:-}"
+  [ -n "$delivery_id" ] && [ -n "$file" ] || return 0
+  if ! grep -qxF "$delivery_id" "$file" 2>/dev/null; then
+    printf '%s\n' "$delivery_id" >>"$file"
+  fi
+}
+
+delivery_configmap_name() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+print("agentarch-delivery-" + hashlib.sha256(sys.argv[1].encode()).hexdigest()[:32])
+PY
+}
+
 rejection_id() {
   python3 - "$1" "$2" <<'PY'
 import hashlib, sys
@@ -3548,6 +3591,19 @@ rejection_total() {
     jq '.items | length' 2>/dev/null || echo 0
 }
 
+rejection_count_tracked() {
+  local kind="$1" file="${TRACKED_REJECTION_IDS_FILE:-}" ids
+  if [ -z "$file" ] || [ ! -s "$file" ]; then
+    echo 0
+    return 0
+  fi
+  ids=$(jq -R . "$file" | jq -s .) || { echo 0; return 0; }
+  kubectl -n control-plane get configmaps -l "agentarch/rejection=$kind" -o json 2>/dev/null |
+    jq --argjson ids "$ids" \
+      '[.items[] | select(.metadata.annotations["agentarch/rejection.id"] as $id | $ids | index($id))] | length' 2>/dev/null ||
+    echo 0
+}
+
 wait_rejection_status() {
   local kind="$1" rid="$2" want="$3" timeout="${4:-60}"
   local deadline=$(( $(date +%s) + timeout ))
@@ -3583,6 +3639,19 @@ lesson_gateway_state() {
 }
 lesson_gateway_calls() {
   lesson_gateway_state | jq -r '.calls | length // 0' 2>/dev/null || echo 0
+}
+
+# delete_tracked_deliveries removes only the delivery records this acceptance
+# posted, by the exact ConfigMap name each delivery id derives.
+delete_tracked_deliveries() {
+  local file="${TRACKED_DELIVERY_IDS_FILE:-}" delivery_id name
+  [ -n "$file" ] && [ -s "$file" ] || return 0
+  while IFS= read -r delivery_id; do
+    [ -n "$delivery_id" ] || continue
+    name=$(delivery_configmap_name "$delivery_id" 2>/dev/null || true)
+    [ -n "$name" ] || continue
+    kubectl -n control-plane delete configmap "$name" --ignore-not-found >/dev/null 2>&1 || true
+  done <"$file"
 }
 
 # delete_tracked_rejections removes only ConfigMaps whose rejection id is in
@@ -3632,10 +3701,12 @@ terminate_tracked_lesson_workflows() {
 # restore_factory_lessons removes check 18's fixture lesson files from the
 # temporary source tree and waits for the watcher to point ws-acceptance back
 # at a clean snapshot. The fixture snapshot ConfigMap this run published is
-# deleted once it is no longer current.
+# deleted once it is no longer current. If the watcher never publishes, the
+# pointer is restored to the clean snapshot captured before the fixtures and
+# the function still returns 1 so the caller records the watcher failure.
 restore_factory_lessons() {
   local lessons_dir="$ACCEPT_TMP/factory/ws-acceptance/lessons"
-  local before_version before_current deadline current_version current_cm lessons_data
+  local before_version before_current deadline current_version current_cm lessons_data patch
   if [ ! -d "$lessons_dir" ]; then
     LESSON_FIXTURES_ADDED=0
     return 0
@@ -3665,6 +3736,35 @@ restore_factory_lessons() {
     fi
     sleep 1
   done
+  record "- lesson fixture restore: watcher did not publish a clean snapshot within 60s"
+  if [ -n "${LESSON_BASE_CURRENT:-}" ]; then
+    patch=$(jq -nc --arg current "$LESSON_BASE_CURRENT" \
+      --arg version "${LESSON_BASE_VERSION:-}" --arg skills "${LESSON_BASE_SKILLS:-}" \
+      '{data:{current:$current,version:$version,skills:$skills}}' 2>/dev/null || true)
+    if [ -n "$patch" ]; then
+      kubectl -n control-plane patch configmap "agentarch-factory-$WORKSPACE_ID" \
+        --type merge -p "$patch" >/dev/null 2>&1 || true
+    fi
+    current_cm=$(kubectl -n control-plane get configmap "agentarch-factory-$WORKSPACE_ID" \
+      -o jsonpath='{.data.current}' 2>/dev/null || true)
+    lessons_data=$(kubectl -n control-plane get configmap "$current_cm" \
+      -o jsonpath='{.data.lessons}' 2>/dev/null || true)
+    if [ "$current_cm" = "$LESSON_BASE_CURRENT" ] &&
+      ! printf '%s' "$lessons_data" | grep -q 'L-LEADER00001'; then
+      if [ -n "$before_current" ] && [ "$before_current" != "$current_cm" ]; then
+        if kubectl -n control-plane get configmap "$before_current" \
+          -o jsonpath='{.data.lessons}' 2>/dev/null | grep -q 'L-LEADER00001'; then
+          kubectl -n control-plane delete configmap "$before_current" --ignore-not-found >/dev/null 2>&1 || true
+        fi
+      fi
+      LESSON_FIXTURES_ADDED=0
+      record "  - lesson fixture restore: best effort restored ws-acceptance pointer to $LESSON_BASE_CURRENT"
+    else
+      record "  - lesson fixture restore: best effort failed; fixture snapshot ${before_current:-unknown} may remain"
+    fi
+  else
+    record "  - lesson fixture restore: no clean base pointer recorded; fixture snapshot ${before_current:-unknown} may remain"
+  fi
   return 1
 }
 
@@ -4087,7 +4187,7 @@ PY
   sleep 2
   assert_eq "$(board_field '.comments | length')" 1 "no second comment after replay"
   assert_eq "$(rejection_count_id record "$rid")" 1 "one reasonless record after replay"
-  assert_eq "$(rejection_total publish)" 0 "no publish outcome from check 16"
+  assert_eq "$(rejection_count_tracked publish)" 0 "no publish outcome from check 16"
   assert_eq "$(board_state | jq -r '.github.config_repo.pulls | length')" 0 "no config pull request from check 16"
   assert_eq "$(board_state | jq -r '.github.forbidden | length')" 0 "no forbidden GitHub call from check 16"
 }
@@ -4365,6 +4465,11 @@ write("L-EXPIRED0001", "leader", ["Todo"], "Keep the error path covered when ext
 write("L-SUPERSEDED1", "leader", ["Todo"], "Keep the error path covered when extending the handler.", datetime.timedelta(hours=-1), datetime.timedelta(days=30))
 write("L-REPLACER001", "coder", ["Todo"], "Prefer a small helper over duplicated validation branches.", datetime.timedelta(hours=-1), datetime.timedelta(days=30), supersedes="L-SUPERSEDED1")
 PY
+  LESSON_BASE_CURRENT=$(kubectl -n control-plane get configmap "agentarch-factory-$WORKSPACE_ID" \
+    -o jsonpath='{.data.current}' 2>/dev/null || true)
+  LESSON_BASE_VERSION="$old_version"
+  LESSON_BASE_SKILLS=$(kubectl -n control-plane get configmap "agentarch-factory-$WORKSPACE_ID" \
+    -o jsonpath='{.data.skills}' 2>/dev/null || true)
   LESSON_FIXTURES_ADDED=1
   mv "$tmpdir" "$root/lessons"
   if ! "$FACTORYCTL_BIN" validate --source "$ACCEPT_TMP/factory" >"$ACCEPT_TMP/check18-validate.log" 2>&1; then
@@ -4505,7 +4610,7 @@ check_boundaries() {
   code=$(deliver_move "$BOARD_BOUNDARY_ITEM" "Todo" "Todo" "acceptance" "User" boundary)
   assert_eq "$code" 202 "card-text boundary delivery HTTP"
   if ! wait_card_state "$BOARD_BOUNDARY_ITEM" \
-    '.turns[0].outcome == "applied" and ((.children[0].run_id // empty) | length > 0)' 120; then
+    'select(.turns[0].outcome == "applied" and ((.children[0].run_id // "") | length > 0)) | .turns[0].outcome' 120; then
     fail "card-text boundary leader turn did not finish with a child run"
   else
     pass "card-text boundary leader turn finished with a child run"
