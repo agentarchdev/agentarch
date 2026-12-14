@@ -31,7 +31,10 @@ type fakeRuntime struct {
 	creates     []sandbox.RunRequest
 	createErr   error
 	statusErr   error
-	cancels     int
+	// statusErrAfter fails Status once this many successful calls have
+	// happened. Zero fails every call when statusErr is set.
+	statusErrAfter int
+	cancels        int
 }
 
 func (f *fakeRuntime) Create(_ context.Context, req sandbox.RunRequest) (sandbox.RunRef, error) {
@@ -47,7 +50,8 @@ func (f *fakeRuntime) Create(_ context.Context, req sandbox.RunRequest) (sandbox
 func (f *fakeRuntime) Status(context.Context, sandbox.RunRef) (sandbox.RunState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.statusErr != nil {
+	if f.statusErr != nil &&
+		(f.statusErrAfter == 0 || f.statusCalls >= f.statusErrAfter) {
 		return "", f.statusErr
 	}
 	if len(f.states) == 0 {
@@ -632,6 +636,51 @@ func TestRunWorkflowCanceledKeepsTheTraceID(t *testing.T) {
 	}
 	if view.Run.Status != runs.StatusCanceled {
 		t.Fatalf("status = %q, want canceled", view.Run.Status)
+	}
+	if view.Run.TraceID != traceID {
+		t.Fatalf("trace id = %q, want %q from the pod log", view.Run.TraceID, traceID)
+	}
+}
+
+// A wait that fails before the pod is ready still reads the trace line before
+// the failure becomes public.
+func TestRunWorkflowWaitReadyFailureKeepsTheTraceID(t *testing.T) {
+	const traceID = "c1e0a7e2f39e479db7e0b00f6afca3c0"
+	env := newTestEnv(t, sandbox.RunPending)
+	env.runtime.statusErr = errors.New("status unavailable")
+	env.activities.Logs = &fakeLogs{
+		head: handoff.LogChunk{Text: "agentarch-run: trace " + traceID + " span 0123456789abcdef\n"},
+	}
+
+	view, err := env.execute(t, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if view.Run.TraceID != traceID {
+		t.Fatalf("trace id = %q, want %q from the pod log", view.Run.TraceID, traceID)
+	}
+}
+
+// A failure reading the terminal state still reads the trace line the pod
+// printed before AwaitFinished gave up.
+func TestRunWorkflowAwaitFinishedFailureKeepsTheTraceID(t *testing.T) {
+	const traceID = "e3e578913746672277e1251a28ee9993"
+	env := newTestEnv(t, sandbox.RunRunning)
+	env.runtime.statusErr = errors.New("status unavailable")
+	env.runtime.statusErrAfter = 2 // WaitReady and one AwaitFinished poll succeed.
+	env.activities.Logs = &fakeLogs{
+		head: handoff.LogChunk{Text: "agentarch-run: trace " + traceID + " span 0123456789abcdef\n"},
+	}
+
+	view, err := env.execute(t, nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
 	}
 	if view.Run.TraceID != traceID {
 		t.Fatalf("trace id = %q, want %q from the pod log", view.Run.TraceID, traceID)

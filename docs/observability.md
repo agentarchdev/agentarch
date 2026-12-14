@@ -257,7 +257,10 @@ every run's prompt and completion there. That is the content decision, and
 access is the control; a deployment that needs per-run isolation must scope
 Grafana or the datasource, or use the trace-scoped panel. The default page is
 bounded at 20 traces and 10 spans per trace because a 100-trace page carrying
-full content OOM-killed Tempo at its old 512Mi limit.
+full content OOM-killed Tempo at its old 512Mi limit. Both fields are editable
+in Grafana, and raising either or widening the time range can exceed the 1Gi
+headroom even though the shipped default cannot; acceptance bounds only the
+shipped default.
 
 The Tempo datasource also joins a span to its logs. It maps `service.name`,
 `k8s.namespace.name`, and `k8s.pod.name` to Loki's `service_name`, `namespace`,
@@ -435,7 +438,7 @@ ingesting, Alloy replaying log files):
 | Prometheus | 429Mi | 1Gi |
 | Loki | 269Mi, plus 70Mi for the rules sidecar | 512Mi |
 | Alloy | 191Mi while replaying logs, 102Mi steady | 192Mi |
-| Tempo (platform release) | 137–452Mi across repeated five-query runs (411Mi and 439Mi on the final-head passes) | 1Gi |
+| Tempo (platform release) | 137–452Mi across repeated five-query runs (379Mi and 236Mi at `33a95ac`) | 1Gi |
 | kube-state-metrics | 18Mi | 256Mi |
 | Prometheus operator | 18Mi | 256Mi |
 | node-exporter | 10Mi | 128Mi |
@@ -458,7 +461,7 @@ removed. Tempo's claim goes with the platform release's namespace or its PVC.
 The Tempo figure is from `kubectl top` on a fresh pod at the current limits
 (`500m`/`1Gi`), with five runs of the dashboard's exact default query (limit 20
 traces, 10 spans per trace) and zero restarts. Repeated five-query runs observed
-`137Mi` to `452Mi`; the two passes on the final head read `411Mi` and `439Mi`.
+`137Mi` to `452Mi`; the two passes at `33a95ac` read `379Mi` and `236Mi`.
 The earlier `512Mi` limit was too small: the same dashboard's then-default
 100-trace page with full prompt and completion text OOM-killed the container
 (exit 137) after five restarts. The panel is bounded and the limit is doubled;
@@ -472,10 +475,12 @@ count moves or the last termination says `OOMKilled`.
 - Prometheus keeps 72h or 3GiB, whichever comes first; Loki keeps 72h. Older
   data is compacted away.
 - Tempo cuts a block every minute (`tempo.tempo.ingester.max_block_duration:
-  1m` in the local values). Search reads complete blocks, so the default 30m
-  block could hide a fresh run from a TraceQL search while its trace-by-id read
-  already worked; one minute keeps acceptance and dashboard searches timely.
-  Retention stays `72h`, and compaction merges the small blocks.
+  1m` in `deploy/values-local.yaml`). Search reads complete blocks, so the
+  default 30m block could hide a fresh run from a TraceQL search while its
+  trace-by-id read already worked; one minute keeps acceptance and dashboard
+  searches timely. The local profile accepts roughly 1,440 blocks a day instead
+  of 48 and the extra compaction work; the base chart leaves Tempo's 30m
+  default, and retention stays `72h`.
 - The API server, controller manager, scheduler, etcd, kube-proxy, and CoreDNS
   scrapers are off to keep node memory and the series count down. Cluster
   control-plane health comes from `up` and node-exporter only.

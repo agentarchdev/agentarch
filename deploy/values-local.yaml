@@ -91,6 +91,13 @@ tempo:
     # The local profile keeps 72h of traces, which matches Loki and
     # Prometheus, in a 4Gi volume.
     retention: 72h
+    ingester:
+      # TraceQL search reads complete blocks, so Tempo's 30m default can hide
+      # a fresh run's trace while its trace-by-id read already works. Cut a
+      # block every minute in this profile so acceptance and dashboard
+      # searches see new runs promptly. This trades roughly 1,440 blocks a day
+      # for search freshness; the WAL still protects unflushed data.
+      max_block_duration: 1m
   persistence:
     enabled: true
     size: 4Gi

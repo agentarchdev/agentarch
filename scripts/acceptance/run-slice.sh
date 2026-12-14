@@ -1442,6 +1442,25 @@ PY
   if [ "$panel_unset_limit" -gt 20 ] 2>/dev/null; then
     fail "default generations panel limit is $panel_unset_limit; it must stay at or below 20 to bound memory"
   fi
+  if [ "$panel_unset_spss" -gt 10 ] 2>/dev/null; then
+    fail "default generations panel spss is $panel_unset_spss; it must stay at or below 10 to bound memory"
+  fi
+
+  # Baseline before the first default query: the comparison must cover the
+  # first panel open too, not only the five repeats. An OOM already present
+  # here is a failed baseline, not a starting point.
+  local restarts_before last_before restarts_after last_after
+  restarts_before=$(tempo_restart_count)
+  last_before=$(tempo_last_termination)
+  if [ -z "$restarts_before" ]; then
+    fail "could not read tempo-0 restart count"
+    return 1
+  fi
+  if printf '%s' "$last_before" | grep -q OOMKilled; then
+    fail "tempo-0's last termination is already OOMKilled before the default panel query"
+    return 1
+  fi
+  note "tempo before default panel query: restarts=$restarts_before last-termination=${last_before:-none}"
 
   # Set: the query, limit, and spans-per-spanset Grafana runs with the variable
   # filled in. Retry because the search index can trail the trace-by-id read.
@@ -1491,18 +1510,10 @@ PY
   fi
 
   # Opening the default panel is the heaviest query a reader can run, and it
-  # used to OOM-kill Tempo at 512Mi. Run the exact shipped query five times,
-  # record the peak working set, and require the container to stay up: same
-  # restart count, no OOMKilled as its last termination.
-  local restarts_before last_before restarts_after last_after
+  # used to OOM-kill Tempo at 512Mi. The baseline above covers the first open;
+  # these five repeats keep the same baseline, record the peak working set, and
+  # require the container to stay up: same restart count, no OOMKilled.
   local peak_file sampler_pid peak stress_code stress_failed=false i
-  restarts_before=$(tempo_restart_count)
-  last_before=$(tempo_last_termination)
-  if [ -z "$restarts_before" ]; then
-    fail "could not read tempo-0 restart count"
-    return 1
-  fi
-  note "tempo before default-query stress: restarts=$restarts_before last-termination=${last_before:-none}"
   peak_file="$ACCEPT_TMP/tempo-mem.txt"
   : >"$peak_file"
   ( while :; do tempo_working_set_mi >>"$peak_file"; sleep 1; done ) &
