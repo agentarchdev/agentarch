@@ -491,23 +491,27 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	// The wrapper's markers are the only source of the pull request and the
 	// result. Reading them here, before the deferred handoff, means the run
 	// record and the card comment carry the same link. A failed run that
-	// still opened a pull request keeps it: the PR is the evidence.
-	if in.Definition.Coding() {
-		artifactCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
-			StartToCloseTimeout: 30 * time.Second,
-			RetryPolicy: &temporal.RetryPolicy{
-				InitialInterval:    time.Second,
-				BackoffCoefficient: 2,
-				MaximumInterval:    10 * time.Second,
-				MaximumAttempts:    3,
-			},
-		})
-		var artifact handoff.Artifact
-		if artifactErr := sdkworkflow.ExecuteActivity(
-			artifactCtx, (*Activities).ReadArtifact, in.RunID,
-		).Get(artifactCtx, &artifact); artifactErr != nil {
-			sdkworkflow.GetLogger(ctx).Warn("read run artifact", "error", artifactErr)
-		} else if artifact.PullRequest != nil {
+	// still opened a pull request keeps it: the PR is the evidence. The same
+	// read supplies the trace id on the run response, so a reader without the
+	// card still has a route to the trace; a coding harness prints no trace
+	// line and gets no id.
+	artifactCtx := sdkworkflow.WithActivityOptions(ctx, sdkworkflow.ActivityOptions{
+		StartToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    10 * time.Second,
+			MaximumAttempts:    3,
+		},
+	})
+	var artifact handoff.Artifact
+	if artifactErr := sdkworkflow.ExecuteActivity(
+		artifactCtx, (*Activities).ReadArtifact, in.RunID,
+	).Get(artifactCtx, &artifact); artifactErr != nil {
+		sdkworkflow.GetLogger(ctx).Warn("read run artifact", "error", artifactErr)
+	} else {
+		view.Run.TraceID = artifact.TraceID
+		if artifact.PullRequest != nil {
 			view.Run.PullRequest = &runs.PullRequest{
 				URL:        artifact.PullRequest.URL,
 				Number:     artifact.PullRequest.Number,

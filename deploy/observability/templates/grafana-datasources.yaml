@@ -23,7 +23,9 @@ data:
         editable: false
   # Tempo lives in the platform release, not in this one (the platform contract
   # says a run's trace is retained), so the URL crosses namespaces. The uid
-  # `tempo` is what the control plane's card link opens.
+  # `tempo` is what the control plane's card link opens. The namespace comes
+  # from targets.platformNamespace, which the platform release is installed
+  # into; hardcoding it would break a non-default install.
   tempo.yaml: |
     apiVersion: 1
     datasources:
@@ -31,11 +33,14 @@ data:
         uid: tempo
         type: tempo
         access: proxy
-        url: http://tempo.control-plane.svc.cluster.local:3200
+        url: http://tempo.{{ .Values.targets.platformNamespace }}.svc.cluster.local:3200
         jsonData:
           # Both stores are in this Grafana: pivot from a span to the same
-          # trace's logs without copying an id. The tag is the one Loki
-          # streams carry; a missing tag must not hide the link.
+          # run's logs. A custom query avoids a trace-id field the log lines do
+          # not carry: the run span names its own namespace and pod, the pod is
+          # unique to the run, and Alloy labels the streams with both. The tag
+          # mapping covers all three attributes; ${__tags} turns the ones
+          # present on the span into the LogQL selector.
           tracesToLogsV2:
             datasourceUid: loki
             spanStartTimeShift: "-5m"
@@ -43,6 +48,12 @@ data:
             tags:
               - key: service.name
                 value: service_name
-            filterByTraceID: true
+              - key: k8s.namespace.name
+                value: namespace
+              - key: k8s.pod.name
+                value: pod
+            customQuery: true
+            query: '{${__tags}}'
+            filterByTraceID: false
             filterBySpanID: false
         editable: false

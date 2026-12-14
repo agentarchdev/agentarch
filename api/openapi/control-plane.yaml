@@ -310,6 +310,14 @@ components:
         pod_name:
           type: string
           description: Sandbox pod name, once the runtime has created it.
+        trace_id:
+          type: string
+          readOnly: true
+          description: |
+            Tempo trace id read from the run pod's log once the run is
+            terminal. Omitted when the runner printed no trace line, as a
+            coding run's harness does today. A stub-model run's card comment
+            links the same trace in Grafana.
         budget_usd:
           type: number
           format: double

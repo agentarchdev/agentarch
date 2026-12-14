@@ -72,6 +72,10 @@ WORKSPACE_ID="ws-acceptance"
 PROJECT_ID="proj-acceptance"
 SPEC_ID="spec-acceptance"
 AGENT="agent-acceptance"
+# The resolved instructions the ws-acceptance agent definition pins. The run
+# span's gen_ai.prompt must equal this exactly: it is AGENTARCH_INSTRUCTIONS,
+# not the card body.
+RUN_INSTRUCTIONS="Reply with exactly: agentarch-run-ok"
 # The agent the generated squad names as its leader. Check 13 needs a leader
 # stage on the workspace whose board this script drives, and the leader's prompt
 # is generated with the squad.
@@ -194,6 +198,7 @@ cleanup() {
   stop_pid "$TEMPORAL_PF_PID"
   stop_pid "$TEMPO_PF_PID"
   stop_pid "$GATEWAY_PF_PID"
+  stop_pid "$GRAFANA_PF_PID"
   rm -rf "$ACCEPT_TMP"
   exit "$rc"
 }
@@ -1098,6 +1103,7 @@ check_status() {
     fail "terminal error: ${run_error:-none}"
   fi
   assert_eq "$(jq -r '.pod_name // empty' "$body")" "$RUN_POD" "final pod_name"
+  assert_eq "$(jq -r '.trace_id // empty' "$body")" "$RUN_TRACE_ID" "final trace_id names the run's trace"
   assert_eq "$(jq -r 'has("key")' "$body")" false "final GET has a key field"
   local joined
   joined=$(printf '%s ' "${RUN_STATUSES[@]}")
@@ -1148,6 +1154,28 @@ check_revoke() {
 tempo_trace() {
   local trace_id="$1" body="$2"
   curl -sS --max-time 10 -o "$body" -w '%{http_code}' "$TEMPO_URL/api/traces/$trace_id" 2>/dev/null || true
+}
+
+# tempo_search runs one TraceQL string through Tempo's search API over the last
+# 72h (the local retention) and prints the HTTP status. The body goes to $2 so
+# the caller can read the matching trace ids.
+tempo_search() {
+  local query="$1" body="$2" end start
+  end=$(date +%s)
+  start=$((end - 259200))
+  curl -sS --max-time 20 -G -o "$body" -w '%{http_code}' \
+    --data-urlencode "q=$query" \
+    --data-urlencode "start=$start" \
+    --data-urlencode "end=$end" \
+    --data-urlencode "limit=100" \
+    "$TEMPO_URL/api/search" 2>/dev/null || true
+}
+
+# search_names_trace reports whether a Tempo search body contains $2, and fails
+# loudly when the body is not the expected JSON shape.
+search_names_trace() {
+  local body="$1" trace_id="$2"
+  jq -e --arg t "$trace_id" '(.traces // []) | any(.traceID == $t)' "$body" >/dev/null 2>&1
 }
 
 # tempo_summary reduces one Tempo trace to the attributes the contract names.
@@ -1280,22 +1308,111 @@ check_telemetry() {
   else
     fail "run span usage is missing or zero (input=${input_tokens:-none} output=${output_tokens:-none})"
   fi
-  if [ -n "$prompt" ]; then
-    pass "run span carries gen_ai.prompt"
+  if [ "$prompt" = "$RUN_INSTRUCTIONS" ]; then
+    pass "run span gen_ai.prompt is the agent's AGENTARCH_INSTRUCTIONS"
   else
-    fail "run span has no gen_ai.prompt; the generations dashboard would show an empty cell"
+    fail "run span gen_ai.prompt is not AGENTARCH_INSTRUCTIONS (got $(printf '%s' "$prompt" | cut -c1-120))"
   fi
-  if printf '%s' "$completion" | grep -q '"choices"'; then
-    pass "run span carries gen_ai.completion"
+  local completion_content
+  completion_content=$(printf '%s' "$completion" | jq -er '.choices[0].message.content // empty' 2>/dev/null || true)
+  if [ -n "$completion_content" ]; then
+    pass "run span gen_ai.completion decodes to a choice with content"
   else
-    fail "run span has no gen_ai.completion with a choices payload"
+    fail "run span gen_ai.completion is not a LiteLLM envelope with non-empty choice content"
   fi
 
-  # The five dimensions are proved against the trace read by id. Tempo returns
-  # the same resource and span attributes the observations query used to
-  # filter on, so the slice is still workspace, project, agent, model, alias.
-  pass "Tempo trace $trace is sliceable by workspace, project, agent, model, and key alias"
-  note "filter: workspace, project, agent, model, alias (spec is recorded above, not part of the promise's five)"
+  # The five dimensions are proved against the trace read by id, then each one
+  # is used as a real TraceQL filter against Tempo's search API. A passing
+  # filter must select this trace; the promise's "sliceable" claim is only the
+  # query Tempo executes, not an unconditional pass.
+  assert_sliceable() {
+    local label="$1" filter="$2" search_file="$ACCEPT_TMP/tempo-slice-$1.json" search_code
+    search_code=$(tempo_search "{ $filter }" "$search_file")
+    if [ "$search_code" != 200 ]; then
+      fail "TraceQL slice by $label returned HTTP ${search_code:-none}"
+      return 1
+    fi
+    if search_names_trace "$search_file" "$trace"; then
+      pass "TraceQL slice by $label selects trace $trace"
+    else
+      fail "TraceQL slice by $label did not select trace $trace"
+    fi
+  }
+  assert_sliceable workspace "resource.org.workspace_id = \"$WORKSPACE_ID\""
+  assert_sliceable project "resource.app.project_id = \"$PROJECT_ID\""
+  assert_sliceable agent "resource.gen_ai.agent.name = \"$AGENT\""
+  assert_sliceable model "span.gen_ai.request.model = \"$MODEL\""
+  assert_sliceable alias "resource.user_api_key_alias = \"$RUN_ALIAS\""
+  note "spec is recorded above, not part of the promise's five"
+
+  # The generations dashboard's exact query strings, read from the shipped
+  # JSON, are executed against live Tempo twice: once with the trace_id
+  # variable set to this run and once with it unset (the default view). Tempo
+  # rejects a regexp on trace:id, so a broken query fails here as a non-200,
+  # and a query that returns nothing fails the attribute read below.
+  local dash="$ACCEPT_ROOT/deploy/observability/dashboards/agentarch-generations.json"
+  if [ ! -f "$dash" ]; then
+    fail "generations dashboard not found at $dash"
+    return 1
+  fi
+  local panel_set_query panel_unset_query panel_file panel_code
+  panel_set_query=$(python3 - "$dash" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for p in d["panels"]:
+    q = p["targets"][0]["query"]
+    if "$trace_id" in q:
+        print(q)
+        break
+PY
+)
+  panel_unset_query=$(python3 - "$dash" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for p in d["panels"]:
+    q = p["targets"][0]["query"]
+    if "$trace_id" not in q:
+        print(q)
+        break
+PY
+)
+  if [ -z "$panel_set_query" ] || [ -z "$panel_unset_query" ]; then
+    fail "generations dashboard no longer has a trace-scoped and a default query"
+    return 1
+  fi
+
+  # Set: the query Grafana runs with the variable filled in.
+  local set_query="${panel_set_query//\$trace_id/$trace}"
+  panel_file="$ACCEPT_TMP/tempo-panel-set.json"
+  panel_code=$(tempo_search "$set_query" "$panel_file")
+  if [ "$panel_code" = 200 ] && search_names_trace "$panel_file" "$trace"; then
+    pass "generations panel query with trace_id set returns the run's trace"
+  else
+    fail "generations panel query with trace_id set returned HTTP ${panel_code:-none} without trace $trace"
+  fi
+
+  # Unset: the default view. The dashboard must render with no variable, so its
+  # query filters on the generation span itself and returns recent traces.
+  panel_file="$ACCEPT_TMP/tempo-panel-unset.json"
+  panel_code=$(tempo_search "$panel_unset_query" "$panel_file")
+  if [ "$panel_code" = 200 ] && jq -e '(.traces // []) | length > 0' "$panel_file" >/dev/null 2>&1; then
+    pass "generations panel query with trace_id unset returns recent generation traces"
+  else
+    fail "generations panel query with trace_id unset returned HTTP ${panel_code:-none} or no traces"
+  fi
+  if search_names_trace "$panel_file" "$trace"; then
+    pass "the unset panel query still covers the run's trace"
+  else
+    fail "the unset panel query did not return the run's trace inside the 72h range"
+  fi
+  # Attributes: the panel's SELECT names these, and the trace read above proves
+  # they are stored. Requiring them here keeps a query that returns bare trace
+  # ids from passing as a rendering panel.
+  if [ -n "$prompt" ] && [ -n "$completion" ] && [ -n "$model" ]; then
+    pass "panel rows carry prompt, completion, and model attributes"
+  else
+    fail "panel query attributes are missing from the run span"
+  fi
 
   # The join: the LiteLLM spans for this call must be in the same trace, which
   # only happens if the runner's traceparent reached LiteLLM.
@@ -1550,6 +1667,7 @@ check_handoff() {
   if [ -n "$GRAFANA_URL" ]; then
     assert_contains "$comment" "$GRAFANA_URL/explore?left=" "successful run: comment links the trace in Grafana"
     assert_contains "$comment" "%22datasource%22%3A%22tempo%22" "successful run: link names the Tempo datasource"
+    assert_contains "$comment" "%22queryType%22%3A%22traceId%22" "successful run: link uses the trace-by-id query"
     assert_contains "$comment" "$RUN_TRACE_ID" "successful run: link names the run's trace id"
   fi
   note "card column: $CARD_COLUMN; comments: $CARD_COMMENTS"

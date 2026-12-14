@@ -7,7 +7,8 @@ import (
 )
 
 // assertGrafanaTraceURL checks the link opens Grafana Explore on the
-// provisioned Tempo datasource with the trace-id TraceQL query.
+// provisioned Tempo datasource in trace-by-id mode, which is not bounded by
+// the Explore time range.
 func assertGrafanaTraceURL(t *testing.T, got, base, traceID string) {
 	t.Helper()
 	prefix := base + "/explore?left="
@@ -20,8 +21,9 @@ func assertGrafanaTraceURL(t *testing.T, got, base, traceID string) {
 	}
 	for _, want := range []string{
 		`"datasource":"tempo"`,
-		`"queryType":"traceql"`,
-		traceID,
+		`"queryType":"traceId"`,
+		`"query":"` + traceID + `"`,
+		`"from":"now-72h"`,
 	} {
 		if !strings.Contains(left, want) {
 			t.Fatalf("TraceURL state = %q, want %q", left, want)
@@ -41,6 +43,9 @@ func TestBuildArtifactTakesTheTraceFromTheHead(t *testing.T) {
 	tail := `agentarch-run: completion {"choices":[{"message":{"content":"done"}}]}`
 	artifact := buildArtifact(head, tail, false, "http://localhost:3000")
 	assertGrafanaTraceURL(t, artifact.TraceURL, "http://localhost:3000", "e01994ca4ecbe48460b72b371920cce1")
+	if artifact.TraceID != "e01994ca4ecbe48460b72b371920cce1" {
+		t.Fatalf("TraceID = %q, want the id from the log", artifact.TraceID)
+	}
 	if artifact.Answer != "done" {
 		t.Fatalf("Answer = %q, want done", artifact.Answer)
 	}

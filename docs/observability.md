@@ -130,7 +130,7 @@ prints that deprecation warning on every run.
 | Grafana 13.4 | one Grafana pod | Dashboards and the Loki and Tempo datasources are provisioned from ConfigMaps; the admin password comes from the `agentarch-grafana-admin` Secret. |
 | Loki 7.7 | one single-binary Loki | Filesystem storage, `retention_period: 72h`, compactor enabled, caches and the canary off. |
 | Alloy 1.16 | one DaemonSet | Reads every pod's log files from the node's `/var/log/pods` and writes to Loki after redaction. |
-| Tempo 2.9 | one StatefulSet in the platform release (`tempo` in `control-plane`) | Local filesystem storage, `retention: 72h`, a 4Gi volume, and no Kafka or object store. The datasource in this release points at `http://tempo.control-plane.svc.cluster.local:3200`. |
+| Tempo 2.9 | one StatefulSet in the platform release (`tempo` in `control-plane`) | Local filesystem storage, `tempo.tempo.retention: 72h`, a 4Gi volume, and no Kafka or object store. The datasource in this release points at Tempo's HTTP API in the platform namespace, `http://tempo.<namespace>.svc.cluster.local:3200`. |
 
 Every component has an explicit CPU and memory request and limit; see
 [Footprint](#footprint).
@@ -215,21 +215,38 @@ overcommit the research measured rather than an empty panel.
 
 `agentarch-spend` carries a `Grafana URL` dashboard variable (default
 `http://localhost:13001`, the port-forward above) and a link to the
-`agentarch-generations` dashboard. `agentarch-generations` takes a `Trace ID`
-variable (default `.*`) and reads it with the trace-id TraceQL query:
+`agentarch-generations` dashboard. `agentarch-generations` has a `Trace ID`
+textbox variable (default empty) and two table panels:
 
-```traceql
-{ trace:id =~ "$trace_id" && span.gen_ai.request.model != nil }
-  | select(span.gen_ai.prompt, span.gen_ai.completion,
-           span.gen_ai.request.model,
-           span.gen_ai.usage.input_tokens, span.gen_ai.usage.output_tokens)
-```
+- **Recent generations** is the default view. It filters on the generation span
+  itself, so it renders with no variable set, across the dashboard's `72h`
+  range (the local retention):
+
+  ```traceql
+  { span.gen_ai.request.model != nil }
+    | select(span.gen_ai.prompt, span.gen_ai.completion,
+             span.gen_ai.request.model,
+             span.gen_ai.usage.input_tokens, span.gen_ai.usage.output_tokens)
+  ```
+
+- **Generations in the run's trace** filters to the id in the variable. Tempo
+  2.9 rejects a regular expression on `trace:id` (`operator not supported for
+  IDs: =~` returns HTTP 500), so the match is exact and the query is empty when
+  the variable is empty:
+
+  ```traceql
+  { trace:id = "$trace_id" && span.gen_ai.request.model != nil }
+    | select(span.gen_ai.prompt, span.gen_ai.completion,
+             span.gen_ai.request.model,
+             span.gen_ai.usage.input_tokens, span.gen_ai.usage.output_tokens)
+  ```
 
 The runner stamps prompt and completion on its `agentarch.run` span, and
 LiteLLM stamps the model and token usage on its own spans in the same trace.
 A span that does not carry one of those attributes shows an empty cell rather
-than a guess. `internal/telemetry/attributes_test.go` pins the names the panel
-and acceptance check 6 share.
+than a guess. `internal/telemetry/attributes_test.go` pins the names the panels
+and acceptance check 6 share, and that check executes each panel's exact query
+string against live Tempo with the variable set and unset.
 
 `make observability-verify` parses each dashboard and asserts that the rendered
 chart carries one labelled ConfigMap per file. After an install, the same
@@ -240,11 +257,29 @@ TraceQL expression over the stored data.
 ## What the trace store holds
 
 A run's trace now holds the content of the run, not only its shape. The
-`agentarch.run` span carries `gen_ai.prompt` and `gen_ai.completion`: the
-instructions the run was given, which include the card text, and the model's
-answer. Before this change that content stayed in the run pod's log and on the
-card; Langfuse never received it. The generations dashboard renders both fields
-for whoever opens it.
+`agentarch.run` span carries two text attributes:
+
+- `gen_ai.prompt` is the agent's resolved instructions, the
+  `AGENTARCH_INSTRUCTIONS` value the workflow passes to the sandbox. It is not
+  the card body: the card text travels as `RunRequest.Task`, and the stub-model
+  runner does not send it, so for a stub-model run the prompt is the
+  definition's instructions and nothing else.
+- `gen_ai.completion` is the whole response envelope the runner read back from
+  LiteLLM: `id`, `model`, `choices`, `usage`, and the rest of the JSON object.
+  It is not only the model's answer text. The card comment parses
+  `choices[0].message.content` out of the same envelope.
+
+Before this change that content stayed in the run pod's log and on the card;
+Langfuse never received it. The generations dashboard renders both fields for
+whoever opens it.
+
+The span is emitted by the stub-model runner. A coding run's harness
+(`runtimes/coding/entrypoint/`) does not emit an `agentarch.run` span or print
+the `agentarch-run: trace` line, so a coding run has no trace, no `trace_id` on
+its response, and no link on its card. Its diff and pull request are still in
+the card comment and the run record. Instrumenting that harness is separate
+work; the claims in this section, acceptance check 6, and the generations
+dashboard cover stub-model runs.
 
 Anyone with access to this Grafana and its Tempo datasource can read that
 content. Access is the deployment's decision: Grafana authentication, the
@@ -258,11 +293,21 @@ output. A secret pasted into a card body, a tool argument, or emitted by a model
 is stored the same as any other text. Read "scrubbed" here as "key-shaped
 strings replaced", not as "content safe to store".
 
-Retention is the deployment's setting: `tempo.retention` in the platform values,
-`72h` in this repository's local profile. There is no second copy of the content
-elsewhere in the chart, and nothing expires it ahead of that setting. A
-deployment that must keep content for a shorter or longer time changes the
-value; it should also confirm the volume is sized for that retention.
+Retention is the deployment's setting: `tempo.tempo.retention` in the platform
+values, `72h` in this repository's local profile. That is the Tempo chart's
+config block, not a top-level value: `tempo.retention` is accepted by Helm and
+silently ignored, while `--set tempo.tempo.retention=1h` renders
+`block_retention: 1h`. Check the rendered value with:
+
+```sh
+helm template agentarch deploy --set tempo.tempo.retention=1h \
+  | grep block_retention
+```
+
+There is no second copy of the content elsewhere in the chart, and nothing
+expires it ahead of that setting. A deployment that must keep content for a
+shorter or longer time changes `tempo.tempo.retention`; it should also confirm
+the volume is sized for that retention.
 
 ## Logs
 
@@ -404,8 +449,8 @@ removed. Tempo's claim goes with the platform release's namespace or its PVC.
   scrape still appears in the counters, but a `rate()` panel needs a second
   sample.
 - The run dashboards show counts and durations, not run ids. Trace lookup by
-  run id goes through the run response's `trace_id`, the card link, and
-  Grafana's Tempo datasource; log lookup goes through Loki.
+  run id goes through the run response's `trace_id` (stub-model runs), the card
+  link, and Grafana's Tempo datasource; log lookup goes through Loki.
 - Alloy keeps its read positions in the pod's `/tmp`, so a DaemonSet restart
   re-reads the log files from the beginning. Expect duplicate entries for
   lines written before the restart; Loki's 72h retention bounds how far back

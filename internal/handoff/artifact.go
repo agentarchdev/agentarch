@@ -63,8 +63,12 @@ type PullRequest struct {
 type Artifact struct {
 	Answer    string
 	Truncated bool
-	TraceURL  string
-	Absent    string
+	// TraceID is the Tempo trace id read from the pod log, empty when the
+	// runner printed none. TraceURL is present only when a trace id and
+	// GRAFANA_URL are both configured.
+	TraceID  string
+	TraceURL string
+	Absent   string
 	// PullRequest is the draft pull request a coding run opened. It is nil
 	// for a shell run and for a coding run that produced none.
 	PullRequest *PullRequest
@@ -85,6 +89,7 @@ func BuildArtifact(log, grafanaURL string) Artifact {
 // reported as exceeding the read bound rather than as absent.
 func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Artifact {
 	artifact := Artifact{}
+	artifact.TraceID = traceIDFromLog(head, tail)
 	if url := traceURL(head, tail, grafanaURL); url != "" {
 		artifact.TraceURL = url
 	}
@@ -217,26 +222,34 @@ const grafanaTempoDatasourceUID = "tempo"
 
 // traceURL builds the trace link from whichever read contains the trace line.
 // An unset Grafana URL omits the link rather than guessing an address. The
-// link opens Grafana Explore on the provisioned Tempo datasource with the
-// trace-id TraceQL query, so a reader lands on the span tree instead of a
-// search box.
+// link opens Grafana Explore on the provisioned Tempo datasource in the
+// trace-by-id query mode, which is not bounded by the dashboard time range;
+// a TraceQL search would go empty once the retained trace aged past the range.
 func traceURL(head, tail, grafanaURL string) string {
 	if strings.TrimSpace(grafanaURL) == "" {
 		return ""
 	}
-	traceID := lastTraceID(head)
-	if traceID == "" {
-		traceID = lastTraceID(tail)
-	}
+	traceID := traceIDFromLog(head, tail)
 	if traceID == "" {
 		return ""
 	}
-	query := fmt.Sprintf(`{ trace:id = %q }`, traceID)
+	// The range still covers the chart's 72h retention so the surrounding
+	// Explore view starts on a useful window; the trace-by-id query itself
+	// does not depend on it.
 	left := fmt.Sprintf(
-		`{"datasource":%q,"queries":[{"refId":"A","query":%q,"queryType":"traceql"}],"range":{"from":"now-6h","to":"now"}}`,
-		grafanaTempoDatasourceUID, query,
+		`{"datasource":%q,"queries":[{"refId":"A","query":%q,"queryType":"traceId"}],"range":{"from":"now-72h","to":"now"}}`,
+		grafanaTempoDatasourceUID, traceID,
 	)
 	return strings.TrimRight(strings.TrimSpace(grafanaURL), "/") + "/explore?left=" + url.QueryEscape(left)
+}
+
+// traceIDFromLog returns the trace id the runner printed, checking the head
+// first so a long tail cannot hide it.
+func traceIDFromLog(head, tail string) string {
+	if traceID := lastTraceID(head); traceID != "" {
+		return traceID
+	}
+	return lastTraceID(tail)
 }
 
 // completionContent returns the content of the last parseable completion in

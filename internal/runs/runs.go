@@ -155,6 +155,7 @@ type Run struct {
 	Status      Status       `json:"status"`
 	KeyAlias    string       `json:"key_alias,omitempty"`
 	PodName     string       `json:"pod_name,omitempty"`
+	TraceID     string       `json:"trace_id,omitempty"`
 	BudgetUSD   float64      `json:"budget_usd,omitempty"`
 	ExternalRef *ExternalRef `json:"external_ref,omitempty"`
 	// Parent, Stage, Role and ClaimID describe a run the card workflow

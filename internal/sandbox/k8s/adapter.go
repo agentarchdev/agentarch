@@ -724,10 +724,13 @@ func stringAttribute(key, value string) otelJSONAttribute {
 
 // otelResourceJSON renders the resource attributes the run span carries. They
 // are the four run identifiers, the key alias that joins the run to LiteLLM's
-// spans, and the run id itself.
+// spans, the run id itself, and the pod identity that joins the trace to the
+// run's log stream in Loki.
 func otelResourceJSON(req sandbox.RunRequest) string {
 	return marshalOTELAttributes([]otelJSONAttribute{
 		stringAttribute("service.name", "agentarch-run"),
+		stringAttribute("k8s.namespace.name", req.Namespace),
+		stringAttribute("k8s.pod.name", "run-"+req.RunID),
 		stringAttribute(telemetry.ResourceWorkspaceID, req.Attributes.WorkspaceID),
 		stringAttribute(telemetry.ResourceProjectID, req.Attributes.ProjectID),
 		stringAttribute(telemetry.ResourceSpecID, req.Attributes.SpecID),

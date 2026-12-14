@@ -45,6 +45,17 @@ data:
         source_labels = ["__meta_kubernetes_pod_container_name"]
         target_label  = "container"
       }
+      // Run pods log under the container name in service_name ("agent"), but
+      // their agentarch.run span says service.name=agentarch-run. The Tempo
+      // datasource maps service.name to service_name, so the run's stream label
+      // has to agree or the span-to-logs link silently finds nothing. Only the
+      // sandbox namespace is rewritten; every other pod keeps its own value.
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        regex         = {{ .Values.targets.sandboxNamespace | quote }}
+        target_label  = "service_name"
+        replacement   = "agentarch-run"
+      }
     }
 
     // local.file_match expands the glob in __path__ and re-checks it, so a

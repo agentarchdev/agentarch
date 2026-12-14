@@ -237,6 +237,8 @@ func TestCreateWritesSecretAndSandbox(t *testing.T) {
 		`"key":"gen_ai.agent.name","value":{"stringValue":"coder"}`,
 		`"key":"user_api_key_alias","value":{"stringValue":"` + testKeyAlias + `"}`,
 		`"key":"agentarch.run.id","value":{"stringValue":"` + testRunID + `"}`,
+		`"key":"k8s.namespace.name","value":{"stringValue":"` + testNamespace + `"}`,
+		`"key":"k8s.pod.name","value":{"stringValue":"run-` + testRunID + `"}`,
 	} {
 		if !strings.Contains(otelResource, want) {
 			t.Fatalf("AGENTARCH_OTEL_RESOURCE = %q, want %q", otelResource, want)

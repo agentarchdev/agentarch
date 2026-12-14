@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down
+.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -206,6 +206,24 @@ observability: observability-deps
 observability-down:
 	helm uninstall $(OBSERVABILITY_RELEASE) -n $(OBSERVABILITY_NAMESPACE) --ignore-not-found
 	kubectl delete namespace $(OBSERVABILITY_NAMESPACE) --ignore-not-found --wait=true --timeout=180s
+
+# Print, but never run, the commands that remove what the retired Langfuse
+# subchart left in the cluster. Helm deletes its own objects on upgrade; the
+# subchart's Secrets and PVCs are not managed any more, so they need a one-time
+# manual delete. See docs/upgrade.md for what each command destroys.
+langfuse-cleanup:
+	@echo "# Read-only: this target prints commands, it deletes nothing."
+	@echo "# List the objects Helm left behind:"
+	@echo "kubectl -n $(FACTORY_NAMESPACE) get secret -o name | grep -i langfuse"
+	@echo "kubectl -n $(FACTORY_NAMESPACE) get pvc -o name | grep -i langfuse"
+	@echo
+	@echo "# Delete the leftover Secrets (old Langfuse credentials and encryption keys):"
+	@echo "kubectl -n $(FACTORY_NAMESPACE) delete secret \$$(kubectl -n $(FACTORY_NAMESPACE) get secret -o name | grep -i langfuse | cut -d/ -f2)"
+	@echo
+	@echo "# Delete the leftover PVCs (all old Langfuse traces and metadata, 5 GiB):"
+	@echo "kubectl -n $(FACTORY_NAMESPACE) delete pvc \$$(kubectl -n $(FACTORY_NAMESPACE) get pvc -o name | grep -i langfuse | cut -d/ -f2)"
+	@echo
+	@echo "# Tempo's own volume (storage-tempo-0) is untouched by the commands above."
 
 dev-up:
 	colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.34.3+k3s1 --kubernetes-disable=traefik

@@ -314,21 +314,33 @@ bound instead of claiming the completion is absent.
 
 When `GRAFANA_URL` is set, the comment also links the run's trace. The same
 log carries `agentarch-run: trace <trace_id> span <span_id>`, so the link opens
-Grafana Explore on the provisioned Tempo datasource with the trace-id query,
-`<GRAFANA_URL>/explore?left=…{ trace:id = "<trace_id>" }…`. The link comes from
-the head read, so a long log cannot push the trace line out of the tail. With
-the variable unset the comment omits the link rather than guessing an address;
-it also omits the link when the log has no trace line.
+Grafana Explore on the provisioned Tempo datasource in the trace-by-id mode,
+`<GRAFANA_URL>/explore?left=…"query":"<trace_id>","queryType":"traceId"…`.
+Trace-by-id reads the trace regardless of the Explore time range, unlike a
+TraceQL search, which is bounded by it; the range is still set to `now-72h` to
+match retention. The link comes from the head read, so a long log cannot push
+the trace line out of the tail. With `GRAFANA_URL` unset the comment omits the
+link rather than guessing an address; it also omits the link when the log has
+no trace line. The same trace id is on the run response as `trace_id`
+(stub-model runs), so a caller that never sees the card can still open it.
 
-The trace therefore holds what the run was asked and what it answered: the card
-text in `gen_ai.prompt` and the model output in `gen_ai.completion`. Anyone with
-access to this Grafana's Tempo datasource can read that content; the deployment
-decides who that is through Grafana authentication and datasource access.
-Redaction replaces key-shaped strings (`sk-`, `sk_`) in prompt, completion, and
-tool arguments, and nothing else, so a secret pasted into a card or emitted by a
+The trace holds what the stub-model runner was given and what it read back:
+`gen_ai.prompt` is `AGENTARCH_INSTRUCTIONS`, the agent definition's resolved
+instructions, not the card body (the card text travels as `RunRequest.Task` and
+the stub runner does not send it). `gen_ai.completion` is the whole LiteLLM
+response envelope, not only the answer text. Anyone with access to this
+Grafana's Tempo datasource can read that content; the deployment decides who
+that is through Grafana authentication and datasource access. Redaction
+replaces key-shaped strings (`sk-`, `sk_`) in prompt, completion, and tool
+arguments, and nothing else, so a secret pasted into a card or emitted by a
 model is stored in clear. Retention is the deployment's setting
-(`tempo.retention`, `72h` in the local profile); the content lives as long as the
-deployment keeps it.
+(`tempo.tempo.retention`, `72h` in the local profile; the bare `tempo.retention`
+key is silently ignored); the content lives as long as the deployment keeps it.
+
+A coding run is out of scope for these claims: its harness
+(`runtimes/coding/entrypoint/`) emits no `agentarch.run` span and prints no
+trace line, so it has no trace, no `trace_id`, and no card link. Its diff and
+pull request are still in the comment and the run record.
 
 The artifact is best effort and never fails the handoff. If the log cannot be
 read, is empty, or carries no parseable completion, the comment still posts its
@@ -473,7 +485,7 @@ The eleven checks, in order:
 | 3 | The pod log shows a completion through the gateway | `agentarch-run: calling http://agentgateway...`; completion content, model, token usage; the trace and span ids the pod announced; `agentarch-run-span:` |
 | 4 | `GET` walked `pending → running → succeeded` | status timeline, `pod_name`, null `error` |
 | 5 | The key is gone and a second revoke returns 204 | first and second revoke `204`; `/key/info` `status=deleted`; `/v1/models` `401` |
-| 6 | The run's own trace is sliceable by five dimensions; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, prompt and completion, LiteLLM spans in the same trace, and the Tempo trace read by id carrying all five; then a synthetic fake-key span read back from Tempo with `[REDACTED]` |
+| 6 | The run's own trace carries its dimensions and content; five TraceQL filters select it; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, prompt equal to `AGENTARCH_INSTRUCTIONS`, a completion that decodes to non-empty choice content, LiteLLM spans in the same trace, five TraceQL searches that each return the trace, both generations-panel queries with `trace_id` set and unset, then a synthetic fake-key span read back from Tempo with `[REDACTED]` |
 | 7 | Eight handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no Secret: error names `Secret control-plane/agentarch-board-ws-nosecret`; a pre-pinning run with no ConfigMap: the fallback error names `ConfigMap control-plane/agentarch-board-ws-unconfigured`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
 | 8 | A bad definition names its file and field; an undefined agent is rejected before a Sandbox | validator and sync exit 1 naming `unknown_field`; the pointer digest is unchanged; create returns `422` naming the agent, the snapshot, and its version, and the Sandbox count does not change |
 | 9 | A run without `model` uses the agent's default and records `model_source=agent` | `config_version` equals the pointer digest; the pod carries `AGENTARCH_MODEL=deepseek-flash`, `AGENTARCH_CONFIG_VERSION`, `AGENTARCH_INSTRUCTIONS`, and `AGENTARCH_SKILLS`; the read echoes `model_source=agent` |
@@ -509,8 +521,12 @@ Check 6 has two parts, and they use two different traces on purpose:
 
 - **The run's own trace.** The run pod emits an `agentarch.run` span with the four
   run identifiers, the key alias, the model, the run id, the prompt, the
-  completion, and the usage it read. The check reads that trace from Tempo's
-  HTTP API by the id the pod logged and asserts every dimension and the usage.
+  completion, and the usage it read. The prompt is `AGENTARCH_INSTRUCTIONS` and
+  the completion is the LiteLLM response envelope; the check requires the exact
+  instruction text and a decoded choice with non-empty content. The check reads
+  that trace from Tempo's HTTP API by the id the pod logged and asserts every
+  dimension and the usage. It also executes both generations-dashboard queries
+  against that trace, with the `trace_id` variable set and unset.
   It counts LiteLLM spans in the same trace that carry the alias, which only
   holds if the runner's `traceparent` survived agentgateway. The trace read by
   id carries the promise's five dimensions: workspace, project, agent, model
