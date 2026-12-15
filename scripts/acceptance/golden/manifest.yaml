@@ -3,7 +3,7 @@ schema: 1
 name: golden-set-2026-12
 
 model: deepseek-flash
-image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:bcd95b8e2b9a59bfbec9dac23a344e5b27d57de86cf148b722319cc4d461ddfe
+image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:d576e3660511276677ecc6da96c4d62eed5ccd1fd20bb1c0e725e839483e4e99
 agent: implementation
 workspace: golden
 repository: golden/fixture
