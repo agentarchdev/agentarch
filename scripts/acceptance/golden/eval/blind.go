@@ -26,12 +26,13 @@ type BlindingSummary struct {
 // SealedSample maps an opaque sample id back to its run and arm. It lives
 // outside grading/ and must not be shown to the grader until answers are in.
 type SealedSample struct {
-	SampleID string `json:"sample_id"`
-	CardID   string `json:"card_id"`
-	RunID    string `json:"run_id"`
-	Arm      string `json:"arm"`
-	Group    string `json:"group"`
-	Split    string `json:"split"`
+	SampleID   string `json:"sample_id"`
+	CardID     string `json:"card_id"`
+	RunID      string `json:"run_id"`
+	Arm        string `json:"arm"`
+	Group      string `json:"group"`
+	Split      string `json:"split"`
+	Repetition int    `json:"repetition,omitempty"`
 }
 
 // SealedMapping is the complete mapping for one sweep.
@@ -75,6 +76,14 @@ sheet is complete.
 - ` + "`failed`" + `: the diff failed the gate (usually a broken build).
 - ` + "`unknown`" + `: the run stopped before a gate result; the packet says so
   in the diff section.
+
+A gate failure is never ` + "`accepted`" + `. Grade it ` + "`wrong`" + ` with defect
+class ` + "`broken build`" + ` when compilation or existing tests fail and the diff
+cannot be rescued by a small fix. Grade it ` + "`changes_requested`" + ` with defect
+class ` + "`broken build`" + ` only when the direction is otherwise right and a small
+fix would make the gate pass. A missing model change that merely omits the
+requested work is ` + "`wrong`" + ` with an appropriate defect class, not a gate
+failure.
 
 ## After grading
 
@@ -185,6 +194,7 @@ func GenerateBlindPacket(bundle *Bundle, outputDir string) (BlindingSummary, err
 			mapping = append(mapping, SealedSample{
 				SampleID: sampleID, CardID: record.CardID, RunID: record.RunID,
 				Arm: record.Arm, Group: record.Group, Split: record.Split,
+				Repetition: record.Repetition,
 			})
 			sheet = append(sheet, answerRow{SampleID: sampleID, CardID: record.CardID})
 		}
@@ -325,6 +335,9 @@ func leakTerms(bundle *Bundle, records []RunRecord) []string {
 	}
 	for _, record := range records {
 		terms = append(terms, record.RunID)
+		if record.WrapperRunID != "" {
+			terms = append(terms, record.WrapperRunID)
+		}
 		if record.Markers.Branch != "" {
 			terms = append(terms, record.Markers.Branch)
 		}

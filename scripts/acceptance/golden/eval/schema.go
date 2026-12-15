@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -157,10 +158,17 @@ type Bundle struct {
 	Lessons map[string][]LessonFixture
 }
 
+const (
+	// evaluationStage is the stage the platform selector sees for a coding
+	// run. The frozen fixture lessons target this stage.
+	evaluationStage = "in_progress"
+)
+
 var (
 	idPattern       = regexp.MustCompile(`^G-[0-9]{2}$`)
 	commitPattern   = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	imagePattern    = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+	opaqueIDPattern = regexp.MustCompile(`^golden-[0-9a-f]{16}$`)
 	allowedGroups   = map[string]bool{"test-only": true, "bug-fix": true, "feature-edge": true, "refactor": true}
 	allowedSplits   = map[string]bool{"train": true, "held-out": true}
 	allowedArmNames = map[string]bool{"off": true, "on": true, "negative": true}
@@ -613,35 +621,99 @@ func (b *Bundle) Validate() error {
 			add("lesson text length differs by more than 25%%: on=%d negative=%d", onTotal, negTotal)
 		}
 	}
+	now := time.Now().UTC()
+	for _, arm := range []string{"on", "negative"} {
+		if len(b.Lessons[arm]) == 0 {
+			continue
+		}
+		if _, err := b.SelectLessons(arm, now); err != nil {
+			add("%s selector: %v", arm, err)
+		}
+	}
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))
 	}
 	return nil
 }
 
-// SerializeLessons builds the JSON value the wrapper reads from
-// AGENTARCH_LESSONS for an arm. The off arm serializes as an empty string.
-func (b *Bundle) SerializeLessons(arm string) (string, error) {
+func (f LessonFixture) platformLesson() lesson.Lesson {
+	return lesson.Lesson{
+		ID: f.ID, Workspace: f.Workspace, Role: f.Role, Trigger: f.Trigger,
+		AppliesTo: f.AppliesTo, Sources: f.Sources, Text: f.Text,
+		CreatedAt: f.CreatedAt, ExpiresAt: f.ExpiresAt, Author: f.Author,
+		Supersedes: f.Supersedes, Digest: f.Digest,
+	}
+}
+
+// SelectLessons runs the platform's real selector for the evaluation role and
+// stage over one arm's frozen lessons. It fails closed if the selector drops
+// any approved fixture lesson, so the evaluated arm cannot silently shrink.
+func (b *Bundle) SelectLessons(arm string, now time.Time) ([]lesson.Selected, error) {
 	if arm == "off" {
-		return "", nil
+		return nil, nil
 	}
 	items, ok := b.Lessons[arm]
 	if !ok {
-		return "", fmt.Errorf("unknown lesson arm %q", arm)
+		return nil, fmt.Errorf("unknown lesson arm %q", arm)
+	}
+	lessons := make([]lesson.Lesson, 0, len(items))
+	for _, item := range items {
+		lessons = append(lessons, item.platformLesson())
+	}
+	selection := lesson.Select(lesson.Input{
+		Lessons: lessons,
+		Role:    b.Manifest.Agent,
+		Stage:   evaluationStage,
+		Now:     now,
+	})
+	if len(selection.Lessons) != len(items) {
+		parts := make([]string, 0, len(selection.Dropped))
+		for _, dropped := range selection.Dropped {
+			detail := dropped.Rule
+			if dropped.Detail != "" {
+				detail += " (" + dropped.Detail + ")"
+			}
+			parts = append(parts, dropped.ID+": "+detail)
+		}
+		return nil, fmt.Errorf("arm %s selector selected %d of %d frozen lessons; dropped: %s", arm, len(selection.Lessons), len(items), strings.Join(parts, "; "))
+	}
+	return selection.Lessons, nil
+}
+
+// SerializeLessons builds the JSON value the wrapper reads from
+// AGENTARCH_LESSONS for an arm. The off arm serializes as an empty string.
+// The on and negative arms are selected through internal/lesson.Select with
+// the evaluation role and stage, then rendered in the wrapper's flat shape.
+func (b *Bundle) SerializeLessons(arm string) (string, error) {
+	selected, err := b.SelectLessons(arm, time.Now().UTC())
+	if err != nil {
+		return "", err
+	}
+	if arm == "off" {
+		return "", nil
 	}
 	type payload struct {
 		ID         string `json:"id"`
 		ReviewedBy string `json:"reviewed_by"`
 		Text       string `json:"text"`
 	}
-	out := make([]payload, 0, len(items))
+	out := make([]payload, 0, len(selected))
 	total := 0
-	for _, item := range items {
-		if total+len([]rune(item.Text)) > 4000 {
+	for _, chosen := range selected {
+		text := chosen.Text
+		if total+len([]rune(text)) > 4000 {
 			return "", fmt.Errorf("arm %s lessons exceed the wrapper's 4000-character total", arm)
 		}
-		total += len([]rune(item.Text))
-		out = append(out, payload{ID: item.ID, ReviewedBy: item.ReviewedBy, Text: item.Text})
+		total += len([]rune(text))
+		reviewedBy := chosen.Ref.ReviewedBy
+		if reviewedBy == "" && len(chosen.Lesson.Sources) > 0 {
+			reviewedBy = chosen.Lesson.Sources[0].ReviewedBy
+		}
+		id := chosen.Ref.ID
+		if id == "" {
+			id = chosen.Lesson.ID
+		}
+		out = append(out, payload{ID: id, ReviewedBy: reviewedBy, Text: text})
 	}
 	raw, err := json.Marshal(out)
 	if err != nil {
@@ -652,13 +724,20 @@ func (b *Bundle) SerializeLessons(arm string) (string, error) {
 
 // RunSpec is one planned evaluation run.
 type RunSpec struct {
-	RunID      string
-	CardID     string
-	Group      string
-	Split      string
-	Arm        string
-	Repetition int
-	OrderIndex int
+	// RunID is the host-side unique id for artifacts, containers and keys. It
+	// is opaque and never reaches the model.
+	RunID string
+	// WrapperRunID is the opaque, arm-neutral id the wrapper sees as
+	// AGENTARCH_RUN_ID and embeds in its branch name. It is shared across the
+	// arms of the same card and repetition so model-visible inputs differ only
+	// by the lessons.
+	WrapperRunID string
+	CardID       string
+	Group        string
+	Split        string
+	Arm          string
+	Repetition   int
+	OrderIndex   int
 }
 
 // Plan is the expanded, deterministically ordered run matrix.
@@ -702,13 +781,17 @@ func (b *Bundle) Expand() (Plan, error) {
 		}
 		for _, arm := range arms {
 			for rep := 1; rep <= m.Matrix.Repetitions; rep++ {
+				repText := strconv.Itoa(rep)
 				spec := RunSpec{
-					RunID:      fmt.Sprintf("golden-%s-%s-r%02d", card.ID, arm, rep),
-					CardID:     card.ID,
-					Group:      card.Group,
-					Split:      card.Split,
-					Arm:        arm,
-					Repetition: rep,
+					// The host-side id is unique per planned run and does not
+					// spell out the card, arm or repetition.
+					RunID:        opaqueID("run", m.Runtime.OrderSeed, card.ID, arm, repText),
+					WrapperRunID: opaqueID("wrapper", m.Runtime.OrderSeed, card.ID, repText),
+					CardID:       card.ID,
+					Group:        card.Group,
+					Split:        card.Split,
+					Arm:          arm,
+					Repetition:   rep,
 				}
 				runs = append(runs, spec)
 				counts.ByArm[arm]++
@@ -756,16 +839,40 @@ func (b *Bundle) Expand() (Plan, error) {
 
 func validatePlan(runs []RunSpec) error {
 	seen := make(map[string]bool, len(runs))
+	wrappers := make(map[string]bool)
 	for _, run := range runs {
 		if seen[run.RunID] {
 			return fmt.Errorf("duplicate run id %s", run.RunID)
 		}
 		seen[run.RunID] = true
-		if strings.ContainsAny(run.RunID, " /\t\n") {
-			return fmt.Errorf("run id %q contains whitespace or slash", run.RunID)
+		if !opaqueIDPattern.MatchString(run.RunID) {
+			return fmt.Errorf("run id %q is not an opaque golden id", run.RunID)
 		}
+		if !opaqueIDPattern.MatchString(run.WrapperRunID) {
+			return fmt.Errorf("wrapper run id %q is not an opaque golden id", run.WrapperRunID)
+		}
+		if strings.Contains(run.WrapperRunID, run.Arm) || strings.Contains(run.WrapperRunID, run.CardID) {
+			return fmt.Errorf("wrapper run id %q exposes its card or arm", run.WrapperRunID)
+		}
+		wrappers[run.WrapperRunID] = true
+	}
+	if len(wrappers) == 0 && len(runs) > 0 {
+		return errors.New("plan has no wrapper run ids")
 	}
 	return nil
+}
+
+// opaqueID derives a short deterministic opaque identifier from a domain and
+// its parts. The hex digest hides the card, arm and repetition while keeping
+// plan expansion reproducible for a fixed seed.
+func opaqueID(domain string, parts ...string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(domain))
+	for _, part := range parts {
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(part))
+	}
+	return "golden-" + hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // CardByID returns the card with the given id.

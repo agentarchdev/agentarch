@@ -508,13 +508,29 @@ func FormatReportMarkdown(report Report) string {
 	b.WriteString("\n## Per-card results\n\n")
 	b.WriteString("| Card | Group | Split | Graded off/on/negative | Rates off/on/negative |\n| --- | --- | --- | --- | --- |\n")
 	for _, card := range report.PerCard {
-		fmt.Fprintf(&b, "| %s | %s | %s | %d/%d/%d | %.3f/%.3f/%.3f |\n", card.CardID, card.Group, card.Split,
-			card.Graded["off"], card.Graded["on"], card.Graded["negative"],
-			card.Rates["off"], card.Rates["on"], card.Rates["negative"])
+		fmt.Fprintf(&b, "| %s | %s | %s | %s/%s/%s | %s/%s/%s |\n", card.CardID, card.Group, card.Split,
+			formatCardGraded(card, "off"), formatCardGraded(card, "on"), formatCardGraded(card, "negative"),
+			formatCardRate(card, "off"), formatCardRate(card, "on"), formatCardRate(card, "negative"))
 	}
 	b.WriteString("\n## Limits of this result\n\n")
 	b.WriteString(ReportLimits + "\n")
 	return b.String()
+}
+
+func formatCardGraded(card CardPaired, arm string) string {
+	graded, ok := card.Graded[arm]
+	if !ok {
+		return "-"
+	}
+	return strconv.Itoa(graded)
+}
+
+func formatCardRate(card CardPaired, arm string) string {
+	graded, ok := card.Graded[arm]
+	if !ok || graded == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.3f", card.Rates[arm])
 }
 
 func formatDefects(defects map[string]int) string {

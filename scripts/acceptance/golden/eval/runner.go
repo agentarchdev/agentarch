@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // ContainerSpec is one invocation of the coding-harness runtime.
@@ -136,14 +137,17 @@ type Runner struct {
 
 // Summary is the result of a sweep or pilot execution.
 type Summary struct {
-	Planned      int      `json:"planned"`
-	Completed    int      `json:"completed"`
-	Skipped      int      `json:"skipped"`
-	Failed       int      `json:"failed"`
-	SpentUSD     float64  `json:"spent_usd"`
-	BudgetHit    bool     `json:"budget_hit"`
-	Committed    []string `json:"committed,omitempty"`
-	ArtifactsDir string   `json:"artifacts_dir"`
+	Planned           int               `json:"planned"`
+	Completed         int               `json:"completed"`
+	Skipped           int               `json:"skipped"`
+	Failed            int               `json:"failed"`
+	SpentUSD          float64           `json:"spent_usd"`
+	BudgetHit         bool              `json:"budget_hit"`
+	ModelDrift        bool              `json:"model_drift,omitempty"`
+	FingerprintBefore *ModelFingerprint `json:"fingerprint_before,omitempty"`
+	FingerprintAfter  *ModelFingerprint `json:"fingerprint_after,omitempty"`
+	Committed         []string          `json:"committed,omitempty"`
+	ArtifactsDir      string            `json:"artifacts_dir"`
 }
 
 // FilterPlan narrows an expanded plan for the approved pilot or a partial run.
@@ -172,7 +176,27 @@ func FilterPlan(plan Plan, cardIDs []string, repetitions, maxRuns int) []RunSpec
 	return out
 }
 
+type spendRow struct {
+	RunID      string  `json:"run_id"`
+	CardID     string  `json:"card_id"`
+	Arm        string  `json:"arm"`
+	SpendUSD   float64 `json:"spend_usd"`
+	DurationMS int64   `json:"duration_ms"`
+}
+
+func recordSpendRow(record RunRecord) spendRow {
+	return spendRow{
+		RunID: record.RunID, CardID: record.CardID, Arm: record.Arm,
+		SpendUSD: record.SpendUSD, DurationMS: record.DurationMS,
+	}
+}
+
 // Execute runs the filtered plan with the manifest's concurrency and sweep cap.
+// Existing records in the output directory are loaded first so a resumed
+// sweep counts their spend and retains their spend rows. Before a run starts,
+// its per-run cap is reserved; a run starts only if the already-spent total,
+// in-flight reservations and its cap fit under the sweep cap. The LiteLLM
+// model fingerprint is recorded before and after, and a change aborts.
 func (r *Runner) Execute(ctx context.Context, runs []RunSpec) (Summary, error) {
 	if r.Bundle == nil {
 		return Summary{}, errors.New("runner has no bundle")
@@ -193,85 +217,144 @@ func (r *Runner) Execute(ctx context.Context, runs []RunSpec) (Summary, error) {
 		return Summary{}, err
 	}
 	summary := Summary{Planned: len(runs), ArtifactsDir: r.OutputDir}
+
+	// Resume state: every record already in the output directory contributes
+	// to the lifetime sweep spend and stays in spend.json.
+	existingRecords, err := loadRecords(r.OutputDir)
+	if err != nil {
+		return summary, err
+	}
+	existingByRun := make(map[string]RunRecord, len(existingRecords))
+	spendRows := make([]spendRow, 0, len(existingRecords)+len(runs))
+	spent := 0.0
+	for _, record := range existingRecords {
+		existingByRun[record.RunID] = record
+		spendRows = append(spendRows, recordSpendRow(record))
+		spent += record.SpendUSD
+	}
+	toRun := make([]RunSpec, 0, len(runs))
+	for _, run := range runs {
+		if _, exists := existingByRun[run.RunID]; exists && !r.Force {
+			summary.Skipped++
+			continue
+		}
+		toRun = append(toRun, run)
+	}
+
+	var before, after *ModelFingerprint
+	if fingerprinter, ok := r.Keys.(Fingerprinter); ok {
+		fingerprint, err := fingerprinter.Fingerprint(ctx, r.Bundle.Manifest.Model)
+		if err != nil {
+			return summary, fmt.Errorf("read LiteLLM fingerprint before sweep: %w", err)
+		}
+		before = &fingerprint
+		summary.FingerprintBefore = before
+	}
+
 	concurrency := r.Bundle.Manifest.Runtime.Concurrency
 	if concurrency <= 0 {
 		concurrency = 1
 	}
-	if concurrency > len(runs) {
-		concurrency = len(runs)
+	if concurrency > len(toRun) {
+		concurrency = len(toRun)
 	}
-	if concurrency == 0 {
-		return summary, nil
-	}
-	type result struct {
-		record RunRecord
-		err    error
-	}
-	jobs := make(chan RunSpec)
-	results := make(chan result, len(runs))
-	var wg sync.WaitGroup
-	var budgetMu sync.Mutex
-	spent := 0.0
 	budgetHit := false
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for run := range jobs {
-				budgetMu.Lock()
-				hit := budgetHit || spent >= r.Bundle.Manifest.Limits.SweepBudgetUSD
-				if hit {
-					budgetHit = true
-				}
-				budgetMu.Unlock()
-				if hit {
-					results <- result{err: errBudgetExceeded, record: RunRecord{RunID: run.RunID}}
-					continue
-				}
-				record, err := r.runOne(ctx, run)
-				if err == nil && !record.Skipped {
+	if concurrency > 0 {
+		type result struct {
+			record RunRecord
+			err    error
+		}
+		jobs := make(chan RunSpec)
+		results := make(chan result, len(toRun))
+		var wg sync.WaitGroup
+		var budgetMu sync.Mutex
+		reserved := 0.0
+		perRunCap := r.Bundle.Manifest.Limits.PerRunBudgetUSD
+		sweepCap := r.Bundle.Manifest.Limits.SweepBudgetUSD
+		for i := 0; i < concurrency; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for run := range jobs {
 					budgetMu.Lock()
-					spent += record.SpendUSD
+					// Reserve the full per-run cap before starting, so
+					// concurrent lanes cannot collectively cross the sweep cap.
+					if budgetHit || spent+reserved+perRunCap > sweepCap+1e-9 {
+						budgetHit = true
+						budgetMu.Unlock()
+						results <- result{err: errBudgetExceeded, record: RunRecord{RunID: run.RunID}}
+						continue
+					}
+					reserved += perRunCap
 					budgetMu.Unlock()
+					record, err := r.runOne(ctx, run)
+					budgetMu.Lock()
+					reserved -= perRunCap
+					if err == nil && !record.Skipped {
+						spent += record.SpendUSD
+					}
+					budgetMu.Unlock()
+					results <- result{record: record, err: err}
 				}
-				results <- result{record: record, err: err}
+			}()
+		}
+		go func() {
+			for _, run := range toRun {
+				jobs <- run
 			}
+			close(jobs)
+			wg.Wait()
+			close(results)
 		}()
+		var records []RunRecord
+		for item := range results {
+			if errors.Is(item.err, errBudgetExceeded) {
+				summary.Skipped++
+				continue
+			}
+			if item.err != nil {
+				summary.Failed++
+				continue
+			}
+			if item.record.Skipped {
+				summary.Skipped++
+				continue
+			}
+			summary.Completed++
+			if item.record.Outcome == "succeeded" {
+				summary.Committed = append(summary.Committed, item.record.RunID)
+			}
+			records = append(records, item.record)
+		}
+		sort.Slice(records, func(i, j int) bool { return records[i].OrderIndex < records[j].OrderIndex })
+		for _, record := range records {
+			spendRows = append(spendRows, recordSpendRow(record))
+		}
+		budgetMu.Lock()
+		summary.BudgetHit = budgetHit
+		budgetMu.Unlock()
 	}
-	go func() {
-		for _, run := range runs {
-			jobs <- run
-		}
-		close(jobs)
-		wg.Wait()
-		close(results)
-	}()
-	var records []RunRecord
-	for item := range results {
-		if errors.Is(item.err, errBudgetExceeded) {
-			summary.Skipped++
-			continue
-		}
-		if item.err != nil {
-			summary.Failed++
-			continue
-		}
-		if item.record.Skipped {
-			summary.Skipped++
-			continue
-		}
-		summary.Completed++
-		if item.record.Outcome == "succeeded" {
-			summary.Committed = append(summary.Committed, item.record.RunID)
-		}
-		records = append(records, item.record)
-	}
-	sort.Slice(records, func(i, j int) bool { return records[i].OrderIndex < records[j].OrderIndex })
+	sort.SliceStable(spendRows, func(i, j int) bool { return spendRows[i].RunID < spendRows[j].RunID })
 	summary.SpentUSD = spent
-	budgetMu.Lock()
-	summary.BudgetHit = budgetHit
-	budgetMu.Unlock()
-	if err := r.writeSpend(records, summary); err != nil {
+
+	if fingerprinter, ok := r.Keys.(Fingerprinter); ok {
+		fingerprint, err := fingerprinter.Fingerprint(ctx, r.Bundle.Manifest.Model)
+		if err != nil {
+			summary.FingerprintBefore = before
+			_ = r.writeSpend(spendRows, summary, before, nil)
+			return summary, fmt.Errorf("read LiteLLM fingerprint after sweep: %w", err)
+		}
+		after = &fingerprint
+		summary.FingerprintAfter = after
+		summary.ModelDrift = before != nil && !before.Equal(*after)
+	}
+	if summary.ModelDrift {
+		// Persist the observed before/after pair before returning the drift
+		// error so the operator can see what changed.
+		_ = r.writeSpend(spendRows, summary, before, after)
+		return summary, fmt.Errorf("LiteLLM model configuration drifted during sweep: before=%+v after=%+v", *before, *after)
+	}
+	if err := r.writeSpend(spendRows, summary, before, after); err != nil {
 		return summary, err
 	}
 	return summary, nil
@@ -297,26 +380,15 @@ func (r *Runner) writeMatrix(runs []RunSpec) error {
 	return os.WriteFile(filepath.Join(r.OutputDir, "matrix.json"), append(raw, '\n'), 0o644)
 }
 
-func (r *Runner) writeSpend(records []RunRecord, summary Summary) error {
-	type row struct {
-		RunID      string  `json:"run_id"`
-		CardID     string  `json:"card_id"`
-		Arm        string  `json:"arm"`
-		SpendUSD   float64 `json:"spend_usd"`
-		DurationMS int64   `json:"duration_ms"`
-	}
-	rows := make([]row, 0, len(records))
-	for _, record := range records {
-		rows = append(rows, row{
-			RunID: record.RunID, CardID: record.CardID, Arm: record.Arm,
-			SpendUSD: record.SpendUSD, DurationMS: record.DurationMS,
-		})
-	}
+func (r *Runner) writeSpend(rows []spendRow, summary Summary, before, after *ModelFingerprint) error {
 	payload := map[string]any{
-		"total_usd":  summary.SpentUSD,
-		"runs":       rows,
-		"budget_hit": summary.BudgetHit,
-		"cap_usd":    r.Bundle.Manifest.Limits.SweepBudgetUSD,
+		"total_usd":                summary.SpentUSD,
+		"runs":                     rows,
+		"budget_hit":               summary.BudgetHit,
+		"cap_usd":                  r.Bundle.Manifest.Limits.SweepBudgetUSD,
+		"model_drift":              summary.ModelDrift,
+		"model_fingerprint_before": before,
+		"model_fingerprint_after":  after,
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -328,36 +400,38 @@ func (r *Runner) writeSpend(records []RunRecord, summary Summary) error {
 // RunRecord is the sealed record of one run. It is the source for blinding and
 // reporting and must never be shown to the grader unredacted.
 type RunRecord struct {
-	Schema             int             `json:"schema"`
-	RunID              string          `json:"run_id"`
-	CardID             string          `json:"card_id"`
-	Group              string          `json:"group"`
-	Split              string          `json:"split"`
-	Arm                string          `json:"arm"`
-	Repetition         int             `json:"repetition"`
-	OrderIndex         int             `json:"order_index"`
-	Model              string          `json:"model"`
-	Image              string          `json:"image"`
-	BaseCommit         string          `json:"base_commit"`
-	StartedAt          string          `json:"started_at"`
-	DurationMS         int64           `json:"duration_ms"`
-	ExitCode           int             `json:"exit_code"`
-	TimedOut           bool            `json:"timed_out"`
-	Outcome            string          `json:"outcome"`
-	GateStatus         string          `json:"gate_status"`
-	Markers            Markers         `json:"markers"`
-	LessonsInjected    []string        `json:"lessons_injected"`
-	TaskSHA256         string          `json:"task_sha256,omitempty"`
-	TaskBytes          int             `json:"task_bytes,omitempty"`
-	SpendUSD           float64         `json:"spend_usd"`
-	SpendError         string          `json:"spend_error,omitempty"`
-	DiffSHA256         string          `json:"diff_sha256,omitempty"`
-	DiffBytes          int             `json:"diff_bytes"`
-	GitHubAPI          string          `json:"github_api"`
-	FakeGitHubRequests []GitHubRequest `json:"fake_github_requests"`
-	RealGitHubBlocked  bool            `json:"real_github_blocked"`
-	Error              string          `json:"error,omitempty"`
-	Skipped            bool            `json:"skipped,omitempty"`
+	Schema              int             `json:"schema"`
+	RunID               string          `json:"run_id"`
+	WrapperRunID        string          `json:"wrapper_run_id,omitempty"`
+	CardID              string          `json:"card_id"`
+	Group               string          `json:"group"`
+	Split               string          `json:"split"`
+	Arm                 string          `json:"arm"`
+	Repetition          int             `json:"repetition"`
+	OrderIndex          int             `json:"order_index"`
+	Model               string          `json:"model"`
+	Image               string          `json:"image"`
+	BaseCommit          string          `json:"base_commit"`
+	StartedAt           string          `json:"started_at"`
+	DurationMS          int64           `json:"duration_ms"`
+	ExitCode            int             `json:"exit_code"`
+	TimedOut            bool            `json:"timed_out"`
+	Outcome             string          `json:"outcome"`
+	GateStatus          string          `json:"gate_status"`
+	Markers             Markers         `json:"markers"`
+	LessonsInjected     []string        `json:"lessons_injected"`
+	TaskSHA256          string          `json:"task_sha256,omitempty"`
+	TaskBytes           int             `json:"task_bytes,omitempty"`
+	PromptTokenEstimate int             `json:"prompt_token_estimate,omitempty"`
+	SpendUSD            float64         `json:"spend_usd"`
+	SpendError          string          `json:"spend_error,omitempty"`
+	DiffSHA256          string          `json:"diff_sha256,omitempty"`
+	DiffBytes           int             `json:"diff_bytes"`
+	GitHubAPI           string          `json:"github_api"`
+	FakeGitHubRequests  []GitHubRequest `json:"fake_github_requests"`
+	RealGitHubBlocked   bool            `json:"real_github_blocked"`
+	Error               string          `json:"error,omitempty"`
+	Skipped             bool            `json:"skipped,omitempty"`
 }
 
 // Markers are the machine-readable lines the wrapper prints.
@@ -492,6 +566,7 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 	record := RunRecord{
 		Schema:          1,
 		RunID:           spec.RunID,
+		WrapperRunID:    spec.WrapperRunID,
 		CardID:          spec.CardID,
 		Group:           card.Group,
 		Split:           card.Split,
@@ -533,6 +608,7 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 		sum := sha256.Sum256(task)
 		record.TaskSHA256 = hex.EncodeToString(sum[:])
 		record.TaskBytes = len(task)
+		record.PromptTokenEstimate = estimatePromptTokens(string(task))
 		_ = os.WriteFile(filepath.Join(runDir, "task.md"), task, 0o600)
 	}
 	committed, working, status := captureDiffs(ctx, origin, workDir, baseCommit, record.Markers.Branch)
@@ -564,7 +640,8 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 
 func (r *Runner) infrastructureFailure(runDir string, spec RunSpec, card Card, cause error) (RunRecord, error) {
 	record := RunRecord{
-		Schema: 1, RunID: spec.RunID, CardID: spec.CardID, Group: card.Group,
+		Schema: 1, RunID: spec.RunID, WrapperRunID: spec.WrapperRunID,
+		CardID: spec.CardID, Group: card.Group,
 		Split: card.Split, Arm: spec.Arm, Repetition: spec.Repetition,
 		OrderIndex: spec.OrderIndex, Model: r.Bundle.Manifest.Model,
 		Image: r.Bundle.Manifest.Image, BaseCommit: r.Bundle.Manifest.Fixture.BaseCommit,
@@ -590,7 +667,9 @@ func writeRecord(path string, record RunRecord) error {
 
 func buildRunEnv(m Manifest, card Card, spec RunSpec, key, lessonsJSON, githubBase, cardURL string) []string {
 	values := map[string]string{
-		"AGENTARCH_RUN_ID":          spec.RunID,
+		// WrapperRunID is arm-neutral and opaque; the internal RunID never
+		// reaches the wrapper, prompt or harness environment.
+		"AGENTARCH_RUN_ID":          spec.WrapperRunID,
 		"AGENTARCH_WORKSPACE":       m.Workspace,
 		"AGENTARCH_AGENT":           m.Agent,
 		"AGENTARCH_REPOSITORY":      m.Repository,
@@ -620,6 +699,33 @@ func buildRunEnv(m Manifest, card Card, spec RunSpec, key, lessonsJSON, githubBa
 		env = append(env, name+"="+values[name])
 	}
 	return env
+}
+
+// RunEnv returns the wrapper environment for one planned run, built through
+// the same path the runner uses. Tests use it to render actual wrapper task
+// files from runner-generated specs without starting a container.
+func RunEnv(b *Bundle, spec RunSpec, key, githubBase string) ([]string, error) {
+	card, ok := b.CardByID(spec.CardID)
+	if !ok {
+		return nil, fmt.Errorf("run %s names unknown card %s", spec.RunID, spec.CardID)
+	}
+	lessonsJSON, err := b.SerializeLessons(spec.Arm)
+	if err != nil {
+		return nil, err
+	}
+	cardURL := strings.TrimRight(b.Manifest.CardURLPrefix, "/") + "/" + spec.CardID
+	return buildRunEnv(b.Manifest, card, spec, key, lessonsJSON, githubBase, cardURL), nil
+}
+
+// estimatePromptTokens is a deterministic planning estimate for a task file,
+// roughly four Unicode characters per model token. The measured value in the
+// pilot replaces this heuristic in the report.
+func estimatePromptTokens(text string) int {
+	runes := utf8.RuneCountInString(text)
+	if runes == 0 {
+		return 0
+	}
+	return (runes + 3) / 4
 }
 
 func localGitHub(m Manifest, base string) bool {
@@ -652,9 +758,17 @@ func lessonIDsFromJSON(raw string) []string {
 	return ids
 }
 
+// classifyOutcome maps one finished container to an outcome and gate status.
+// Success is marker-based only when the process exits zero with the wrapper's
+// result marker. Gate failure is a heuristic: the wrapper prints
+// "gate failed:" for a failed gate and the fake harness uses "run gate:".
+// There is no structured gate marker today, so a non-gate failure whose log
+// happens to carry those phrases could still be classified as gate_failed;
+// the pilot logs are checked to confirm the classification.
 func classifyOutcome(record RunRecord, out RunOutput) (string, string) {
 	logs := strings.ToLower(string(out.Stdout) + "\n" + string(out.Stderr))
-	gateMentioned := strings.Contains(logs, "gate") || strings.Contains(logs, "make verify") || strings.Contains(logs, "go build")
+	gateMentioned := strings.Contains(logs, "coding harness: gate failed:") ||
+		strings.Contains(logs, "run gate:")
 	switch {
 	case out.TimedOut:
 		return "timeout", "unknown"

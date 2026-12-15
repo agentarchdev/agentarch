@@ -3,11 +3,14 @@ package eval
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testBundle(t *testing.T) *Bundle {
@@ -92,6 +95,54 @@ func TestLessonsSerializeForTheWrapper(t *testing.T) {
 	}
 }
 
+func TestSerializeLessonsUsesTheRealPlatformSelector(t *testing.T) {
+	bundle := testBundle(t)
+	selected, err := bundle.SelectLessons("on", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("SelectLessons(): %v", err)
+	}
+	if len(selected) != 6 {
+		t.Fatalf("selected lessons = %d, want the approved six", len(selected))
+	}
+	raw, err := bundle.SerializeLessons("on")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload []struct {
+		ID         string `json:"id"`
+		ReviewedBy string `json:"reviewed_by"`
+		Text       string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("parse serialized lessons: %v", err)
+	}
+	if len(payload) != len(selected) {
+		t.Fatalf("serialized lessons = %d, selector returned %d", len(payload), len(selected))
+	}
+	for i, chosen := range selected {
+		if payload[i].ID != chosen.Lesson.ID || payload[i].Text != chosen.Text {
+			t.Fatalf("serialized lesson %d = %s/%q, selector returned %s/%q", i, payload[i].ID, payload[i].Text, chosen.Lesson.ID, chosen.Text)
+		}
+		if payload[i].ReviewedBy != chosen.Ref.ReviewedBy {
+			t.Fatalf("lesson %s reviewer = %q, selector returned %q", payload[i].ID, payload[i].ReviewedBy, chosen.Ref.ReviewedBy)
+		}
+	}
+	for _, expected := range []string{"L-GOLDEN0001", "L-GOLDEN0002", "L-GOLDEN0003", "L-GOLDEN0004", "L-GOLDEN0005", "L-GOLDEN0006"} {
+		if !strings.Contains(raw, `"`+expected+`"`) {
+			t.Fatalf("serialized on lessons missing %s: %s", expected, raw)
+		}
+	}
+	// A fixture lesson outside the evaluation stage is dropped by the real
+	// selector, and serialization fails closed instead of injecting it.
+	broken := *bundle
+	items := append([]LessonFixture{}, bundle.Lessons["on"]...)
+	items[0].AppliesTo.Stages = []string{"review"}
+	broken.Lessons = map[string][]LessonFixture{"on": items, "negative": bundle.Lessons["negative"]}
+	if _, err := broken.SerializeLessons("on"); err == nil || !strings.Contains(err.Error(), "selector selected 5 of 6") {
+		t.Fatalf("wrong-stage lesson error = %v, want selector drop failure", err)
+	}
+}
+
 func TestExpandProducesTheApproved320RunMatrix(t *testing.T) {
 	bundle := testBundle(t)
 	plan, err := bundle.Expand()
@@ -110,6 +161,8 @@ func TestExpandProducesTheApproved320RunMatrix(t *testing.T) {
 		}
 	}
 	seen := map[string]bool{}
+	seenWrapper := map[string]string{}
+	uniqueWrappers := map[string]bool{}
 	for _, run := range plan.Runs {
 		if seen[run.RunID] {
 			t.Fatalf("duplicate run id %s", run.RunID)
@@ -121,6 +174,26 @@ func TestExpandProducesTheApproved320RunMatrix(t *testing.T) {
 		if run.Repetition < 1 || run.Repetition > 5 {
 			t.Fatalf("run %s repetition = %d", run.RunID, run.Repetition)
 		}
+		if !opaqueIDPattern.MatchString(run.RunID) || !opaqueIDPattern.MatchString(run.WrapperRunID) {
+			t.Fatalf("run ids are not opaque: run=%q wrapper=%q", run.RunID, run.WrapperRunID)
+		}
+		for _, forbidden := range []string{run.CardID, run.Arm, "-r0" + strconv.Itoa(run.Repetition)} {
+			if strings.Contains(run.RunID, forbidden) || strings.Contains(run.WrapperRunID, forbidden) {
+				t.Fatalf("opaque id leaks %q: run=%q wrapper=%q", forbidden, run.RunID, run.WrapperRunID)
+			}
+		}
+		key := run.CardID + "#" + strconv.Itoa(run.Repetition)
+		if previous, ok := seenWrapper[key]; ok {
+			if previous != run.WrapperRunID {
+				t.Fatalf("wrapper id differs across arms for %s: %s vs %s", key, previous, run.WrapperRunID)
+			}
+		} else {
+			seenWrapper[key] = run.WrapperRunID
+		}
+		uniqueWrappers[run.WrapperRunID] = true
+	}
+	if len(uniqueWrappers) != 120 {
+		t.Fatalf("unique wrapper ids = %d, want 120 card/repetition pairs", len(uniqueWrappers))
 	}
 	second, err := bundle.Expand()
 	if err != nil {
@@ -134,6 +207,33 @@ func TestExpandProducesTheApproved320RunMatrix(t *testing.T) {
 	// The order must interleave arms rather than grouping one arm first.
 	if plan.Runs[0].Arm == plan.Runs[1].Arm && plan.Runs[1].Arm == plan.Runs[2].Arm {
 		t.Fatal("expanded order looks grouped by arm; expected a seeded interleave")
+	}
+}
+
+func TestApprovedPilotFilterIsTwoCardsAcrossThreeArms(t *testing.T) {
+	bundle := testBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := FilterPlan(plan, []string{"G-07", "G-19"}, 1, 0)
+	if len(runs) != 6 {
+		t.Fatalf("approved pilot runs = %d, want 6", len(runs))
+	}
+	byCard := map[string]int{}
+	byArm := map[string]int{}
+	for _, run := range runs {
+		byCard[run.CardID]++
+		byArm[run.Arm]++
+		if run.Repetition != 1 {
+			t.Fatalf("pilot run %s repetition = %d, want 1", run.RunID, run.Repetition)
+		}
+	}
+	if len(byCard) != 2 || byCard["G-07"] != 3 || byCard["G-19"] != 3 {
+		t.Fatalf("pilot cards = %v, want two cards with three arms each", byCard)
+	}
+	if len(byArm) != 3 || byArm["off"] != 2 || byArm["on"] != 2 || byArm["negative"] != 2 {
+		t.Fatalf("pilot arms = %v, want two runs per arm", byArm)
 	}
 }
 
@@ -238,23 +338,87 @@ func TestDryRunPrintsTheExactPlanWithoutModelCalls(t *testing.T) {
 	if len(report.Prerequisites) == 0 || !report.Prerequisites[0].OK {
 		t.Fatalf("fixture prerequisite = %+v", report.Prerequisites)
 	}
+	prereqNames := map[string]bool{}
+	for _, item := range report.Prerequisites {
+		prereqNames[item.Name] = item.OK
+	}
+	if ok, present := prereqNames["fixture-gate"]; !present || !ok {
+		t.Fatalf("fixture-gate prerequisite = %v in %+v", ok, report.Prerequisites)
+	}
+	if ok, present := prereqNames["disk"]; !present || !ok {
+		t.Fatalf("disk prerequisite = %v in %+v", ok, report.Prerequisites)
+	}
+	if report.RuntimeEstimate.Runs != 320 || report.RuntimeEstimate.Concurrency != 2 {
+		t.Fatalf("runtime estimate = %+v", report.RuntimeEstimate)
+	}
+	if report.RuntimeEstimate.MinDurationMS != int64((8*time.Hour)/time.Millisecond) ||
+		report.RuntimeEstimate.MaxDurationMS != int64((21*time.Hour+20*time.Minute)/time.Millisecond) {
+		t.Fatalf("runtime estimate range = %+v, want 8h to 21h20m", report.RuntimeEstimate)
+	}
 	var buffer bytes.Buffer
 	PrintDryRun(&buffer, report)
 	output := buffer.String()
 	if !strings.Contains(output, "320 planned runs across 24 cards") {
 		t.Fatalf("dry run header missing:\n%s", output[:min(300, len(output))])
 	}
+	if !strings.Contains(output, "Runtime estimate: 8.0-21.3 h") {
+		t.Fatalf("dry run runtime estimate missing:\n%s", output[:min(500, len(output))])
+	}
 	if lines := strings.Count(output, " card="); lines != 320 {
 		t.Fatalf("run plan lines = %d, want 320", lines)
 	}
-	if strings.Contains(output, "golden-G-05-negative") && strings.Contains(output, "held-out") {
-		// A held-out run with the negative arm would be a matrix error already;
-		// this is a compact assertion that the printed arm/split pair is sane.
-		for _, line := range strings.Split(output, "\n") {
-			if strings.Contains(line, "split=held-out") && strings.Contains(line, "arm=negative") {
-				t.Fatalf("printed held-out negative run: %s", line)
+	for _, line := range strings.Split(output, "\n") {
+		if strings.Contains(line, "split=held-out") && strings.Contains(line, "arm=negative") {
+			t.Fatalf("printed held-out negative run: %s", line)
+		}
+		if strings.Contains(line, " card=") {
+			fields := strings.Fields(line)
+			if len(fields) < 3 || !opaqueIDPattern.MatchString(fields[1]) {
+				t.Fatalf("printed run id is not opaque: %s", line)
 			}
 		}
+	}
+}
+
+func TestDryRunChecksFixtureGateDiskAndEstimatesRuntime(t *testing.T) {
+	okDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(okDir, "Makefile"), []byte("verify:\n\t@true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := checkFixtureGate(context.Background(), okDir)
+	if err != nil || !gate.OK {
+		t.Fatalf("passing fixture gate = %+v, %v", gate, err)
+	}
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, "Makefile"), []byte("verify:\n\t@echo broken >&2; exit 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gate, err = checkFixtureGate(context.Background(), badDir)
+	if err == nil || gate.OK || !strings.Contains(gate.Detail, "broken") {
+		t.Fatalf("failing fixture gate = %+v, %v", gate, err)
+	}
+	free, err := diskFreeBytes(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if free == 0 {
+		t.Skip("disk space probe returned zero")
+	}
+	if ok := checkDiskSpace(".", free+1).OK; ok {
+		t.Fatal("disk check passed with a minimum above the free space")
+	}
+	if ok := checkDiskSpace(".", 1).OK; !ok {
+		t.Fatal("disk check failed for one byte minimum")
+	}
+	estimate := EstimateRuntime(Plan{Counts: PlanCounts{TotalRuns: 6}}, 2)
+	if estimate.MinDurationMS != int64((9*time.Minute)/time.Millisecond) ||
+		estimate.MaxDurationMS != int64((24*time.Minute)/time.Millisecond) {
+		t.Fatalf("pilot runtime estimate = %+v, want 9-24 min", estimate)
+	}
+	sequential := EstimateRuntime(Plan{Counts: PlanCounts{TotalRuns: 6}}, 1)
+	if sequential.MinDurationMS != int64((18*time.Minute)/time.Millisecond) ||
+		sequential.MaxDurationMS != int64((48*time.Minute)/time.Millisecond) {
+		t.Fatalf("sequential runtime estimate = %+v, want 18-48 min", sequential)
 	}
 }
 

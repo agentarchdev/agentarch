@@ -9,7 +9,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+)
+
+const (
+	planningMinPerRun = 3 * time.Minute
+	planningMaxPerRun = 8 * time.Minute
+	// minFreeDiskBytes leaves room for the pinned image layers, logs and
+	// diffs from a 320-run sweep. Diffs and logs are small, but Docker's own
+	// storage and the host filesystem share this space.
+	minFreeDiskBytes = uint64(2) << 30
 )
 
 // Prerequisite is one dry-run check with its status.
@@ -19,17 +29,55 @@ type Prerequisite struct {
 	Detail string `json:"detail"`
 }
 
+// RuntimeEstimate is the dry-run wall-time planning range. The pilot replaces
+// the per-run assumption with measured values.
+type RuntimeEstimate struct {
+	Runs          int    `json:"runs"`
+	Concurrency   int    `json:"concurrency"`
+	MinDurationMS int64  `json:"min_duration_ms"`
+	MaxDurationMS int64  `json:"max_duration_ms"`
+	Assumption    string `json:"assumption"`
+}
+
 // DryRunReport is the printed plan and prerequisite summary.
 type DryRunReport struct {
-	Plan          Plan           `json:"plan"`
-	Prerequisites []Prerequisite `json:"prerequisites"`
-	FixtureCommit string         `json:"fixture_commit"`
+	Plan            Plan            `json:"plan"`
+	Prerequisites   []Prerequisite  `json:"prerequisites"`
+	FixtureCommit   string          `json:"fixture_commit"`
+	RuntimeEstimate RuntimeEstimate `json:"runtime_estimate"`
+}
+
+// EstimateRuntime computes a wall-time range from the plan's run count and
+// the manifest concurrency.
+func EstimateRuntime(plan Plan, concurrency int) RuntimeEstimate {
+	runs := plan.Counts.TotalRuns
+	if runs == 0 {
+		runs = len(plan.Runs)
+	}
+	lanes := concurrency
+	if lanes <= 0 {
+		lanes = 1
+	}
+	if runs > 0 && lanes > runs {
+		lanes = runs
+	}
+	estimate := RuntimeEstimate{
+		Runs: runs, Concurrency: lanes,
+		Assumption: "planning range 3-8 min per run; pilot measurements replace it",
+	}
+	if runs == 0 || lanes == 0 {
+		return estimate
+	}
+	estimate.MinDurationMS = ((time.Duration(runs)*planningMinPerRun + time.Duration(lanes) - 1) / time.Duration(lanes)).Milliseconds()
+	estimate.MaxDurationMS = ((time.Duration(runs)*planningMaxPerRun + time.Duration(lanes) - 1) / time.Duration(lanes)).Milliseconds()
+	return estimate
 }
 
 // RunDryRun validates the bundle, expands the plan and checks prerequisites
-// without invoking the model or starting a container. Checks that touch the
-// local machine (Docker, LiteLLM, dev/.env.local) are reported as
-// prerequisites rather than structural failures.
+// without invoking the model or starting a container. The fixture commit,
+// fixture make verify gate, disk space and runtime estimate are checked
+// locally; Docker, dev/.env.local and LiteLLM are checked when checkRuntime
+// is true.
 func RunDryRun(ctx context.Context, root string, checkRuntime bool) (DryRunReport, error) {
 	bundle, err := LoadBundle(root)
 	if err != nil {
@@ -39,7 +87,10 @@ func RunDryRun(ctx context.Context, root string, checkRuntime bool) (DryRunRepor
 	if err != nil {
 		return DryRunReport{}, err
 	}
-	report := DryRunReport{Plan: plan}
+	report := DryRunReport{
+		Plan:            plan,
+		RuntimeEstimate: EstimateRuntime(plan, bundle.Manifest.Runtime.Concurrency),
+	}
 	// Build the fixture commit in a temp directory and compare it with the
 	// pinned SHA. This is deterministic and does not call a model.
 	temp, err := os.MkdirTemp("", "golden-fixture-check-")
@@ -47,7 +98,7 @@ func RunDryRun(ctx context.Context, root string, checkRuntime bool) (DryRunRepor
 		return report, err
 	}
 	defer os.RemoveAll(temp)
-	_, commit, err := BuildOrigin(ctx, filepath.Join(root, bundle.Manifest.Fixture.Path), temp)
+	origin, commit, err := BuildOrigin(ctx, filepath.Join(root, bundle.Manifest.Fixture.Path), temp)
 	if err != nil {
 		report.Prerequisites = append(report.Prerequisites, Prerequisite{Name: "fixture", OK: false, Detail: err.Error()})
 		return report, fmt.Errorf("build fixture: %w", err)
@@ -59,6 +110,18 @@ func RunDryRun(ctx context.Context, root string, checkRuntime bool) (DryRunRepor
 		return report, fmt.Errorf("%s", detail)
 	}
 	report.Prerequisites = append(report.Prerequisites, Prerequisite{Name: "fixture", OK: true, Detail: "base commit " + commit})
+	checkout := filepath.Join(temp, "gate-checkout")
+	if out, err := exec.CommandContext(ctx, "git", "clone", "-q", origin, checkout).CombinedOutput(); err != nil {
+		gate := Prerequisite{Name: "fixture-gate", OK: false, Detail: "clone fixture for gate check: " + strings.TrimSpace(string(out))}
+		report.Prerequisites = append(report.Prerequisites, gate)
+		return report, fmt.Errorf("clone fixture for gate check: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	gate, gateErr := checkFixtureGate(ctx, checkout)
+	report.Prerequisites = append(report.Prerequisites, gate)
+	if gateErr != nil {
+		return report, gateErr
+	}
+	report.Prerequisites = append(report.Prerequisites, checkDiskSpace(root, minFreeDiskBytes))
 	if !checkRuntime {
 		return report, nil
 	}
@@ -66,6 +129,49 @@ func RunDryRun(ctx context.Context, root string, checkRuntime bool) (DryRunRepor
 	report.Prerequisites = append(report.Prerequisites, checkEnvFile(root)...)
 	report.Prerequisites = append(report.Prerequisites, checkLiteLLM(ctx, bundle.Manifest.Runtime.LiteLLMAdminURL))
 	return report, nil
+}
+
+func checkFixtureGate(ctx context.Context, repoDir string) (Prerequisite, error) {
+	if _, err := exec.LookPath("make"); err != nil {
+		return Prerequisite{Name: "fixture-gate", OK: false, Detail: "make is not installed"}, fmt.Errorf("fixture gate: make is not installed")
+	}
+	gateCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	started := time.Now()
+	cmd := exec.CommandContext(gateCtx, "make", "verify")
+	cmd.Dir = repoDir
+	out, err := cmd.CombinedOutput()
+	elapsed := time.Since(started)
+	if err != nil {
+		detail := fmt.Sprintf("make verify failed after %s: %v: %s", elapsed.Round(time.Millisecond), err, tailText(string(out), 400))
+		return Prerequisite{Name: "fixture-gate", OK: false, Detail: detail}, fmt.Errorf("fixture gate: %s", detail)
+	}
+	return Prerequisite{Name: "fixture-gate", OK: true, Detail: fmt.Sprintf("make verify passed in %s", elapsed.Round(time.Millisecond))}, nil
+}
+
+func tailText(text string, limit int) string {
+	text = strings.TrimSpace(text)
+	if len(text) <= limit {
+		return text
+	}
+	return "..." + text[len(text)-limit:]
+}
+
+func diskFreeBytes(path string) (uint64, error) {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(path, &stat); err != nil {
+		return 0, fmt.Errorf("statfs %s: %w", path, err)
+	}
+	return uint64(stat.Bavail) * uint64(stat.Bsize), nil
+}
+
+func checkDiskSpace(path string, minBytes uint64) Prerequisite {
+	free, err := diskFreeBytes(path)
+	if err != nil {
+		return Prerequisite{Name: "disk", OK: false, Detail: err.Error()}
+	}
+	detail := fmt.Sprintf("%.1f GiB free (minimum %.1f GiB)", float64(free)/(1<<30), float64(minBytes)/(1<<30))
+	return Prerequisite{Name: "disk", OK: free >= minBytes, Detail: detail}
 }
 
 func checkDocker(ctx context.Context, image string) []Prerequisite {
@@ -138,6 +244,10 @@ func PrintDryRun(w io.Writer, report DryRunReport) {
 		fmt.Fprintf(w, " %s=%d", group, plan.Counts.ByGroup[group])
 	}
 	fmt.Fprintln(w)
+	estimate := report.RuntimeEstimate
+	fmt.Fprintf(w, "Runtime estimate: %s (%d runs, concurrency %d; %s)\n",
+		formatWallRange(estimate.MinDurationMS, estimate.MaxDurationMS),
+		estimate.Runs, estimate.Concurrency, estimate.Assumption)
 	fmt.Fprintln(w, "Prerequisites:")
 	for _, item := range report.Prerequisites {
 		status := "OK"
@@ -150,4 +260,14 @@ func PrintDryRun(w io.Writer, report DryRunReport) {
 	for _, run := range plan.Runs {
 		fmt.Fprintf(w, "  %03d %s card=%s split=%s arm=%s rep=%d\n", run.OrderIndex+1, run.RunID, run.CardID, run.Split, run.Arm, run.Repetition)
 	}
+}
+
+func formatWallRange(minMS, maxMS int64) string {
+	unit := "min"
+	divisor := float64(time.Minute / time.Millisecond)
+	if maxMS >= int64(time.Hour/time.Millisecond) {
+		unit = "h"
+		divisor = float64(time.Hour / time.Millisecond)
+	}
+	return fmt.Sprintf("%.1f-%.1f %s", float64(minMS)/divisor, float64(maxMS)/divisor, unit)
 }

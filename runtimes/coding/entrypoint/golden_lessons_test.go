@@ -1,51 +1,16 @@
 package main
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"regexp"
 	"strings"
 	"testing"
 
-	yaml "go.yaml.in/yaml/v3"
+	"github.com/agentarchdev/agentarch/scripts/acceptance/golden/eval"
 )
-
-type fixtureLessonFile struct {
-	ID      string `yaml:"id"`
-	Text    string `yaml:"text"`
-	Sources []struct {
-		ReviewedBy string `yaml:"reviewed_by"`
-	} `yaml:"sources"`
-}
-
-func loadGoldenLessons(t *testing.T, dir string) []Lesson {
-	t.Helper()
-	paths, err := filepath.Glob(filepath.Join(dir, "*.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(paths) == 0 {
-		t.Fatalf("no fixture lessons in %s", dir)
-	}
-	lessons := make([]Lesson, 0, len(paths))
-	for _, path := range paths {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var decoded fixtureLessonFile
-		if err := yaml.Unmarshal(raw, &decoded); err != nil {
-			t.Fatalf("parse %s: %v", path, err)
-		}
-		reviewedBy := ""
-		if len(decoded.Sources) > 0 {
-			reviewedBy = decoded.Sources[0].ReviewedBy
-		}
-		lessons = append(lessons, Lesson{ID: decoded.ID, ReviewedBy: reviewedBy, Text: decoded.Text})
-	}
-	sort.Slice(lessons, func(i, j int) bool { return lessons[i].ID < lessons[j].ID })
-	return lessons
-}
 
 // stripLessonsSection removes the advisory block so the remaining task file
 // can be compared across arms.
@@ -61,66 +26,189 @@ func stripLessonsSection(task string) string {
 	return task[:start] + task[start+request:]
 }
 
-func TestTaskFilesForGoldenArmsDifferOnlyInLessonsBlock(t *testing.T) {
-	root := filepath.Join("..", "..", "..", "scripts", "acceptance", "golden")
-	on := loadGoldenLessons(t, filepath.Join(root, "lessons", "on"))
-	negative := loadGoldenLessons(t, filepath.Join(root, "lessons", "negative"))
-	base := Config{
-		RunID:        "golden-task-file-test",
-		Agent:        "implementation",
-		Repository:   "golden/fixture",
-		Instructions: "Work in the fixture Go module. Keep changes small and focused.",
-		CardTitle:    "Fix the boundary case",
-		CardBody:     "The helper returns the wrong value at the boundary. Fix it and add a regression test.",
-	}
-	write := func(lessons []Lesson) string {
-		dir := t.TempDir()
-		cfg := base
-		cfg.WorkDir = dir
-		cfg.Lessons = lessons
-		path, err := writeTaskFile(cfg)
-		if err != nil {
-			t.Fatalf("writeTaskFile() = %v", err)
+func envLookup(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, entry := range env {
+		name, value, ok := strings.Cut(entry, "=")
+		if ok {
+			out[name] = value
 		}
-		raw, err := os.ReadFile(path)
+	}
+	return out
+}
+
+func compareWrapperEnvs(a, b map[string]string, ignore ...string) error {
+	skip := make(map[string]bool, len(ignore))
+	for _, name := range ignore {
+		skip[name] = true
+	}
+	names := make(map[string]bool, len(a)+len(b))
+	for name := range a {
+		names[name] = true
+	}
+	for name := range b {
+		names[name] = true
+	}
+	for name := range names {
+		if skip[name] {
+			continue
+		}
+		if a[name] != b[name] {
+			return fmt.Errorf("%s: %q vs %q", name, a[name], b[name])
+		}
+	}
+	return nil
+}
+
+// TestRunnerGeneratedTaskFilesForAllArmsDifferOnlyInLessonsBlock renders the
+// real wrapper task file from every runner-generated run spec. It replaces the
+// old constant-RunID test, so an arm-bearing or per-arm wrapper id would fail.
+func TestRunnerGeneratedTaskFilesForAllArmsDifferOnlyInLessonsBlock(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "scripts", "acceptance", "golden")
+	bundle, err := eval.LoadBundle(root)
+	if err != nil {
+		t.Fatalf("LoadBundle(): %v", err)
+	}
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatalf("Expand(): %v", err)
+	}
+	if len(plan.Runs) != 320 {
+		t.Fatalf("planned runs = %d, want 320", len(plan.Runs))
+	}
+	opaque := regexp.MustCompile(`^golden-[0-9a-f]{16}$`)
+	forbiddenFragments := []string{"-off-", "-on-", "-negative-", "arm=off", "arm=on", "arm=negative", "golden-G-", "-r01", "-r05"}
+
+	type rendered struct {
+		spec     eval.RunSpec
+		task     string
+		env      map[string]string
+		wrapper  string
+		hasBlock bool
+	}
+	byRun := make(map[string]rendered, len(plan.Runs))
+	for index, spec := range plan.Runs {
+		githubBase := fmt.Sprintf("http://127.0.0.1:%d", 41000+index)
+		rawEnv, err := eval.RunEnv(bundle, spec, fmt.Sprintf("fake-key-%d", index), githubBase)
+		if err != nil {
+			t.Fatalf("RunEnv(%s): %v", spec.RunID, err)
+		}
+		env := envLookup(rawEnv)
+		cfg, err := ConfigFromEnv(func(name string) string { return env[name] }, io.Discard)
+		if err != nil {
+			t.Fatalf("ConfigFromEnv(%s, %s): %v", spec.CardID, spec.Arm, err)
+		}
+		if cfg.RunID != spec.WrapperRunID {
+			t.Fatalf("wrapper RunID = %q, spec wrapper = %q", cfg.RunID, spec.WrapperRunID)
+		}
+		if !opaque.MatchString(cfg.RunID) {
+			t.Fatalf("wrapper RunID %q is not opaque", cfg.RunID)
+		}
+		for _, forbidden := range append([]string{spec.CardID, spec.Arm}, forbiddenFragments...) {
+			if forbidden == "" {
+				continue
+			}
+			if strings.Contains(cfg.RunID, forbidden) || strings.Contains(cfg.BranchName(), forbidden) {
+				t.Fatalf("wrapper id/branch leaks %q: id=%q branch=%q", forbidden, cfg.RunID, cfg.BranchName())
+			}
+		}
+		cfg.WorkDir = t.TempDir()
+		taskPath, err := writeTaskFile(cfg)
+		if err != nil {
+			t.Fatalf("writeTaskFile(%s, %s): %v", spec.CardID, spec.Arm, err)
+		}
+		taskRaw, err := os.ReadFile(taskPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return string(raw)
-	}
-	off := write(nil)
-	onTask := write(on)
-	negativeTask := write(negative)
-	if off == onTask || off == negativeTask || onTask == negativeTask {
-		t.Fatal("off, on and negative task files must differ")
-	}
-	if strings.Contains(off, lessonsSectionHeading) {
-		t.Fatal("the off task file must not contain a lessons section")
-	}
-	if !strings.Contains(onTask, lessonsSectionHeading) || !strings.Contains(negativeTask, lessonsSectionHeading) {
-		t.Fatal("the on and negative task files must contain the lessons section")
-	}
-	if got, want := stripLessonsSection(onTask), off; got != want {
-		t.Fatalf("on task file differs outside the lessons block:\n--- got ---\n%s\n--- want ---\n%s", got, want)
-	}
-	if got, want := stripLessonsSection(negativeTask), off; got != want {
-		t.Fatalf("negative task file differs outside the lessons block:\n--- got ---\n%s\n--- want ---\n%s", got, want)
-	}
-	for _, item := range on {
-		if !strings.Contains(onTask, item.ID+": "+item.Text) && !strings.Contains(onTask, item.ID+" (reviewed by "+item.ReviewedBy+"): "+item.Text) {
-			t.Fatalf("on task file is missing lesson %s", item.ID)
+		task := string(taskRaw)
+		if strings.Contains(task, "golden-G-") || strings.Contains(task, spec.RunID) {
+			t.Fatalf("task file for %s/%s contains a readable or host-side run id", spec.CardID, spec.Arm)
+		}
+		for _, entry := range rawEnv {
+			if strings.Contains(entry, spec.RunID) {
+				t.Fatalf("wrapper env for %s/%s contains the host-side run id in %q", spec.CardID, spec.Arm, entry)
+			}
+		}
+		if !strings.Contains(task, "on branch `agentarch/run-"+spec.WrapperRunID+"`") {
+			t.Fatalf("task file for %s/%s does not use the opaque wrapper branch: %s", spec.CardID, spec.Arm, task)
+		}
+		byRun[spec.RunID] = rendered{
+			spec: spec, task: task, env: env, wrapper: cfg.RunID,
+			hasBlock: strings.Contains(task, lessonsSectionHeading),
 		}
 	}
-	for _, item := range negative {
-		if !strings.Contains(negativeTask, item.ID) {
-			t.Fatalf("negative task file is missing lesson %s", item.ID)
+
+	// Group by card and repetition so off/on/negative are compared pairwise.
+	groups := make(map[string]map[string]rendered)
+	for _, item := range byRun {
+		key := fmt.Sprintf("%s#%d", item.spec.CardID, item.spec.Repetition)
+		if groups[key] == nil {
+			groups[key] = make(map[string]rendered)
+		}
+		groups[key][item.spec.Arm] = item
+	}
+	onLessons := bundle.Lessons["on"]
+	negativeLessons := bundle.Lessons["negative"]
+	checkedPairs := 0
+	for key, arms := range groups {
+		off, ok := arms["off"]
+		if !ok {
+			t.Fatalf("%s has no off arm", key)
+		}
+		if off.hasBlock {
+			t.Fatalf("%s off task file contains a lessons section", key)
+		}
+		if len(arms) != 2 && len(arms) != 3 {
+			t.Fatalf("%s has %d arms, want 2 or 3", key, len(arms))
+		}
+		for arm, item := range arms {
+			if arm == "off" {
+				continue
+			}
+			checkedPairs++
+			if item.spec.WrapperRunID != off.spec.WrapperRunID || item.wrapper != off.wrapper {
+				t.Fatalf("%s arm %s wrapper id %q differs from off %q", key, arm, item.wrapper, off.wrapper)
+			}
+			if !item.hasBlock {
+				t.Fatalf("%s arm %s task file is missing the lessons section", key, arm)
+			}
+			if got := stripLessonsSection(item.task); got != off.task {
+				t.Fatalf("%s arm %s task file differs from off outside the lessons block:\n--- got ---\n%s\n--- want ---\n%s", key, arm, got, off.task)
+			}
+			if err := compareWrapperEnvs(off.env, item.env, "OPENAI_API_KEY", "AGENTARCH_GITHUB_API", "AGENTARCH_LESSONS"); err != nil {
+				t.Fatalf("%s off/%s wrapper env differs beyond key, local GitHub port and lessons: %v", key, arm, err)
+			}
+			if item.env["AGENTARCH_RUN_ID"] != off.env["AGENTARCH_RUN_ID"] {
+				t.Fatalf("%s off/%s AGENTARCH_RUN_ID differs: %q vs %q", key, arm, off.env["AGENTARCH_RUN_ID"], item.env["AGENTARCH_RUN_ID"])
+			}
+			if arm == "on" {
+				for _, lesson := range onLessons {
+					if !strings.Contains(item.task, lesson.ID) {
+						t.Fatalf("%s on task file missing lesson %s", key, lesson.ID)
+					}
+				}
+				for _, lesson := range negativeLessons {
+					if strings.Contains(item.task, lesson.ID) {
+						t.Fatalf("%s on task file leaked negative lesson %s", key, lesson.ID)
+					}
+				}
+			}
+			if arm == "negative" {
+				for _, lesson := range negativeLessons {
+					if !strings.Contains(item.task, lesson.ID) {
+						t.Fatalf("%s negative task file missing lesson %s", key, lesson.ID)
+					}
+				}
+				for _, lesson := range onLessons {
+					if strings.Contains(item.task, lesson.ID) {
+						t.Fatalf("%s negative task file leaked on lesson %s", key, lesson.ID)
+					}
+				}
+			}
 		}
 	}
-	// The ids in the task file are the ones the wrapper will report in its
-	// marker, so the two arms cannot be confused by the renderer.
-	for _, item := range on {
-		if strings.Contains(negativeTask, item.ID) {
-			t.Fatalf("negative task file leaked an on-arm lesson id %s", item.ID)
-		}
+	if checkedPairs == 0 {
+		t.Fatal("no arm pairs were checked")
 	}
 }

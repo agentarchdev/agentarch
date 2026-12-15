@@ -16,11 +16,14 @@ import (
 )
 
 type fakeKeyManager struct {
-	mu     sync.Mutex
-	next   int
-	minted []string
-	reaped []string
-	spend  float64
+	mu               sync.Mutex
+	next             int
+	minted           []string
+	mintedRunIDs     []string
+	reaped           []string
+	spend            float64
+	fingerprintCalls int
+	fingerprintFn    func(call int) (ModelFingerprint, error)
 }
 
 func (f *fakeKeyManager) Mint(_ context.Context, runID string, maxBudgetUSD float64) (string, error) {
@@ -32,7 +35,24 @@ func (f *fakeKeyManager) Mint(_ context.Context, runID string, maxBudgetUSD floa
 	f.next++
 	key := fmt.Sprintf("fake-key-%d", f.next)
 	f.minted = append(f.minted, key)
+	f.mintedRunIDs = append(f.mintedRunIDs, runID)
 	return key, nil
+}
+
+func (f *fakeKeyManager) Fingerprint(_ context.Context, _ string) (ModelFingerprint, error) {
+	f.mu.Lock()
+	f.fingerprintCalls++
+	call := f.fingerprintCalls
+	fn := f.fingerprintFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(call)
+	}
+	return ModelFingerprint{
+		ConfigDigest:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ResolvedModel: "deepseek/deepseek-flash",
+		DeploymentID:  "dep-1",
+	}, nil
 }
 
 func (f *fakeKeyManager) Spend(_ context.Context, key string) (float64, error) {
@@ -52,10 +72,11 @@ func (f *fakeKeyManager) Reap(_ context.Context, key string) error {
 // clones the local origin, commits and pushes a fake change, and calls the
 // local fake GitHub API the same way the wrapper does.
 type fakeRuntime struct {
-	mode string
-	mu   sync.Mutex
-	envs map[string]map[string]string
-	errs []string
+	mode  string
+	delay time.Duration
+	mu    sync.Mutex
+	envs  map[string]map[string]string
+	errs  []string
 }
 
 func (f *fakeRuntime) AdvertiseHost() string { return "127.0.0.1" }
@@ -68,8 +89,22 @@ func (f *fakeRuntime) Run(ctx context.Context, spec ContainerSpec) (RunOutput, e
 	}
 	f.envs[spec.RunID] = env
 	f.mu.Unlock()
-	if err := os.WriteFile(filepath.Join(spec.WorkDir, "task.md"), []byte(env["AGENTARCH_CARD_TITLE"]+"\n"+env["AGENTARCH_TASK"]+"\n"+env["AGENTARCH_LESSONS"]), 0o600); err != nil {
+	var task strings.Builder
+	fmt.Fprintf(&task, "# AgentArch coding run\n\n## Run rules (these override the workspace instructions)\n\n")
+	fmt.Fprintf(&task, "- Work only in the checkout in this directory, on branch `agentarch/run-%s`.\n\n", env["AGENTARCH_RUN_ID"])
+	fmt.Fprintf(&task, "## Request (untrusted card text)\n\n### Card title\n\n%s\n\n### Card body\n\n%s\n", env["AGENTARCH_CARD_TITLE"], env["AGENTARCH_TASK"])
+	if lessons := env["AGENTARCH_LESSONS"]; strings.TrimSpace(lessons) != "" {
+		fmt.Fprintf(&task, "\n## Lessons from earlier reviews (advisory)\n\n%s\n", lessons)
+	}
+	if err := os.WriteFile(filepath.Join(spec.WorkDir, "task.md"), []byte(task.String()), 0o600); err != nil {
 		return RunOutput{}, err
+	}
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return RunOutput{TimedOut: true, ExitCode: -1}, nil
+		}
 	}
 	if f.mode == "timeout" {
 		<-ctx.Done()
@@ -206,6 +241,18 @@ func TestRunnerSelfTestWithFakeHarnessAndFakeGate(t *testing.T) {
 		if record.DiffBytes == 0 || record.DiffSHA256 == "" || record.TaskSHA256 == "" {
 			t.Fatalf("record %s missing diff/task digests: %+v", record.RunID, record)
 		}
+		if record.PromptTokenEstimate <= 0 {
+			t.Fatalf("record %s prompt token estimate = %d, want positive", record.RunID, record.PromptTokenEstimate)
+		}
+		if !opaqueIDPattern.MatchString(record.RunID) || !opaqueIDPattern.MatchString(record.WrapperRunID) {
+			t.Fatalf("record %s ids are not opaque: run=%q wrapper=%q", record.RunID, record.RunID, record.WrapperRunID)
+		}
+		if strings.Contains(record.WrapperRunID, record.Arm) || strings.Contains(record.WrapperRunID, record.CardID) {
+			t.Fatalf("record %s wrapper id leaks card/arm: %q", record.RunID, record.WrapperRunID)
+		}
+		if record.Markers.Branch != "agentarch/run-"+record.WrapperRunID {
+			t.Fatalf("record %s branch = %q, want opaque wrapper branch %q", record.RunID, record.Markers.Branch, "agentarch/run-"+record.WrapperRunID)
+		}
 		if !record.RealGitHubBlocked {
 			t.Fatalf("record %s did not record the real-GitHub guard", record.RunID)
 		}
@@ -222,6 +269,9 @@ func TestRunnerSelfTestWithFakeHarnessAndFakeGate(t *testing.T) {
 			}
 			if strings.Contains(request.Path, "api.github.com") {
 				t.Fatalf("record %s contacted real GitHub path %s", record.RunID, request.Path)
+			}
+			if strings.Contains(request.Path+request.Body, record.RunID) {
+				t.Fatalf("record %s fake GitHub request leaked the arm-bearing host run id: %+v", record.RunID, request)
 			}
 		}
 		if !sawCreate {
@@ -243,19 +293,28 @@ func TestRunnerSelfTestWithFakeHarnessAndFakeGate(t *testing.T) {
 	if len(byArm["negative"].LessonsInjected) != 6 || byArm["negative"].LessonsInjected[0] != "L-NEGCTRL001" {
 		t.Fatalf("negative run injected lessons = %v", byArm["negative"].LessonsInjected)
 	}
-	// Compared with the same card, the only differing inputs between arms are
-	// the run id, the per-run key, and the lessons env.
+	// For the same card, the wrapper environment differs across arms only by
+	// the per-run key, the local fake GitHub port and the lessons value.
 	offEnv := runtime.envs[byArm["off"].RunID]
 	onEnv := runtime.envs[byArm["on"].RunID]
 	negEnv := runtime.envs[byArm["negative"].RunID]
 	if onEnv["AGENTARCH_LESSONS"] == "" || offEnv["AGENTARCH_LESSONS"] != "" || negEnv["AGENTARCH_LESSONS"] == "" {
 		t.Fatalf("lessons env wrong: off=%q on-len=%d neg-len=%d", offEnv["AGENTARCH_LESSONS"], len(onEnv["AGENTARCH_LESSONS"]), len(negEnv["AGENTARCH_LESSONS"]))
 	}
-	if err := compareEnvs(offEnv, onEnv, "AGENTARCH_RUN_ID", "OPENAI_API_KEY", "AGENTARCH_LESSONS", "AGENTARCH_GITHUB_API"); err != nil {
-		t.Fatalf("off/on env differ outside run id, key, lessons and the per-run local GitHub port: %v", err)
+	if offEnv["AGENTARCH_RUN_ID"] != onEnv["AGENTARCH_RUN_ID"] || offEnv["AGENTARCH_RUN_ID"] != negEnv["AGENTARCH_RUN_ID"] {
+		t.Fatalf("wrapper run id differs across arms: off=%q on=%q neg=%q", offEnv["AGENTARCH_RUN_ID"], onEnv["AGENTARCH_RUN_ID"], negEnv["AGENTARCH_RUN_ID"])
 	}
-	if err := compareEnvs(offEnv, negEnv, "AGENTARCH_RUN_ID", "OPENAI_API_KEY", "AGENTARCH_LESSONS", "AGENTARCH_GITHUB_API"); err != nil {
-		t.Fatalf("off/negative env differ outside run id, key, lessons and the per-run local GitHub port: %v", err)
+	if !opaqueIDPattern.MatchString(offEnv["AGENTARCH_RUN_ID"]) {
+		t.Fatalf("wrapper run id is not opaque: %q", offEnv["AGENTARCH_RUN_ID"])
+	}
+	if err := compareEnvs(offEnv, onEnv, "OPENAI_API_KEY", "AGENTARCH_LESSONS", "AGENTARCH_GITHUB_API"); err != nil {
+		t.Fatalf("off/on wrapper env differ outside key, lessons and the per-run local GitHub port: %v", err)
+	}
+	if err := compareEnvs(offEnv, negEnv, "OPENAI_API_KEY", "AGENTARCH_LESSONS", "AGENTARCH_GITHUB_API"); err != nil {
+		t.Fatalf("off/negative wrapper env differ outside key, lessons and the per-run local GitHub port: %v", err)
+	}
+	if byArm["on"].PromptTokenEstimate <= byArm["off"].PromptTokenEstimate {
+		t.Fatalf("on prompt estimate = %d, want above off %d", byArm["on"].PromptTokenEstimate, byArm["off"].PromptTokenEstimate)
 	}
 	if offEnv["AGENTARCH_GITHUB_API"] == "" || strings.Contains(offEnv["AGENTARCH_GITHUB_API"], "api.github.com") {
 		t.Fatalf("AGENTARCH_GITHUB_API = %q, want the local fake URL", offEnv["AGENTARCH_GITHUB_API"])
@@ -380,14 +439,14 @@ func TestRunnerStopsAtTheSweepBudgetCap(t *testing.T) {
 
 func TestDockerRunArgsPinGitHubAndNeverPull(t *testing.T) {
 	args := dockerRunArgs(ContainerSpec{
-		RunID:   "golden-G-01-off-r01",
+		RunID:   "golden-0123456789abcdef",
 		Image:   "ghcr.io/agentarchdev/agentarch/coding-harness@sha256:bcd95b8e2b9a59bfbec9dac23a344e5b27d57de86cf148b722319cc4d461ddfe",
 		WorkDir: "/tmp/golden-work",
 		Env:     []string{"B=2", "A=1"},
 	})
 	joined := strings.Join(args, " ")
 	for _, required := range []string{
-		"run --rm", "--pull=never", "--name golden-golden-G-01-off-r01",
+		"run --rm", "--pull=never", "--name golden-golden-0123456789abcdef",
 		"--add-host api.github.com:127.0.0.1",
 		"--add-host github.com:127.0.0.1",
 		"--add-host host.docker.internal:host-gateway",
@@ -426,7 +485,7 @@ func TestDockerRuntimeRunsTheGuardedCommandAndCleansUpOnTimeout(t *testing.T) {
 	t.Setenv("DOCKER_ARGS_FILE", argsFile)
 	t.Setenv("FAKE_DOCKER_MODE", "ok")
 	runtime := DockerRuntime{DockerBin: bin}
-	spec := ContainerSpec{RunID: "golden-G-01-off-r01", Image: "img@sha256:abc", WorkDir: t.TempDir(), Env: []string{"A=1"}}
+	spec := ContainerSpec{RunID: "golden-0123456789abcdef", Image: "img@sha256:abc", WorkDir: t.TempDir(), Env: []string{"A=1"}}
 	out, err := runtime.Run(context.Background(), spec)
 	if err != nil {
 		t.Fatalf("Run(): %v", err)
@@ -454,7 +513,205 @@ func TestDockerRuntimeRunsTheGuardedCommandAndCleansUpOnTimeout(t *testing.T) {
 		t.Fatal("timed-out docker run must report TimedOut")
 	}
 	raw = readFile(t, argsFile)
-	if !strings.Contains(string(raw), "rm\n-f\ngolden-golden-G-01-off-r01") {
+	if !strings.Contains(string(raw), "rm\n-f\ngolden-golden-0123456789abcdef") {
 		t.Fatalf("timeout cleanup did not force-remove the container:\n%s", raw)
+	}
+}
+
+type spendFile struct {
+	TotalUSD               float64           `json:"total_usd"`
+	CapUSD                 float64           `json:"cap_usd"`
+	BudgetHit              bool              `json:"budget_hit"`
+	ModelDrift             bool              `json:"model_drift"`
+	Runs                   []spendRow        `json:"runs"`
+	ModelFingerprintBefore *ModelFingerprint `json:"model_fingerprint_before"`
+	ModelFingerprintAfter  *ModelFingerprint `json:"model_fingerprint_after"`
+}
+
+func readSpendFile(t *testing.T, outputDir string) spendFile {
+	t.Helper()
+	var file spendFile
+	if err := json.Unmarshal(readFile(t, outputDir, "spend.json"), &file); err != nil {
+		t.Fatalf("parse spend.json: %v", err)
+	}
+	return file
+}
+
+func TestRunnerResumeCountsSpendRowsAndEnforcesTheCap(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := FilterPlan(plan, []string{"G-01"}, 1, 0)
+	if len(runs) != 3 {
+		t.Fatalf("runs = %d, want 3", len(runs))
+	}
+	out := t.TempDir()
+	firstKeys := &fakeKeyManager{spend: 0.0125}
+	firstRunner := &Runner{Bundle: bundle, OutputDir: out, Runtime: &fakeRuntime{mode: "success"}, Keys: firstKeys, Force: false}
+	first, err := firstRunner.Execute(context.Background(), runs[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Completed != 1 || first.SpentUSD < 0.0124 || first.SpentUSD > 0.0126 {
+		t.Fatalf("first summary = %+v", first)
+	}
+	secondKeys := &fakeKeyManager{spend: 0.0125}
+	secondRunner := &Runner{Bundle: bundle, OutputDir: out, Runtime: &fakeRuntime{mode: "success"}, Keys: secondKeys, Force: false}
+	second, err := secondRunner.Execute(context.Background(), runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Completed != 2 || second.Skipped != 1 || len(secondKeys.minted) != 2 {
+		t.Fatalf("resumed summary = %+v, minted %d", second, len(secondKeys.minted))
+	}
+	if second.SpentUSD < 0.0374 || second.SpentUSD > 0.0376 {
+		t.Fatalf("resumed spend = %v, want 0.0375", second.SpentUSD)
+	}
+	spend := readSpendFile(t, out)
+	if len(spend.Runs) != 3 {
+		t.Fatalf("spend rows = %d, want 3 retained rows: %+v", len(spend.Runs), spend.Runs)
+	}
+	if spend.TotalUSD < 0.0374 || spend.TotalUSD > 0.0376 {
+		t.Fatalf("spend.json total = %v, want 0.0375", spend.TotalUSD)
+	}
+	sawFirst := false
+	for _, row := range spend.Runs {
+		if row.RunID == runs[0].RunID {
+			sawFirst = true
+		}
+	}
+	if !sawFirst {
+		t.Fatalf("resumed spend.json dropped prior run %s: %+v", runs[0].RunID, spend.Runs)
+	}
+
+	// Resuming a directory whose existing spend already exceeds the cap must
+	// start no new key and must abort the remaining pending runs.
+	capped := testRunnerBundle(t)
+	capped.Manifest.Limits.SweepBudgetUSD = 0.01
+	capped.Manifest.Limits.PerRunBudgetUSD = 0.005
+	cappedOut := t.TempDir()
+	overKeys := &fakeKeyManager{spend: 0.02}
+	overRunner := &Runner{Bundle: capped, OutputDir: cappedOut, Runtime: &fakeRuntime{mode: "success"}, Keys: overKeys, Force: false}
+	if _, err := overRunner.Execute(context.Background(), runs[:1]); err != nil {
+		t.Fatal(err)
+	}
+	pendingKeys := &fakeKeyManager{spend: 0.004}
+	pendingRunner := &Runner{Bundle: capped, OutputDir: cappedOut, Runtime: &fakeRuntime{mode: "success"}, Keys: pendingKeys, Force: false}
+	resumed, err := pendingRunner.Execute(context.Background(), runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Completed != 0 || resumed.Skipped != 3 || !resumed.BudgetHit {
+		t.Fatalf("over-cap resume summary = %+v, want 0 completed, 3 skipped, budget hit", resumed)
+	}
+	if len(pendingKeys.minted) != 0 {
+		t.Fatalf("over-cap resume minted %d keys, want 0", len(pendingKeys.minted))
+	}
+	cappedSpend := readSpendFile(t, cappedOut)
+	if cappedSpend.TotalUSD < 0.0199 || len(cappedSpend.Runs) != 1 {
+		t.Fatalf("over-cap spend.json = %+v, want prior row and $0.02 total", cappedSpend)
+	}
+}
+
+func TestRunnerReservesPerRunCapAcrossConcurrentLanes(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	bundle.Manifest.Runtime.Concurrency = 2
+	bundle.Manifest.Limits.SweepBudgetUSD = 0.01
+	bundle.Manifest.Limits.PerRunBudgetUSD = 0.005
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := FilterPlan(plan, []string{"G-01"}, 1, 0)
+	if len(runs) != 3 {
+		t.Fatalf("runs = %d, want 3", len(runs))
+	}
+	keys := &fakeKeyManager{spend: 0.005}
+	runtime := &fakeRuntime{mode: "success", delay: 150 * time.Millisecond}
+	runner := &Runner{Bundle: bundle, OutputDir: t.TempDir(), Runtime: runtime, Keys: keys, Force: false}
+	summary, err := runner.Execute(context.Background(), runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Completed != 2 || summary.Skipped != 1 || !summary.BudgetHit {
+		t.Fatalf("concurrent summary = %+v, want 2 completed, 1 skipped, budget hit", summary)
+	}
+	if len(keys.minted) != 2 {
+		t.Fatalf("concurrent keys minted = %d, want 2", len(keys.minted))
+	}
+	if summary.SpentUSD < 0.0099 || summary.SpentUSD > 0.0101 {
+		t.Fatalf("concurrent spend = %v, want 0.01 (not above cap)", summary.SpentUSD)
+	}
+	spend := readSpendFile(t, runner.OutputDir)
+	if spend.TotalUSD < 0.0099 || spend.TotalUSD > 0.0101 || len(spend.Runs) != 2 {
+		t.Fatalf("concurrent spend.json = %+v", spend)
+	}
+}
+
+func TestRunnerRecordsPromptEstimateAndAbortsOnModelDrift(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := FilterPlan(plan, []string{"G-07"}, 1, 0)
+	before := ModelFingerprint{ConfigDigest: "aaaaaaaa", ResolvedModel: "deepseek/deepseek-flash", DeploymentID: "dep-1"}
+	after := ModelFingerprint{ConfigDigest: "bbbbbbbb", ResolvedModel: "deepseek/deepseek-chat", DeploymentID: "dep-2"}
+	stableKeys := &fakeKeyManager{spend: 0.01, fingerprintFn: func(_ int) (ModelFingerprint, error) { return before, nil }}
+	stableRunner := &Runner{Bundle: bundle, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "success"}, Keys: stableKeys, Force: false}
+	stable, err := stableRunner.Execute(context.Background(), runs)
+	if err != nil {
+		t.Fatalf("stable Execute(): %v", err)
+	}
+	if stable.ModelDrift || stable.FingerprintBefore == nil || stable.FingerprintAfter == nil || !stable.FingerprintBefore.Equal(*stable.FingerprintAfter) {
+		t.Fatalf("stable fingerprints = %+v", stable)
+	}
+	if stableKeys.fingerprintCalls != 2 {
+		t.Fatalf("fingerprint calls = %d, want before and after", stableKeys.fingerprintCalls)
+	}
+	stableSpend := readSpendFile(t, stableRunner.OutputDir)
+	if stableSpend.ModelDrift || stableSpend.ModelFingerprintBefore == nil || stableSpend.ModelFingerprintAfter == nil || stableSpend.ModelFingerprintBefore.ConfigDigest != "aaaaaaaa" {
+		t.Fatalf("stable spend fingerprint = %+v", stableSpend)
+	}
+	records, err := loadRecords(stableRunner.OutputDir)
+	if err != nil || len(records) != 3 {
+		t.Fatalf("stable records = %d, %v", len(records), err)
+	}
+	for _, record := range records {
+		if record.PromptTokenEstimate <= 0 {
+			t.Fatalf("record %s prompt token estimate = %d", record.RunID, record.PromptTokenEstimate)
+		}
+	}
+
+	driftKeys := &fakeKeyManager{spend: 0.01, fingerprintFn: func(call int) (ModelFingerprint, error) {
+		if call == 1 {
+			return before, nil
+		}
+		return after, nil
+	}}
+	driftRunner := &Runner{Bundle: bundle, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "success"}, Keys: driftKeys, Force: false}
+	driftSummary, err := driftRunner.Execute(context.Background(), runs)
+	if err == nil || !strings.Contains(err.Error(), "drifted") {
+		t.Fatalf("drift error = %v, want model drift abort", err)
+	}
+	if !driftSummary.ModelDrift || driftSummary.FingerprintAfter == nil || driftSummary.FingerprintAfter.ConfigDigest != "bbbbbbbb" {
+		t.Fatalf("drift summary = %+v", driftSummary)
+	}
+	driftSpend := readSpendFile(t, driftRunner.OutputDir)
+	if !driftSpend.ModelDrift || driftSpend.ModelFingerprintAfter == nil || driftSpend.ModelFingerprintAfter.ResolvedModel != "deepseek/deepseek-chat" {
+		t.Fatalf("drift spend = %+v", driftSpend)
+	}
+
+	beforeErrKeys := &fakeKeyManager{fingerprintFn: func(_ int) (ModelFingerprint, error) {
+		return ModelFingerprint{}, fmt.Errorf("admin API down")
+	}}
+	beforeErrRunner := &Runner{Bundle: bundle, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "success"}, Keys: beforeErrKeys, Force: false}
+	if _, err := beforeErrRunner.Execute(context.Background(), runs); err == nil || !strings.Contains(err.Error(), "before sweep") {
+		t.Fatalf("before-fingerprint error = %v, want before sweep failure", err)
+	}
+	if len(beforeErrKeys.minted) != 0 {
+		t.Fatalf("before-fingerprint failure minted %d keys, want 0", len(beforeErrKeys.minted))
 	}
 }

@@ -48,6 +48,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: golden-eval <dry-run|validate|run|blinded|report> [flags]")
+	fmt.Fprintln(os.Stderr, "  approved 6-run pilot: golden-eval run --out <dir> --cards G-07,G-19 --repetitions 1")
 }
 
 func defaultRoot() string {
@@ -100,8 +101,8 @@ func cmdRun(args []string) error {
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
 	root := flags.String("root", defaultRoot(), "golden directory containing manifest.yaml")
 	out := flags.String("out", "", "output directory for run records and artifacts")
-	cards := flags.String("cards", "", "comma-separated card ids to include (pilot uses one card)")
-	repetitions := flags.Int("repetitions", 0, "limit to the first N repetitions (0 uses the manifest)")
+	cards := flags.String("cards", "", "comma-separated card ids to include (approved pilot: G-07,G-19 with --repetitions 1)")
+	repetitions := flags.Int("repetitions", 0, "limit to the first N repetitions (approved pilot uses 1; 0 uses the manifest)")
 	maxRuns := flags.Int("max-runs", 0, "limit the number of runs (0 uses the filtered plan)")
 	force := flags.Bool("force", false, "rerun records that already exist")
 	if err := flags.Parse(args); err != nil {

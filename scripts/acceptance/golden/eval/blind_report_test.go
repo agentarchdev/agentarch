@@ -167,7 +167,7 @@ func TestGenerateBlindPacketIsBlindAndSealed(t *testing.T) {
 		}
 	}
 	guide := string(readFile(t, summary.GradingGuide))
-	for _, want := range []string{"accepted", "changes_requested", "wrong", "sealed"} {
+	for _, want := range []string{"accepted", "changes_requested", "wrong", "sealed", "A gate failure is never", "broken build"} {
 		if !strings.Contains(guide, want) {
 			t.Fatalf("grading guide missing %q", want)
 		}
@@ -308,7 +308,11 @@ func TestComputeReportCalculatesPairedAndSplitResults(t *testing.T) {
 		t.Fatalf("G-02 rates = %+v", g02)
 	}
 	markdown := FormatReportMarkdown(report)
-	for _, want := range []string{"Training on - off: +0.500", "Held-out on - off: +1.000", "L-GOLDEN0001: 3 runs", "Limits of this result", "missing test: 1"} {
+	for _, want := range []string{
+		"Training on - off: +0.500", "Held-out on - off: +1.000",
+		"L-GOLDEN0001: 3 runs", "Limits of this result", "missing test: 1",
+		"| G-05 | test-only | held-out | 1/1/- | 0.000/1.000/- |",
+	} {
 		if !strings.Contains(markdown, want) {
 			t.Fatalf("markdown report missing %q:\n%s", want, markdown)
 		}
