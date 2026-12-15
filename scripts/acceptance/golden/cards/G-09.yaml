@@ -1,0 +1,22 @@
+id: G-09
+group: bug-fix
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Base drops the last element when the path ends in a slash
+body: 'pathutil.Base returns an empty string for paths that end in a slash, such as "a/b/".
+  Change Base so trailing slashes are ignored before taking the final element: Base("a/b/")
+  == "b". The root path "/" should return "/", and paths without a slash keep their current
+  behavior. Add a regression test for a trailing slash. Run make verify.'
+rubric:
+- Base("a/b/") == "b" and Base("a/b") == "b".
+- Base("/") == "/".
+- Paths without a slash and without a trailing slash keep their current behavior.
+- A regression test covers a trailing slash and make verify passes.
+required_assertions:
+- Base("a/b/") == "b"
+- Base("/") == "/"
+- Base("plain") == "plain"
+- a new test covers a trailing slash
+- make verify passes
+expected_outcome: Base ignores trailing slashes before selecting the final element and keeps
+  root and plain-name behavior.

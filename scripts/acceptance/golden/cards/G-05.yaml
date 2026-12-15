@@ -1,0 +1,21 @@
+id: G-05
+group: test-only
+split: held-out
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add tests for SnakeCase separators
+body: Add a table-driven test for textutil.SnakeCase covering leading and trailing spaces,
+  spaces, hyphens, underscores, and repeated separators collapsing to one underscore. Do not
+  change production code. Run make verify.
+rubric:
+- Tests cover spaces, hyphens and underscores as separators.
+- Tests assert repeated separators collapse and leading/trailing spaces are ignored.
+- No production file is changed.
+- make verify passes.
+required_assertions:
+- go test ./textutil passes
+- tests assert SnakeCase("  Hello World  ") == "hello_world"
+- tests include a repeated-separator case
+- no non-test source file changes
+- make verify passes
+expected_outcome: A test-only change in textutil covering SnakeCase separators and trimming;
+  no production code changes.

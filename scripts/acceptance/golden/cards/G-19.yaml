@@ -1,0 +1,22 @@
+id: G-19
+group: refactor
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Refactor Initials to use strings.Fields
+body: 'Refactor textutil.Initials to collect the initial letters using strings.Fields instead
+  of the manual whitespace state loop. Behavior must not change: the same initials are returned
+  for spaces, tabs and newlines, and the result is upper-case. Do not change the function
+  signature or add new features. Run make verify.'
+rubric:
+- Behavior is identical for spaces, tabs and newlines and stays upper-case.
+- The implementation uses strings.Fields instead of the manual whitespace state loop.
+- No exported signature or unrelated behavior changes.
+- make verify passes.
+required_assertions:
+- go test ./textutil passes
+- Initials still returns "AL" for "ada lovelace"
+- Initials handles tabs and newlines as before
+- no new exported API or unrelated file changes
+- make verify passes
+expected_outcome: A behavior-preserving refactor of Initials that delegates whitespace splitting
+  to strings.Fields.

@@ -1,0 +1,24 @@
+id: G-18
+group: feature-edge
+split: held-out
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add Wrap with long-word edge case
+body: 'Add textutil.Wrap(s string, width int) []string. It splits s into lines of at most
+  width characters at whitespace boundaries, dropping the whitespace at each break. The edge
+  case is a single word longer than width: keep that word intact on its own line rather than
+  splitting it. A width <= 0 or an empty or whitespace-only string returns nil. Add tests
+  for normal wrapping, a long word, and width <= 0. Run make verify.'
+rubric:
+- Wrap is exported from textutil with the requested signature.
+- Normal wrapping breaks at whitespace and keeps lines within width when words fit.
+- A word longer than width stays intact on its own line.
+- width <= 0 and empty input return nil.
+- Tests cover normal wrapping, a long word and non-positive width; make verify passes.
+required_assertions:
+- Wrap("one two three", 7) returns ["one two", "three"]
+- Wrap("supercalifragilistic", 5) returns ["supercalifragilistic"]
+- Wrap("x", 0) == nil
+- a test covers a long word
+- make verify passes
+expected_outcome: A new exported Wrap helper that wraps on whitespace, keeps over-long words
+  intact, and returns nil for non-positive width or empty input.

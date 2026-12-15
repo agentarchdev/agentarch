@@ -1,0 +1,22 @@
+id: G-20
+group: refactor
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Refactor ParseLine to use strings.Split
+body: 'Refactor csvutil.ParseLine to use strings.Split and trim each field instead of the
+  manual builder loop. Preserve current behavior exactly: an empty line returns one empty
+  field, spaces around comma-separated fields are trimmed, and trailing commas produce trailing
+  empty fields. Do not change the signature or add quoting support. Run make verify.'
+rubric:
+- Behavior is identical for empty lines, padded fields and trailing commas.
+- The implementation uses strings.Split and trims fields.
+- No signature change and no quoting or other new features.
+- make verify passes.
+required_assertions:
+- go test ./csvutil passes
+- ParseLine("") returns one empty field
+- ParseLine("a, b ,c") returns [a b c]
+- no signature change or quoting support added
+- make verify passes
+expected_outcome: A behavior-preserving refactor of ParseLine built on strings.Split with
+  trimmed fields.

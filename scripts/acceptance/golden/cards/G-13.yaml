@@ -1,0 +1,25 @@
+id: G-13
+group: feature-edge
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add RoundTo with decimal-place edge cases
+body: 'Add mathutil.RoundTo(value float64, places int) float64. It rounds value to the given
+  number of decimal places, rounding halves away from zero. The edge case to handle is negative
+  places: places == -2 rounds to the nearest hundred (RoundTo(1234, -2) == 1200), and places
+  == 0 rounds to a whole number. Add table-driven tests covering positive places, zero, negative
+  places and negative values. Run make verify.'
+rubric:
+- RoundTo is exported from mathutil with the requested signature.
+- places == 0 rounds halves away from zero in both directions.
+- Negative places round to tens or hundreds as requested.
+- Tests cover positive, zero, negative places and negative values.
+- make verify passes.
+required_assertions:
+- RoundTo(1234, -2) == 1200
+- RoundTo(2.5, 0) == 3
+- RoundTo(-2.5, 0) == -3
+- math.Abs(RoundTo(1.2345, 2)-1.23) < 1e-9
+- tests cover negative places and negative values
+- make verify passes
+expected_outcome: A new exported RoundTo helper with half-away-from-zero rounding and working
+  negative and zero places, plus table-driven tests.

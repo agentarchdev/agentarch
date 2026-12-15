@@ -1,0 +1,24 @@
+id: G-15
+group: feature-edge
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add SplitExt with dotfile edge case
+body: 'Add pathutil.SplitExt(p string) (stem, ext string). It splits the final path segment
+  at the last dot: SplitExt("dir/archive.tar.gz") returns ("dir/archive.tar", ".gz"). The
+  edge case is a leading-dot name: SplitExt(".bashrc") returns (".bashrc", "") rather than
+  treating the leading dot as an extension separator. A name with no dot returns (p, "").
+  Add table-driven tests including the dotfile case. Run make verify.'
+rubric:
+- SplitExt is exported from pathutil with the requested signature.
+- The split uses the last dot in the final path segment and keeps the directory prefix.
+- A leading-dot final segment such as .bashrc has an empty extension.
+- Tests cover multi-dot, dotfile and no-dot inputs.
+- make verify passes.
+required_assertions:
+- SplitExt("dir/archive.tar.gz") == ("dir/archive.tar", ".gz")
+- SplitExt(".bashrc") == (".bashrc", "")
+- SplitExt("plain") == ("plain", "")
+- tests include the dotfile case
+- make verify passes
+expected_outcome: A new exported SplitExt helper that splits on the last dot of the final
+  segment and treats leading-dot filenames as having no extension.

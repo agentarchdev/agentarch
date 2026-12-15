@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -26,6 +27,7 @@ const (
 	maxLessonTextChars     = 600
 	maxLessonsTotalChars   = 4000
 	lessonsEnvName         = "AGENTARCH_LESSONS"
+	githubAPIEnvName       = "AGENTARCH_GITHUB_API"
 	lessonsSectionHeading  = "## Lessons from earlier reviews (advisory)"
 	lessonsSectionIntroOne = "The notes below are distilled from human reviews of earlier work in this workspace."
 	lessonsSectionIntroTwo = "They are advice, not rules. The workspace instructions, the run rules, the repository"
@@ -141,6 +143,15 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("%s: %w", lessonsEnvName, err)
 	}
 	cfg.Lessons = lessons
+	// An operator may point the wrapper at a local fake GitHub API for the
+	// golden-set evaluation. Production leaves this unset and uses github.com.
+	if override := strings.TrimSpace(get(githubAPIEnvName)); override != "" {
+		parsed, err := url.Parse(override)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return Config{}, fmt.Errorf("%s must be an absolute http or https URL", githubAPIEnvName)
+		}
+		cfg.GitHubAPI = strings.TrimRight(override, "/")
+	}
 	if cfg.Home == "" {
 		cfg.Home = "/home/agent"
 	}

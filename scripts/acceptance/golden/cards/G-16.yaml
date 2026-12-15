@@ -1,0 +1,24 @@
+id: G-16
+group: feature-edge
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add AddBusinessDays that skips weekends
+body: 'Add timeutil.AddBusinessDays(start time.Time, days int) time.Time. It moves forward
+  by days business days, skipping Saturday and Sunday, and keeps the time of day and location
+  of start. The edge case is a start on a weekend or a span that crosses a weekend: starting
+  on Saturday with 1 business day lands on Monday. A zero or negative days value returns start
+  unchanged. Add tests for a weekend start, a crossing, and zero days. Run make verify.'
+rubric:
+- AddBusinessDays is exported from timeutil with the requested signature.
+- Saturday or Sunday is never returned for a positive day count.
+- Time of day and location are preserved.
+- A weekend start and a weekend crossing are covered, and zero or negative returns start.
+- make verify passes.
+required_assertions:
+- AddBusinessDays(Saturday, 1) is Monday with the same clock time
+- AddBusinessDays(Friday, 1) is Monday
+- AddBusinessDays(t, 0) == t
+- a test covers starting on a weekend
+- make verify passes
+expected_outcome: A new exported AddBusinessDays helper that advances over weekday-only steps,
+  preserves clock and location, and handles a weekend start and zero days.

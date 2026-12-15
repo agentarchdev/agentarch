@@ -1,0 +1,23 @@
+id: G-17
+group: feature-edge
+split: held-out
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add Variance with empty-input edge case
+body: 'Add mathutil.Variance(nums []float64) float64 returning the population variance of
+  nums. The edge case is empty and single-element input: both return 0 instead of NaN. Compute
+  the mean once and divide the sum of squared deviations by len(nums). Add tests for empty,
+  single, and a known multi-element case. Run make verify.'
+rubric:
+- Variance is exported from mathutil with the requested signature.
+- Empty and single-element input return 0.
+- Multi-element input returns the population variance divided by len(nums).
+- Tests cover empty, single and a known multi-element case.
+- make verify passes.
+required_assertions:
+- Variance(nil) == 0
+- Variance([]float64{5}) == 0
+- math.Abs(Variance([]float64{1, 2, 3}) - 2.0/3.0) < 1e-9
+- a test covers the empty case
+- make verify passes
+expected_outcome: A new exported Variance helper returning population variance, with empty
+  and single inputs returning 0 and covering each case in tests.

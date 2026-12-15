@@ -39,6 +39,12 @@ gateway and the Collector stay on the direct path through `NO_PROXY`.
 | `GIT_TOKEN` | The run's narrowed GitHub App installation token | yes |
 | `AGENTARCH_CONFIG_VERSION` | Snapshot digest, linked from the pull request | no |
 | `HOME` | A writable `emptyDir`, `/home/agent` | yes |
+| `AGENTARCH_GITHUB_API` | REST base for the pull request; default `https://api.github.com`. The golden-set harness points it at a local fake server; the production adapter never sets it | no |
+| `AGENTARCH_CLONE_URL` | Clone URL override; default `https://github.com/<repository>.git`. The golden-set harness points it at a mounted local bare origin | no |
+
+The adapter does not inject `AGENTARCH_GITHUB_API` or `AGENTARCH_CLONE_URL`, so
+production keeps the defaults above. Both exist for local evaluation runs that
+must not write GitHub.
 
 ## What it does
 

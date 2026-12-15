@@ -1,0 +1,22 @@
+id: G-22
+group: refactor
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Refactor ParseClock to use strconv
+body: Refactor timeutil.ParseClock to parse numeric clock parts with strconv.Atoi (after rejecting
+  empty or non-digit parts) instead of the hand-written decimal loop. It must keep accepting
+  M:SS and H:MM:SS, reject empty strings, wrong part counts, empty parts and non-digit characters,
+  and return the same second totals. Do not add new formats. Run make verify.
+rubric:
+- Accepted M:SS and H:MM:SS inputs return the same totals.
+- Empty strings, wrong part counts, empty parts and non-digits are rejected.
+- Numeric parts are parsed with strconv.Atoi rather than the manual decimal loop.
+- No new formats or signature changes; make verify passes.
+required_assertions:
+- go test ./timeutil passes
+- ParseClock("2:30") == 150 and ParseClock("1:02:03") == 3723
+- ParseClock rejects empty,input with wrong part count and non-digits
+- no new clock formats added
+- make verify passes
+expected_outcome: A behavior-preserving refactor of ParseClock using strconv.Atoi with the
+  same accepted formats and errors.

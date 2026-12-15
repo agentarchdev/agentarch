@@ -1,0 +1,21 @@
+id: G-06
+group: test-only
+split: held-out
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add small-value tests for IsPrime
+body: Add a table-driven test for mathutil.IsPrime covering negative numbers, 0, 1, small
+  primes and composites including a perfect square. Do not change production code. Run make
+  verify.
+rubric:
+- Tests cover negatives, 0, 1, primes and composites.
+- Tests include a perfect square composite.
+- No production file is changed.
+- make verify passes.
+required_assertions:
+- go test ./mathutil passes
+- tests assert IsPrime returns false for negative numbers, 0 and 1
+- tests include a perfect square such as 9 or 25
+- no non-test source file changes
+- make verify passes
+expected_outcome: A test-only change in mathutil covering IsPrime small and composite values;
+  no production code changes.

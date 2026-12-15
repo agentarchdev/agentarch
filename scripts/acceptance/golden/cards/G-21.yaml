@@ -1,0 +1,22 @@
+id: G-21
+group: refactor
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Refactor NormalizePath to reuse CleanSlashes
+body: Refactor pathutil.NormalizePath to trim surrounding spaces and then delegate to CleanSlashes
+  instead of keeping a second copy of the slash-collapsing loop. Behavior must remain identical
+  for empty input, leading and trailing slashes, repeated slashes and surrounding spaces.
+  Do not change CleanSlashes' behavior or add features. Run make verify.
+rubric:
+- NormalizePath has the same output for empty, spaced, leading/trailing slash and repeated-slash
+  inputs.
+- NormalizePath calls CleanSlashes rather than duplicating the loop.
+- CleanSlashes behavior and public signatures are unchanged.
+- make verify passes.
+required_assertions:
+- go test ./pathutil passes
+- NormalizePath("  /a//b/  ") == "/a/b/"
+- NormalizePath("") == ""
+- NormalizePath no longer duplicates the slash loop
+- make verify passes
+expected_outcome: A behavior-preserving refactor where NormalizePath trims and reuses CleanSlashes.

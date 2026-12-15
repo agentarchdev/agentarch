@@ -1,0 +1,22 @@
+id: G-10
+group: bug-fix
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: FormatClock shows minutes past 59 instead of hours
+body: timeutil.FormatClock returns "60:00" for 3600 seconds. Make it include hours when the
+  value is at least one hour, formatted H:MM:SS (for example 3600 -> "1:00:00", 3723 -> "1:02:03").
+  Values under one hour keep the existing M:SS form. Add a regression test for the one-hour
+  boundary. Run make verify.
+rubric:
+- FormatClock(3600) == "1:00:00" and FormatClock(3723) == "1:02:03".
+- Values under one hour keep the M:SS form (for example FormatClock(59) == "0:59").
+- A regression test covers the one-hour boundary.
+- make verify passes.
+required_assertions:
+- FormatClock(3600) == "1:00:00"
+- FormatClock(3723) == "1:02:03"
+- FormatClock(3599) == "59:59"
+- a new test covers 3600 seconds
+- make verify passes
+expected_outcome: FormatClock renders H:MM:SS at one hour and above and keeps M:SS below one
+  hour, with a boundary regression test.
