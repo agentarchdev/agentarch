@@ -107,9 +107,13 @@ Upgrading an existing install or runtime image from the old name? The
   GitHub.
 - `cmd/board-smoke` performs the outbound handoff once against a live project.
   A live run with a static token at `2026-12-11T21:09Z` proved the GraphQL
-  shapes and both read-backs. The GitHub App installation path remains
-  unverified. See [docs/board-smoke.md](docs/board-smoke.md); the live
-  board-smoke record is kept outside this repository.
+  shapes and both read-backs. On 2026-12-15 an App credential pilot and the
+  live App-path capture verified the `agentarch-coding` App against project 1
+  (scratch issue create/add, Status read/move, App-authored comment, cleanup),
+  and the board Secret `agentarch-board-agentarch-live` was migrated to App
+  fields (`app_id`, `installation_id`, `private_key`, `webhook_secret`, no
+  `token`). See [docs/board-smoke.md](docs/board-smoke.md); the live records
+  are kept under `ledger/evidence/`.
 
 **Team-owned configuration**
 
@@ -302,6 +306,12 @@ bash scripts/dev/inbound-edge.sh status
 bash scripts/dev/inbound-edge.sh stop
 ```
 
+The production edge is configured at
+`https://hooks.agentarch.dev/v1/hooks/github` through the Cloudflare named
+tunnel `agentarch-hooks`. It runs only while started manually (with the
+explicit workspace/repository overrides above on the shared cluster) and is
+stopped between captures; GitHub does not retry deliveries while it is stopped.
+
 `start` builds `cmd/control-plane` from the working tree, port-forwards the
 cluster services, reads the cluster Secret without printing secrets, runs the
 control plane on `:18280` against the cluster-published factory snapshots, and
@@ -418,16 +428,28 @@ and ledger recording. The board handoff, inbound board, and pull-request checks 
 lesson gateway stub, while checks 18-19 drive leader turns through the
 in-cluster model gateway. A live check on 2026-12-14 verified GitHub-signed
 pull-request deliveries (a ping, an installation, and an unlinked closed draft
-PR) with the real cluster secret against a temporary host control plane, and
-confirmed pull-event subscriptions (`pull_request`, `pull_request_review`) for
-the coding App; a live check on 2026-12-15 delivered real
-`projects_v2_item` and `issue_comment` payloads through a temporary
-organization webhook. No live linked-run rejection or App
-`pull_request_review` delivery has been captured yet, and no GitHub App board
-handoff has been recorded. Serving these events on the stable edge is operator
-configuration: point the coding App's webhook URL at the named tunnel and
-subscribe `issue_comment`/`projects_v2_item` alongside the pull events; a live
-App-path capture is recorded under `ledger/evidence/` once it runs.
+PR) with the real cluster secret against a temporary host control plane. On
+2026-12-15 a live check delivered real `projects_v2_item` and `issue_comment`
+payloads through a temporary organization webhook, and a live App-path capture
+through the stable edge `https://hooks.agentarch.dev/v1/hooks/github` verified
+the `agentarch-coding` App with events `issues`, `issue_comment`,
+`projects_v2_item`, `pull_request`, and `pull_request_review` and permissions
+including `issues: write`, `repository_projects: write`, and
+`organization_projects: write`. That capture proved App-signed
+`projects_v2_item` move (HTTP 202 and leader question comment authored by
+`agentarch-coding[bot]`), App-signed `issue_comment` `/answer` confirmation and
+refusal (an answer recorded for `member-bolacha`, one `answer_recorded`, board
+`Todo`; a second distinct answer returned 202 with state, ledger, and board
+unchanged, App-bot comments), App-signed `pull_request.opened` acceptance, and
+an App-signed unlinked `COMMENTED` `pull_request_review.submitted` accepted
+and ignored as `review_state` (no rejection, lesson, runmeta, or decisions
+row); scratch cleanup was verified. The full 25-check acceptance also passed
+(843 PASS, 0 FAIL). The true remaining limit is that no live linked-run
+rejection or lesson publication turn has been captured; check 16 uses signed
+synthetic deliveries, including one on the unified App route. The helper is
+manual only and the edge is stopped when not running; App delivery history
+remains in GitHub. See `ledger/evidence/live-app-path-capture.md` and
+`ledger/evidence/acceptance-20261215T215327Z.md`.
 The transcript is written to
 `ledger/evidence/acceptance-<timestamp>.md`; `KEEP_RESOURCES=1` keeps the run's
 Sandbox and Secret for debugging. On exit without `KEEP_RESOURCES=1`, the

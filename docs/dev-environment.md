@@ -184,7 +184,11 @@ and Secret are deleted, and the test-only factory snapshots are removed on exit
 `scripts/dev/inbound-edge.sh` runs the host control plane behind a named
 Cloudflare tunnel for inbound GitHub webhook deliveries. It is manual only: no
 launchd or other always-on service is installed, and GitHub does not retry a
-delivery while the edge is stopped.
+delivery while the edge is stopped. The production edge is configured at
+`https://hooks.agentarch.dev/v1/hooks/github` through the named tunnel
+`agentarch-hooks`; on the shared cluster it is started with the explicit
+`FACTORY_WORKSPACES=agentarch-live GIT_REPOSITORIES=agentarch-live=agentarchdev/agentarch`
+command below and is stopped between captures.
 
 Prerequisites:
 

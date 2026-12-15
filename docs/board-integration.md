@@ -344,7 +344,7 @@ checked against the tree on the same date and are not repeated in these tables.
 | U9 | Webhook ordering guarantees for all three trackers. For GitHub, whether an *automatic* redelivery ever happens (a failed delivery was not retried, see V10) and for how long a delivery stays available to redeliver by hand. | Provider webhook delivery docs, a longer observation of a failed GitHub delivery, or an observed out-of-order delivery. |
 | U10 | Whether each tracker can make a move plus a comment atomic, and whether any accepts an idempotency key or a delivery identifier that distinguishes "not applied" from "applied but unacknowledged". | The mutation and webhook docs, or a retry test after an induced timeout. |
 
-## Status on 2026-12-14
+## Status on 2026-12-15
 
 The outbound half is implemented on GitHub Projects v2 and committed in this
 repository. A run carries an optional `external_ref` naming a project item.
@@ -369,11 +369,20 @@ this repository:
   `X-GitHub-Delivery`. A live check on 2026-12-15 delivered real
   `projects_v2_item` and `issue_comment` payloads to a host control plane
   through a temporary organization webhook, proving those payload shapes and
-  the issue-node-to-card mapping. Operator configuration for App-path delivery
-  is to subscribe the coding App to `issue_comment` and `projects_v2_item`
-  alongside the pull events and point its webhook URL at the stable edge
-  (`https://hooks.agentarch.dev/v1/hooks/github`), with
-  `githubWebhookSecret` set.
+  the issue-node-to-card mapping. Later on 2026-12-15 the `agentarch-coding`
+  App webhook URL was pointed at the stable edge
+  `https://hooks.agentarch.dev/v1/hooks/github` (JSON content type, secret
+  matching cluster `githubWebhookSecret` and `githubPullWebhookSecret`) with
+  events `issues`, `issue_comment`, `projects_v2_item`, `pull_request`, and
+  `pull_request_review` and permissions including `issues: write`,
+  `repository_projects: write`, and `organization_projects: write`. A live
+  App-path capture through that edge delivered a signed `projects_v2_item`
+  move (HTTP 202; leader question comment authored by
+  `agentarch-coding[bot]`), a signed `issue_comment` `/answer q-1 other ...`
+  (HTTP 202; App-bot confirmation, answer recorded for `member-bolacha`, one
+  `answer_recorded`, card returned to `Todo`), and a second `/answer q-1
+  fast` (HTTP 202; App-bot refusal with state, ledger, and board unchanged).
+  Scratch cleanup was verified.
 - **Board path.** For `projects_v2_item` and `issue_comment` deliveries, the
   handler deduplicates by `X-GitHub-Delivery` in a durable delivery record,
   decodes a `projects_v2_item` column change or an `issue_comment` `/answer`
@@ -410,11 +419,15 @@ this repository:
   2026-12-14 a live check against a temporary host control plane verified
   GitHub-signed deliveries with the real cluster secret — a `ping`, an
   `installation`, and an unlinked closed draft `pull_request` — which were
-  HMAC-verified and accepted. The coding App's `pull_request` and
-  `pull_request_review` subscriptions are settled; App-path delivery also
-  requires operator configuration of the stable webhook URL and the board
-  event subscriptions. No live linked-run rejection delivery or live App
-  `pull_request_review` delivery has been captured yet; check 16 uses signed
+  HMAC-verified and accepted. On 2026-12-15 the live App-path capture at the
+  stable edge delivered a signed `pull_request.opened` for a draft PR (HTTP
+  202, accepted and ignored) and a signed `pull_request_review.submitted` for
+  an unlinked `COMMENTED` review (submitted after marking the PR ready because
+  GitHub refuses `REQUEST_CHANGES` on one's own PR; HTTP 202, accepted and
+  ignored as `review_state`, with no rejection, lesson, runmeta, or decisions
+  row). That live review was `COMMENTED` and unlinked rather than
+  `pr_not_linked` or a linked-run rejection. No live linked-run rejection
+  delivery or lesson publication turn has been captured; check 16 uses signed
   synthetic deliveries on both the unified and dedicated routes. See
   [run-api.md](run-api.md#durable-run-metadata-and-pull-request-ingress).
 
@@ -432,12 +445,12 @@ output is absent; the handoff never fails because of the artifact.
 | --- | --- |
 | Outbound move and comment | Implemented on GitHub Projects v2; exercised against a stub |
 | Run output on the card | Implemented from the pod log, unit-tested; the live demo posts it to a real card |
-| Inbound board hook and card workflow | Implemented: signed delivery on `POST /v1/hooks/github` wakes a squad card workflow; exercised against `cmd/board-stub` in checks 12-15; durable claim contention and stale-token fencing in check 20; real `projects_v2_item` payload shape captured 2026-12-15 through a temporary organization webhook |
-| Signed comment intake and question answers | Implemented: `/answer <question-id> <option> [reason]` records the answer, posts one confirmation, starts no pod, refuses a second distinct answer, and keeps gate moves separate; exercised against `cmd/board-stub` in check 23; real `issue_comment` payload shape and `/answer` flow captured 2026-12-15 through a temporary organization webhook |
+| Inbound board hook and card workflow | Implemented: signed delivery on `POST /v1/hooks/github` wakes a squad card workflow; exercised against `cmd/board-stub` in checks 12-15; durable claim contention and stale-token fencing in check 20; real `projects_v2_item` payload shape captured 2026-12-15 through a temporary organization webhook, and an App-signed `projects_v2_item` move through the stable `https://hooks.agentarch.dev/v1/hooks/github` edge returned 202 with the leader question comment authored by `agentarch-coding[bot]`; board Secret `agentarch-board-agentarch-live` uses App fields (`app_id`, `installation_id`, `private_key`, `webhook_secret`, no `token`) |
+| Signed comment intake and question answers | Implemented: `/answer <question-id> <option> [reason]` records the answer, posts one confirmation, starts no pod, refuses a second distinct answer, and keeps gate moves separate; exercised against `cmd/board-stub` in check 23; real `issue_comment` payload shape and `/answer` flow captured 2026-12-15 through a temporary organization webhook, and an App-signed `/answer` through the stable edge recorded the answer for `member-bolacha` (one `answer_recorded`, board `Todo`, App-bot confirmation) while a second distinct answer returned 202 and App-bot refusal with state, ledger, and board unchanged; scratch cleanup verified |
 | Ledger and attribution | Implemented: card/run/pull ledger reads with cursor paging and `factoryctl ledger`; stable member or workspace/service actors from `members.yaml`; checks 21-22 |
 | Independent verification stage | Implemented: catalogue `verify` bundle pinned to the published runner digest; check 25 runs live pass/fail verify pods, proves read-only checkout, checks, model review, `verification_recorded`, and `on_success`/`on_failure` board landing |
-| Inbound pull hook and lesson loop | Implemented: unified App route dispatches `pull_request` and `pull_request_review` to the pull handler, and the dedicated `/v1/hooks/github/pull` route keeps its own secret; check 16 also posts a signed pull delivery to the unified route; rejection signal, lesson turn, draft lesson PR and dismissal retirement exercised in checks 16-19 against stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; no live linked-run rejection or App `pull_request_review` delivery captured |
-| Live GitHub semantics | Outbound proven with a static token on 2026-12-11; the App installation path is unverified. Real `projects_v2_item` and `issue_comment` payload shapes were captured on 2026-12-15 through a temporary organization webhook; App-path delivery requires the operator to point the coding App's webhook URL at the stable edge and subscribe `issue_comment`/`projects_v2_item` alongside the pull events |
+| Inbound pull hook and lesson loop | Implemented: unified App route dispatches `pull_request` and `pull_request_review` to the pull handler, and the dedicated `/v1/hooks/github/pull` route keeps its own secret; check 16 also posts a signed pull delivery to the unified route; rejection signal, lesson turn, draft lesson PR and dismissal retirement exercised in checks 16-19 against stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; live App-signed `pull_request.opened` and unlinked `COMMENTED` `pull_request_review.submitted` accepted and ignored as `review_state` on 2026-12-15; no live linked-run rejection or lesson publication turn captured |
+| Live GitHub semantics | Outbound proven with a static token on 2026-12-11 and with App fields in `agentarch-board-agentarch-live` in the 2026-12-15 credential pilot and live App-path capture. Real `projects_v2_item` and `issue_comment` payload shapes were captured on 2026-12-15 through a temporary organization webhook; the `agentarch-coding` App then delivered signed `projects_v2_item`, `issue_comment`, `pull_request`, and unlinked `COMMENTED` `pull_request_review` events through the stable `https://hooks.agentarch.dev/v1/hooks/github` edge, with App-authored board comments and verified scratch cleanup. The helper edge is manual-start and stopped when not running; GitHub does not retry while it is stopped |
 | Claim or lease on a card | Implemented in Postgres: a card claim has a holder, expiry, and fencing token; a second create for a live card returns `409 card_claimed`, and a stale holder cannot move or comment |
 | Card-body startup | Not built; board and pull-request webhooks never read a card body to start work. The comment route reads only the delivery's comment payload and does not mutate GitHub |
 | Labels and properties | Not built |
@@ -492,13 +505,16 @@ tests, not by check 7. The transcript of a pass is written to
 What the stub cannot prove is GitHub's semantics: the live GraphQL schema and
 field ids, an App installation token against a real installation, the
 visibility of a comment immediately after it is posted, two concurrent writers
-on one item, and rate-limit responses. One handoff has now run against a live
-GitHub project, on 2026-12-11T21:09Z, with a static token: it moved a card,
+on one item, and rate-limit responses. One handoff ran against a live
+GitHub project on 2026-12-11T21:09Z with a static token: it moved a card,
 read the column back, commented, read the comment back, and restored the
 column, so the schema, the field and option ids, and both read-backs are
-observed. The App installation path is still unobserved, and so are concurrent
-writers and rate limits. The live board-smoke record is kept outside this
-repository.
+observed. On 2026-12-15 an App credential pilot and the live App-path capture
+verified the `agentarch-coding` App against project 1 (scratch issue create,
+add, Status read/move, App-authored comment, cleanup), and the board Secret
+`agentarch-board-agentarch-live` was migrated to App fields. Concurrent
+writers and rate limits remain unobserved. The live records are under
+`ledger/evidence/`.
 
 ### Draft issues cannot be commented on
 
@@ -562,17 +578,13 @@ until a create-time board check exists.
 
 ### The App credential question
 
-The per-workspace Secret accepts either an App installation or a static token, and this slice
-assumed the App. While writing the smoke runbook, research on 2026-12-11 found that GitHub's
-`ProjectV2Actor` union admits only `Team` and `User`, so a GitHub App cannot be a project
-collaborator; a 2026-04-17 community report shows an org-wide App install with Projects
-read/write returning `items.totalCount: 0`. An installation token may therefore not see a private
-project's items at all. That is documented behaviour plus one report, not something observed on
-this project, so the credential choice stays open: `docs/board-smoke.md` records the failure mode
-and the fallback. The manual run on 2026-12-11T21:09Z used a static token, so it proved the
-fallback rather than the App and did not settle the question. If the App path fails, a workspace
-supplies a static token with project write, and the "one installation per team" answer in
-decision 5 becomes a person's token; nothing in the shipped inbound phase settles it. The unified
+The per-workspace Secret accepts either an App installation or a static token. The 2026-12-11
+manual run used a static token. On 2026-12-15 the App question was settled on this installation:
+with `issues: write`, `repository_projects: write`, and `organization_projects: write`, the
+`agentarch-coding` App installation could read and write project 1 in the credential pilot and
+live App-path capture, and `agentarch-board-agentarch-live` was migrated from a static token to
+App fields (`app_id`, `installation_id`, `private_key`, `webhook_secret`, no `token`). The static
+token remains a supported fallback. The unified
 App route uses one platform-level secret (`GITHUB_WEBHOOK_SECRET`) for both board and pull events;
 the dedicated pull route keeps a separate `GITHUB_PULL_WEBHOOK_SECRET`, and both exclude
 token-board logins from human-reviewer checks through `GITHUB_BOARD_LOGINS`. The outbound adapter
@@ -597,20 +609,22 @@ the following remain unbuilt:
   creates child cards when a squad opts into children, but does not create the
   parent card and does not write the run id onto a card as a field; the
   comment and run metadata are the link in this direction.
-- **No live linked-run rejection delivery or App handoff observation.** The
-  pull fixtures are synthetic/redacted; a live GitHub-signed `ping`,
-  `installation`, and unlinked closed draft `pull_request` were accepted through
-  a temporary tunnel on 2026-12-14, but no linked-run rejection or App
-  `pull_request_review` delivery has been captured live yet. Operator
-  configuration for the coding App is to set its webhook URL to the stable
-  named-tunnel edge and subscribe `issue_comment` and `projects_v2_item`
-  alongside the pull events; the unified App route dispatches both event sets
-  on one URL, and `scripts/dev/inbound-edge.sh` runs a manually started edge
-  behind the named tunnel with explicit routed workspaces. Real
-  `projects_v2_item` and `issue_comment` payloads were captured on 2026-12-15
-  through a temporary organization webhook; App-path live capture is recorded
-  in `ledger/evidence/` once it runs. The outbound live smoke run used a static
-  token, so no GitHub App board handoff has been observed.
+- **No live linked-run rejection or lesson publication turn.** The pull
+  fixtures are synthetic/redacted; a live GitHub-signed `ping`, `installation`,
+  and unlinked closed draft `pull_request` were accepted through a temporary
+  tunnel on 2026-12-14. On 2026-12-15 the live App-path capture through the
+  stable `https://hooks.agentarch.dev/v1/hooks/github` edge proved App-signed
+  `projects_v2_item` move and `/answer` confirmation/refusal (App-authored
+  board comments, one `answer_recorded`, second answer refused with state,
+  ledger, and board unchanged), App-signed `pull_request.opened` acceptance,
+  and an unlinked `COMMENTED` `pull_request_review.submitted` accepted and
+  ignored as `review_state`; no rejection, lesson, runmeta, or decisions row
+  was created and scratch cleanup was verified. The live review was
+  `COMMENTED` on an unlinked PR, so a linked-run rejection and a lesson
+  publication turn remain uncaptured live. The helper is manual-start only and
+  the edge is stopped when not running; GitHub does not retry while it is
+  stopped, and App delivery history remains in GitHub. See
+  `ledger/evidence/live-app-path-capture.md`.
 
 The per-workspace board Secret's `webhook_secret` field is still part of the
 App key shape but is not read by the shipped inbound routes; the unified App
@@ -627,7 +641,10 @@ deduplication for board deliveries, no automatic redelivery) while ordering
 and redelivery history remain open; the unified App route verifies one
 `GITHUB_WEBHOOK_SECRET` and dispatches board and pull events, and the dedicated
 pull route verifies `GITHUB_PULL_WEBHOOK_SECRET` and accepted live GitHub-signed
-ping, installation, and unlinked closed-PR deliveries on 2026-12-14, while
-linked-run rejection and App `pull_request_review` deliveries are covered by
-signed synthetic acceptance deliveries, not live captures. Q5, Q7, and Q9
-remain open, and the Jira and Linear paths are untouched.
+ping, installation, and unlinked closed-PR deliveries on 2026-12-14. On
+2026-12-15 the unified App route accepted live App-signed `projects_v2_item`,
+`issue_comment`, `pull_request.opened`, and an unlinked `COMMENTED`
+`pull_request_review.submitted` ignored as `review_state`; linked-run rejection
+and lesson publication remain covered only by signed synthetic acceptance
+deliveries. Q5, Q7, and Q9 remain open, and the Jira and Linear paths are
+untouched.
