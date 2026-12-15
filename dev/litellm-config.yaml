@@ -1,7 +1,7 @@
 # Local LiteLLM proxy for the run API slice. Dev only.
 #
 # Virtual keys live in the Postgres service declared in dev/compose.yaml.
-# dev/.env.local supplies DEEPSEEK_API_KEY, DEEPSEEK_API_BASE, and
+# dev/.env.local supplies OPENAI_COMPATIBLE_KEY, OPENAI_COMPATIBLE_URL, and
 # LITELLM_MASTER_KEY; see dev/.env.example for the expected names.
 
 model_list:
@@ -13,16 +13,16 @@ model_list:
       # peak rate (DeepSeek pricing page, 2026-11-18; off-peak is half). The
       # peak rate keeps max_budget conservative.
       model: deepseek/deepseek-flash
-      api_base: os.environ/DEEPSEEK_API_BASE
-      api_key: os.environ/DEEPSEEK_API_KEY
+      api_base: os.environ/OPENAI_COMPATIBLE_URL
+      api_key: os.environ/OPENAI_COMPATIBLE_KEY
   - model_name: deepseek-chat
     litellm_params:
       # Kept as the legacy alias while the upstream still answers it. The
       # deepseek/ provider carries LiteLLM's cost map, so spend is tracked and
       # max_budget can be enforced.
       model: deepseek/deepseek-chat
-      api_base: os.environ/DEEPSEEK_API_BASE
-      api_key: os.environ/DEEPSEEK_API_KEY
+      api_base: os.environ/OPENAI_COMPATIBLE_URL
+      api_key: os.environ/OPENAI_COMPATIBLE_KEY
 
 litellm_settings:
   # One status means "out of budget" everywhere (design question 6).

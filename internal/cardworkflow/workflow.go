@@ -353,10 +353,15 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	}
 	if patches.claim {
 		intake := RecordDecisionRequest{
-			ID:               "intake:" + event.DeliveryID,
-			Kind:             "intake_resolved",
-			OccurredAt:       workflow.Now(ctx),
-			Outcome:          map[string]any{"from": event.From, "to": event.To, "principal": pinnedPrincipal},
+			ID:         "intake:" + event.DeliveryID,
+			Kind:       "intake_resolved",
+			OccurredAt: workflow.Now(ctx),
+			Outcome: map[string]any{
+				"from":      event.From,
+				"to":        event.To,
+				"principal": pinnedPrincipal,
+				"command":   commandFactsForEvent(event),
+			},
 			Why:              "delivery accepted for the card",
 			SourceDeliveryID: event.DeliveryID,
 		}

@@ -2,11 +2,13 @@ package cardworkflow
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/commentcmd"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
@@ -90,6 +92,180 @@ func TestIntakeRecordCarriesResolvedPrincipalAndRunRequestedBy(t *testing.T) {
 	if len(creator.requests) != 1 || creator.requests[0].RequestedBy.ID != "alice" {
 		t.Fatalf("creator requests = %+v, want requested_by alice", creator.requests)
 	}
+}
+
+// outcomeCommandFacts reads the command facts recorded on a delivery's
+// intake_resolved ledger entry, after the activity boundary's JSON round trip.
+func outcomeCommandFacts(t *testing.T, decisions *recordingDecisions, deliveryID string) delivery.CommandFacts {
+	t.Helper()
+	for _, entry := range decisions.entries {
+		if entry.Kind != "intake_resolved" || entry.SourceDeliveryID != deliveryID {
+			continue
+		}
+		outcome, ok := entry.Outcome.(map[string]any)
+		if !ok {
+			t.Fatalf("intake_resolved outcome for %s = %T, want object", deliveryID, entry.Outcome)
+		}
+		raw, err := json.Marshal(outcome["command"])
+		if err != nil {
+			t.Fatalf("encode intake_resolved command for %s: %v", deliveryID, err)
+		}
+		var facts delivery.CommandFacts
+		if err := json.Unmarshal(raw, &facts); err != nil {
+			t.Fatalf("decode intake_resolved command for %s: %v", deliveryID, err)
+		}
+		return facts
+	}
+	t.Fatalf("no intake_resolved decision for %s: %v", deliveryID, decisions.ids())
+	return delivery.CommandFacts{}
+}
+
+func TestIntakeRecordCarriesBoardMoveCommandFacts(t *testing.T) {
+	recorder := &captureRecorder{}
+	decisions := &recordingDecisions{}
+	acts := &Activities{
+		Creator: &fakeCreator{}, Deliveries: recorder, Decisions: decisions,
+		Boards: boardFor(&fakeBoard{}), Claims: &scriptedClaims{},
+	}
+	ev := event("d-move", "development")
+	_ = runQueryCard(t, memberInput(), []CardEvent{ev}, acts)
+	if len(recorder.intakes) != 1 {
+		t.Fatalf("intakes = %+v, want one", recorder.intakes)
+	}
+	facts := recorder.intakes[0].Command
+	if facts == nil || facts.Kind != "move" || facts.From != "intake" || facts.To != "development" {
+		t.Fatalf("intake command facts = %+v, want move intake -> development", facts)
+	}
+	outcome := outcomeCommandFacts(t, decisions, "d-move")
+	if outcome.Kind != "move" || outcome.From != "intake" || outcome.To != "development" {
+		t.Fatalf("intake_resolved command facts = %+v, want move intake -> development", outcome)
+	}
+}
+
+func TestIntakeRecordCarriesAcceptedAnswerCommandFacts(t *testing.T) {
+	in := pendingQuestionInput()
+	recorder := &captureRecorder{}
+	decisions := &recordingDecisions{}
+	acts := &Activities{
+		Creator: &fakeCreator{}, Deliveries: recorder, Decisions: decisions,
+		Boards: boardFor(newCardBoard()),
+	}
+	ev := commentEvent("d-answer", "/answer q-1 other Because the slower path is safer")
+	_ = runQueryCard(t, in, []CardEvent{ev}, acts)
+	if len(recorder.intakes) != 1 {
+		t.Fatalf("intakes = %+v, want one", recorder.intakes)
+	}
+	facts := recorder.intakes[0].Command
+	if facts == nil || facts.Kind != "answer" || facts.QuestionID != "q-1" ||
+		facts.OptionID != "other" || facts.Reason != "Because the slower path is safer" ||
+		facts.CommentID != "comment-1" || facts.Repository != "agentarchdev/agentarch" ||
+		!facts.Valid || facts.Problem != "" {
+		t.Fatalf("intake command facts = %+v, want accepted answer facts", facts)
+	}
+	outcome := outcomeCommandFacts(t, decisions, "d-answer")
+	if outcome.Kind != "answer" || outcome.QuestionID != "q-1" || outcome.OptionID != "other" ||
+		outcome.Reason != "Because the slower path is safer" || !outcome.Valid {
+		t.Fatalf("intake_resolved command facts = %+v, want accepted answer facts", outcome)
+	}
+	if ids := strings.Join(decisions.ids(), " "); !strings.Contains(ids, "answer:") {
+		t.Fatalf("decisions = %v, want an answer_recorded entry", decisions.ids())
+	}
+}
+
+func TestIntakeRecordCarriesMalformedAndRefusedAnswerCommandFacts(t *testing.T) {
+	base := pendingQuestionInput()
+	answered := *base.State
+	answered.Questions = append([]QuestionRecord(nil), base.State.Questions...)
+	answered.Questions[0].Answer = &AnswerRecord{QuestionID: "q-1", OptionID: "a"}
+	answered.WaitingQuestion = ""
+	inAnswered := pendingQuestionInput()
+	inAnswered.State = &answered
+
+	for _, tt := range []struct {
+		name     string
+		in       Input
+		body     string
+		question string
+		option   string
+		valid    bool
+		problem  string
+	}{
+		{name: "malformed", in: pendingQuestionInput(), body: "/answer q-1", valid: false, problem: "expected /answer"},
+		{name: "unknown option", in: pendingQuestionInput(), body: "/answer q-1 z", question: "q-1", option: "z", valid: true},
+		{name: "already answered", in: inAnswered, body: "/answer q-1 b", question: "q-1", option: "b", valid: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := &captureRecorder{}
+			decisions := &recordingDecisions{}
+			card := newCardBoard()
+			acts := &Activities{
+				Creator: &fakeCreator{}, Deliveries: recorder, Decisions: decisions,
+				Boards: boardFor(card),
+			}
+			deliveryID := "d-" + strings.ReplaceAll(tt.name, " ", "-")
+			_ = runQueryCard(t, tt.in, []CardEvent{commentEvent(deliveryID, tt.body)}, acts)
+			if len(recorder.intakes) != 1 {
+				t.Fatalf("intakes = %+v, want one", recorder.intakes)
+			}
+			facts := recorder.intakes[0].Command
+			if facts == nil || facts.Kind != "answer" || facts.QuestionID != tt.question ||
+				facts.OptionID != tt.option || facts.CommentID != "comment-1" ||
+				facts.Repository != "agentarchdev/agentarch" || facts.Valid != tt.valid {
+				t.Fatalf("intake command facts = %+v, want question %q option %q valid %v",
+					facts, tt.question, tt.option, tt.valid)
+			}
+			if tt.problem == "" && facts.Problem != "" {
+				t.Fatalf("intake problem = %q, want empty", facts.Problem)
+			}
+			if tt.problem != "" && !strings.Contains(facts.Problem, tt.problem) {
+				t.Fatalf("intake problem = %q, want %q", facts.Problem, tt.problem)
+			}
+			outcome := outcomeCommandFacts(t, decisions, deliveryID)
+			if outcome.Kind != "answer" || outcome.QuestionID != tt.question ||
+				outcome.OptionID != tt.option || outcome.Valid != tt.valid {
+				t.Fatalf("intake_resolved command facts = %+v, want same facts", outcome)
+			}
+			if strings.Contains(strings.Join(decisions.ids(), " "), "answer:") {
+				t.Fatalf("decisions = %v, want no answer_recorded for a refused command", decisions.ids())
+			}
+			if len(card.posted()) != 1 {
+				t.Fatalf("comments = %v, want one refusal", card.posted())
+			}
+		})
+	}
+}
+
+func TestIntakeCommandFactsAreBounded(t *testing.T) {
+	unsafe := commentEvent("d-unsafe",
+		"/answer "+strings.Repeat("q", 120)+" "+strings.Repeat("o", 120)+" "+strings.Repeat("r", 900))
+	facts := commandFactsForEvent(unsafe)
+	if facts == nil || facts.Valid {
+		t.Fatalf("unsafe facts = %+v, want invalid facts", facts)
+	}
+	if len(facts.QuestionID) > commentcmd.MaxQuestionIDChars ||
+		len(facts.OptionID) > commentcmd.MaxOptionIDChars ||
+		len(facts.Problem) > maxProblemFactChars {
+		t.Fatalf("unsafe facts are not bounded: %+v", facts)
+	}
+	longReason := commandFactsForEvent(commentEvent("d-long-reason",
+		"/answer q-1 a "+strings.Repeat("r", 900)))
+	if longReason == nil || !longReason.Valid || len(longReason.Reason) > commentcmd.MaxReasonChars {
+		t.Fatalf("long reason facts = %+v, want valid bounded reason", longReason)
+	}
+}
+
+func pendingQuestionInput() Input {
+	in := memberInput()
+	in.State = &CardState{
+		Card: in.Card, ClaimID: in.Card.Key(), Stage: "", ClaimPatch: 1,
+		Questions: []QuestionRecord{{
+			ID: "q-1", Prompt: "Which?", AllowOther: true,
+			Options: []leaderturn.Option{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}},
+			AskedBy: "leader", AskedTurn: 1,
+		}},
+		WaitingQuestion: "q-1",
+	}
+	return in
 }
 
 func TestClaimRequesterCarriesResolvedPrincipal(t *testing.T) {

@@ -100,7 +100,11 @@ func TestRecordIntakeWritesOnceAndNeverRewrites(t *testing.T) {
 		Principal: principal.Resolve("ws-1", "alice", "User", factory.MemberDirectory{Members: []factory.Member{{
 			ID: "alice", DisplayName: "Alice", GitHubLogins: []string{"alice"},
 		}}}),
-		Card:          CardTarget{Workspace: "ws-1", Provider: "github", Project: "7", Item: "PVTI_1"},
+		Card: CardTarget{Workspace: "ws-1", Provider: "github", Project: "7", Item: "PVTI_1"},
+		Command: &CommandFacts{
+			Kind: "answer", QuestionID: "q-1", OptionID: "a", Reason: "because",
+			CommentID: "42", Repository: "agentarchdev/agentarch", Valid: true,
+		},
 		PayloadDigest: "abc",
 		ReceivedAt:    at,
 		Outcome:       "accepted",
@@ -120,6 +124,12 @@ func TestRecordIntakeWritesOnceAndNeverRewrites(t *testing.T) {
 	if stored.Principal.Kind != principal.KindMember || stored.Principal.ID != "alice" ||
 		stored.Event != "projects_v2_item" || stored.Card.Item != "PVTI_1" {
 		t.Fatalf("stored intake = %+v, want the resolved principal and card target", stored)
+	}
+	if stored.Command == nil || stored.Command.Kind != "answer" || stored.Command.QuestionID != "q-1" ||
+		stored.Command.OptionID != "a" || stored.Command.Reason != "because" ||
+		stored.Command.CommentID != "42" || stored.Command.Repository != "agentarchdev/agentarch" ||
+		!stored.Command.Valid {
+		t.Fatalf("stored command facts = %+v, want the parsed answer facts", stored.Command)
 	}
 	before := object.Data[DataRecord]
 

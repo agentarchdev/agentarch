@@ -114,7 +114,7 @@ missing, so re-running keeps its generated credentials stable. Tempo needs no
 Secret: it stores traces locally and has no authentication in the local stack.
 
 The first install needs an upstream model credential: copy `dev/.env.example`
-to `dev/.env.local` and fill in `DEEPSEEK_API_KEY` (and `DEEPSEEK_API_BASE`).
+to `dev/.env.local` and fill in `OPENAI_COMPATIBLE_KEY` (and `OPENAI_COMPATIBLE_URL`).
 `dev/.env.local` is git-ignored; the bootstrap script is the only reader the
 install has.
 

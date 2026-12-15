@@ -201,7 +201,7 @@ func checkEnvFile(root string) []Prerequisite {
 	repoRoot := filepath.Clean(filepath.Join(root, "..", "..", ".."))
 	path := filepath.Join(repoRoot, "dev", ".env.local")
 	if info, err := os.Stat(path); err != nil {
-		return []Prerequisite{{Name: "dev/.env.local", OK: false, Detail: "missing; local LiteLLM needs DEEPSEEK_API_KEY, DEEPSEEK_API_BASE, LITELLM_MASTER_KEY and LITELLM_SALT_KEY"}}
+		return []Prerequisite{{Name: "dev/.env.local", OK: false, Detail: "missing; local LiteLLM needs OPENAI_COMPATIBLE_KEY, OPENAI_COMPATIBLE_URL, LITELLM_MASTER_KEY and LITELLM_SALT_KEY"}}
 	} else if info.Size() == 0 {
 		return []Prerequisite{{Name: "dev/.env.local", OK: false, Detail: "present but empty"}}
 	}

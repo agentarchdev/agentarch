@@ -1471,11 +1471,11 @@ print("claims_ref=%s" % ref("AGENTARCH_CLAIMS_JWT"))
 print("env_names=%s" % ",".join(sorted(env)))
 print("provider_names=%s" % ",".join(sorted(
     name for name in env
-    if any(part in name.upper() for part in ("DEEPSEEK", "LITELLM", "MASTER", "SALT"))
+    if any(part in name.upper() for part in ("DEEPSEEK", "OPENAI_COMPATIBLE", "LITELLM", "MASTER", "SALT"))
 )))
 print("literal_sk=%s" % ("yes" if any("sk-" in (item.get("value") or "") for item in env.values()) else "no"))
 spec = json.dumps(pod)
-provider_markers = ("DEEPSEEK_API_KEY", "LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "agentarch-litellm-upstream")
+provider_markers = ("OPENAI_COMPATIBLE_URL", "OPENAI_COMPATIBLE_KEY", "LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "agentarch-litellm-upstream")
 print("spec_has_provider=%s" % ("yes" if any(marker in spec for marker in provider_markers) else "no"))
 PY
   # shellcheck disable=SC1090
@@ -5239,8 +5239,9 @@ check_ledger_read() {
   out=$(cat "$ACCEPT_TMP/factoryctl-ledger-card.txt")
   assert_contains "$out" "$coding_card" "factoryctl ledger --card output"
   assert_contains "$out" "intake_resolved" "factoryctl ledger --card output"
+  assert_contains "$out" "next_cursor=" "factoryctl ledger --card next cursor"
   assert_not_contains "$out" "$DEV_TOKEN" "factoryctl ledger output"
-  assert_eq "$(printf '%s\n' "$out" | grep -c . || true)" 2 "factoryctl ledger --card limit"
+  assert_eq "$(printf '%s\n' "$out" | grep -v '^next_cursor=' | grep -c . || true)" 2 "factoryctl ledger --card limit"
 
   if ! CONTROL_PLANE_DEV_AUTH_TOKEN="$DEV_TOKEN" "$FACTORYCTL_BIN" ledger \
     --run "$coding_run" --url "$API" --limit 200 >"$ACCEPT_TMP/factoryctl-ledger-run.txt" 2>"$ACCEPT_TMP/factoryctl-ledger-run.err"; then
@@ -5483,6 +5484,33 @@ EOF
   assert_eq "$(jq -r '[.entries[] | select(.kind == "approval_recorded")] | length' "$ACCEPT_TMP/question-decisions.json")" 0 \
     "answer ledger approval count"
 
+  # The durable intake record and the intake_resolved entry carry the command
+  # facts: the parsed /answer, its comment and repository, and its validity.
+  local answer_cm answer_record intake_entry
+  answer_cm=$(delivery_configmap_name "$answer_delivery")
+  if ! answer_record=$(kubectl -n control-plane get configmap "$answer_cm" \
+    -o jsonpath='{.data.record}' 2>/dev/null) || [ -z "$answer_record" ]; then
+    fail "signed /answer delivery has no durable intake record"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$answer_record" | jq -r '.command.kind')" answer "answer intake command kind"
+  assert_eq "$(printf '%s' "$answer_record" | jq -r '.command.question_id')" q-1 "answer intake question id"
+  assert_eq "$(printf '%s' "$answer_record" | jq -r '.command.option_id')" other "answer intake option id"
+  assert_eq "$(printf '%s' "$answer_record" | jq -r '.command.reason')" "Because the slower path is safer" "answer intake reason"
+  assert_eq "$(printf '%s' "$answer_record" | jq -r '.command.comment_id')" "9001" "answer intake comment id"
+  assert_eq "$(printf '%s' "$answer_record" | jq -r '.command.repository')" "agentarchdev/agentarch" "answer intake repository"
+  assert_eq "$(printf '%s' "$answer_record" | jq -r '.command.valid')" true "answer intake parse validity"
+  intake_entry=$(jq -c --arg d "$answer_delivery" \
+    '[.entries[] | select(.kind == "intake_resolved" and .source_delivery_id == $d)][0] // empty' \
+    "$ACCEPT_TMP/question-decisions.json")
+  if [ -z "$intake_entry" ] || [ "$intake_entry" = "null" ]; then
+    fail "answer delivery has no intake_resolved ledger entry"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$intake_entry" | jq -r '.outcome.command.kind')" answer "answer intake ledger command kind"
+  assert_eq "$(printf '%s' "$intake_entry" | jq -r '.outcome.command.option_id')" other "answer intake ledger option"
+  assert_eq "$(printf '%s' "$intake_entry" | jq -r '.outcome.command.valid')" true "answer intake ledger parse validity"
+
   # Replaying the same delivery adds no answer comment and no ledger entry.
   code=$(post_board_delivery "$ACCEPT_TMP/question-answer.json" "$signature" "$answer_delivery" \
     "$ACCEPT_TMP/hook-question-answer-replay.json" issue_comment)
@@ -5515,6 +5543,31 @@ EOF
   assert_eq "$code" 200 "GET question card decisions after refusal HTTP"
   assert_eq "$(jq -r '[.entries[] | select(.kind == "answer_recorded")] | length' "$ACCEPT_TMP/question-decisions-after.json")" 1 \
     "answer_recorded ledger count after second answer"
+
+  # A refused /answer still leaves durable command facts in the intake record
+  # and the intake_resolved entry, even though it records no answer.
+  local refused_delivery="delivery-$ACCEPT_STAMP-question-answer-again"
+  local refused_cm refused_record
+  refused_cm=$(delivery_configmap_name "$refused_delivery")
+  if ! refused_record=$(kubectl -n control-plane get configmap "$refused_cm" \
+    -o jsonpath='{.data.record}' 2>/dev/null) || [ -z "$refused_record" ]; then
+    fail "refused /answer delivery has no durable intake record"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$refused_record" | jq -r '.command.kind')" answer "refused intake command kind"
+  assert_eq "$(printf '%s' "$refused_record" | jq -r '.command.question_id')" q-1 "refused intake question id"
+  assert_eq "$(printf '%s' "$refused_record" | jq -r '.command.option_id')" fast "refused intake option id"
+  assert_eq "$(printf '%s' "$refused_record" | jq -r '.command.comment_id')" "9002" "refused intake comment id"
+  assert_eq "$(printf '%s' "$refused_record" | jq -r '.command.valid')" true "refused intake parse validity"
+  intake_entry=$(jq -c --arg d "$refused_delivery" \
+    '[.entries[] | select(.kind == "intake_resolved" and .source_delivery_id == $d)][0] // empty' \
+    "$ACCEPT_TMP/question-decisions-after.json")
+  if [ -z "$intake_entry" ] || [ "$intake_entry" = "null" ]; then
+    fail "refused answer delivery has no intake_resolved ledger entry"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$intake_entry" | jq -r '.outcome.command.kind')" answer "refused intake ledger command kind"
+  assert_eq "$(printf '%s' "$intake_entry" | jq -r '.outcome.command.option_id')" fast "refused intake ledger option"
 
   # A gate park after the answer neither rewrites the answer nor records an
   # approval; the ledger has no answer_recorded before this park either.
