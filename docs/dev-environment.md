@@ -14,6 +14,7 @@ run API slice end to end. The control-plane subchart stays disabled locally
 - `kubectl` pointed at the Colima context
 - `make`, `jq`, `curl`, `openssl`, and Python 3 for the acceptance and chart
   checks
+- `cloudflared` and a named tunnel for the manual inbound edge (optional)
 
 ## Start the cluster
 
@@ -177,6 +178,53 @@ generated transcript is `ledger/evidence/acceptance-<timestamp>.md`; it records
 observed values, not only PASS. The host process is stopped, the run's Sandbox
 and Secret are deleted, and the test-only factory snapshots are removed on exit
 (set `KEEP_RESOURCES=1` to keep them for debugging).
+
+## Manual inbound edge
+
+`scripts/dev/inbound-edge.sh` runs the host control plane behind a named
+Cloudflare tunnel for inbound GitHub webhook deliveries. It is manual only: no
+launchd or other always-on service is installed, and GitHub does not retry a
+delivery while the edge is stopped.
+
+Prerequisites:
+
+- `cloudflared` on `PATH`
+- `cloudflared tunnel login` completed on the host
+- a named tunnel configured in `~/.cloudflared/config.yml` (or
+  `CLOUDFLARED_CONFIG`), with `tunnel:` naming it and an ingress `hostname`
+  routed to `http://127.0.0.1:18280` (or your `EDGE_PORT`)
+- a DNS route for that hostname (`cloudflared tunnel route dns <tunnel> <hostname>`)
+- `githubWebhookSecret` in the cluster Secret
+  `control-plane/agentarch-control-plane`
+
+```sh
+bash scripts/dev/inbound-edge.sh start
+bash scripts/dev/inbound-edge.sh status
+bash scripts/dev/inbound-edge.sh stop
+```
+
+`start` builds `cmd/control-plane` from the working tree under
+`~/.agentarch/inbound-edge/bin`, port-forwards LiteLLM, Temporal, Tempo,
+Postgres, agentgateway, and (when the Service exists) Grafana on free local
+ports, reads `devAuthToken`, `internalToken`, `litellmMasterKey`,
+`migrationDatabaseUrl`, `databaseUrl`, and `githubWebhookSecret` (plus
+optional `githubPullWebhookSecret`) from the cluster Secret, and starts the
+control plane on `:18280`. It serves the cluster-published factory snapshots
+and does not set `FACTORY_SOURCE_DIR` or `FACTORY_WORKSPACES`. The runtime
+database URL is localized to the Postgres forward and kept in a mode-0600 env
+file that is removed before the process starts; secrets are never printed or
+placed in argv, and `migrationDatabaseUrl` is never passed to the serving
+process. `stop` kills only the PIDs the helper started. State, build output,
+and logs live under `~/.agentarch/inbound-edge/` (0700).
+
+Overrides: `EDGE_PORT` (default `18280`), `INBOUND_EDGE_STATE_DIR`,
+`CLOUDFLARED_CONFIG`, `INBOUND_EDGE_TUNNEL`, `INBOUND_EDGE_HOSTNAME`,
+`GITHUB_BOARD_LOGINS`, `GRAFANA_URL`, `RUN_KEY_TTL`, and
+`RUN_STARTUP_TIMEOUT`. `start` fails with a clear error if the tunnel config is
+missing, has no ingress hostname routed to `EDGE_PORT`, or
+`githubWebhookSecret` is absent. The helper does not run `cmd/migrate`; run the
+migrations through `make acceptance` or the command in
+[docs/secrets.md](secrets.md#database-urls-and-the-runtime-role) first.
 
 ## Team-owned configuration
 

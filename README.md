@@ -62,14 +62,17 @@ Upgrading an existing install or runtime image from the old name? The
   `board_move_unconfirmed:` and leaves the card where it is. The answer comes
   from the run pod's log, capped at 4,000 characters; a Grafana trace link is
   added when `GRAFANA_URL` is set.
-- The inbound board half is implemented as `POST /v1/hooks/github`: it verifies
-  the GitHub HMAC signature over the raw body, deduplicates by delivery id,
-  resolves the project to the workspace whose published squad owns the board,
-  and wakes that card's Temporal workflow. The card workflow maps columns
-  through `squad.yaml` (`leader`, `agent`, `verify`, `human`, `none`, with
-  optional success/failure destinations), validates verify-agent bindings and
-  action edges, enforces human gates and rework attempt caps, and can opt into
-  child cards and runs. Card work holds a durable Postgres claim with a
+- The unified inbound App hook `POST /v1/hooks/github` verifies one GitHub HMAC
+  signature (`GITHUB_WEBHOOK_SECRET`) over the raw body, then dispatches
+  `projects_v2_item` and `issue_comment` deliveries to board intake and
+  `pull_request` and `pull_request_review` deliveries to pull-request intake;
+  other verified events return 202. Board deliveries deduplicate by delivery
+  id, resolve the project to the workspace whose published squad owns the
+  board, and wake that card's Temporal workflow. The card workflow maps
+  columns through `squad.yaml` (`leader`, `agent`, `verify`, `human`, `none`,
+  with optional success/failure destinations), validates verify-agent bindings
+  and action edges, enforces human gates and rework attempt caps, and can opt
+  into child cards and runs. Card work holds a durable Postgres claim with a
   workflow/run holder and fencing token; a second create for a live card is
   refused with `409 card_claimed`, and a stale holder's board mutation fails
   naming the stale token without moving or commenting on the card. Duplicate
@@ -86,16 +89,18 @@ Upgrading an existing install or runtime image from the old name? The
   service resolution), claim events, question and answer outcomes,
   verification results, runs, handoffs, and rejection signals. Reads require
   the bearer; the ledger is append-only in Postgres.
-- The signed pull-request hook `POST /v1/hooks/github/pull` uses a separate
-  HMAC secret and excludes configured platform board logins
-  (`GITHUB_BOARD_LOGINS`, chart value `githubBoardLogins`) from human-reviewer
-  checks. It records create-only rejection signals for human review requests,
-  dismissals, and unmerged closes joined to coding runs, and starts the lesson
-  or retirement workflow. The lesson turn makes one tool-free model call
-  through a capped ephemeral key and can open one draft lesson PR in the
-  configuration repository through the separate `agentarch-lessons` App; it has
-  no ready, approve, merge, or label path. See [docs/run-api.md](docs/run-api.md)
-  and [docs/squad.md](docs/squad.md).
+- Pull-request events reach the same pull handler through the unified route
+  above or through the dedicated `POST /v1/hooks/github/pull` route, which
+  keeps its own `GITHUB_PULL_WEBHOOK_SECRET` and 503 behavior. Both exclude
+  configured platform board logins (`GITHUB_BOARD_LOGINS`, chart value
+  `githubBoardLogins`) from human-reviewer checks. They record create-only
+  rejection signals for human review requests, dismissals, and unmerged closes
+  joined to coding runs, and start the lesson or retirement workflow. The
+  lesson turn makes one tool-free model call through a capped ephemeral key and
+  can open one draft lesson PR in the configuration repository through the
+  separate `agentarch-lessons` App; it has no ready, approve, merge, or label
+  path. See [docs/run-api.md](docs/run-api.md) and
+  [docs/squad.md](docs/squad.md).
 - `cmd/board-stub` is an in-memory GitHub Projects endpoint used by the
   acceptance (it also serves the deterministic GitHub REST surface the
   pull-request checks need). It drives the real adapter and workflows but not
@@ -287,6 +292,17 @@ shown in [docs/secrets.md](docs/secrets.md), and use the remaining environment
 and port-forward setup in `scripts/acceptance/run-slice.sh`; the configuration
 keys are listed in [docs/run-api.md](docs/run-api.md#configuration).
 
+For inbound GitHub deliveries, a manual host edge is available:
+`bash scripts/dev/inbound-edge.sh start` builds `cmd/control-plane` from the
+working tree, port-forwards the cluster services, reads the cluster Secret
+without printing secrets, runs the control plane on `:18280` against the
+cluster-published factory snapshots, and starts `cloudflared tunnel` for the
+named tunnel in `~/.cloudflared/config.yml`. `status` reports processes and
+health; `stop` stops only its own processes. It is manual only, and GitHub does
+not retry while the edge is stopped. Create the named tunnel and DNS route
+first; see
+[docs/dev-environment.md](docs/dev-environment.md#manual-inbound-edge).
+
 Tear down the cluster with `make dev-down`. Use `colima delete` when you need to
 remove the VM and all cluster state.
 
@@ -366,8 +382,9 @@ Tempo trace and redaction (1-6); the board handoff scenarios (7); definition
 validation and publication, the agent-default and explicit-model paths, and
 config versioning across a definition change (8-11); signed board delivery,
 leader plan and child card, human gate, and rework attempt cap (12-15); the
-pull-request rejection signal, lesson turn and draft PR, lesson publication and
-selection, and card-text/missing-role bounds (16-19); durable card claim
+pull-request rejection signal (including a signed delivery on the unified App
+route), lesson turn and draft PR, lesson publication and selection, and
+card-text/missing-role bounds (16-19); durable card claim
 contention and stale-token fencing (20); card, run, and pull-request ledger
 reads with cursor paging and `factoryctl ledger` (21); principal attribution on
 runs, `runmeta`, and ledger entries, including unknown and non-user actors
@@ -384,8 +401,12 @@ in-cluster model gateway. A live check on 2026-12-14 verified GitHub-signed
 pull-request deliveries (a ping, an installation, and an unlinked closed draft
 PR) with the real cluster secret against a temporary host control plane, and
 confirmed the coding App subscribes to both `pull_request` and
-`pull_request_review`; no live linked-run rejection or `pull_request_review`
-delivery has been captured, and no GitHub App board handoff has been recorded.
+`pull_request_review`; a live check on 2026-12-15 delivered real
+`projects_v2_item` and `issue_comment` payloads through a temporary
+organization webhook. No live linked-run rejection or App
+`pull_request_review` delivery has been captured, the coding App is not
+subscribed to `issue_comment`, and no GitHub App board handoff has been
+recorded.
 The transcript is written to
 `ledger/evidence/acceptance-<timestamp>.md`; `KEEP_RESOURCES=1` keeps the run's
 Sandbox and Secret for debugging. On exit without `KEEP_RESOURCES=1`, the

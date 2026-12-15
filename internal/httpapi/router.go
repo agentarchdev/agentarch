@@ -78,8 +78,10 @@ type Deps struct {
 	// Create is the run-creation service. Nil builds one from the fields
 	// above, which is what the tests do.
 	Create *runcreate.Service
-	// HookSecret is the platform-level webhook secret. Empty leaves the hook
-	// route answering 503 instead of accepting unsigned events.
+	// HookSecret is the platform-level webhook secret for the unified App
+	// route POST /v1/hooks/github, which dispatches board and pull-request
+	// events. Empty leaves that route answering 503 instead of accepting
+	// unsigned events.
 	HookSecret []byte
 	// BoardRoutes resolves a board to the workspace that owns it. Nil makes
 	// every delivery unroutable.
@@ -91,8 +93,10 @@ type Deps struct {
 	// HookDecoder turns a verified body into a typed event. Nil uses the
 	// GitHub projects_v2_item decoder.
 	HookDecoder webhook.Decoder
-	// PullHookSecret is the HMAC secret for POST /v1/hooks/github/pull. It is
-	// separate from HookSecret; empty leaves the pull route answering 503.
+	// PullHookSecret is the HMAC secret for the dedicated route
+	// POST /v1/hooks/github/pull. It is separate from HookSecret, which the
+	// unified route uses for pull events too; empty leaves the dedicated
+	// route answering 503.
 	PullHookSecret []byte
 	// RunMeta joins a pull request to the coding run that opened it. Coding
 	// creates write it before starting their workflow.

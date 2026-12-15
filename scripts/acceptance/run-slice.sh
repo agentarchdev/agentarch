@@ -38,7 +38,8 @@
 #  15. a failed attempt reworks to the failing stage and stops at the attempt cap
 #  16. a signed pull-request review creates one rejection signal and record;
 #      ignored events create none; a closed unmerged change records once and a
-#      reasonless close comments once
+#      reasonless close comments once; a signed pull review sent to the unified
+#      App route with GITHUB_WEBHOOK_SECRET is dispatched to the pull handler
 #  17. a recorded rejection turns into one validated lesson candidate and one
 #      draft lesson pull request; poisoned, noop and failed turns write none;
 #      an open candidate is not duplicated; dismissal withdraws it
@@ -3690,6 +3691,17 @@ post_pull_delivery() {
     --data-binary "@$payload" || true
 }
 
+# post_unified_pull_delivery posts one pull event to the unified App route,
+# which verifies it with GITHUB_WEBHOOK_SECRET and dispatches it to the pull
+# handler.
+post_unified_pull_delivery() {
+  local payload="$1" event="$2" delivery="$3" signature="$4" out="$5"
+  curl -sS -o "$out" -w '%{http_code}' -X POST "$API/v1/hooks/github" \
+    -H 'Content-Type: application/json' -H "X-GitHub-Event: $event" \
+    -H "X-GitHub-Delivery: $delivery" -H "X-Hub-Signature-256: $signature" \
+    --data-binary "@$payload" || true
+}
+
 # deliver_pull_event signs one pull payload with PULL_WEBHOOK_SECRET and posts
 # it. A delivery tag makes a replay of the same event carry the same delivery
 # id, the way GitHub retries behave.
@@ -4209,9 +4221,9 @@ check_pull_rejections() {
   retire_card "$BOARD_REJECTION_ITEM"
   start_card_stub "$BOARD_REJECTION_ITEM" rejection || return 1
   local version run_pos run_commented run_approved run_stale run_bot run_merged run_unknown
-  local run_closed_comment run_closed_reasonless pr_pos pr_commented pr_approved pr_stale pr_bot
-  local pr_merged pr_unknown pr_closed_comment pr_closed_reasonless
-  local rev_pos rev_commented rev_approved rev_stale rev_bot rev_unknown
+  local run_closed_comment run_closed_reasonless run_unified pr_pos pr_commented pr_approved pr_stale pr_bot
+  local pr_merged pr_unknown pr_closed_comment pr_closed_reasonless pr_unified
+  local rev_pos rev_commented rev_approved rev_stale rev_bot rev_unknown rev_unified
   local seed="$ACCEPT_TMP/check16-seed.json" payload code rid
   version=$(config_pointer_version "$WORKSPACE_ID")
   run_pos="run-p7-16-positive-$ACCEPT_STAMP"
@@ -4223,6 +4235,7 @@ check_pull_rejections() {
   run_unknown="run-p7-16-unknown-$ACCEPT_STAMP"
   run_closed_comment="run-p7-16-closed-comment-$ACCEPT_STAMP"
   run_closed_reasonless="run-p7-16-closed-reasonless-$ACCEPT_STAMP"
+  run_unified="run-p7-16-unified-$ACCEPT_STAMP"
   pr_pos=$(acceptance_number 16-positive-pr)
   pr_commented=$(acceptance_number 16-commented-pr)
   pr_approved=$(acceptance_number 16-approved-pr)
@@ -4232,23 +4245,26 @@ check_pull_rejections() {
   pr_unknown=$(acceptance_number 16-unknown-pr)
   pr_closed_comment=$(acceptance_number 16-closed-comment-pr)
   pr_closed_reasonless=$(acceptance_number 16-closed-reasonless-pr)
+  pr_unified=$(acceptance_number 16-unified-pr)
   rev_pos=$(acceptance_number 16-positive-rev)
   rev_commented=$(acceptance_number 16-commented-rev)
   rev_approved=$(acceptance_number 16-approved-rev)
   rev_stale=$(acceptance_number 16-stale-rev)
   rev_bot=$(acceptance_number 16-bot-rev)
   rev_unknown=$(acceptance_number 16-unknown-rev)
+  rev_unified=$(acceptance_number 16-unified-rev)
 
   RUN_POS="$run_pos" RUN_COMMENTED="$run_commented" RUN_APPROVED="$run_approved" \
     RUN_STALE="$run_stale" RUN_BOT="$run_bot" RUN_MERGED="$run_merged" \
     RUN_UNKNOWN="$run_unknown" RUN_CLOSED_COMMENT="$run_closed_comment" \
-    RUN_CLOSED_REASONLESS="$run_closed_reasonless" \
+    RUN_CLOSED_REASONLESS="$run_closed_reasonless" RUN_UNIFIED="$run_unified" \
     PR_POS="$pr_pos" PR_COMMENTED="$pr_commented" PR_APPROVED="$pr_approved" \
     PR_STALE="$pr_stale" PR_BOT="$pr_bot" PR_MERGED="$pr_merged" \
     PR_UNKNOWN="$pr_unknown" PR_CLOSED_COMMENT="$pr_closed_comment" \
-    PR_CLOSED_REASONLESS="$pr_closed_reasonless" \
+    PR_CLOSED_REASONLESS="$pr_closed_reasonless" PR_UNIFIED="$pr_unified" \
     REV_POS="$rev_pos" REV_COMMENTED="$rev_commented" REV_APPROVED="$rev_approved" \
     REV_STALE="$rev_stale" REV_BOT="$rev_bot" REV_UNKNOWN="$rev_unknown" \
+    REV_UNIFIED="$rev_unified" \
     python3 - "$seed" <<'PY'
 import json, os, sys
 out = sys.argv[1]
@@ -4322,6 +4338,9 @@ pulls = [
     pull(env["PR_CLOSED_REASONLESS"], "agentarch/run-" + env["RUN_CLOSED_REASONLESS"],
          state="closed", merged=False, merged_at=None, sha=sha_main,
          body="- Run: `" + env["RUN_CLOSED_REASONLESS"] + "`"),
+    pull(env["PR_UNIFIED"], "agentarch/run-" + env["RUN_UNIFIED"], sha=sha_main,
+         reviews=[review(env["REV_UNIFIED"], "CHANGES_REQUESTED", sha_main,
+                         body="Please cover the unified App webhook route.")]),
 ]
 with open(out, "w", encoding="utf-8") as handle:
     json.dump({"pulls": pulls}, handle, separators=(",", ":"))
@@ -4337,6 +4356,7 @@ PY
   seed_runmeta "$run_merged" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
   seed_runmeta "$run_closed_comment" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
   seed_runmeta "$run_closed_reasonless" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
+  seed_runmeta "$run_unified" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
 
   # Positive review: body plus inline comment, human reviewer.
   rid=$(review_rejection_id "$rev_pos")
@@ -4377,6 +4397,34 @@ PY
   assert_eq "$(rejection_count_id record "$rid")" 1 "one rejection record after replay"
   assert_eq "$(rejection_count_id outcome "$rid")" 1 "one turn outcome after replay"
   assert_eq "$(rejection_count_id publish "$rid")" 0 "no publish outcome for a noop turn"
+
+  # The unified App route verifies with GITHUB_WEBHOOK_SECRET and dispatches a
+  # signed pull_request_review to the pull handler. The dedicated route above
+  # keeps its own secret and behavior.
+  rid=$(review_rejection_id "$rev_unified")
+  payload="$ACCEPT_TMP/check16-unified.json"
+  make_pull_payload "$payload" review action=submitted review_id="$rev_unified" \
+    review_state=CHANGES_REQUESTED review_body="Please cover the unified App webhook route." \
+    commit_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" pr_number="$pr_unified" \
+    head_ref="agentarch/run-$run_unified" head_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    reviewer=alice reviewer_type=User
+  code=$(post_unified_pull_delivery "$payload" pull_request_review \
+    "delivery-$ACCEPT_STAMP-16-unified" \
+    "$(sign_with_secret "$WEBHOOK_SECRET" "$payload")" "$ACCEPT_TMP/hook-16-unified.json")
+  assert_eq "$code" 202 "unified App route signed review delivery HTTP"
+  if ! wait_rejection_status record "$rid" recorded 60; then
+    fail "unified App route review never wrote a recorded rejection ($rid)"
+  else
+    pass "unified App route review wrote rejection record $rid"
+    assert_eq "$(rejection_field record "$rid" run_id)" "$run_unified" "unified route rejection record names the run"
+    assert_eq "$(rejection_field record "$rid" role)" "$CODING_ROLE" "unified route rejection record role"
+  fi
+  assert_eq "$(rejection_count_id signal "$rid")" 1 "one signal ConfigMap for the unified route review"
+  if wait_rejection_status outcome "$rid" noop 60; then
+    pass "unified App route review reached a noop outcome in the lesson stub"
+  else
+    fail "unified App route review reached no outcome ($rid)"
+  fi
 
   # COMMENTED and APPROVED reviews are ignored.
   local rev_case log_case

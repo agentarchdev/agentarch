@@ -150,7 +150,8 @@ resources:
 
 # Name of a pre-created Secret. When empty, the chart renders a Secret from
 # devSecrets (local development only). Optional keys include
-# githubWebhookSecret (board hook) and githubPullWebhookSecret (pull hook).
+# githubWebhookSecret (unified App route) and githubPullWebhookSecret
+# (dedicated pull route).
 existingSecret: ""
 devSecrets: {}
 
