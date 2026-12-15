@@ -3,6 +3,7 @@ package eval
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -36,10 +37,12 @@ type RunOutput struct {
 	TimedOut bool
 }
 
-// Runtime runs one coding-harness container. Production uses DockerRuntime;
+// Runtime runs one coding-harness container and checks that a host directory
+// is visible inside that container runtime. Production uses DockerRuntime;
 // tests inject a fake runtime so no model call can happen.
 type Runtime interface {
 	Run(ctx context.Context, spec ContainerSpec) (RunOutput, error)
+	ProbeWorkspace(ctx context.Context, image, hostDir string) error
 }
 
 // Advertiser tells the runner which host name a container can use to reach
@@ -55,6 +58,77 @@ type DockerRuntime struct {
 
 // AdvertiseHost is the Docker host alias for the local machine.
 func (DockerRuntime) AdvertiseHost() string { return "host.docker.internal" }
+
+// preflightMarkerName is the file a workspace probe writes on the host and
+// reads back from inside the container.
+const preflightMarkerName = ".golden-eval-preflight"
+
+// ProbeWorkspace verifies that hostDir is really shared with the local Docker
+// runtime. It writes a marker file in hostDir, bind-mounts the directory into
+// the pinned image, and reads the marker back with /bin/cat. A bind mount of a
+// directory the runtime cannot see (for example /tmp under Colima) appears
+// empty, so the marker is missing and the probe fails closed with an error
+// naming the path-visibility problem. No credentials, network or model calls
+// are involved.
+func (d DockerRuntime) ProbeWorkspace(ctx context.Context, image, hostDir string) error {
+	absDir, err := filepath.Abs(hostDir)
+	if err != nil {
+		return fmt.Errorf("resolve output directory %s: %w", hostDir, err)
+	}
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
+		return fmt.Errorf("create output directory %s: %w", absDir, err)
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Errorf("generate preflight marker token: %w", err)
+	}
+	token := hex.EncodeToString(raw[:])
+	marker := filepath.Join(absDir, preflightMarkerName)
+	if err := os.WriteFile(marker, []byte(token+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write preflight marker in %s: %w", absDir, err)
+	}
+	if err := os.Chmod(marker, 0o644); err != nil {
+		return fmt.Errorf("chmod preflight marker in %s: %w", absDir, err)
+	}
+	defer os.Remove(marker)
+
+	bin := d.DockerBin
+	if bin == "" {
+		bin = "docker"
+	}
+	args := []string{
+		"run", "--rm",
+		"--pull=never",
+		"--network=none",
+		"--entrypoint", "/bin/cat",
+		"-v", absDir + ":/workspace:ro",
+		image,
+		"/workspace/" + preflightMarkerName,
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, bin, args...).CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		} else {
+			detail = fmt.Sprintf("%v: %s", err, detail)
+		}
+		return pathVisibilityError(absDir, detail)
+	}
+	if got := strings.TrimSpace(string(out)); got != token {
+		return pathVisibilityError(absDir, fmt.Sprintf("container read %q, want the preflight marker token", got))
+	}
+	return nil
+}
+
+func pathVisibilityError(hostDir, detail string) error {
+	return fmt.Errorf(
+		"output directory %s is not visible inside the Docker runtime: %s; on macOS with Colima only host-shared paths such as /Users/<name> are mounted into the Docker VM (a path like /tmp is bind-mounted as an empty directory); choose an output directory under a shared path and retry",
+		hostDir, detail,
+	)
+}
 
 // Run executes one container. The container is always named, removed on exit,
 // and force-removed when the context deadline expires. The GitHub host names
@@ -141,6 +215,7 @@ type Summary struct {
 	Completed         int               `json:"completed"`
 	Skipped           int               `json:"skipped"`
 	Failed            int               `json:"failed"`
+	Outcomes          map[string]int    `json:"outcomes,omitempty"`
 	SpentUSD          float64           `json:"spent_usd"`
 	BudgetHit         bool              `json:"budget_hit"`
 	ModelDrift        bool              `json:"model_drift,omitempty"`
@@ -212,6 +287,11 @@ func (r *Runner) Execute(ctx context.Context, runs []RunSpec) (Summary, error) {
 	}
 	if err := os.MkdirAll(filepath.Join(r.OutputDir, "runs"), 0o755); err != nil {
 		return Summary{}, err
+	}
+	// Fail closed before any fingerprint, key mint or container run when the
+	// Docker runtime cannot see the output directory the work trees live in.
+	if err := r.Runtime.ProbeWorkspace(ctx, r.Bundle.Manifest.Image, r.OutputDir); err != nil {
+		return Summary{Planned: len(runs), ArtifactsDir: r.OutputDir}, fmt.Errorf("preflight output directory: %w", err)
 	}
 	if err := r.writeMatrix(runs); err != nil {
 		return Summary{}, err
@@ -307,6 +387,15 @@ func (r *Runner) Execute(ctx context.Context, runs []RunSpec) (Summary, error) {
 			close(results)
 		}()
 		var records []RunRecord
+		addOutcome := func(outcome string) {
+			if outcome == "" {
+				outcome = "unknown"
+			}
+			if summary.Outcomes == nil {
+				summary.Outcomes = make(map[string]int)
+			}
+			summary.Outcomes[outcome]++
+		}
 		for item := range results {
 			if errors.Is(item.err, errBudgetExceeded) {
 				summary.Skipped++
@@ -314,10 +403,21 @@ func (r *Runner) Execute(ctx context.Context, runs []RunSpec) (Summary, error) {
 			}
 			if item.err != nil {
 				summary.Failed++
+				outcome := item.record.Outcome
+				if outcome == "" {
+					outcome = "infrastructure_error"
+				}
+				addOutcome(outcome)
 				continue
 			}
 			if item.record.Skipped {
 				summary.Skipped++
+				continue
+			}
+			addOutcome(item.record.Outcome)
+			if item.record.Outcome == "failed" || item.record.Outcome == "infrastructure_error" {
+				summary.Failed++
+				records = append(records, item.record)
 				continue
 			}
 			summary.Completed++

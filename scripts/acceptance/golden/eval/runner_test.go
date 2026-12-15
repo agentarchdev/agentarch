@@ -72,14 +72,27 @@ func (f *fakeKeyManager) Reap(_ context.Context, key string) error {
 // clones the local origin, commits and pushes a fake change, and calls the
 // local fake GitHub API the same way the wrapper does.
 type fakeRuntime struct {
-	mode  string
-	delay time.Duration
-	mu    sync.Mutex
-	envs  map[string]map[string]string
-	errs  []string
+	mode       string
+	delay      time.Duration
+	mu         sync.Mutex
+	envs       map[string]map[string]string
+	errs       []string
+	probeErr   error
+	probeCalls int
+	probeDir   string
+	probeImage string
 }
 
 func (f *fakeRuntime) AdvertiseHost() string { return "127.0.0.1" }
+
+func (f *fakeRuntime) ProbeWorkspace(_ context.Context, image, hostDir string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeCalls++
+	f.probeImage = image
+	f.probeDir = hostDir
+	return f.probeErr
+}
 
 func (f *fakeRuntime) Run(ctx context.Context, spec ContainerSpec) (RunOutput, error) {
 	env := envMap(spec.Env)
@@ -109,6 +122,9 @@ func (f *fakeRuntime) Run(ctx context.Context, spec ContainerSpec) (RunOutput, e
 	if f.mode == "timeout" {
 		<-ctx.Done()
 		return RunOutput{TimedOut: true, ExitCode: -1}, nil
+	}
+	if f.mode == "fail" {
+		return RunOutput{ExitCode: 1, Stderr: []byte("coding harness: clone failed: repository '/workspace/origin.git' does not exist\n")}, nil
 	}
 	origin := strings.Replace(env["AGENTARCH_CLONE_URL"], "/workspace", spec.WorkDir, 1)
 	repo := filepath.Join(spec.WorkDir, "repo")
@@ -212,6 +228,9 @@ func TestRunnerSelfTestWithFakeHarnessAndFakeGate(t *testing.T) {
 	}
 	if summary.Completed != 3 || summary.Failed != 0 || summary.Skipped != 0 || summary.BudgetHit {
 		t.Fatalf("summary = %+v", summary)
+	}
+	if summary.Outcomes["succeeded"] != 3 {
+		t.Fatalf("summary outcomes = %+v, want 3 succeeded", summary.Outcomes)
 	}
 	if summary.SpentUSD < 0.0374 || summary.SpentUSD > 0.0376 {
 		t.Fatalf("spent = %v, want 0.0375", summary.SpentUSD)
@@ -408,6 +427,148 @@ func TestRunnerCapturesGateFailureAndTimeout(t *testing.T) {
 	}
 	if timeoutRecords[0].Outcome != "timeout" || !timeoutRecords[0].TimedOut || timeoutRecords[0].GateStatus != "unknown" {
 		t.Fatalf("timeout record = %+v", timeoutRecords[0])
+	}
+}
+
+func TestRunnerCountsWrapperFailedOutcomesAsFailed(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := FilterPlan(plan, []string{"G-01"}, 1, 0)
+	if len(runs) != 3 {
+		t.Fatalf("runs = %d, want 3", len(runs))
+	}
+	runtime := &fakeRuntime{mode: "fail"}
+	keys := &fakeKeyManager{spend: 0.01}
+	runner := &Runner{Bundle: bundle, OutputDir: t.TempDir(), Runtime: runtime, Keys: keys, Force: true}
+	summary, err := runner.Execute(context.Background(), runs)
+	if err != nil {
+		t.Fatalf("Execute(): %v", err)
+	}
+	if summary.Completed != 0 || summary.Failed != 3 || summary.Skipped != 0 {
+		t.Fatalf("summary = %+v, want 0 completed, 3 failed", summary)
+	}
+	if summary.Outcomes["failed"] != 3 {
+		t.Fatalf("summary outcomes = %+v, want failed:3", summary.Outcomes)
+	}
+	if len(summary.Committed) != 0 {
+		t.Fatalf("failed runs were marked committed: %v", summary.Committed)
+	}
+	records, err := loadRecords(runner.OutputDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 3 {
+		t.Fatalf("records = %d, want 3", len(records))
+	}
+	for _, record := range records {
+		if record.Outcome != "failed" {
+			t.Fatalf("record %s outcome = %q, want failed", record.RunID, record.Outcome)
+		}
+	}
+}
+
+func TestRunnerPreflightFailsBeforeAnyKeyMintOrFingerprint(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := FilterPlan(plan, []string{"G-01"}, 1, 0)
+	out := t.TempDir()
+	runtime := &fakeRuntime{
+		mode:     "success",
+		probeErr: fmt.Errorf("output directory /tmp/golden-pilot is not visible inside the Docker runtime: marker missing"),
+	}
+	keys := &fakeKeyManager{spend: 0.01}
+	runner := &Runner{Bundle: bundle, OutputDir: out, Runtime: runtime, Keys: keys, Force: true}
+	summary, err := runner.Execute(context.Background(), runs)
+	if err == nil || !strings.Contains(err.Error(), "not visible inside the Docker runtime") {
+		t.Fatalf("Execute() error = %v, want path visibility failure", err)
+	}
+	if summary.Planned != 3 || summary.Completed != 0 || summary.Failed != 0 || summary.Skipped != 0 {
+		t.Fatalf("summary = %+v, want only 3 planned", summary)
+	}
+	if runtime.probeCalls != 1 || runtime.probeDir != out || runtime.probeImage != bundle.Manifest.Image {
+		t.Fatalf("probe calls/dir/image = %d/%q/%q, want 1/%q/%q", runtime.probeCalls, runtime.probeDir, runtime.probeImage, out, bundle.Manifest.Image)
+	}
+	if len(keys.minted) != 0 || keys.fingerprintCalls != 0 {
+		t.Fatalf("preflight failure minted %d keys and made %d fingerprint calls, want 0/0", len(keys.minted), keys.fingerprintCalls)
+	}
+	if len(runtime.envs) != 0 {
+		t.Fatalf("preflight failure still ran %d containers", len(runtime.envs))
+	}
+	if _, err := os.Stat(filepath.Join(out, "matrix.json")); !os.IsNotExist(err) {
+		t.Fatalf("preflight failure wrote matrix.json: %v", err)
+	}
+}
+
+func TestDockerRuntimeProbeWorkspaceDetectsSharedAndUnsharedDirectories(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "probe-args.txt")
+	bin := filepath.Join(dir, "docker")
+	script := `#!/bin/sh
+printf '%s\n' "$@" >> "$DOCKER_ARGS_FILE"
+if [ "$FAKE_DOCKER_MODE" = "shared" ]; then
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-v" ]; then
+      host="${arg%%:/workspace*}"
+      cat "$host/.golden-eval-preflight"
+      exit 0
+    fi
+    prev="$arg"
+  done
+  exit 1
+fi
+if [ "$FAKE_DOCKER_MODE" = "empty" ]; then
+  exit 0
+fi
+echo "cat: /workspace/.golden-eval-preflight: No such file or directory" >&2
+exit 1
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_ARGS_FILE", argsFile)
+	runtime := DockerRuntime{DockerBin: bin}
+
+	sharedDir := filepath.Join(dir, "shared")
+	t.Setenv("FAKE_DOCKER_MODE", "shared")
+	if err := runtime.ProbeWorkspace(context.Background(), "img@sha256:abc", sharedDir); err != nil {
+		t.Fatalf("ProbeWorkspace(shared): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sharedDir, preflightMarkerName)); !os.IsNotExist(err) {
+		t.Fatalf("probe left marker file behind: %v", err)
+	}
+	raw := string(readFile(t, argsFile))
+	for _, required := range []string{
+		"--pull=never", "--network=none", "--entrypoint\n/bin/cat",
+		"-v\n" + sharedDir + ":/workspace:ro", "img@sha256:abc",
+		"/workspace/" + preflightMarkerName,
+	} {
+		if !strings.Contains(raw, required) {
+			t.Fatalf("probe args missing %q:\n%s", required, raw)
+		}
+	}
+
+	for _, mode := range []string{"unshared", "empty"} {
+		probeDir := filepath.Join(dir, mode)
+		t.Setenv("FAKE_DOCKER_MODE", mode)
+		err := runtime.ProbeWorkspace(context.Background(), "img@sha256:abc", probeDir)
+		if err == nil {
+			t.Fatalf("ProbeWorkspace(%s) succeeded, want path visibility failure", mode)
+		}
+		for _, want := range []string{probeDir, "not visible inside the Docker runtime", "Colima"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("ProbeWorkspace(%s) error = %q, want %q", mode, err, want)
+			}
+		}
+		if _, statErr := os.Stat(filepath.Join(probeDir, preflightMarkerName)); !os.IsNotExist(statErr) {
+			t.Fatalf("probe(%s) left marker file behind: %v", mode, statErr)
+		}
 	}
 }
 
