@@ -45,6 +45,9 @@ func writeResultMarkers(w io.Writer, result Result) {
 	fmt.Fprintf(w, "%s%s\n", PullRequestPrefix, result.PullRequestURL)
 	fmt.Fprintf(w, "%s%s\n", BranchPrefix, result.Branch)
 	fmt.Fprintf(w, "%s%s\n", BaseCommitPrefix, result.BaseCommit)
+	if result.HeadCommit != "" {
+		fmt.Fprintf(w, "%s%s\n", HeadCommitPrefix, result.HeadCommit)
+	}
 	if len(result.Lessons) > 0 {
 		fmt.Fprintf(w, "%s%s\n", LessonsPrefix, strings.Join(result.Lessons, ","))
 	}
@@ -57,5 +60,6 @@ const (
 	PullRequestPrefix = "agentarch-run: pull-request "
 	BranchPrefix      = "agentarch-run: branch "
 	BaseCommitPrefix  = "agentarch-run: base-commit "
+	HeadCommitPrefix  = "agentarch-run: head-commit "
 	LessonsPrefix     = "agentarch-run: lessons "
 )

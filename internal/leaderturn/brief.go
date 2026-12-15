@@ -54,6 +54,14 @@ const (
 	// MaxPlanDepth is the platform's own dependency-depth ceiling, for the same
 	// reason.
 	MaxPlanDepth = 4
+	// Question and prior-answer bounds. A question is one bounded choice set,
+	// and the brief keeps only the recent answers a leader must respect.
+	MaxQuestionPromptChars = 400
+	MinQuestionOptions     = 2
+	MaxQuestionOptions     = 8
+	MaxOptionLabelChars    = 120
+	MaxOptionDetailChars   = 300
+	MaxPriorAnswers        = 8
 )
 
 // Charter is the standing context of a card: who owns it and which policy it
@@ -139,18 +147,31 @@ func (l BriefLesson) Ref() lesson.LessonRef {
 	}
 }
 
+// PriorAnswer is one answered leader question as the next turn reads it: the
+// question, the chosen option, the reason and who answered. It is bounded so a
+// long answer cannot grow the brief.
+type PriorAnswer struct {
+	QuestionID  string `json:"question_id"`
+	Prompt      string `json:"prompt,omitempty"`
+	OptionID    string `json:"option_id"`
+	OptionLabel string `json:"option_label,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	Actor       string `json:"actor,omitempty"`
+}
+
 // Brief is the whole context of one leader turn. It is a value: the turn builds
 // it, sends it, and keeps nothing.
 type Brief struct {
-	Charter   Charter       `json:"charter"`
-	Card      Card          `json:"card"`
-	Plan      *PlanBrief    `json:"plan,omitempty"`
-	Roster    []Role        `json:"roster,omitempty"`
-	Limits    Limits        `json:"limits"`
-	Budget    Budget        `json:"budget"`
-	Decisions []string      `json:"decisions,omitempty"`
-	Notebook  []string      `json:"notebook,omitempty"`
-	Lessons   []BriefLesson `json:"lessons,omitempty"`
+	Charter      Charter       `json:"charter"`
+	Card         Card          `json:"card"`
+	Plan         *PlanBrief    `json:"plan,omitempty"`
+	Roster       []Role        `json:"roster,omitempty"`
+	Limits       Limits        `json:"limits"`
+	Budget       Budget        `json:"budget"`
+	Decisions    []string      `json:"decisions,omitempty"`
+	Notebook     []string      `json:"notebook,omitempty"`
+	Lessons      []BriefLesson `json:"lessons,omitempty"`
+	PriorAnswers []PriorAnswer `json:"prior_answers,omitempty"`
 }
 
 // BriefInput is what the workflow's ledger and one card read supply.
@@ -163,6 +184,8 @@ type BriefInput struct {
 	Budget    Budget
 	Decisions []string
 	Notebook  []string
+	// PriorAnswers are the card's answered questions, oldest first.
+	PriorAnswers []PriorAnswer
 	// Lessons is the pinned snapshot's lesson list. NewBrief selects the
 	// eligible ones for Role, Stage, Policy and Now.
 	Lessons []lesson.Lesson
@@ -246,6 +269,20 @@ func NewBrief(in BriefInput) Brief {
 	}
 	for _, note := range in.Notebook[start:] {
 		brief.Notebook = append(brief.Notebook, cut(note, MaxReasonChars))
+	}
+	start = len(in.PriorAnswers) - MaxPriorAnswers
+	if start < 0 {
+		start = 0
+	}
+	for _, answer := range in.PriorAnswers[start:] {
+		brief.PriorAnswers = append(brief.PriorAnswers, PriorAnswer{
+			QuestionID:  cut(answer.QuestionID, MaxTaskKeyChars),
+			Prompt:      cut(answer.Prompt, MaxQuestionPromptChars),
+			OptionID:    cut(answer.OptionID, MaxTaskKeyChars),
+			OptionLabel: cut(answer.OptionLabel, MaxOptionLabelChars),
+			Reason:      cut(answer.Reason, MaxReasonChars),
+			Actor:       cut(answer.Actor, MaxTitleChars),
+		})
 	}
 
 	role := in.Role

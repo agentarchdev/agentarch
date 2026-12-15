@@ -110,7 +110,7 @@ type Minter struct {
 	Permissions map[string]string
 }
 
-// permissionSet is the token's grant. It deliberately has no workflows,
+// permissionSet is the coding token's grant. It deliberately has no workflows,
 // actions, secrets, administration, or organization permission: GitHub then
 // refuses a push that changes .github/workflows and cannot manage the repo.
 var permissionSet = map[string]string{
@@ -120,7 +120,16 @@ var permissionSet = map[string]string{
 	"metadata":      "read",
 }
 
-// Token implements the workflow's GitTokens seam.
+// readOnlyPermissionSet is the verify token's grant. A verifier only fetches
+// the exact target commit and reads it: contents read is enough, and there is
+// no write permission that could edit, commit, push, or open a pull request.
+var readOnlyPermissionSet = map[string]string{
+	"contents": "read",
+	"checks":   "read",
+	"metadata": "read",
+}
+
+// Token implements the workflow's GitTokens seam. It mints the coding token.
 func (m *Minter) Token(ctx context.Context, workspace, repository string) (string, error) {
 	// The handler resolved the repository from the platform map; this check
 	// keeps a caller from minting for a repository the platform did not
@@ -147,6 +156,49 @@ func (m *Minter) Token(ctx context.Context, workspace, repository string) (strin
 	permissions := m.Permissions
 	if len(permissions) == 0 {
 		permissions = permissionSet
+	}
+	token, _, err := m.Tokens.ScopedToken(ctx, githubapp.Credentials{
+		AppID:          creds.AppID,
+		InstallationID: creds.InstallationID,
+		PrivateKey:     creds.PrivateKey,
+	}, githubapp.Scope{
+		Repositories: []string{name},
+		Permissions:  permissions,
+	})
+	if err != nil {
+		return "", fmt.Errorf("mint git token for workspace %q: %w", workspace, err)
+	}
+	_ = owner // The token is scoped by installation; owner is checked by the clone.
+	return token, nil
+}
+
+// ReadOnlyToken implements the workflow's GitTokens seam for verify runs. The
+// token reads the one repository and can never write it.
+func (m *Minter) ReadOnlyToken(ctx context.Context, workspace, repository string) (string, error) {
+	return m.mint(ctx, workspace, repository, readOnlyPermissionSet)
+}
+
+// mint resolves the credential and exchanges it for a repository-scoped
+// installation token carrying exactly permissions.
+func (m *Minter) mint(ctx context.Context, workspace, repository string, permissions map[string]string) (string, error) {
+	if mapped := strings.TrimSpace(m.Repositories[workspace]); mapped != "" && mapped != repository {
+		return "", fmt.Errorf(
+			"git access: workspace %q is configured for %s, not %s", workspace, mapped, repository,
+		)
+	}
+	if strings.TrimSpace(repository) == "" {
+		return "", fmt.Errorf("git access: workspace %q has no repository configured", workspace)
+	}
+	owner, name, ok := splitRepository(repository)
+	if !ok {
+		return "", fmt.Errorf("git access: repository %q is not owner/name", repository)
+	}
+	if m.Credentials == nil || m.Tokens == nil {
+		return "", fmt.Errorf("%w: the git credential source is not configured", ErrNotConfigured)
+	}
+	creds, err := m.Credentials.Credentials(ctx, workspace)
+	if err != nil {
+		return "", err
 	}
 	token, _, err := m.Tokens.ScopedToken(ctx, githubapp.Credentials{
 		AppID:          creds.AppID,

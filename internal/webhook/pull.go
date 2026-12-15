@@ -109,16 +109,18 @@ type PullRef struct {
 // reads. Unknown fields are intentionally ignored: GitHub adds fields to this
 // object regularly and a webhook must not fail on an unrelated addition.
 type PullRequest struct {
-	Number   int     `json:"number"`
-	HTMLURL  string  `json:"html_url"`
-	URL      string  `json:"url,omitempty"`
-	Body     string  `json:"body"`
-	State    string  `json:"state,omitempty"`
-	Merged   bool    `json:"merged"`
-	MergedAt *string `json:"merged_at"`
-	User     Actor   `json:"user,omitempty"`
-	Head     PullRef `json:"head"`
-	Base     PullRef `json:"base"`
+	Number    int     `json:"number"`
+	HTMLURL   string  `json:"html_url"`
+	URL       string  `json:"url,omitempty"`
+	Body      string  `json:"body"`
+	State     string  `json:"state,omitempty"`
+	Merged    bool    `json:"merged"`
+	MergedAt  *string `json:"merged_at"`
+	UpdatedAt string  `json:"updated_at,omitempty"`
+	ClosedAt  string  `json:"closed_at,omitempty"`
+	User      Actor   `json:"user,omitempty"`
+	Head      PullRef `json:"head"`
+	Base      PullRef `json:"base"`
 }
 
 // IsMerged reports whether the payload says the pull request was merged. A
@@ -164,6 +166,29 @@ type PullResult struct {
 	Sender      Actor
 	Reviewer    Actor
 	ReceivedAt  time.Time
+}
+
+// DecisionTime is the event's own timestamp for the decision ledger. A
+// redelivery carries the same payload, so this is the same instant every time
+// and the deterministic ledger id keeps the same digest. The handler's receive
+// time is deliberately not used: it changes on every redelivery.
+func (r PullResult) DecisionTime() time.Time {
+	var raw string
+	if r.Review != nil {
+		raw = r.Review.SubmittedAt
+	}
+	if strings.TrimSpace(raw) == "" {
+		raw = r.PullRequest.ClosedAt
+	}
+	if strings.TrimSpace(raw) == "" {
+		raw = r.PullRequest.UpdatedAt
+	}
+	if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(raw)); err == nil && !parsed.IsZero() {
+		return parsed.UTC()
+	}
+	// A payload without a usable timestamp still needs a deterministic,
+	// non-zero time: epoch keeps every redelivery identical.
+	return time.Unix(0, 0).UTC()
 }
 
 // PullClassification is what the platform should do with a decoded event.

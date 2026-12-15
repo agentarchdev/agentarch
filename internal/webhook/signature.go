@@ -18,10 +18,14 @@ const (
 	EventHeader     = "X-GitHub-Event"
 )
 
-// EventProjectsV2Item is the only event the board surface acts on. An
-// organization webhook also sends `ping` when it is created, and a delivery
-// for any other event is accepted and ignored.
-const EventProjectsV2Item = "projects_v2_item"
+// EventProjectsV2Item and EventIssueComment are the events the board surface
+// acts on. An organization webhook also sends `ping` when it is created and
+// may send other events; a delivery for any other event is accepted and
+// ignored.
+const (
+	EventProjectsV2Item = "projects_v2_item"
+	EventIssueComment   = "issue_comment"
+)
 
 // ErrSignature reports a delivery whose signature does not match its body.
 // The handler answers it as unauthorized and does no work.

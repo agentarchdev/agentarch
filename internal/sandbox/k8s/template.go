@@ -84,10 +84,10 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 			return fmt.Errorf("override template image: %w", err)
 		}
 	}
-	if req.TeamImage || req.Kind == "coding" {
+	if req.TeamImage || req.Kind == "coding" || req.Kind == "verify" {
 		// The image is the harness; the template's shell stub would replace
-		// it. A coding bundle is platform-owned and always runs its
-		// ENTRYPOINT, whether or not runtime.yaml pinned the image.
+		// it. Coding and verify bundles are platform-owned and always run
+		// their ENTRYPOINT, whether or not runtime.yaml pinned the image.
 		delete(container, "command")
 		delete(container, "args")
 	}
@@ -110,7 +110,7 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 		{name: volumeTmp, path: "/tmp"},
 		{name: volumeHome, path: homePath},
 	}
-	if req.Kind == "coding" {
+	if req.Kind == "coding" || req.Kind == "verify" {
 		// The checkout and the harness's build tree live here. A size limit
 		// turns a runaway build into pod eviction instead of a full node.
 		mounts = append(mounts, volumeMount{name: volumeWorkspace, path: workspacePath})
@@ -133,7 +133,7 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 		{name: volumeTmp, source: map[string]any{"emptyDir": map[string]any{}}},
 		{name: volumeHome, source: map[string]any{"emptyDir": map[string]any{}}},
 	}
-	if req.Kind == "coding" {
+	if req.Kind == "coding" || req.Kind == "verify" {
 		volumes = append(volumes, volume{
 			name: volumeWorkspace,
 			source: map[string]any{"emptyDir": map[string]any{

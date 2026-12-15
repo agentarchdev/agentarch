@@ -23,6 +23,7 @@ type Result struct {
 	PullRequestURL string
 	Branch         string
 	BaseCommit     string
+	HeadCommit     string
 	// Lessons are the lesson ids rendered into the task file, in order.
 	Lessons []string
 }
@@ -108,6 +109,10 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if err := pushBranch(ctx, cfg); err != nil {
 		return Result{}, err
 	}
+	headCommit, err := currentHead(ctx, cfg)
+	if err != nil {
+		return Result{}, err
+	}
 	pull, err := openPullRequest(ctx, cfg, baseCommit)
 	if err != nil {
 		return Result{}, err
@@ -117,6 +122,7 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		PullRequestURL: pull.URL,
 		Branch:         cfg.BranchName(),
 		BaseCommit:     baseCommit,
+		HeadCommit:     headCommit,
 		Lessons:        lessonIDs(cfg.Lessons),
 	}, nil
 }
@@ -577,6 +583,15 @@ func commitSubject(cfg Config) string {
 		subject = strings.TrimSpace(subject[:72])
 	}
 	return subject
+}
+
+// currentHead is the commit the wrapper pushed, reported as the PR head.
+func currentHead(ctx context.Context, cfg Config) (string, error) {
+	out, err := runGit(ctx, cfg, cfg.RepoDir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("read head commit: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // branchAhead reports whether HEAD has a commit the base does not.

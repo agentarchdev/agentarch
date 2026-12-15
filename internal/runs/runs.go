@@ -11,12 +11,14 @@ package runs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
+	"github.com/agentarchdev/agentarch/internal/principal"
 )
 
 // QueryName is the workflow query that returns a View. The workflow handler
@@ -116,6 +118,7 @@ type PullRequest struct {
 	Number     int    `json:"number,omitempty"`
 	Branch     string `json:"branch,omitempty"`
 	BaseCommit string `json:"base_commit,omitempty"`
+	HeadCommit string `json:"head_commit,omitempty"`
 }
 
 // AgentConfig is the agent definition resolved at create. A run copies it into
@@ -129,6 +132,7 @@ type AgentConfig struct {
 	// image's own entrypoint instead of the catalogue template's command.
 	TeamImage bool     `json:"team_image,omitempty"`
 	Model     string   `json:"model"`
+	Compute   string   `json:"compute,omitempty"`
 	Skills    []string `json:"skills,omitempty"`
 	// Instructions is the trusted workspace prompt. Card text is separate and
 	// untrusted.
@@ -140,6 +144,9 @@ type AgentConfig struct {
 	// MaxExecutionSeconds is the platform-owned cap a coding bundle declares.
 	MaxExecutionSeconds int        `json:"max_execution_seconds,omitempty"`
 	Resources           *Resources `json:"resources,omitempty"`
+	// Checks are the verify bundle's platform-owned commands. They travel to
+	// the verify runner as AGENTARCH_VERIFY_COMMANDS.
+	Checks []string `json:"checks,omitempty"`
 	// Lessons are the lessons selected for this run from the pinned snapshot.
 	// They travel to the coding wrapper as the advisory task-file section and
 	// AGENTARCH_LESSONS; they are not part of the public run read.
@@ -148,6 +155,16 @@ type AgentConfig struct {
 
 // Coding reports whether the resolved agent runs a coding harness.
 func (a AgentConfig) Coding() bool { return a.Kind == "coding" }
+
+// Verify reports whether the resolved agent runs the read-only verifier.
+func (a AgentConfig) Verify() bool { return a.Kind == "verify" }
+
+// VerificationResult is the verifier's structured pass/fail outcome and
+// bounded findings. It is read-only on the run record.
+type VerificationResult struct {
+	Result   string          `json:"result"`
+	Findings json.RawMessage `json:"findings,omitempty"`
+}
 
 // Run is one agent run.
 type Run struct {
@@ -189,13 +206,19 @@ type Run struct {
 	// subject; the audit claim is only that someone holding that token
 	// approved.
 	ApprovedBy string `json:"approved_by,omitempty"`
+	// RequestedBy is the resolved principal that asked for this run: a
+	// workspace member, the workspace itself, or a service actor.
+	RequestedBy principal.Principal `json:"requested_by,omitzero"`
 	// ConfigVersion is the factory snapshot digest the run resolved at create.
 	ConfigVersion string `json:"config_version,omitempty"`
 	// ModelSource is "agent" when the agent's default applied and "request"
 	// when the create named a model.
-	ModelSource string    `json:"model_source,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ModelSource string `json:"model_source,omitempty"`
+	// Compute is the resolved runtime.yaml compute mode pinned at create. It
+	// is read-only and always ephemeral in this slice.
+	Compute   string    `json:"compute,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 	// Definition is the resolved agent pinned into the run. It is never part
 	// of a read response; the workflow carries it to the pod.
 	Definition AgentConfig `json:"-"`
@@ -206,6 +229,14 @@ type Run struct {
 	// They are read-only: no create input sets them, and the public read shows
 	// the refs without the lesson text or full record.
 	Lessons []lesson.LessonRef `json:"lessons,omitempty"`
+	// Verification target fields pin the implementing run, exact commit and
+	// pull request a verifier checks. They are read-only and empty on
+	// non-verify runs.
+	TargetRunID       string       `json:"target_run_id,omitempty"`
+	TargetCommit      string       `json:"target_commit,omitempty"`
+	TargetPullRequest *PullRequest `json:"target_pull_request,omitempty"`
+	// Verification is the structured result a verify run produced.
+	Verification *VerificationResult `json:"verification,omitempty"`
 	// PlanSummary, TaskTitles, BriefDigest and TurnReason are bounded plan
 	// context copied from CardState at StartRun. They are stored in run
 	// metadata from P3 and are never part of the public run read.
@@ -321,6 +352,10 @@ type StartRequest struct {
 	// them into sandbox.RunRequest.Lessons, and the run record carries only
 	// their refs in Run.Lessons.
 	Lessons []lesson.Selected
+	// CardKey and FencingToken are the card claim fence the run carries. Empty
+	// and zero mean a run with no card claim, which is the pre-claim path.
+	CardKey      string
+	FencingToken int64
 }
 
 // BoardConfig is a workspace's board mapping copied into a run at create.

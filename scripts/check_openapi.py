@@ -361,7 +361,21 @@ def check(doc) -> list[str]:
     # 9. The approval gate is in the contract, and the read-only policy and
     # audit fields never become create inputs.
     run_create_properties, _ = _collect(schemas.get("RunCreate", {}), doc)
-    for name in ("config_source", "approved_by", "pull_request"):
+    for name in (
+        "config_source",
+        "approved_by",
+        "pull_request",
+        "requested_by",
+        "stage",
+        "role",
+        "claim_id",
+        "parent",
+        "target_run_id",
+        "target_commit",
+        "target_pull_request",
+        "verification",
+        "compute",
+    ):
         property_ = run_properties.get(name)
         if property_ is None:
             errors.append(f"Run does not define {name}")

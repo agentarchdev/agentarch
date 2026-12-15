@@ -35,6 +35,11 @@ type resolvedAgent struct {
 	kind                string
 	maxExecutionSeconds int
 	resources           *runs.Resources
+	// compute is the resolved runtime.yaml compute mode, ephemeral when the
+	// workspace declares no block.
+	compute string
+	// verify marks a read-only verification run.
+	verify bool
 	// repository is the platform-owned clone target for a coding run.
 	repository string
 	// squad is the same snapshot's stage policy. A stage's on_failure is read
@@ -56,20 +61,33 @@ type resolvedAgent struct {
 // run land where the card does not read a failure. A public create pins nothing
 // and resolves the stage here, from the snapshot it is being created with.
 func (r resolvedAgent) boardConfig(stage, pinned string) *runs.BoardConfig {
+	return r.boardConfigPinned(stage, pinned, "")
+}
+
+// boardConfigPinned resolves both stage destinations, preferring the values
+// the card pinned so card classification and run handoff cannot disagree.
+func (r resolvedAgent) boardConfigPinned(stage, pinnedFailure, pinnedSuccess string) *runs.BoardConfig {
 	if r.board == nil {
 		return nil
 	}
-	failure := strings.TrimSpace(pinned)
+	failure := strings.TrimSpace(pinnedFailure)
 	if failure == "" {
 		failure = r.board.FailureColumn
 		if target := r.failureColumn(stage); target != "" {
 			failure = target
 		}
 	}
+	success := strings.TrimSpace(pinnedSuccess)
+	if success == "" {
+		success = r.board.SuccessColumn
+		if target := r.successColumn(stage); target != "" {
+			success = target
+		}
+	}
 	return &runs.BoardConfig{
 		Provider:      r.board.Provider,
 		ProjectNumber: r.board.ProjectNumber,
-		SuccessColumn: r.board.SuccessColumn,
+		SuccessColumn: success,
 		FailureColumn: failure,
 	}
 }
@@ -106,6 +124,20 @@ func (r resolvedAgent) failureColumn(stage string) string {
 	return ""
 }
 
+// successColumn is the stage's own success column, or empty when the stage is
+// unknown or names none.
+func (r resolvedAgent) successColumn(stage string) string {
+	if r.squad == nil || strings.TrimSpace(stage) == "" {
+		return ""
+	}
+	for _, spec := range r.squad.Stages {
+		if spec.Column == stage {
+			return strings.TrimSpace(spec.OnSuccess)
+		}
+	}
+	return ""
+}
+
 // rejection marks a create the platform refuses before any work, with a
 // message that names what is wrong.
 type rejection struct{ problem string }
@@ -137,6 +169,7 @@ func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent,
 			Runtime:             agent.Runtime,
 			Image:               agent.Image,
 			Model:               agent.Model,
+			Compute:             snapshot.ComputeMode(),
 			Skills:              agent.Skills,
 			Instructions:        agent.Instructions,
 			TeamImage:           agent.TeamImage,
@@ -144,6 +177,7 @@ func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent,
 			Kind:                agent.Kind,
 			MaxExecutionSeconds: agent.MaxExecutionSeconds,
 			Resources:           resourcesFromFactory(agent.Resources),
+			Checks:              append([]string(nil), agent.Checks...),
 		},
 		model:               agent.Model,
 		modelSource:         "agent",
@@ -157,21 +191,35 @@ func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent,
 		kind:                agent.Kind,
 		maxExecutionSeconds: agent.MaxExecutionSeconds,
 		resources:           resourcesFromFactory(agent.Resources),
+		compute:             snapshot.ComputeMode(),
+		verify:              agent.Verify(),
 	}
-	if agent.Coding() {
+	if agent.Coding() || agent.Verify() {
 		// The repository is platform configuration. A coding workspace with
 		// no entry is refused before a key is minted: a run that cannot
 		// clone has nothing to do.
 		repository := strings.TrimSpace(s.deps.Repositories[req.WorkspaceID])
 		if repository == "" {
 			return resolvedAgent{}, &rejection{problem: fmt.Sprintf(
-				"workspace %q runs a coding bundle but has no repository configured; add it to the control plane's repository map",
-				req.WorkspaceID,
+				"workspace %q runs a %s bundle but has no repository configured; add it to the control plane's repository map",
+				req.WorkspaceID, agent.Kind,
 			)}
 		}
 		resolved.repository = repository
-		resolved.lessons, resolved.lessonRefs = s.selectLessons(snapshot, req)
-		resolved.definition.Lessons = append([]lesson.Selected(nil), resolved.lessons...)
+		if agent.Coding() {
+			resolved.lessons, resolved.lessonRefs = s.selectLessons(snapshot, req)
+			resolved.definition.Lessons = append([]lesson.Selected(nil), resolved.lessons...)
+		}
+	}
+	if agent.Verify() {
+		switch {
+		case strings.TrimSpace(req.TargetRunID) == "":
+			return resolvedAgent{}, &rejection{problem: "a verify run requires a target run id"}
+		case strings.TrimSpace(req.TargetCommit) == "":
+			return resolvedAgent{}, &rejection{problem: "a verify run requires a non-empty target commit"}
+		case req.TargetPullRequest == nil || strings.TrimSpace(req.TargetPullRequest.URL) == "":
+			return resolvedAgent{}, &rejection{problem: "a verify run requires a target pull request reference"}
+		}
 	}
 	if req.Model != nil {
 		resolved.model = *req.Model

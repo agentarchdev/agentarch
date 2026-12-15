@@ -1,6 +1,8 @@
 package webhook
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,8 +33,9 @@ type Payload struct {
 	Action         string `json:"action"`
 	ProjectNumber  string `json:"project_number"`
 	ProjectsV2Item struct {
-		NodeID  string `json:"node_id"`
-		Content struct {
+		NodeID        string `json:"node_id"`
+		ContentNodeID string `json:"content_node_id"`
+		Content       struct {
 			NodeID string `json:"node_id"`
 		} `json:"content"`
 	} `json:"projects_v2_item"`
@@ -50,7 +53,9 @@ type Payload struct {
 		// A gate needs it, because a login cannot tell a person from a GitHub
 		// App's bot user, and a bot that crosses a gate by default is not a
 		// gate.
-		Type string `json:"type"`
+		Type   string        `json:"type"`
+		ID     NumericString `json:"id"`
+		NodeID string        `json:"node_id"`
 	} `json:"sender"`
 }
 
@@ -125,6 +130,9 @@ type Result struct {
 	Project string
 	// Item is the project item the event is about.
 	Item string
+	// CardKey is the mapped card key, when the handler resolved one through
+	// the issue mapping.
+	CardKey string
 	// Event is what the card workflow receives.
 	Event cardworkflow.CardEvent
 }
@@ -188,18 +196,33 @@ func (GitHub) Decode(deliveryID string, body []byte, now time.Time) (Result, err
 	if change.To.Name == "" {
 		return Result{}, fmt.Errorf("%w: no target column", ErrNotAColumnChange)
 	}
+	contentNodeID := strings.TrimSpace(payload.ProjectsV2Item.ContentNodeID)
+	if contentNodeID == "" {
+		contentNodeID = strings.TrimSpace(payload.ProjectsV2Item.Content.NodeID)
+	}
+	action := strings.TrimSpace(payload.Action)
+	if action == "" {
+		action = "edited"
+	}
+	sum := sha256.Sum256(body)
 	return Result{
 		Provider: ProviderGitHub,
 		Project:  project,
 		Item:     item,
 		Event: cardworkflow.CardEvent{
-			DeliveryID: delivery,
-			Kind:       cardworkflow.EventColumnChanged,
-			From:       change.From.Name,
-			To:         change.To.Name,
-			Actor:      strings.TrimSpace(payload.Sender.Login),
-			ActorType:  strings.TrimSpace(payload.Sender.Type),
-			OccurredAt: now.UTC(),
+			DeliveryID:    delivery,
+			Kind:          cardworkflow.EventColumnChanged,
+			From:          change.From.Name,
+			To:            change.To.Name,
+			Actor:         strings.TrimSpace(payload.Sender.Login),
+			ActorType:     strings.TrimSpace(payload.Sender.Type),
+			OccurredAt:    now.UTC(),
+			ActorID:       strings.TrimSpace(string(payload.Sender.ID)),
+			ActorNodeID:   strings.TrimSpace(payload.Sender.NodeID),
+			ContentNodeID: contentNodeID,
+			Event:         EventProjectsV2Item,
+			Action:        action,
+			PayloadDigest: hex.EncodeToString(sum[:]),
 		},
 	}, nil
 }
@@ -207,3 +230,91 @@ func (GitHub) Decode(deliveryID string, body []byte, now time.Time) (Result, err
 // ErrNotAColumnChange reports a delivery the platform understands but does not
 // act on. The handler answers it as accepted and does nothing.
 var ErrNotAColumnChange = errors.New("webhook: not a column change")
+
+// ErrIssueCommentIgnored reports an issue_comment action the platform does
+// not act on. Like ErrNotAColumnChange it is acknowledged, not failed.
+var ErrIssueCommentIgnored = errors.New("webhook: issue comment event ignored")
+
+// IssueCommentPayload is the subset of an `issue_comment` webhook the platform
+// reads. The shape is synthetic until a live delivery confirms it.
+type IssueCommentPayload struct {
+	Action string `json:"action"`
+	Issue  struct {
+		NodeID string        `json:"node_id"`
+		Number NumericString `json:"number"`
+	} `json:"issue"`
+	Comment struct {
+		ID      NumericString `json:"id"`
+		NodeID  string        `json:"node_id"`
+		Body    string        `json:"body"`
+		HTMLURL string        `json:"html_url"`
+	} `json:"comment"`
+	Repository struct {
+		FullName string `json:"full_name"`
+	} `json:"repository"`
+	Sender struct {
+		Login  string        `json:"login"`
+		Type   string        `json:"type"`
+		ID     NumericString `json:"id"`
+		NodeID string        `json:"node_id"`
+	} `json:"sender"`
+}
+
+// DecodeIssueComment decodes one signed issue_comment delivery. A non-created
+// action returns ErrIssueCommentIgnored; missing required ids are a malformed
+// delivery and return an error the handler answers with 400.
+func DecodeIssueComment(deliveryID string, body []byte, now time.Time) (Result, error) {
+	delivery := strings.TrimSpace(deliveryID)
+	if delivery == "" {
+		return Result{}, errors.New("webhook: delivery id is required")
+	}
+	var payload IssueCommentPayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return Result{}, fmt.Errorf("webhook: decode payload: %w", err)
+	}
+	action := strings.TrimSpace(payload.Action)
+	if action != "created" {
+		if action == "" {
+			action = "unknown"
+		}
+		return Result{}, fmt.Errorf("%w: action %q", ErrIssueCommentIgnored, action)
+	}
+	issueNodeID := strings.TrimSpace(payload.Issue.NodeID)
+	if issueNodeID == "" {
+		return Result{}, errors.New("webhook: issue_comment has no issue node id")
+	}
+	commentID := strings.TrimSpace(string(payload.Comment.ID))
+	if commentID == "" {
+		return Result{}, errors.New("webhook: issue_comment has no comment id")
+	}
+	repository := strings.TrimSpace(payload.Repository.FullName)
+	if repository == "" {
+		return Result{}, errors.New("webhook: issue_comment has no repository")
+	}
+	login := strings.TrimSpace(payload.Sender.Login)
+	actorType := strings.TrimSpace(payload.Sender.Type)
+	if login == "" || actorType == "" {
+		return Result{}, errors.New("webhook: issue_comment has no sender login or type")
+	}
+	sum := sha256.Sum256(body)
+	return Result{
+		Provider: ProviderGitHub,
+		Event: cardworkflow.CardEvent{
+			DeliveryID:    delivery,
+			Kind:          cardworkflow.EventIssueComment,
+			Actor:         login,
+			ActorType:     actorType,
+			OccurredAt:    now.UTC(),
+			ActorID:       strings.TrimSpace(string(payload.Sender.ID)),
+			ActorNodeID:   strings.TrimSpace(payload.Sender.NodeID),
+			ContentNodeID: issueNodeID,
+			Event:         EventIssueComment,
+			Action:        action,
+			PayloadDigest: hex.EncodeToString(sum[:]),
+			IssueNodeID:   issueNodeID,
+			Repository:    repository,
+			CommentID:     commentID,
+			CommentBody:   payload.Comment.Body,
+		},
+	}, nil
+}

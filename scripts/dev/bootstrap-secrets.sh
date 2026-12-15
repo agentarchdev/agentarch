@@ -61,10 +61,18 @@ random_hex() {
 # The control-plane subchart owns this Secret when it is enabled, but the local
 # install disables the subchart and LiteLLM still mounts the master key from
 # it. The literals match deploy/values-local.yaml's control-plane.devSecrets.
+# The database URLs are written into the Secret, never printed: a host-run
+# control plane overrides them with a port-forwarded localhost URL (see
+# deploy/values-local.yaml).
+RUNTIME_DB_PASSWORD="${AGENTARCH_RUNTIME_DB_PASSWORD:-local-dev-agentarch-runtime-db}"
+MIGRATION_DB_URL="postgresql://litellm:local-dev-litellm-db@agentarch-postgresql:5432/litellm?sslmode=disable"
+RUNTIME_DB_URL="postgresql://agentarch_runtime:${RUNTIME_DB_PASSWORD}@agentarch-postgresql:5432/litellm?sslmode=disable"
 kubectl -n "$NAMESPACE" create secret generic agentarch-control-plane \
   --from-literal=litellmMasterKey=local-dev-litellm-master-key \
   --from-literal=internalToken=local-dev-internal-token \
   --from-literal=devAuthToken=local-dev-control-plane-token \
+  --from-literal=migrationDatabaseUrl="$MIGRATION_DB_URL" \
+  --from-literal=databaseUrl="$RUNTIME_DB_URL" \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 # Helm adoption labels: a later install that enables the subchart would
 # otherwise fail with "exists and cannot be imported".
@@ -119,5 +127,29 @@ kubectl -n "$NAMESPACE" create configmap "$board_name" \
   --from-literal=failure_column=Blocked \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 echo "board Secret and ConfigMap $board_name ready (project $BOARD_PROJECT_NUMBER)"
+
+# --- local Postgres runtime role -------------------------------------------------
+# The local control plane uses the runtime role for every query; migrations
+# grant its table privileges (decisions is append-only). Create/update it when
+# the bundled Postgres pod is already running. A first install runs this script
+# before Postgres exists; make telemetry-install re-runs it after the pod is
+# ready (and never prints either connection URL).
+if kubectl -n "$NAMESPACE" get pod agentarch-postgresql-0 >/dev/null 2>&1; then
+  kubectl -n "$NAMESPACE" exec -i agentarch-postgresql-0 -- \
+    psql -U litellm -d litellm -v ON_ERROR_STOP=1 >/dev/null <<SQL
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agentarch_runtime') THEN
+    CREATE ROLE agentarch_runtime LOGIN PASSWORD '${RUNTIME_DB_PASSWORD}';
+  ELSE
+    ALTER ROLE agentarch_runtime LOGIN PASSWORD '${RUNTIME_DB_PASSWORD}';
+  END IF;
+END
+\$\$;
+SQL
+  echo "database role agentarch_runtime ready"
+else
+  echo "agentarch-postgresql-0 is not running yet; rerun after Postgres is ready to create agentarch_runtime"
+fi
 
 echo "secrets ready in namespace $NAMESPACE"

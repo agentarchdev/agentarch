@@ -11,7 +11,10 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/cardref"
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/ledger"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/webhook"
@@ -198,6 +201,11 @@ func (h *handlers) githubPullHook(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusInternalServerError, "could not record the rejection signal")
 		return
 	}
+	if err := h.recordRejectionDecision(r.Context(), result, class, signal, meta, snapshot.Members); err != nil {
+		h.hookError(r, "record rejection decision failed", err)
+		writeProblem(w, r, http.StatusInternalServerError, "could not record the rejection decision")
+		return
+	}
 
 	if class.Stale {
 		if deps.Logger != nil {
@@ -280,6 +288,59 @@ func (h *handlers) githubPullHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAccepted(w)
+}
+
+// recordRejectionDecision appends the PR-linked rejection_recorded entry for
+// one recorded signal. The deterministic id is scoped by the rejection id and
+// the action, so a redelivery is a no-op while a submitted and dismissed review
+// that share a rejection id stay two decisions.
+func (h *handlers) recordRejectionDecision(
+	ctx context.Context, result webhook.PullResult, class webhook.PullClassification,
+	signal rejection.Signal, meta runmeta.Record, members *factory.MemberDirectory,
+) error {
+	if h.deps.Decisions == nil {
+		return nil
+	}
+	var directory factory.MemberDirectory
+	if members != nil {
+		directory = *members
+	}
+	actor := principal.Resolve(meta.Workspace, result.Sender.Login, result.Sender.Type, directory)
+	outcome := map[string]any{
+		"disposition": signal.Disposition,
+		"stale":       class.Stale,
+		"kind":        string(class.Kind),
+		"repository":  result.Repository,
+	}
+	_, err := h.deps.Decisions.Append(ctx, ledger.Entry{
+		ID:                "rejection:" + signal.RejectionID + ":" + signal.Action(),
+		Kind:              "rejection_recorded",
+		OccurredAt:        result.DecisionTime(),
+		CardKey:           cardKeyForRecord(meta),
+		RunID:             meta.RunID,
+		PullRequestRepo:   result.Repository,
+		PullRequestNumber: int64(result.PullRequest.Number),
+		PullRequestURL:    result.PullRequest.HTMLURL,
+		ActorKind:         actor.Kind,
+		ActorID:           actor.ID,
+		ActorLogin:        actor.Login,
+		ActorType:         actor.ActorType,
+		ActorResolution:   actor.Resolution,
+		Outcome:           outcome,
+		Why:               signal.Disposition,
+		SourceDeliveryID:  result.DeliveryID,
+		SourceRunID:       meta.RunID,
+	})
+	return err
+}
+
+// cardKeyForRecord derives the card key from run metadata when it names a
+// card. The key format is shared with cardref.
+func cardKeyForRecord(meta runmeta.Record) string {
+	if strings.TrimSpace(meta.CardItem) == "" {
+		return ""
+	}
+	return cardref.Ref{Workspace: meta.Workspace, Project: meta.CardProject, Item: meta.CardItem}.Key()
 }
 
 func (h *handlers) logPRNotLinked(result webhook.PullResult, deliveryID, reason string) {

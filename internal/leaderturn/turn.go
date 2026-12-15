@@ -14,6 +14,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/principal"
 )
 
 // Credential and budget constants for one turn.
@@ -91,6 +92,11 @@ type TurnRequest struct {
 	Stage   string
 	Policy  lesson.Policy
 	Now     time.Time
+	// PriorAnswers are the card's answered questions, oldest first.
+	PriorAnswers []PriorAnswer
+	// RequestedBy is the principal that asked for this turn's work, used for
+	// LiteLLM spend attribution: the member id when known, else the workspace.
+	RequestedBy principal.Principal
 }
 
 // Failure kinds a completed turn can report. They are values, not Go errors,
@@ -202,18 +208,19 @@ func (t *Turn) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 			Column: req.Column,
 			Actor:  req.Actor,
 		},
-		Plan:      req.Plan,
-		Roster:    req.Roster,
-		Limits:    req.Limits,
-		Budget:    req.Budget,
-		Decisions: req.Decisions,
-		Notebook:  req.Notebook,
-		Lessons:   req.Lessons,
-		Role:      lesson.RoleLeader,
-		Stage:     stage,
-		Now:       req.Now,
-		Policy:    req.Policy,
-		Logger:    t.Logger,
+		Plan:         req.Plan,
+		Roster:       req.Roster,
+		Limits:       req.Limits,
+		Budget:       req.Budget,
+		Decisions:    req.Decisions,
+		Notebook:     req.Notebook,
+		PriorAnswers: req.PriorAnswers,
+		Lessons:      req.Lessons,
+		Role:         lesson.RoleLeader,
+		Stage:        stage,
+		Now:          req.Now,
+		Policy:       req.Policy,
+		Logger:       t.Logger,
 	})
 	result.BriefDigest = digestOf(brief)
 	result.Lessons = briefRefs(brief.Lessons)
@@ -227,15 +234,17 @@ func (t *Turn) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 	alias := KeyAlias(req.ClaimID, req.TurnNumber)
 	generated, err := t.Keys.Generate(ctx, litellm.GenerateRequest{
 		Alias:     alias,
+		UserID:    req.RequestedBy.UserID(req.Workspace),
 		Models:    []string{req.Leader.Model},
 		MaxBudget: capUSD,
 		Duration:  TurnKeyLifetime,
 		Metadata: map[string]string{
-			"claim_id":  req.ClaimID,
-			"workspace": req.Workspace,
-			"card_item": req.Item,
-			"leader":    req.Leader.Agent,
-			"turn":      strconv.Itoa(req.TurnNumber),
+			"claim_id":      req.ClaimID,
+			"workspace":     req.Workspace,
+			"card_item":     req.Item,
+			"leader":        req.Leader.Agent,
+			"turn":          strconv.Itoa(req.TurnNumber),
+			"prior_answers": strconv.Itoa(len(req.PriorAnswers)),
 		},
 	})
 	if err != nil {

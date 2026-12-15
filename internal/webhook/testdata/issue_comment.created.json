@@ -1,0 +1,22 @@
+{
+  "action": "created",
+  "issue": {
+    "node_id": "I_kwDOExampleIssue1",
+    "number": 42
+  },
+  "comment": {
+    "id": 987654321,
+    "node_id": "IC_kwDOExampleComment1",
+    "body": "/answer q-1 option-a because it is safer",
+    "html_url": "https://github.com/agentarchdev/agentarch/issues/42#issuecomment-987654321"
+  },
+  "repository": {
+    "full_name": "agentarchdev/agentarch"
+  },
+  "sender": {
+    "login": "alice",
+    "type": "User",
+    "id": 12345,
+    "node_id": "U_kwDOExampleUser1"
+  }
+}

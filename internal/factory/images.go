@@ -14,7 +14,31 @@ const DefaultImageRegistry = "docker.io"
 // digest-pinned image. The map key must name a bundle in catalog.yaml, so the
 // platform still owns the model allowance, environment and skills contract.
 type runtimeFile struct {
-	Images map[string]string `yaml:"images"`
+	Images  map[string]string `yaml:"images"`
+	Compute *Compute          `yaml:"compute"`
+}
+
+// validateRuntimeCompute checks the optional compute block. An absent block
+// keeps today's ephemeral behavior; a present one must name the only supported
+// mode.
+func validateRuntimeCompute(file string, compute *Compute) []error {
+	if compute == nil {
+		return nil
+	}
+	mode := strings.TrimSpace(compute.Mode)
+	switch mode {
+	case "":
+		return []error{fieldError(file, "compute.mode",
+			"is required when compute is declared; the only accepted mode is %q", ComputeModeEphemeral)}
+	case ComputeModeEphemeral:
+		return nil
+	case ComputeModePersistent:
+		return []error{fieldError(file, "compute.mode",
+			"persistent compute is not supported in this slice; the only accepted mode is %q", ComputeModeEphemeral)}
+	default:
+		return []error{fieldError(file, "compute.mode",
+			"unknown compute mode %q: the only supported mode is %q", mode, ComputeModeEphemeral)}
+	}
 }
 
 // validateRuntimeImages checks every team-pinned image.
@@ -37,10 +61,11 @@ func validateRuntimeImages(file string, images map[string]string, catalog Catalo
 		// A coding image is the platform's harness, not a team's runner. A
 		// team pin may repeat the catalogue digest, but a different digest
 		// would make the snapshot's kind and image disagree.
-		if known && bundleKind(bundle) == KindCoding && images[name] != "" && images[name] != bundle.Image {
+		if known && (bundleKind(bundle) == KindCoding || bundleKind(bundle) == KindVerify) &&
+			images[name] != "" && images[name] != bundle.Image {
 			errs = append(errs, fieldError(file, field,
-				"digest %q does not match the catalogue's %q for coding bundle %q",
-				images[name], bundle.Image, name))
+				"digest %q does not match the catalogue's %q for %s bundle %q",
+				images[name], bundle.Image, bundleKind(bundle), name))
 		}
 	}
 	return errs

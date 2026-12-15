@@ -94,6 +94,15 @@ type RunRequest struct {
 	// Repository is the owner/name the wrapper clones. It is platform
 	// configuration, not a team value.
 	Repository string
+	// Verification target fields are injected only for a verify run. The
+	// runner checks this exact commit and never writes to the repository.
+	TargetRunID    string
+	TargetCommit   string
+	TargetPRURL    string
+	TargetPRNumber int
+	// Checks are the verify bundle's platform-owned commands, JSON-encoded
+	// into AGENTARCH_VERIFY_COMMANDS for verify runs.
+	Checks     []string
 	SecretName string
 	// Key is the run-scoped virtual key. The adapter writes it to the run's
 	// Secret and never logs it.

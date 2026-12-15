@@ -1,12 +1,14 @@
 package cardworkflow
 
 import (
+	"fmt"
 	"time"
 
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // Activity timeouts. Each activity is a single request with its own retry
@@ -31,6 +33,8 @@ const (
 	patchGateDelivery = "slice-4-gate-delivery:"
 	// patchRework gates the attempt keys and the failure-or-rejection rework.
 	patchRework = "slice-4-rework"
+	// patchClaim gates the durable card claim fence and its lease lifecycle.
+	patchClaim = "slice-5-card-claim"
 )
 
 // The gate is gated like the others, and the reason is a recorded history: the
@@ -60,6 +64,7 @@ type cardPatches struct {
 	childSettlement bool
 	gate            bool
 	rework          bool
+	claim           bool
 }
 
 // askVersion takes one version answer and records it as a bit in the state.
@@ -77,6 +82,7 @@ func storedPatches(state *CardState) cardPatches {
 		childSettlement: settlementPatched(state),
 		gate:            state.GatePatch == 1,
 		rework:          state.ReworkPatch == 1,
+		claim:           state.ClaimPatch == 1,
 	}
 }
 
@@ -142,6 +148,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		state.ChildSettlement = askVersion(ctx, patchChildSettlement)
 		state.GatePatch = askVersion(ctx, patchGate)
 		state.ReworkPatch = askVersion(ctx, patchRework)
+		state.ClaimPatch = askVersion(ctx, patchClaim)
 	}
 	patches := storedPatches(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {
@@ -158,6 +165,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 	// gateTimer is the one reminder a parked card arms. It never advances the
 	// card: a gate waits for a person, and a timeout is not one.
 	var gateTimer workflow.Future
+	var claimTimer workflow.Future
 	for {
 		// Arm the poll from the state, not from the event that created it: a
 		// handoff starts a new execution with live children and no new board
@@ -171,6 +179,12 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		// new delivery both remind once and nothing else arms a timer.
 		if gateTimer == nil && reminderDue(state, in) {
 			gateTimer = workflow.NewTimer(ctx, reminderWait(ctx, state, in))
+		}
+		// The lease renews while this execution holds it. A card at rest
+		// releases it before arming another timer, so a parked card is not
+		// kept claimed by a timer.
+		if patches.claim && claimTimer == nil && state.Lease != nil && !state.Lease.ExpiresAt.IsZero() {
+			claimTimer = workflow.NewTimer(ctx, claimRenewWait(ctx, &state))
 		}
 		// A selector on the workflow's own cancellation lets the card retire
 		// cleanly instead of being killed mid-activity when an operator
@@ -191,12 +205,49 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if gateTimer != nil {
 			selector.AddFuture(gateTimer, func(workflow.Future) { reminded = true })
 		}
+		renewed := false
+		if claimTimer != nil {
+			selector.AddFuture(claimTimer, func(workflow.Future) { renewed = true })
+		}
 		selector.Select(ctx)
 		if ctx.Err() != nil {
+			if patches.claim {
+				_ = releaseClaim(ctx, &state, in, true)
+			}
 			return nil
 		}
 		childrenTimer = nil
 		gateTimer = nil
+		claimTimer = nil
+		if renewed {
+			state.Events++
+			if patches.claim {
+				released, err := releaseAtRest(ctx, &state, in)
+				if err != nil {
+					return err
+				}
+				if released {
+					if state.Events >= ContinueAsNewTrigger {
+						return continueAsNew(ctx, in, state)
+					}
+					continue
+				}
+			}
+			if err := renewClaimLease(ctx, &state, in); err != nil {
+				return err
+			}
+			if state.Lease == nil {
+				if ok, err := ensureClaimLease(ctx, &state, in, CardEvent{}); err != nil {
+					return err
+				} else if !ok {
+					return nil
+				}
+			}
+			if state.Events >= ContinueAsNewTrigger {
+				return continueAsNew(ctx, in, state)
+			}
+			continue
+		}
 		if reminded {
 			// The reminder is a history step like an event, so a card parked
 			// for a long time still hands off instead of growing forever.
@@ -217,6 +268,11 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 			if err := childrenStage(ctx, &state, in, patches.childSettlement); err != nil {
 				return err
 			}
+			if patches.claim {
+				if _, err := releaseAtRest(ctx, &state, in); err != nil {
+					return err
+				}
+			}
 			if state.Events >= ContinueAsNewTrigger {
 				return continueAsNew(ctx, in, state)
 			}
@@ -229,6 +285,11 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		}
 		if err := apply(ctx, &state, in, event, patches); err != nil {
 			return err
+		}
+		if patches.claim {
+			if _, err := releaseAtRest(ctx, &state, in); err != nil {
+				return err
+			}
 		}
 		if state.Events >= ContinueAsNewTrigger {
 			return continueAsNew(ctx, in, state)
@@ -246,20 +307,71 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		return nil
 	}
 
+	// The claim comes before the durable delivery record or any board or run
+	// action. A held claim leaves the event pending and retries on a timer.
+	if patches.claim {
+		acquired, err := ensureClaimLease(ctx, state, in, event)
+		if err != nil || !acquired {
+			return err
+		}
+	}
+
 	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: activityTimeout,
 		RetryPolicy:         cardRetryPolicy(),
 	})
 
+	// The principal is pinned with the first accepted delivery and carried
+	// across every handoff, so a later member directory publish cannot rewrite
+	// who acted.
+	pinnedPrincipal := eventPrincipal(state, in, event)
+	if state.RequestedBy.IsZero() {
+		state.RequestedBy = pinnedPrincipal
+	}
+
 	// The durable record is the second guard: it answers a redelivery that
-	// arrives after this workflow has closed and forgotten the id.
+	// arrives after this workflow has closed and forgotten the id. A
+	// claim-patched card writes the full intake record once; a pre-claim
+	// history keeps its recorded activity call so replay matches.
 	var first bool
-	if err := workflow.ExecuteActivity(actx, (*Activities).RecordDelivery, event.DeliveryID).Get(actx, &first); err != nil {
-		return err
+	if patches.claim {
+		var err error
+		err = workflow.ExecuteActivity(actx, (*Activities).RecordIntake, RecordIntakeRequest{
+			Intake: intakeForEvent(in, event, pinnedPrincipal, workflow.Now(ctx)),
+		}).Get(actx, &first)
+		if err != nil {
+			return err
+		}
+	} else {
+		if err := workflow.ExecuteActivity(actx, (*Activities).RecordDelivery, event.DeliveryID).Get(actx, &first); err != nil {
+			return err
+		}
 	}
 	remember(state, event.DeliveryID)
 	if !first {
 		return nil
+	}
+	if patches.claim {
+		intake := RecordDecisionRequest{
+			ID:               "intake:" + event.DeliveryID,
+			Kind:             "intake_resolved",
+			OccurredAt:       workflow.Now(ctx),
+			Outcome:          map[string]any{"from": event.From, "to": event.To, "principal": pinnedPrincipal},
+			Why:              "delivery accepted for the card",
+			SourceDeliveryID: event.DeliveryID,
+		}
+		applyPrincipal(&intake, pinnedPrincipal)
+		if err := recordCardDecision(ctx, state, in, intake); err != nil {
+			return err
+		}
+	}
+
+	// Signed issue-comment commands are handled after delivery dedupe and
+	// claim acquisition and before column or gate handling. They never move
+	// the card or change Gate.
+	if event.Kind == EventIssueComment {
+		state.Events++
+		return handleIssueComment(ctx, state, in, event, patches)
 	}
 
 	column := event.To
@@ -295,9 +407,12 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	policy, configured := in.Columns[column]
 	if !configured {
 		var ignored any
+		claimID, token := claimFence(state)
 		return workflow.ExecuteActivity(actx, (*Activities).CommentNoStage, UnconfiguredStageRequest{
-			Card:   in.Card,
-			Column: column,
+			Card:         in.Card,
+			Column:       column,
+			ClaimID:      claimID,
+			FencingToken: token,
 		}).Get(actx, &ignored)
 	}
 
@@ -355,10 +470,14 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		if err := leaderStage(ctx, state, in, column, event); err != nil {
 			return err
 		}
+		// A question parks the card instead of starting anything.
+		if state.WaitingQuestion != "" {
+			return nil
+		}
 		// A plan with no children is an intention nobody carries out. The
 		// tasks become cards and runs here, bounded by the card's budget.
 		return childrenStage(ctx, state, in, patches.childSettlement)
-	case factory.SquadActionAgent:
+	case factory.SquadActionAgent, factory.SquadActionVerify:
 	default:
 		return nil
 	}
@@ -395,25 +514,79 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	// also its workflow id. Reading it from the state keeps it identical in a
 	// test, where the execution id is the harness's own.
 	claimID := state.ClaimID
-	// The card pins the failure column it will classify this run's outcome
-	// against, so the run lands where the card reads a failure even if the squad
-	// is published again while the run is live.
+	cardKey, fencingToken := claimFence(state)
+	// The card pins both destinations it will classify this run's outcome
+	// against, so the run lands where the card reads a success/failure even if
+	// the squad is published again while the run is live.
 	failure, _ := failureColumn(in, column)
+	success, _ := successColumn(in, column)
 	planSummary, taskTitles, briefDigest, turnReason := planContextForRun(*state)
+	requestedBy := state.RequestedBy
+	if requestedBy.IsZero() {
+		requestedBy = pinnedPrincipal
+	}
+
+	var targetRunID, targetCommit string
+	var targetPR *runs.PullRequest
+	if policy.Stage.Action == factory.SquadActionVerify {
+		runIDs := make([]string, 0, len(state.Runs))
+		for _, runID := range state.Runs {
+			if runID != "" {
+				runIDs = append(runIDs, runID)
+			}
+		}
+		var target VerificationTargetResult
+		if err := workflow.ExecuteActivity(actx, (*Activities).ResolveVerificationTarget, VerificationTargetRequest{
+			Card:   in.Card,
+			RunIDs: runIDs,
+		}).Get(actx, &target); err != nil {
+			return err
+		}
+		if !target.Found {
+			reason := target.Reason
+			if reason == "" {
+				reason = "no verification target is available"
+			}
+			body := fmt.Sprintf(
+				"Verification for %q did not start: %s. "+
+					"A verify stage needs an implementing run with a linked pull request and a head commit.",
+				column, reason,
+			)
+			var ignored any
+			return workflow.ExecuteActivity(actx, (*Activities).CommentGate, GateCommentRequest{
+				Card:         in.Card,
+				Marker:       fmt.Sprintf("verify-refused:%s:%d", column, attempt),
+				Body:         body,
+				ClaimID:      claimID,
+				FencingToken: fencingToken,
+			}).Get(actx, &ignored)
+		}
+		targetRunID = target.RunID
+		targetCommit = target.TargetCommit
+		targetPR = target.PullRequest
+	}
+
 	if err := workflow.ExecuteActivity(actx, (*Activities).StartRun, StartRunRequest{
-		Card:          in.Card,
-		Stage:         column,
-		Role:          policy.Stage.Role,
-		Agent:         agent,
-		ClaimID:       claimID,
-		DeliveryID:    event.DeliveryID,
-		Attempt:       attempt,
-		ApprovedBy:    approvedBy,
-		FailureColumn: failure,
-		PlanSummary:   planSummary,
-		TaskTitles:    taskTitles,
-		BriefDigest:   briefDigest,
-		TurnReason:    turnReason,
+		Card:              in.Card,
+		Stage:             column,
+		Role:              policy.Stage.Role,
+		Agent:             agent,
+		ClaimID:           claimID,
+		CardKey:           cardKey,
+		FencingToken:      fencingToken,
+		DeliveryID:        event.DeliveryID,
+		Attempt:           attempt,
+		ApprovedBy:        approvedBy,
+		FailureColumn:     failure,
+		SuccessColumn:     success,
+		TargetRunID:       targetRunID,
+		TargetCommit:      targetCommit,
+		TargetPullRequest: targetPR,
+		PlanSummary:       planSummary,
+		TaskTitles:        taskTitles,
+		BriefDigest:       briefDigest,
+		TurnReason:        turnReason,
+		RequestedBy:       requestedBy,
 	}).Get(actx, &started); err != nil {
 		return err
 	}

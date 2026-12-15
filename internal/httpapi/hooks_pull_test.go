@@ -16,6 +16,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
+	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/webhook"
@@ -251,6 +252,46 @@ func (f *fakeLessonStarter) executed(workflowID string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.executions[workflowID]
+}
+
+// hookDecisions is a ledger fake with the real store's idempotence rule: the
+// same id with the same digest is a duplicate, and the same id with different
+// content is a conflict. A redelivery must produce the same digest.
+type hookDecisions struct {
+	mu      sync.Mutex
+	entries []ledger.Entry
+	digests map[string]string
+}
+
+func (f *hookDecisions) Append(_ context.Context, entry ledger.Entry) (ledger.AppendResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	digest, err := ledger.Digest(entry)
+	if err != nil {
+		return ledger.AppendResult{}, err
+	}
+	if f.digests == nil {
+		f.digests = map[string]string{}
+	}
+	if existing, ok := f.digests[entry.ID]; ok {
+		if existing != digest {
+			return ledger.AppendResult{}, ledger.ErrConflict
+		}
+		return ledger.AppendResult{Entry: entry, Duplicate: true}, nil
+	}
+	f.entries = append(f.entries, entry)
+	f.digests[entry.ID] = digest
+	return ledger.AppendResult{Entry: entry}, nil
+}
+
+func (f *hookDecisions) List(_ context.Context, _ ledger.Filter) ([]ledger.Entry, string, error) {
+	return nil, "", nil
+}
+
+func (f *hookDecisions) recorded() []ledger.Entry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ledger.Entry(nil), f.entries...)
 }
 
 func defaultRunMeta() runmeta.Record {
@@ -1082,18 +1123,34 @@ func TestPullHookUnresolvedRoleRecordsRejectionAndStartsNoLesson(t *testing.T) {
 }
 
 func TestPullHookDuplicateReplayKeepsOneSignalAndOneExecution(t *testing.T) {
-	h, rejections, starter := pullHarness(t, nil)
+	decisions := &hookDecisions{}
+	h, rejections, starter := pullHarness(t, func(d *httpapi.Deps) {
+		d.Decisions = decisions
+	})
 	body := readPullJSON(t, "pull_request_review.submitted.json")
 	for attempt := 0; attempt < 2; attempt++ {
 		response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-review", body)
 		if response.Code != http.StatusAccepted {
 			t.Fatalf("attempt %d status = %d, want 202: %s", attempt, response.Code, response.Body.String())
 		}
+		// Let the handler's receive time move between deliveries. The ledger
+		// entry must not depend on it.
+		time.Sleep(2 * time.Millisecond)
 	}
 	if rejections.signalCount() != 1 {
 		t.Fatalf("signals after replay = %d, want 1", rejections.signalCount())
 	}
+	entries := decisions.recorded()
+	if len(entries) != 1 {
+		t.Fatalf("decision entries after replay = %+v, want one", entries)
+	}
 	wantID := rejection.ID(rejection.SourcePullRequestReview, pullReviewKey)
+	if entries[0].Kind != "rejection_recorded" || entries[0].ID != "rejection:"+wantID+":submitted" {
+		t.Fatalf("decision entry = %+v, want one rejection_recorded for %s", entries[0], wantID)
+	}
+	if want := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC); !entries[0].OccurredAt.Equal(want) {
+		t.Fatalf("occurred_at = %s, want payload submitted_at %s", entries[0].OccurredAt, want)
+	}
 	if calls := starter.lesson(); len(calls) != 2 || calls[0] != "lesson-"+wantID || calls[1] != "lesson-"+wantID {
 		t.Fatalf("lesson calls = %v, want two idempotent starts with lesson-%s", calls, wantID)
 	}

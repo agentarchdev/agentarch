@@ -467,3 +467,18 @@ func TestARunWithNoStartedColumnLeavesACardAtAHumanColumnAlone(t *testing.T) {
 		})
 	}
 }
+
+// The handoff activity receives the run's deterministic terminal time so a
+// retried handoff writes the same decision digest.
+func TestHandoffRequestCarriesDeterministicOccurredAt(t *testing.T) {
+	in := testInput()
+	at := time.Date(2026, 12, 13, 15, 10, 0, 0, time.UTC)
+	run := runs.Run{ID: testRunID, Status: runs.StatusSucceeded, CreatedAt: at.Add(-time.Minute), UpdatedAt: at}
+	req := handoffRequest(in, run)
+	if !req.OccurredAt.Equal(at) {
+		t.Fatalf("HandoffRequest.OccurredAt = %s, want %s", req.OccurredAt, at)
+	}
+	if got := req.toHandoff().OccurredAt; !got.Equal(at) {
+		t.Fatalf("handoff.Request.OccurredAt = %s, want %s", got, at)
+	}
+}

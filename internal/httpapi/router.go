@@ -7,12 +7,14 @@
 package httpapi
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/auth"
 	"github.com/agentarchdev/agentarch/internal/boardroute"
+	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/litellm"
@@ -22,6 +24,11 @@ import (
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
+
+// IssueLookup resolves an issue node to the card mapped to it.
+type IssueLookup interface {
+	LookupIssue(ctx context.Context, issueNodeID string) (cardclaim.IssueLink, bool, error)
+}
 
 // Deps are the handlers' collaborators. Every field except Logger is
 // required.
@@ -104,6 +111,15 @@ type Deps struct {
 	// it best-effort to resolve the card URL on a role-unresolved rejection
 	// record; nil is a conservative fallback that never fabricates a URL.
 	Cards CardResolver
+	// Claims is the durable card claim store. Nil leaves run creates without
+	// a claim and the card workflow on its synthetic lease.
+	Claims cardclaim.Store
+	// IssueCards resolves an issue node to the card mapped to it. Nil leaves
+	// issue_comment deliveries answering 503 rather than dropping them.
+	IssueCards IssueLookup
+	// Decisions is the append-only decision ledger. Nil disables the read
+	// route and drops decision writes.
+	Decisions DecisionStore
 }
 
 // New builds the run API router. Register /healthz and /version on the
@@ -124,6 +140,8 @@ func New(d Deps) *http.ServeMux {
 			PolicyMaxTimeoutSeconds: d.PolicyMaxTimeoutSeconds,
 			PolicyMaxBudgetUSD:      d.PolicyMaxBudgetUSD,
 			RunMeta:                 d.RunMeta,
+			Claims:                  d.Claims,
+			Decisions:               d.Decisions,
 			Logger:                  d.Logger,
 		})
 	}
@@ -133,6 +151,9 @@ func New(d Deps) *http.ServeMux {
 	))
 	mux.Handle("GET /v1/runs/{run_id}", instrument(
 		d.Metrics, "getRun", requireAuth(d.UserAuth, http.HandlerFunc(h.getRun)),
+	))
+	mux.Handle("GET /v1/decisions", instrument(
+		d.Metrics, "listDecisions", requireAuth(d.UserAuth, http.HandlerFunc(h.listDecisions)),
 	))
 	mux.Handle("POST /v1/runs/{run_id}/cancel", instrument(
 		d.Metrics, "cancelRun", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRun)),

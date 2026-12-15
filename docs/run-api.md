@@ -136,6 +136,28 @@ life. A snapshot published before provenance existed has no annotations; the
 field is omitted rather than filled with invented values. Both fields are
 read-only and the create body never accepts them.
 
+The same read carries the run's ownership and execution facts:
+
+- `requested_by` is the resolved principal that asked for the work: a workspace
+  member (`kind: member`, stable member id from `members.yaml`, login and
+  `resolution: member_login`), the workspace itself (`kind: workspace`,
+  `resolution: unknown_user`, `missing_actor` or `api_request`), or a
+  non-user actor (`kind: service`, id `<lower actor type>:<login>`,
+  `resolution: non_user_actor`).
+- `parent`, `stage`, `role`, `claim_id` and `attempt` identify the card and
+  position a card-started run serves; they are empty on a direct API create.
+- `compute` is the resolved `runtime.yaml` compute mode pinned at create. It is
+  read-only and `ephemeral` in this slice; `persistent` is refused by the
+  loader.
+- `target_run_id`, `target_commit`, `target_pull_request` and `verification`
+  are read-only verify-run fields. A verify run pins the implementing run,
+  exact commit and pull request, and records the structured verification
+  result and bounded findings. `pull_request.head_commit` is the head commit a
+  coding run reported.
+
+None of these fields are accepted on the create body; a request that names
+them is rejected as an unknown field.
+
 ## Card attempt and approval
 
 A run started by a card carries two read-only fields that say where in the
@@ -152,6 +174,46 @@ card's life it sits:
 
 Both fields come from the card's own delivery and are never accepted on the
 create body. A run created directly through the API has neither.
+
+## Card claims, questions, and verification
+
+A card workflow's Temporal id is the card's claim, and the same claim is a
+durable fenced lease in Postgres. The workflow acquires it before recording a
+delivery or starting work, renews it while work is live, releases it at rest,
+and releases it on cancellation. A direct API run naming an `external_ref`
+acquires the claim as holder `run:<run_id>` or is refused with
+`409 card_claimed: card <card-key> is claimed by <holder>` before a key is
+minted or a run is stored. A stale fencing token refuses board writes, run
+creation, pull-request links, and ledger appends; the run records
+`board_move_unconfirmed: card claim <key> is stale (token <n>) ...` and leaves
+the card untouched.
+
+`issue_comment.created` deliveries signed with `GITHUB_WEBHOOK_SECRET` wake the
+mapped card workflow for `/answer <question-id> <option-id> [reason]`. The
+handler looks up the issue node in the Postgres `card_issues` mapping, resolves
+the sender through the workspace `members.yaml`, and ignores comments that are
+not `/answer` commands or map to no card. A leader `ask` decision posts one
+question comment with ordered options, parks the card on `WaitingQuestion`,
+starts no pod or run, and records `question_asked`. A valid `/answer` records
+`answer_recorded` with option, reason, member principal, comment and delivery,
+posts a confirmation comment, clears `WaitingQuestion`, and resumes the same
+leader stage. Duplicate deliveries are deduplicated by the durable delivery
+record; a second distinct answer to the same question gets a refusal comment
+and changes no answer. An answer never moves the card or records an approval,
+and a gate move never clears a pending question or records an answer.
+
+A verify stage (`action: verify`) starts a verifier run for the stage's role.
+The target is the card's latest implementing run with a linked pull request and
+a non-empty head commit; a missing target posts a fenced refusal comment and
+starts no pod. The verify runner checks out the exact pinned commit read-only,
+runs the configured checks and an independent model review, and emits
+`agentarch-run: verification-pass` or `verification-fail`,
+`verification-findings <bounded JSON>`, and `agentarch-run: head-commit <sha>`.
+The workflow records `verification_recorded` with the implementer and verifier
+identities, models and images, target run, pull request and exact commit, and
+routes pass to the stage's `on_success` destination and failure to
+`on_failure`. A coding-run `head-commit` marker still parses with no
+verification marker, and non-verify stages keep the workspace success column.
 
 ## Workflow
 
@@ -386,14 +448,22 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
 
 ### Limits
 
-- **No claim or lease on a card.** Two runs can name the same card and both
-  move it. GitHub's update carries no precondition, so the platform cannot
-  detect the race or decide which run owns the card.
-- **Webhook ingress is limited to board signals and pull-request rejection
-  records.** The board hook wakes a card workflow after an HMAC check; the pull
-  hook records a rejection signal and starts a lesson or retirement workflow by
-  a deterministic id. Neither handler reads a card to start a run, calls
-  GitHub, or creates a pod.
+- **The card claim is a lease in Postgres, not a GitHub precondition.** A card
+  workflow acquires a fenced claim before it records a delivery or starts any
+  side effect, renews it while work is live, and releases it when the card is at
+  rest or canceled. A direct API run with an `external_ref` acquires the same
+  claim as holder `run:<run_id>` or receives `409 card_claimed` naming the
+  holder; no key is minted and no run is stored on refusal. Every board write,
+  run create, pull-request link, and ledger write verifies the token first, so
+  an expired or taken-over claim is refused. GitHub's own item update still
+  carries no precondition; the platform fences its own writers through the
+  claim.
+- **Webhook ingress is limited to board signals, `/answer` comments, and
+  pull-request rejection records.** The board hook wakes a card workflow after
+  an HMAC check; the issue-comment hook maps the issue node to a card and wakes
+  it only for a signed `/answer` command; the pull hook records a rejection
+  signal and starts a lesson or retirement workflow by a deterministic id. None
+  of the handlers reads a card to start a run, calls GitHub, or creates a pod.
 - **The move and the comment are not atomic, and a retried comment can
   duplicate.** A lost response can leave a comment that the next attempt does
   not see in the first 100 comments. The run id in the body is the marker a
@@ -414,16 +484,57 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
   an App token, and rate-limit responses are not recorded; the automated check
   exercises a stub that answers the same GraphQL shapes.
 
+
+## Decision ledger
+
+Decision entries are immutable and append-only. The control plane appends an
+`intake_resolved`, `claim_acquired`/`claim_released`, `stage_started`/
+`run_started`, `run_finished`, `approval_recorded`/`gate_refused`/
+`rework_recorded`, `question_asked`/`answer_recorded`, `handoff_recorded`,
+`verification_recorded`, or `rejection_recorded` entry at the corresponding
+point. Entry ids are deterministic, so a retried activity is a no-op, and the
+digest ignores the server-assigned `recorded_at`. Every entry that came from a
+person or bot carries the resolved actor fields: member id, workspace fallback,
+or service actor, with the resolution reason.
+
+`GET /v1/decisions` is read-only and requires the user bearer. Exactly one
+filter is required: `card=<card-key>`, `run=<run-id>`, or
+`pull_request=<owner/repo#number>`. `limit` defaults to 50 (maximum 200) and
+`cursor` is the opaque keyset cursor from a previous page. A successful
+response is `200 {"entries": [...], "next_cursor": "..."}`; a missing/multiple
+filter or bad cursor/limit is `400`; a missing or invalid bearer is `401`.
+Entries return oldest first by `(recorded_at, id)`, and the cursor never skips
+or duplicates rows.
+
+`factoryctl ledger` calls the same route and never connects to Postgres.
+Set `CONTROL_PLANE_DEV_AUTH_TOKEN` (or pass another variable with
+`--token-env`) and run one of:
+
+```text
+factoryctl ledger --card <card-key> --url http://127.0.0.1:8080
+factoryctl ledger --run <run-id> --url http://127.0.0.1:8080
+factoryctl ledger --pr owner/repo#42 --url http://127.0.0.1:8080
+```
+
+Each entry prints as one line with timestamp, kind, actor, links, outcome, and
+why. The bearer token is never printed. `--limit` and `--cursor` page through
+larger views. The policy for who may read the ledger is the user bearer; there
+is no mutation endpoint, and the runtime database role has no `UPDATE` or
+`DELETE` privilege on `decisions`.
+
 ## Durable run metadata and pull-request ingress
 
 A coding run writes a create-only, non-secret metadata ConfigMap in the
 control-plane namespace before its workflow starts. The object is
-`agentarch-run-<sha256(run_id)[:16]>`, labelled `agentarch/run=metadata`, with
+`agentarch-run-<sha256(run_id)[:32]>`, labelled `agentarch/run=metadata`, with
 the JSON record under the `record` key. It carries the join facts (workspace,
 repository, agent, model, stage, role, claim, attempt, parent, card reference
-`card_provider`/`card_project`/`card_item`, config version, budget) and bounded
-plan context (`plan_summary`, `task_titles`, `brief_digest`, `turn_reason`); it
-holds no virtual key, token, checkout, card body, or log. The card URL is not
+`card_provider`/`card_project`/`card_item`, config version, resolved `compute`
+mode, `requested_by` principal, budget) and bounded plan context
+(`plan_summary`, `task_titles`, `brief_digest`, `turn_reason`); a verify run
+also records `target_run_id`, `target_commit` and `target_pull_request`; it
+holds no virtual key, token, checkout, card body, or log.
+ The card URL is not
 known when a run is created, so `card_url` is left empty at create and is not
 fabricated from the reference; P4 resolves the card URL, title and body through
 `CardReader` using those refs and records them on its rejection/evidence
@@ -677,18 +788,30 @@ Preflight:
   Secrets the stack mounts through `scripts/dev/bootstrap-secrets.sh`; the
   first run needs `DEEPSEEK_API_KEY` (from the environment or
   `dev/.env.local`), and later runs keep the existing Secrets.
-- Wait for LiteLLM, Tempo, the Collector, Temporal, and agentgateway.
+- Wait for LiteLLM, Tempo, the Collector, Temporal, agentgateway, and the
+  bundled Postgres pod (`agentarch-postgresql-0`).
 - Assert that Tempo answers `/ready` and that the Collector's rendered config
   names `otlphttp/tempo` before any run starts.
-- Port-forward LiteLLM, Temporal, and Tempo on free local ports. The
+- Port-forward LiteLLM, Temporal, Tempo, and Postgres on free local ports. The
   in-cluster LiteLLM is the one agentgateway uses; the optional compose proxy
   on port 4000 is not involved.
+- Read `migrationDatabaseUrl` and `databaseUrl` from the
+  `agentarch-control-plane` Secret, rewrite them to the forwarded Postgres port
+  without printing them, ensure the `agentarch_runtime` role matches the
+  runtime URL, and run `cmd/migrate --runtime-role agentarch_runtime` with the
+  owner URL. The host control plane receives `DATABASE_URL` and
+  `DATABASE_RUNTIME_ROLE` through a private env file; the owner URL is used
+  only by `cmd/migrate`. The script never records either URL or passes one in a
+  process argument list.
 - Read the `agentarch-board-<workspace_id>` Secret and ConfigMap that
   `scripts/dev/bootstrap-secrets.sh` writes. The local stub accepts any token;
   the script fails before starting the control plane if either object is
   missing.
+- Generate the temporary `ws-acceptance` `members.yaml` and `runtime.yaml`
+  (`compute.mode: ephemeral`) plus the squad, agents, and board mapping the card
+  checks drive. The repository fixture stays unchanged.
 
-The nineteen checks, in order:
+The twenty-five checks, in order:
 
 | # | Result | What the script records |
 | --- | --- | --- |
@@ -711,10 +834,40 @@ The nineteen checks, in order:
 | 17 | A lesson turn produces one candidate and exactly one draft lesson PR | publisher branch has one file; PR body names run, review URL, reviewer, evidence digest, model and turn key; no ready/approve/merge call; poison rejected, noop writes none, `429` fails once with no retry; existing open candidate returns `already_open`; dismissal retires before and after publish |
 | 18 | Lesson files publish a new snapshot and reach leader and coding selection | snapshot digest matches each file; leader turn records the lesson ref and source URL with changed `brief_digest`; matching coding run records `lessons`; conflicting, expired and superseded lessons are omitted and logged |
 | 19 | Card text and missing role cannot start the lesson loop | card text asking to skip tests creates no signal, candidate or PR; a workspace without a squad records `role_unresolved` and proposes nothing |
+| 20 | A signed delivery holds a fenced card claim; a direct run on the same card is refused; a duplicate delivery adds nothing; a stale token refuses the handoff | signed delivery `202` and one run; direct create `409 card_claimed` naming `card:<card-key>`; replay keeps one run and one `intake_resolved`/`claim_acquired`; bumping `card_claims.fencing_token` before handoff records `board_move_unconfirmed: … card claim … is stale (token <n>)` and leaves the card `Todo`, zero moves, zero comments |
+| 21 | `GET /v1/decisions` and `factoryctl ledger` read card, run, and pull-request views in order with pagination and a user bearer | missing bearer `401`; two filters or bad cursor `400`; card page 1 has two oldest-first entries and a `next_cursor`, page 2 repeats none; run view names `run_started`/`run_finished`; PR view names `rejection_recorded`; CLI prints the same views, respects `--limit`, never prints the bearer, and exits 1 with an empty token env |
+| 22 | `members.yaml` maps delivery senders to stable member ids; unknown users and bots keep their fallback reasons | coding run read and runmeta carry `requested_by` `member-acceptance`/`acceptance`/`member_login` and `compute: ephemeral`; coding intake ledger names the member; gate ledger shows `workspace`/`ws-acceptance`/`mallory`/`unknown_user` and `service`/`bot:dependabot[bot]`/`non_user_actor` with no `answer_recorded` |
+| 23 | A leader ask parks a card, a signed `/answer` resumes it once, and a gate move stays separate | question comment lists `fast`/`safe`/`other`; signed `issue_comment` records `other` + reason + member-alice, posts confirmation naming the member, clears `WaitingQuestion`, reaches a second `noop` leader turn with no run or approval; ledger has one `question_asked` and one `answer_recorded`; replay adds no comment/answer; a second distinct answer is refused as already answered; a later gate park keeps the answer and records no approval |
+| 24 | `compute` is strict and ephemeral is pinned | `factoryctl validate` accepts `compute.mode: ephemeral`; `persistent` fails naming `ws-acceptance/runtime.yaml`, `compute.mode`, the slice limit and supported mode; unknown `compute.backend` fails naming the file/field as not found; earlier checks prove the mode reaches the run and runmeta |
+| 25 | Verify configuration validates with a verify bundle, verify agent/stage, destinations, and digest pin; invalid binding is refused | fixture with a `kind: verify` bundle carrying required `checks`, verify runtime image pin, verify stage/agent and `on_success`/`on_failure` validates; binding the verify stage to a non-verify agent fails naming `squad.yaml` and `not a verify bundle`. A cluster verify pod run is intentionally skipped until a published verify image digest is pinned; the fixture uses a clearly fake digest and starts no pod |
 
 The preflight, before the numbered checks, also waits for the six listed
 workspace pointers and asserts that a valid but unlisted folder (`ws-unlisted`)
-never gets one. That assertion is not one of the nineteen checks.
+never gets one. That assertion is not one of the twenty-five checks.
+
+**Verify image publish and pin step.** `factory/catalog.yaml` deliberately has
+no verify bundle because no verify runtime image has been published. To enable
+the real cluster verify run:
+
+1. Trigger `.github/workflows/runtime-image.yml` (`verify-image` job) with a
+   `runtime-v*` tag or `workflow_dispatch`. It builds
+   `runtimes/verify/Dockerfile` for `linux/amd64,linux/arm64`, pushes
+   `ghcr.io/agentarchdev/agentarch/verify-runner:<version>`, signs the digest
+   with cosign, asserts the multi-arch manifest, and prints
+   `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:<digest>`.
+2. Add a platform-owned `bundles.verify` entry to `factory/catalog.yaml` with
+   `kind: verify`, that immutable digest image, `default_model`, allowed
+   models, skills, the required `checks` command list, a positive
+   `max_execution_seconds`, and resource requests and limits (including
+   `limits.ephemeral-storage`). Keep the configuration repository's catalogue
+   in sync.
+3. Run `go run ./cmd/factoryctl validate --source factory` (and `make
+   factory-sync` for the local profile).
+4. Add a verify agent (`runtime: verify`), a verifier member and a
+   `stage: {action: verify}` with `on_success`/`on_failure` to a workspace, then
+   run a known passing and failing commit and confirm the board destination,
+   findings, ledger record, and that the verifier neither commits nor opens a
+   pull request.
 
 Check 7 runs the handoff against `cmd/board-stub`, a host process built from
 this tree that answers the same GraphQL shapes the adapter sends to GitHub. It
@@ -848,6 +1001,9 @@ The control plane reads:
 | `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` | empty | Path to the same PEM key, for a mounted Secret volume. |
 | `AGENTARCH_CLAIMS_ISSUER` | `agentarch-control-plane` | `iss` claim on every run token. |
 | `AGENTARCH_CLAIMS_AUDIENCE` | `agentarch-agent` | `aud` claim on every run token. |
+| `DATABASE_URL` | required | Runtime-role Postgres URL for claims, claim runs, card issues, pull-request links, and the decision ledger, read from Secret key `databaseUrl`. Missing or unreachable fails startup fast. |
+| `MIGRATION_DATABASE_URL` | empty | Owner/admin Postgres URL used by `cmd/migrate` and the Helm migrate hook, read from Secret key `migrationDatabaseUrl`. The control plane itself does not run migrations. |
+| `DATABASE_RUNTIME_ROLE` | `agentarch_runtime` | Runtime role the migrator grants `SELECT`/`INSERT` on `decisions` and claim-table privileges. Chart key `control-plane.database.runtimeRole`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | empty | Dev-only bearer for user-facing routes, read from Secret key `devAuthToken`. Empty rejects every user-facing request. |
 | `INTERNAL_SERVICE_TOKEN` | empty | Bearer for the internal revoke route, read from Secret key `internalToken`. |
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"go.temporal.io/sdk/temporal"
 
@@ -40,6 +41,13 @@ type HandoffRequest struct {
 	PullRequest *handoff.PullRequest `json:"pull_request,omitempty"`
 	// Coding marks a run that implements a card and may open a pull request.
 	Coding bool `json:"coding,omitempty"`
+	// Verification carries a verify run's parsed result and identity.
+	Verification  *handoff.Verification `json:"verification,omitempty"`
+	VerifierAgent string                `json:"verifier_agent,omitempty"`
+	VerifierModel string                `json:"verifier_model,omitempty"`
+	VerifierImage string                `json:"verifier_image,omitempty"`
+	TargetRunID   string                `json:"target_run_id,omitempty"`
+	TargetCommit  string                `json:"target_commit,omitempty"`
 	// StartedColumn is the card column the run started in, which is the stage
 	// the run served. Empty for a run that serves no card stage: a public create
 	// and a child run. Such a run still carries HumanColumns and leaves a card
@@ -52,6 +60,13 @@ type HandoffRequest struct {
 	// Lessons are the traceability refs the run cited, copied so the card
 	// comment and the API read agree.
 	Lessons []lesson.LessonRef `json:"lessons,omitempty"`
+	// CardKey, ClaimID and FencingToken fence the handoff's board mutations.
+	CardKey      string `json:"card_key,omitempty"`
+	ClaimID      string `json:"claim_id,omitempty"`
+	FencingToken int64  `json:"fencing_token,omitempty"`
+	// OccurredAt is the workflow's deterministic terminal time for the ledger
+	// entry, so a retried handoff keeps the same digest.
+	OccurredAt time.Time `json:"occurred_at,omitempty"`
 }
 
 // HandoffOutcome is what the activity reports back, for the workflow log and
@@ -74,11 +89,15 @@ type HandoffOutcome struct {
 // the comment and the API read agree.
 func handoffRequest(in Input, run runs.Run) HandoffRequest {
 	req := HandoffRequest{
-		WorkspaceID: in.WorkspaceID,
-		Status:      string(run.Status),
-		RunID:       in.RunID,
-		BudgetUSD:   in.BudgetUSD,
-		Coding:      in.Definition.Coding(),
+		WorkspaceID:  in.WorkspaceID,
+		Status:       string(run.Status),
+		RunID:        in.RunID,
+		BudgetUSD:    in.BudgetUSD,
+		Coding:       in.Definition.Coding(),
+		CardKey:      in.CardKey,
+		ClaimID:      in.ClaimID,
+		FencingToken: in.FencingToken,
+		OccurredAt:   happenedAt(run),
 	}
 	if run.PullRequest != nil {
 		req.PullRequest = &handoff.PullRequest{
@@ -86,12 +105,29 @@ func handoffRequest(in Input, run runs.Run) HandoffRequest {
 			Number:     run.PullRequest.Number,
 			Branch:     run.PullRequest.Branch,
 			BaseCommit: run.PullRequest.BaseCommit,
+			HeadCommit: run.PullRequest.HeadCommit,
 		}
 	}
 	if in.ExternalRef != nil {
 		req.Provider = in.ExternalRef.Provider
 		req.Board = in.ExternalRef.Board
 		req.Item = in.ExternalRef.Item
+	}
+	if run.Verification != nil {
+		req.Verification = &handoff.Verification{
+			Result:   run.Verification.Result,
+			Findings: run.Verification.Findings,
+		}
+	}
+	if in.Definition.Verify() {
+		req.VerifierAgent = in.Agent
+		req.VerifierModel = in.Model
+		req.VerifierImage = in.Definition.Image
+		req.TargetRunID = in.TargetRunID
+		req.TargetCommit = in.TargetCommit
+		if req.TargetCommit == "" && in.TargetPullRequest != nil {
+			req.TargetCommit = in.TargetPullRequest.HeadCommit
+		}
 	}
 	// Only a run the card started for its own stage owns that column. A child
 	// run serves a task under a card, and the column it names is the parent
@@ -141,9 +177,19 @@ func (r HandoffRequest) toHandoff() handoff.Request {
 		BudgetUSD:     r.BudgetUSD,
 		Coding:        r.Coding,
 		PullRequest:   r.PullRequest,
+		Verification:  r.Verification,
+		VerifierAgent: r.VerifierAgent,
+		VerifierModel: r.VerifierModel,
+		VerifierImage: r.VerifierImage,
+		TargetRunID:   r.TargetRunID,
+		TargetCommit:  r.TargetCommit,
 		StartedColumn: r.StartedColumn,
 		HumanColumns:  r.HumanColumns,
 		Lessons:       append([]lesson.LessonRef(nil), r.Lessons...),
+		CardKey:       r.CardKey,
+		ClaimID:       r.ClaimID,
+		FencingToken:  r.FencingToken,
+		OccurredAt:    r.OccurredAt,
 	}
 	// A run created before board settings were pinned has an empty project
 	// number and uses the deprecated ConfigMap fallback.
@@ -155,6 +201,14 @@ func (r HandoffRequest) toHandoff() handoff.Request {
 		}
 	}
 	return req
+}
+
+// happenedAt is the run's deterministic terminal timestamp for ledger writes.
+func happenedAt(run runs.Run) time.Time {
+	if !run.UpdatedAt.IsZero() {
+		return run.UpdatedAt
+	}
+	return run.CreatedAt
 }
 
 // appendError adds an observation to a run's error without discarding an

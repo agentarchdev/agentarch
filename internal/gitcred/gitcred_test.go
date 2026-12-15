@@ -144,3 +144,25 @@ type stubCredentials struct{}
 func (stubCredentials) Credentials(context.Context, string) (Credentials, error) {
 	return Credentials{AppID: "1", InstallationID: "2", PrivateKey: "key"}, nil
 }
+
+// A verify token reads the repository and can never change it.
+func TestReadOnlyPermissionSetHasNoWrite(t *testing.T) {
+	want := map[string]string{
+		"contents": "read",
+		"checks":   "read",
+		"metadata": "read",
+	}
+	if len(readOnlyPermissionSet) != len(want) {
+		t.Fatalf("readOnlyPermissionSet = %v, want exactly %v", readOnlyPermissionSet, want)
+	}
+	for name, level := range want {
+		if readOnlyPermissionSet[name] != level {
+			t.Fatalf("readOnlyPermissionSet[%q] = %q, want %q", name, readOnlyPermissionSet[name], level)
+		}
+	}
+	for name, level := range readOnlyPermissionSet {
+		if level != "read" {
+			t.Fatalf("readOnlyPermissionSet[%q] = %q, want read-only", name, level)
+		}
+	}
+}

@@ -12,6 +12,9 @@ const (
 	SquadActionLeader = "leader"
 	// SquadActionAgent starts one run for the stage's role.
 	SquadActionAgent = "agent"
+	// SquadActionVerify starts a read-only verification run for the stage's
+	// role.
+	SquadActionVerify = "verify"
 	// SquadActionHuman parks the card until a person moves it.
 	SquadActionHuman = "human"
 	// SquadActionNone does nothing with the column.
@@ -48,6 +51,7 @@ type stageFile struct {
 	Approvers []string `yaml:"approvers"`
 	Priority  int      `yaml:"priority"`
 	OnFailure string   `yaml:"on_failure"`
+	OnSuccess string   `yaml:"on_success"`
 }
 
 type limitsFile struct {
@@ -108,6 +112,9 @@ type SquadStage struct {
 	// OnFailure names the column a failed stage sends the card back to. Every
 	// edge must point at a configured column, and the edges must not cycle.
 	OnFailure string `json:"on_failure,omitempty"`
+	// OnSuccess names the column a successful stage sends the card to. Omitted
+	// keeps the workspace board's success column.
+	OnSuccess string `json:"on_success,omitempty"`
 }
 
 // SquadLimits bound one card. A zero limit means the workspace declares no
@@ -148,22 +155,25 @@ func (l SquadLimits) AttemptCap() int {
 
 // validateSquad resolves one squad.yaml against the workspace's agents. It
 // returns every finding it can, naming the file and the field.
-func validateSquad(file string, raw squadFile, agents map[string]bool) (*Squad, []error) {
+func validateSquad(file string, raw squadFile, agents map[string]string) (*Squad, []error) {
 	var errs []error
 
 	leader := strings.TrimSpace(raw.Leader)
 	switch {
 	case leader == "":
 		errs = append(errs, fieldError(file, "leader", "is required: name the agent a leader stage calls"))
-	case !agents[leader]:
+	case agents[leader] == "":
 		errs = append(errs, fieldError(file, "leader",
 			"agent %q is not defined in this workspace's agents/", leader))
+	case agents[leader] == KindVerify:
+		errs = append(errs, fieldError(file, "leader",
+			"agent %q runs a verify bundle and cannot lead a non-verify stage", leader))
 	}
 
 	members, memberErrs := validateSquadMembers(file, raw.Members, agents)
 	errs = append(errs, memberErrs...)
 
-	stages, stageErrs := validateSquadStages(file, raw.Stages, members)
+	stages, stageErrs := validateSquadStages(file, raw.Stages, members, agents)
 	errs = append(errs, stageErrs...)
 
 	limits, limitErrs := validateSquadLimits(file, raw.Limits)
@@ -179,7 +189,7 @@ func validateSquad(file string, raw squadFile, agents map[string]bool) (*Squad, 
 	return squad, nil
 }
 
-func validateSquadMembers(file string, raw []memberFile, agents map[string]bool) ([]SquadMember, []error) {
+func validateSquadMembers(file string, raw []memberFile, agents map[string]string) ([]SquadMember, []error) {
 	var errs []error
 	byRole := make(map[string]bool, len(raw))
 	members := make([]SquadMember, 0, len(raw))
@@ -201,7 +211,7 @@ func validateSquadMembers(file string, raw []memberFile, agents map[string]bool)
 		case agent == "":
 			errs = append(errs, fieldError(file, field+".agent", "is required"))
 			valid = false
-		case !agents[agent]:
+		case agents[agent] == "":
 			errs = append(errs, fieldError(file, field+".agent",
 				"agent %q is not defined in this workspace's agents/", agent))
 			valid = false
@@ -214,11 +224,13 @@ func validateSquadMembers(file string, raw []memberFile, agents map[string]bool)
 	return members, errs
 }
 
-func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([]SquadStage, []error) {
+func validateSquadStages(file string, raw []stageFile, members []SquadMember, agents map[string]string) ([]SquadStage, []error) {
 	var errs []error
 	roles := make(map[string]bool, len(members))
+	roleAgent := make(map[string]string, len(members))
 	for _, member := range members {
 		roles[member.Role] = true
+		roleAgent[member.Role] = member.Agent
 	}
 
 	if len(raw) == 0 {
@@ -293,6 +305,26 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 				errs = append(errs, fieldError(file, field+".role",
 					"role %q is not declared in members", stage.Role))
 				valid = false
+			case agents[roleAgent[stage.Role]] == KindVerify:
+				errs = append(errs, fieldError(file, field+".role",
+					"role %q binds verify agent %q, which only a verify stage may start",
+					stage.Role, roleAgent[stage.Role]))
+				valid = false
+			}
+		case SquadActionVerify:
+			switch {
+			case stage.Role == "":
+				errs = append(errs, fieldError(file, field+".role",
+					"is required for a verify stage"))
+				valid = false
+			case !roles[stage.Role]:
+				errs = append(errs, fieldError(file, field+".role",
+					"role %q is not declared in members", stage.Role))
+				valid = false
+			case agents[roleAgent[stage.Role]] != KindVerify:
+				errs = append(errs, fieldError(file, field+".role",
+					"role %q binds agent %q, which is not a verify bundle", stage.Role, roleAgent[stage.Role]))
+				valid = false
 			}
 		case SquadActionHuman:
 			names := make(map[string]int, len(stage.Approvers))
@@ -318,16 +350,17 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 			}
 		case "":
 			errs = append(errs, fieldError(file, field+".action",
-				"is required: one of %s, %s, %s or %s",
-				SquadActionLeader, SquadActionAgent, SquadActionHuman, SquadActionNone))
+				"is required: one of %s, %s, %s, %s or %s",
+				SquadActionLeader, SquadActionAgent, SquadActionVerify, SquadActionHuman, SquadActionNone))
 			valid = false
 		default:
 			errs = append(errs, fieldError(file, field+".action",
-				"unknown action %q: one of %s, %s, %s or %s",
-				action, SquadActionLeader, SquadActionAgent, SquadActionHuman, SquadActionNone))
+				"unknown action %q: one of %s, %s, %s, %s or %s",
+				action, SquadActionLeader, SquadActionAgent, SquadActionVerify, SquadActionHuman, SquadActionNone))
 			valid = false
 		}
 
+		startsWork := action == SquadActionAgent || action == SquadActionLeader || action == SquadActionVerify
 		if stage.OnFailure != "" {
 			edge := strings.TrimSpace(stage.OnFailure)
 			switch {
@@ -335,7 +368,7 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 				errs = append(errs, fieldError(file, field+".on_failure",
 					"column %q is not a configured stage", edge))
 				valid = false
-			case action != SquadActionAgent && action != SquadActionLeader:
+			case action != SquadActionAgent && action != SquadActionLeader && action != SquadActionVerify:
 				// A gate or a none column has no run to fail, so an edge from
 				// it describes nothing. A gate's rejection is a person moving
 				// the card, which the card classifies on its own.
@@ -349,13 +382,38 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 				errs = append(errs, fieldError(file, field+".on_failure",
 					"names this stage's own column %q, which moves nothing", edge))
 				valid = false
-			case actions[edge] != SquadActionAgent && actions[edge] != SquadActionLeader:
+			case actions[edge] != SquadActionAgent && actions[edge] != SquadActionLeader && actions[edge] != SquadActionVerify:
 				// A failure lands the card on the target column, and only a
 				// run can pick it up again. Anything else parks the card with
 				// nothing to do and no explanation.
 				errs = append(errs, fieldError(file, field+".on_failure",
 					"column %q does not start work (action %q)", edge, actions[edge]))
 				valid = false
+			}
+		}
+		if stage.OnSuccess != "" {
+			edge := strings.TrimSpace(stage.OnSuccess)
+			switch {
+			case !columns[edge]:
+				errs = append(errs, fieldError(file, field+".on_success",
+					"column %q is not a configured stage", edge))
+				valid = false
+			case !startsWork:
+				errs = append(errs, fieldError(file, field+".on_success",
+					"is only for an agent, leader or verify stage; action %q starts no work", action))
+				valid = false
+			case edge == column:
+				errs = append(errs, fieldError(file, field+".on_success",
+					"names this stage's own column %q, which moves nothing", edge))
+				valid = false
+			default:
+				targetAction := actions[edge]
+				if targetAction != SquadActionAgent && targetAction != SquadActionLeader &&
+					targetAction != SquadActionVerify && targetAction != SquadActionHuman {
+					errs = append(errs, fieldError(file, field+".on_success",
+						"column %q neither starts work nor waits for a person (action %q)", edge, targetAction))
+					valid = false
+				}
 			}
 		}
 
@@ -377,6 +435,7 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 				Approvers: trimAll(stage.Approvers),
 				Priority:  stage.Priority,
 				OnFailure: strings.TrimSpace(stage.OnFailure),
+				OnSuccess: strings.TrimSpace(stage.OnSuccess),
 			})
 		}
 	}
@@ -397,10 +456,17 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember) ([
 // point at each other would bounce a card until the budget or the human
 // timeout stopped it.
 func squadCycleError(file string, stages []SquadStage) []error {
-	edges := make(map[string]string, len(stages))
+	type edge struct {
+		to    string
+		field string
+	}
+	edges := make(map[string][]edge, len(stages))
 	for _, stage := range stages {
 		if stage.OnFailure != "" {
-			edges[stage.Column] = stage.OnFailure
+			edges[stage.Column] = append(edges[stage.Column], edge{stage.OnFailure, "on_failure"})
+		}
+		if stage.OnSuccess != "" {
+			edges[stage.Column] = append(edges[stage.Column], edge{stage.OnSuccess, "on_success"})
 		}
 	}
 	const (
@@ -410,25 +476,31 @@ func squadCycleError(file string, stages []SquadStage) []error {
 	)
 	state := make(map[string]int, len(edges))
 	var path []string
-	var walk func(string) bool
-	walk = func(column string) bool {
+	var edgeFields []string
+	var walk func(string) (bool, string)
+	walk = func(column string) (bool, string) {
 		switch state[column] {
 		case done:
-			return false
+			return false, ""
 		case active:
 			path = append(path, column)
-			return true
+			return true, "on_failure"
 		}
 		state[column] = active
-		next, ok := edges[column]
-		if ok {
-			path = append(path, column)
-			if walk(next) {
-				return true
+		for _, next := range edges[column] {
+			if next.to == "" {
+				continue
 			}
+			path = append(path, column)
+			edgeFields = append(edgeFields, next.field)
+			if found, _ := walk(next.to); found {
+				return true, next.field
+			}
+			path = path[:len(path)-1]
+			edgeFields = edgeFields[:len(edgeFields)-1]
 		}
 		state[column] = done
-		return false
+		return false, ""
 	}
 	columns := make([]string, 0, len(edges))
 	for column := range edges {
@@ -437,12 +509,26 @@ func squadCycleError(file string, stages []SquadStage) []error {
 	sort.Strings(columns)
 	for _, column := range columns {
 		path = path[:0]
-		if walk(column) {
-			return []error{fieldError(file, "stages.on_failure",
-				"on_failure edges form a cycle: %s", strings.Join(path, " -> "))}
+		edgeFields = edgeFields[:0]
+		if found, closing := walk(column); found {
+			field := "stages.on_failure"
+			if closing == "on_success" && !containsString(edgeFields, "on_failure") {
+				field = "stages.on_success"
+			}
+			return []error{fieldError(file, field,
+				"on_success and on_failure edges form a cycle: %s", strings.Join(path, " -> "))}
 		}
 	}
 	return nil
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 func validateSquadLimits(file string, raw limitsFile) (SquadLimits, []error) {

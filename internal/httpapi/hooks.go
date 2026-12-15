@@ -8,8 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/boardroute"
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
 
@@ -56,7 +58,11 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 	// if one is subscribed by mistake. A verified delivery the board cannot act
 	// on is accepted and ignored: answering an error would mark a healthy hook
 	// as failing in the repository's delivery log.
-	if event := strings.TrimSpace(r.Header.Get(webhook.EventHeader)); event != "" && event != webhook.EventProjectsV2Item {
+	eventName := strings.TrimSpace(r.Header.Get(webhook.EventHeader))
+	if eventName == "" {
+		eventName = webhook.EventProjectsV2Item
+	}
+	if eventName != webhook.EventProjectsV2Item && eventName != webhook.EventIssueComment {
 		writeAccepted(w)
 		return
 	}
@@ -82,18 +88,59 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	decoder := deps.HookDecoder
-	if decoder == nil {
-		decoder = webhook.GitHub{}
-	}
-	result, err := decoder.Decode(deliveryID, body, time.Now())
-	if err != nil {
-		if errors.Is(err, webhook.ErrNotAColumnChange) {
+	var result webhook.Result
+	if eventName == webhook.EventIssueComment {
+		result, err = webhook.DecodeIssueComment(deliveryID, body, time.Now())
+		if err != nil {
+			if errors.Is(err, webhook.ErrIssueCommentIgnored) {
+				writeAccepted(w)
+				return
+			}
+			writeProblem(w, r, http.StatusBadRequest, err.Error())
+			return
+		}
+		// A comment that does not start the command is ignored before anything
+		// is signalled. A malformed /answer is still a command: it wakes the
+		// card so the workflow can refuse it with a comment.
+		if _, isCommand := webhook.ParseComment(result.Event.CommentBody); !isCommand {
 			writeAccepted(w)
 			return
 		}
-		writeProblem(w, r, http.StatusBadRequest, err.Error())
-		return
+		if deps.IssueCards == nil {
+			writeProblem(w, r, http.StatusServiceUnavailable, "issue comment routing is not configured")
+			return
+		}
+		link, found, lookupErr := deps.IssueCards.LookupIssue(r.Context(), result.Event.IssueNodeID)
+		if lookupErr != nil {
+			h.hookError(r, "lookup issue mapping failed", lookupErr)
+			writeProblem(w, r, http.StatusInternalServerError, "could not resolve the issue mapping")
+			return
+		}
+		if !found {
+			writeAccepted(w)
+			return
+		}
+		result.Provider = link.Provider
+		if result.Provider == "" {
+			result.Provider = webhook.ProviderGitHub
+		}
+		result.Project = link.Project
+		result.Item = link.Item
+		result.CardKey = link.CardKey
+	} else {
+		decoder := deps.HookDecoder
+		if decoder == nil {
+			decoder = webhook.GitHub{}
+		}
+		result, err = decoder.Decode(deliveryID, body, time.Now())
+		if err != nil {
+			if errors.Is(err, webhook.ErrNotAColumnChange) {
+				writeAccepted(w)
+				return
+			}
+			writeProblem(w, r, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	// An unknown project is ignored: a delivery for a board this platform does
@@ -107,24 +154,51 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 		writeAccepted(w)
 		return
 	}
+	card := cardworkflow.CardRef{
+		Workspace: entry.Workspace,
+		Project:   result.Project,
+		Item:      result.Item,
+	}
+	if eventName == webhook.EventIssueComment && result.CardKey != "" && card.Key() != result.CardKey {
+		// The board route resolved a different workspace than the one the
+		// issue mapping names, so signalling this card would cross workspaces.
+		writeAccepted(w)
+		return
+	}
 	if deps.CardStarter == nil {
 		h.hookError(r, "no card starter configured", errors.New("cardworkflow starter is nil"))
 		writeProblem(w, r, http.StatusInternalServerError, "the card workflow is not configured")
 		return
 	}
 
-	input := cardworkflow.Input{
-		Card: cardworkflow.CardRef{
-			Workspace: entry.Workspace,
-			Project:   result.Project,
-			Item:      result.Item,
-		},
+	// The sender is resolved through the workspace's pinned member directory
+	// and pinned on the event, so a later members.yaml publish cannot rewrite
+	// who acted.
+	result.Event.Principal = principal.Resolve(
+		entry.Workspace, result.Event.Actor, result.Event.ActorType, entry.Members,
+	)
+
+	input := inputForEntry(entry, card)
+	if err := deps.CardStarter.SignalWithStart(r.Context(), input, result.Event); err != nil {
+		h.hookError(r, "signal card workflow failed", err)
+		writeProblem(w, r, http.StatusInternalServerError, "could not deliver the event to the card")
+		return
+	}
+	writeAccepted(w)
+}
+
+// inputForEntry builds the pinned card workflow input from one board route
+// entry and card reference.
+func inputForEntry(entry boardroute.Entry, card cardworkflow.CardRef) cardworkflow.Input {
+	return cardworkflow.Input{
+		Card:          card,
 		PolicyVersion: entry.PolicyVersion,
 		Squad:         *entry.Squad,
 		Columns:       columnsFor(*entry.Squad),
 		// The board's failure column travels with the squad: a card reads a
 		// failed move against it when the stage names no on_failure.
 		FailureColumn: entry.FailureColumn,
+		SuccessColumn: entry.SuccessColumn,
 		// The leader agent travels with the squad it was resolved with, so a
 		// leader stage calls the model and prompt this card was pinned to.
 		Leader: cardworkflow.LeaderSpec{
@@ -133,14 +207,9 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 			Instructions: entry.Leader.Instructions,
 		},
 		Lessons: entry.Lessons,
+		Members: entry.Members,
 		Policy:  entry.Policy,
 	}
-	if err := deps.CardStarter.SignalWithStart(r.Context(), input, result.Event); err != nil {
-		h.hookError(r, "signal card workflow failed", err)
-		writeProblem(w, r, http.StatusInternalServerError, "could not deliver the event to the card")
-		return
-	}
-	writeAccepted(w)
 }
 
 // columnsFor keys the squad's stages by the board's column display name.

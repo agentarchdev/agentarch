@@ -276,6 +276,40 @@ func TestGateParksAndCommentsOnce(t *testing.T) {
 	if !strings.Contains(body, "alice") || !strings.Contains(body, "waiting at the \"review\" stage") {
 		t.Fatalf("park comment does not name the approvers:\n%s", body)
 	}
+	if !strings.Contains(body, `Advance options: "blocked", "development", "done".`) ||
+		!strings.Contains(body, "Rework options: none.") {
+		t.Fatalf("park comment does not list advance and rework options:\n%s", body)
+	}
+}
+
+// The park comment names which moves advance and which rework the attempt, so
+// the approver sees the effect of each destination before moving the card.
+func TestGateCommentSeparatesAdvanceAndReworkOptions(t *testing.T) {
+	card := newGateBoard()
+	acts, _ := gateActivities(card)
+	in := gateInput()
+	in.State = &CardState{
+		ChildSettlement: 1,
+		GatePatch:       1,
+		ReworkPatch:     1,
+		ClaimPatch:      1,
+		Stage:           "development",
+		Attempt:         1,
+		Runs:            map[string]string{"development": "run-1"},
+	}
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "development", "review", "pm", "User"),
+	}, acts)
+
+	if state.Gate == nil || state.Gate.Column != "review" {
+		t.Fatalf("gate = %+v, want the card parked at review", state.Gate)
+	}
+	body := strings.Join(card.bodies(), "\n")
+	if !strings.Contains(body, `Advance options: "blocked", "done".`) ||
+		!strings.Contains(body, `Rework options: "development" (starts a new attempt; max 3).`) {
+		t.Fatalf("park comment does not separate advance and rework options:\n%s", body)
+	}
 }
 
 // The approval is the move out: it starts the stage the card landed on and

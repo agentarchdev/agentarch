@@ -2,6 +2,7 @@ package cardworkflow
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -213,7 +214,17 @@ func gateMove(ctx workflow.Context, state *CardState, in Input, event CardEvent)
 			event.From, event.To, column,
 		)
 		state.Gate = gate
-		return nil, true, commentGate(ctx, state, in, event, gate, why)
+		if err := commentGate(ctx, state, in, event, gate, why); err != nil {
+			return nil, true, err
+		}
+		refused := RecordDecisionRequest{
+			ID: "gate_refused:" + event.DeliveryID, Kind: "gate_refused",
+			OccurredAt: workflow.Now(ctx),
+			Outcome:    map[string]any{"column": gate.Column, "decision": gateRefuse}, Why: why,
+			SourceDeliveryID: event.DeliveryID,
+		}
+		applyPrincipal(&refused, eventPrincipal(state, in, event))
+		return nil, true, recordCardDecision(ctx, state, in, refused)
 	}
 	decision, why := approveGate(policy.Stage.Approvers, event)
 	if decision != gateAdvance {
@@ -221,18 +232,41 @@ func gateMove(ctx workflow.Context, state *CardState, in Input, event CardEvent)
 		// recorded as one here, so the board and the card agree about where the
 		// card is waiting and the next move out is judged the same way.
 		state.Gate = gate
-		return nil, true, commentGate(ctx, state, in, event, gate, why)
+		if err := commentGate(ctx, state, in, event, gate, why); err != nil {
+			return nil, true, err
+		}
+		refused := RecordDecisionRequest{
+			ID: "gate_refused:" + event.DeliveryID, Kind: "gate_refused",
+			OccurredAt: workflow.Now(ctx),
+			Outcome:    map[string]any{"column": gate.Column, "decision": gateRefuse}, Why: why,
+			SourceDeliveryID: event.DeliveryID,
+		}
+		applyPrincipal(&refused, eventPrincipal(state, in, event))
+		return nil, true, recordCardDecision(ctx, state, in, refused)
 	}
+	p := eventPrincipal(state, in, event)
 	approval := &Approval{
 		Column:     column,
 		Attempt:    attempt,
 		By:         strings.TrimSpace(event.Actor),
 		ActorType:  strings.TrimSpace(event.ActorType),
+		Principal:  p,
 		DeliveryID: event.DeliveryID,
 		At:         workflow.Now(ctx),
 	}
 	state.Approvals = appendBounded(state.Approvals, *approval, MaxApprovals)
 	state.Gate = nil
+	approved := RecordDecisionRequest{
+		ID: "approval_recorded:" + event.DeliveryID, Kind: "approval_recorded",
+		OccurredAt:       workflow.Now(ctx),
+		Outcome:          map[string]any{"column": column, "attempt": attempt, "approver": approval.By, "decision": gateAdvance},
+		Why:              "gate approved by " + approval.By,
+		SourceDeliveryID: event.DeliveryID,
+	}
+	applyPrincipal(&approved, p)
+	if err := recordCardDecision(ctx, state, in, approved); err != nil {
+		return nil, false, err
+	}
 	return approval, false, nil
 }
 
@@ -252,13 +286,57 @@ func parkGate(ctx workflow.Context, state *CardState, in Input, column string, e
 		DeliveryID: event.DeliveryID,
 	}
 	policy := in.Columns[column]
+	advance, rework := gateOptions(in, *state, column)
 	body := fmt.Sprintf(
 		"This card is waiting at the %q stage for an approval.\n\nApprovers: %s.\n\n"+
 			"Move the card out of %q to let it through. The move is recorded against the account that made it, "+
-			"so a bot cannot approve by default.",
+			"so a bot cannot approve by default.\n\nAdvance options: %s.\nRework options: %s.",
 		column, approverNames(policy.Stage.Approvers), column,
+		gateOptionNames(advance), gateReworkNames(rework, attemptCap(in)),
 	)
-	return commentCard(ctx, in.Card, "gate-park:"+AttemptKey(column, attempt), body)
+	return commentCard(ctx, state, in.Card, "gate-park:"+AttemptKey(column, attempt), body)
+}
+
+// gateOptions splits the configured columns a person can move the card to out
+// of a gate into the two effects R12 asks the comment to name: an advance to a
+// stage this attempt has not run, and a rework back to one it already ran.
+// The gate column itself is excluded, and names are ordered so the comment is
+// deterministic across replays.
+func gateOptions(in Input, state CardState, gateColumn string) (advance, rework []string) {
+	columns := make([]string, 0, len(in.Columns))
+	for column := range in.Columns {
+		if column == gateColumn {
+			continue
+		}
+		columns = append(columns, column)
+	}
+	sort.Strings(columns)
+	for _, column := range columns {
+		if ranThisAttempt(state, column) {
+			rework = append(rework, column)
+		} else {
+			advance = append(advance, column)
+		}
+	}
+	return advance, rework
+}
+
+func gateOptionNames(columns []string) string {
+	if len(columns) == 0 {
+		return "none"
+	}
+	quoted := make([]string, len(columns))
+	for i, column := range columns {
+		quoted[i] = fmt.Sprintf("%q", column)
+	}
+	return strings.Join(quoted, ", ")
+}
+
+func gateReworkNames(columns []string, cap int) string {
+	if len(columns) == 0 {
+		return "none"
+	}
+	return fmt.Sprintf("%s (starts a new attempt; max %d)", gateOptionNames(columns), cap)
 }
 
 // gateReminder is how long a parked card waits before its one reminder. Zero
@@ -309,7 +387,7 @@ func remindGate(ctx workflow.Context, state *CardState, in Input) error {
 		gate.Column, gate.Since.UTC().Format(time.RFC3339),
 		approverNames(policy.Stage.Approvers), gate.Column,
 	)
-	return commentCard(ctx, in.Card, "gate-remind:"+AttemptKey(gate.Column, gate.Attempt), body)
+	return commentCard(ctx, state, in.Card, "gate-remind:"+AttemptKey(gate.Column, gate.Attempt), body)
 }
 
 // commentGate posts the refusal for one delivery. The marker carries the
@@ -321,21 +399,24 @@ func commentGate(ctx workflow.Context, state *CardState, in Input, event CardEve
 			"To let it through, move it out of %q with an approving account.",
 		strings.TrimSuffix(why, "."), gate.Column, approverNames(policy.Stage.Approvers), gate.Column,
 	)
-	return commentCard(ctx, in.Card, "gate-refuse:"+event.DeliveryID, body)
+	return commentCard(ctx, state, in.Card, "gate-refuse:"+event.DeliveryID, body)
 }
 
 // commentCard posts one card comment as an activity. A board that cannot be
 // reached fails the step, so the delivery is retried rather than silently
 // unrecorded.
-func commentCard(ctx workflow.Context, card CardRef, marker, body string) error {
+func commentCard(ctx workflow.Context, state *CardState, card CardRef, marker, body string) error {
+	claimID, token := claimFence(state)
 	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: activityTimeout,
 		RetryPolicy:         cardRetryPolicy(),
 	})
 	var ignored any
 	return workflow.ExecuteActivity(actx, (*Activities).CommentGate, GateCommentRequest{
-		Card:   card,
-		Marker: marker,
-		Body:   body,
+		Card:         card,
+		Marker:       marker,
+		Body:         body,
+		ClaimID:      claimID,
+		FencingToken: token,
 	}).Get(actx, &ignored)
 }

@@ -410,11 +410,14 @@ output is absent; the handoff never fails because of the artifact.
 | --- | --- |
 | Outbound move and comment | Implemented on GitHub Projects v2; exercised against a stub |
 | Run output on the card | Implemented from the pod log, unit-tested; the live demo posts it to a real card |
-| Inbound board hook and card workflow | Implemented: signed delivery wakes a squad card workflow; exercised against `cmd/board-stub` in checks 12-15 |
+| Inbound board hook and card workflow | Implemented: signed delivery wakes a squad card workflow; exercised against `cmd/board-stub` in checks 12-15; durable claim contention and stale-token fencing in check 20 |
+| Signed comment intake and question answers | Implemented: `/answer <question-id> <option> [reason]` records the answer, posts one confirmation, starts no pod, refuses a second distinct answer, and keeps gate moves separate; exercised against `cmd/board-stub` in check 23 |
+| Ledger and attribution | Implemented: card/run/pull ledger reads with cursor paging and `factoryctl ledger`; stable member or workspace/service actors from `members.yaml`; checks 21-22 |
+| Independent verification stage | Implemented in code, runtime image recipe, workflow, and fixture tests; the verify pod and board landing are not exercised in acceptance because no verify image digest is published or pinned in the repository catalogue |
 | Inbound pull hook and lesson loop | Implemented: rejection signal, lesson turn, draft lesson PR and dismissal retirement; checks 16-19 use stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; no live linked-run rejection or `pull_request_review` delivery captured |
-| Live GitHub semantics | Outbound proven with a static token on 2026-12-11; the App installation path is unverified |
-| Claim or lease on a card | Not built as a board or contract field; the card workflow id claims one live Temporal execution, but there is no expiry and another run can name the same card |
-| Card-body startup | Not built; neither webhook reads a card body to start work |
+| Live GitHub semantics | Outbound proven with a static token on 2026-12-11; the App installation path is unverified; the `issue_comment` App subscription and payload shape remain a manual check |
+| Claim or lease on a card | Implemented in Postgres: a card claim has a holder, expiry, and fencing token; a second create for a live card returns `409 card_claimed`, and a stale holder cannot move or comment |
+| Card-body startup | Not built; board and pull-request webhooks never read a card body to start work. The comment route reads only the delivery's comment payload and does not mutate GitHub |
 | Labels and properties | Not built |
 | Jira or Linear | Not built |
 | Several projects per workspace | Not supported |
@@ -557,18 +560,16 @@ way: the credential is a Secret field, not a second code path.
 The inbound board and pull-request surfaces ship for GitHub Projects v2, but
 the following remain unbuilt:
 
-- **No claim or lease on a card.** The card workflow id claims one live
-  Temporal execution per card and a closed card is not reopened by a later
-  move, but the board, contract, and store hold no lease with an expiry; two
-  public runs can still name the same card and both move it.
-- **No card-body startup.** Neither webhook reads a card body to start work:
-  a board delivery starts work only by moving a card among the columns of a
-  workspace squad's configured stages, and pull deliveries only record
-  rejection signals.
-- **No labels or properties.** The platform neither reads nor writes labels
-  or project fields as routing or identity data.
-- **No Jira or Linear.** Only GitHub Projects v2 is adapted, in either
-  direction.
+- **No labels or properties, Jira or Linear, or card-body startup.** Board
+  and pull-request deliveries never read a card body to start work: a board
+  delivery starts work only by moving a card among the columns of a workspace
+  squad's configured stages, pull deliveries only record rejection signals,
+  and signed comment deliveries only record command answers. Labels,
+  properties, Jira and Linear are not adapted.
+- **No persistent compute or published verify image.** Card claims and fencing
+  are durable in Postgres, but `compute.mode: persistent` is refused, and the
+  repository catalogue has no verify bundle until the verify runtime image is
+  published and pinned by digest.
 - **No card creation or id field from the outbound half.** The outbound half
   creates child cards when a squad opts into children, but does not create the
   parent card and does not write the run id onto a card as a field; the

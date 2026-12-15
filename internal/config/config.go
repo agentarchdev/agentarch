@@ -200,6 +200,48 @@ func SandboxNamespace() (string, error) {
 	return raw, nil
 }
 
+// DatabaseURL returns DATABASE_URL, the control-plane runtime database URL.
+// Empty leaves durable stores unconfigured; the control-plane binary treats
+// that as a startup error. The value is never echoed.
+func DatabaseURL() (string, error) {
+	return databaseURLEnv("DATABASE_URL")
+}
+
+// MigrationDatabaseURL returns MIGRATION_DATABASE_URL, the owner/admin URL
+// used by migrations. The value is never echoed.
+func MigrationDatabaseURL() (string, error) {
+	return databaseURLEnv("MIGRATION_DATABASE_URL")
+}
+
+func databaseURLEnv(name string) (string, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+		(parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") {
+		return "", fmt.Errorf("invalid %s: must be a postgres:// URL", name)
+	}
+	return raw, nil
+}
+
+// DatabaseRuntimeRole returns DATABASE_RUNTIME_ROLE, or agentarch_runtime when
+// unset. It must be a safe SQL identifier because the migrator quotes it.
+func DatabaseRuntimeRole() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("DATABASE_RUNTIME_ROLE"))
+	if raw == "" {
+		return "agentarch_runtime", nil
+	}
+	for i, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return "", fmt.Errorf("invalid DATABASE_RUNTIME_ROLE: must be a SQL identifier")
+	}
+	return raw, nil
+}
+
 // GitHubWebhookSecret returns GITHUB_WEBHOOK_SECRET, the shared secret the
 // board signs its deliveries with. Empty disables the hook: an installation
 // that has not registered a webhook should not accept one.

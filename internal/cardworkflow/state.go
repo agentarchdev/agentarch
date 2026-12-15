@@ -11,9 +11,11 @@ import (
 	"sort"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/cardref"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
 	"github.com/agentarchdev/agentarch/internal/lesson"
+	"github.com/agentarchdev/agentarch/internal/principal"
 )
 
 // Signal names.
@@ -31,6 +33,8 @@ const (
 	EventColumnChanged = "column_changed"
 	// EventReconcile is a periodic read that repairs a missed delivery.
 	EventReconcile = "reconcile"
+	// EventIssueComment is a signed issue comment command delivery.
+	EventIssueComment = "issue_comment"
 )
 
 // CardRef names one card and derives its claim.
@@ -40,10 +44,15 @@ type CardRef struct {
 	Item      string
 }
 
-// Key is the deterministic workflow id and the claim id. It contains only the
-// three identifiers a card has, so the same card always maps to one claim.
+// Key is the deterministic workflow id and the claim id. It delegates to the
+// shared cardref package so every package derives the key the same way.
 func (c CardRef) Key() string {
-	return "card-" + c.Workspace + "-" + c.Project + "-" + c.Item
+	return c.Ref().Key()
+}
+
+// Ref returns the shared reference for this card.
+func (c CardRef) Ref() cardref.Ref {
+	return cardref.Ref{Workspace: c.Workspace, Project: c.Project, Item: c.Item}
 }
 
 // Column is one resolved column policy: the provider's option id, resolved on
@@ -67,6 +76,9 @@ type Input struct {
 	// handoff also uses, so a card that classifies a failed move reads the same
 	// column the run landed on.
 	FailureColumn string
+	// SuccessColumn is the workspace's board success column, the fallback when
+	// a stage declares no on_success.
+	SuccessColumn string
 	// Leader is the pinned leader agent a leader stage calls. It comes from the
 	// same snapshot as the squad, so the model that plans a card cannot change
 	// under it.
@@ -77,6 +89,11 @@ type Input struct {
 	// Policy is the pinned workspace run policy, used to drop lesson text that
 	// contradicts the current bounds.
 	Policy *factory.Policy `json:"policy,omitempty"`
+	// Members is the workspace's optional people directory from the pinned
+	// snapshot. The hook resolves the sender through its route entry; the card
+	// keeps it so an event that arrives without a resolved principal can still
+	// be attributed to the same snapshot.
+	Members factory.MemberDirectory `json:"members,omitempty"`
 	// State carries the bounded ledger across a ContinueAsNew handoff. The
 	// starter leaves it nil; only the workflow fills it in.
 	State *CardState `json:"state,omitempty"`
@@ -104,6 +121,34 @@ type CardEvent struct {
 	// default is not a gate.
 	ActorType  string    `json:"actor_type,omitempty"`
 	OccurredAt time.Time `json:"occurred_at"`
+	// ActorID and ActorNodeID preserve the provider sender identity for the
+	// principal resolver and claim requester record.
+	ActorID     string `json:"actor_id,omitempty"`
+	ActorNodeID string `json:"actor_node_id,omitempty"`
+	// ContentNodeID is the issue node behind the card, preserved from the
+	// projects payload for the durable issue-node mapping.
+	ContentNodeID string `json:"content_node_id,omitempty"`
+	// Event and Action name the provider event and its action, and
+	// PayloadDigest is the SHA-256 of the signed body the intake record keeps.
+	Event         string `json:"event,omitempty"`
+	Action        string `json:"action,omitempty"`
+	PayloadDigest string `json:"payload_digest,omitempty"`
+	// Principal is the sender resolved through the workspace's member
+	// directory when the event was decoded. It is pinned with the event so a
+	// later publish cannot rewrite who acted.
+	Principal principal.Principal `json:"principal,omitzero"`
+	// Issue comment fields. They are only set on EventIssueComment.
+	IssueNodeID string `json:"issue_node_id,omitempty"`
+	Repository  string `json:"repository,omitempty"`
+	CommentID   string `json:"comment_id,omitempty"`
+	CommentBody string `json:"comment_body,omitempty"`
+}
+
+// ClaimLease is the card workflow's carried claim lease.
+type ClaimLease struct {
+	ClaimID      string    `json:"claim_id,omitempty"`
+	FencingToken int64     `json:"fencing_token,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at,omitempty"`
 }
 
 // CardState is the bounded ledger a turn reads and the query returns.
@@ -189,6 +234,43 @@ type CardState struct {
 	// was reached. It is terminal for rework: a card that stopped does not
 	// start reworking again, whatever the board does next.
 	ReworkStop *ReworkStop `json:"rework_stop,omitempty"`
+	// Lease is the durable claim lease this execution holds, carried across a
+	// ContinueAsNew handoff.
+	Lease *ClaimLease `json:"lease,omitempty"`
+	// ClaimPatch is the patchClaim answer, carried like GatePatch so replay
+	// follows the branch the card was recorded with.
+	ClaimPatch int `json:"claim_patch,omitempty"`
+	// RequestedBy is the principal that first asked for work on this card. It
+	// is pinned when the first delivery is accepted and carried across every
+	// handoff, so a later member directory publish cannot rewrite the record.
+	RequestedBy principal.Principal `json:"requested_by,omitzero"`
+	// Questions is the bounded log of leader questions and their answers.
+	// WaitingQuestion names the one unanswered question the card is parked on;
+	// it is separate from Gate, and answering it never records an approval.
+	Questions       []QuestionRecord `json:"questions,omitempty"`
+	WaitingQuestion string           `json:"waiting_question,omitempty"`
+}
+
+// QuestionRecord is one leader question as the card carries it.
+type QuestionRecord struct {
+	ID         string              `json:"id"`
+	Prompt     string              `json:"prompt"`
+	Options    []leaderturn.Option `json:"options"`
+	AllowOther bool                `json:"allow_other,omitempty"`
+	AskedBy    string              `json:"asked_by,omitempty"`
+	AskedTurn  int                 `json:"asked_turn,omitempty"`
+	Answer     *AnswerRecord       `json:"answer,omitempty"`
+}
+
+// AnswerRecord is one accepted answer to a leader question.
+type AnswerRecord struct {
+	QuestionID string              `json:"question_id"`
+	OptionID   string              `json:"option_id"`
+	Reason     string              `json:"reason,omitempty"`
+	Principal  principal.Principal `json:"principal"`
+	CommentID  string              `json:"comment_id,omitempty"`
+	DeliveryID string              `json:"delivery_id,omitempty"`
+	AnsweredAt time.Time           `json:"answered_at"`
 }
 
 // GateState is a card parked at a human stage.
@@ -206,12 +288,13 @@ type GateState struct {
 
 // Approval is one person letting a card through a gate.
 type Approval struct {
-	Column     string    `json:"column"`
-	Attempt    int       `json:"attempt"`
-	By         string    `json:"by,omitempty"`
-	ActorType  string    `json:"actor_type,omitempty"`
-	DeliveryID string    `json:"delivery_id,omitempty"`
-	At         time.Time `json:"at"`
+	Column     string              `json:"column"`
+	Attempt    int                 `json:"attempt"`
+	By         string              `json:"by,omitempty"`
+	ActorType  string              `json:"actor_type,omitempty"`
+	Principal  principal.Principal `json:"principal,omitzero"`
+	DeliveryID string              `json:"delivery_id,omitempty"`
+	At         time.Time           `json:"at"`
 }
 
 // Rework triggers. A failure is the stage's own failure column; a rejection is
@@ -224,14 +307,15 @@ const (
 // ReworkRecord is one rework: the delivery that caused it, where it moved the
 // card, and the attempt it started.
 type ReworkRecord struct {
-	Attempt   int       `json:"attempt"`
-	From      string    `json:"from,omitempty"`
-	To        string    `json:"to"`
-	Trigger   string    `json:"trigger"`
-	RunID     string    `json:"run_id,omitempty"`
-	By        string    `json:"by,omitempty"`
-	ActorType string    `json:"actor_type,omitempty"`
-	At        time.Time `json:"at"`
+	Attempt   int                 `json:"attempt"`
+	From      string              `json:"from,omitempty"`
+	To        string              `json:"to"`
+	Trigger   string              `json:"trigger"`
+	RunID     string              `json:"run_id,omitempty"`
+	By        string              `json:"by,omitempty"`
+	ActorType string              `json:"actor_type,omitempty"`
+	Principal principal.Principal `json:"principal,omitzero"`
+	At        time.Time           `json:"at"`
 }
 
 // ReworkStop is why a card stopped reworking: the attempt it had reached and
@@ -255,6 +339,8 @@ const (
 	TurnFailed = "failed"
 	// TurnNoop is a turn that decided there was nothing to do.
 	TurnNoop = "noop"
+	// TurnAsked is a turn whose ask question the card recorded and posted.
+	TurnAsked = "asked"
 )
 
 // Mirror outcomes. The plan comment is advisory, so a mirror that could not be
@@ -299,6 +385,7 @@ type TurnRecord struct {
 	LessonsDigest    string             `json:"lessons_digest,omitempty"`
 
 	PlanVersion int       `json:"plan_version,omitempty"`
+	QuestionID  string    `json:"question_id,omitempty"`
 	Mirror      string    `json:"mirror,omitempty"`
 	MirrorNote  string    `json:"mirror_note,omitempty"`
 	At          time.Time `json:"at"`
@@ -320,6 +407,8 @@ const (
 	// a later attempt could read.
 	MaxApprovals = 8
 	MaxReworks   = 8
+	// MaxQuestions bounds the question/answer log carried across handoffs.
+	MaxQuestions = 8
 	// ContinueAsNewTrigger is how many events one execution applies before it
 	// hands off to a fresh run. It is deliberately conservative: workflow
 	// history growth per card event is unmeasured, and experiment 8 tunes this
@@ -366,6 +455,38 @@ func appendTurn(state *CardState, turn TurnRecord) {
 	if len(state.Turns) > MaxTurns {
 		state.Turns = append([]TurnRecord(nil), state.Turns[len(state.Turns)-MaxTurns:]...)
 	}
+}
+
+// appendQuestion records one question and keeps the log bounded, always
+// keeping the currently waiting question.
+func appendQuestion(state *CardState, question QuestionRecord) {
+	state.Questions = append(state.Questions, question)
+	if len(state.Questions) <= MaxQuestions {
+		return
+	}
+	trimmed := make([]QuestionRecord, 0, MaxQuestions)
+	extra := len(state.Questions) - MaxQuestions
+	for _, existing := range state.Questions {
+		if extra > 0 && existing.ID != state.WaitingQuestion {
+			extra--
+			continue
+		}
+		trimmed = append(trimmed, existing)
+	}
+	if len(trimmed) > MaxQuestions {
+		trimmed = trimmed[len(trimmed)-MaxQuestions:]
+	}
+	state.Questions = trimmed
+}
+
+// pendingQuestion returns the unanswered question with the given id.
+func pendingQuestion(state CardState, id string) (int, bool) {
+	for i := range state.Questions {
+		if state.Questions[i].ID == id {
+			return i, state.Questions[i].Answer == nil
+		}
+	}
+	return 0, false
 }
 
 // columns returns the sorted column names the squad configured.

@@ -40,9 +40,16 @@ type Entry struct {
 	// card needs it to read a failed move: a stage's own on_failure wins, and
 	// this is the column the run's own handoff falls back to.
 	FailureColumn string
+	// SuccessColumn is the board's success column from the same snapshot, the
+	// fallback when a stage declares no on_success.
+	SuccessColumn string
 	// Lessons are the workspace's validated lessons from the same snapshot.
 	// A card carries them to both leader turns and coding runs.
 	Lessons []lesson.Lesson
+	// Members is the workspace's optional people directory from the same
+	// snapshot. The hook resolves a sender through it, pinning the principal
+	// on the event so a later publish cannot rewrite who acted.
+	Members factory.MemberDirectory
 	// Policy is the workspace's run policy from the same snapshot, used to
 	// check lesson text for contradictions with the current bounds.
 	Policy *factory.Policy
@@ -116,13 +123,19 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 		owners[key] = snapshot.Workspace
 		squad := *snapshot.Squad
 		lessons := append([]lesson.Lesson(nil), snapshot.Lessons...)
+		var members factory.MemberDirectory
+		if snapshot.Members != nil {
+			members = *snapshot.Members
+		}
 		index.entries[key] = Entry{
 			Workspace:     snapshot.Workspace,
 			PolicyVersion: snapshot.Version,
 			Squad:         &squad,
 			Leader:        leader,
 			FailureColumn: board.FailureColumn,
+			SuccessColumn: board.SuccessColumn,
 			Lessons:       lessons,
+			Members:       members,
 			Policy:        snapshot.Settings.Policy,
 		}
 	}

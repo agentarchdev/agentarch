@@ -36,10 +36,16 @@ const (
 	pullRequestPrefix = "agentarch-run: pull-request "
 	branchPrefix      = "agentarch-run: branch "
 	baseCommitPrefix  = "agentarch-run: base-commit "
+	headCommitPrefix  = "agentarch-run: head-commit "
 	// lessonsPrefix is the coding wrapper's traceability line, naming the
 	// lesson ids whose advisory section the wrapper rendered into the task
 	// file. The ids are comma-separated.
 	lessonsPrefix = "agentarch-run: lessons "
+	// Verification markers from the read-only verify runner.
+	verificationPassPrefix     = "agentarch-run: verification-pass"
+	verificationFailPrefix     = "agentarch-run: verification-fail"
+	verificationFindingsPrefix = "agentarch-run: verification-findings "
+	maxVerificationFindings    = 8192
 	// artifactReadBound names the tail bound in the comment, so a reader
 	// knows the output exists but was too far back to read.
 	artifactReadBound = "1 MiB"
@@ -58,6 +64,9 @@ type PullRequest struct {
 	Number     int    `json:"number,omitempty"`
 	Branch     string `json:"branch,omitempty"`
 	BaseCommit string `json:"base_commit,omitempty"`
+	// HeadCommit is the commit the coding wrapper pushed, read from its
+	// head-commit marker. Empty when the wrapper printed no marker.
+	HeadCommit string `json:"head_commit,omitempty"`
 }
 
 // Artifact is the run's own output for its card. Answer is empty when the log
@@ -73,12 +82,22 @@ type Artifact struct {
 	TraceID  string
 	TraceURL string
 	Absent   string
+	// HeadCommit is the last head-commit marker, independent of a PR marker.
+	HeadCommit string
 	// PullRequest is the draft pull request a coding run opened. It is nil
 	// for a shell run and for a coding run that produced none.
 	PullRequest *PullRequest
 	// Lessons are the lesson ids the coding wrapper printed in its traceability
 	// marker, in the order printed.
 	Lessons []string
+	// Verification is the verifier runner's pass/fail result and findings.
+	Verification *Verification
+}
+
+// Verification is the structured result a verify run emitted.
+type Verification struct {
+	Result   string          `json:"result"`
+	Findings json.RawMessage `json:"findings,omitempty"`
 }
 
 // BuildArtifact extracts the final answer and the trace id from one pod log.
@@ -105,6 +124,11 @@ func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Art
 	// answer handling.
 	artifact.PullRequest = pullRequestFromLog(head, tail)
 	artifact.Lessons = lessonsFromLog(head, tail)
+	artifact.HeadCommit = lastMarker(tail, headCommitPrefix)
+	if artifact.HeadCommit == "" {
+		artifact.HeadCommit = lastMarker(head, headCommitPrefix)
+	}
+	artifact.Verification = verificationFromLog(head, tail)
 	if strings.TrimSpace(tail) == "" {
 		artifact.Absent = "the run pod's log is empty"
 		return artifact
@@ -167,9 +191,16 @@ func pullRequestFromLog(head, tail string) *PullRequest {
 		URL:        url,
 		Branch:     lastMarker(tail, branchPrefix),
 		BaseCommit: lastMarker(head, baseCommitPrefix),
+		HeadCommit: lastMarker(tail, headCommitPrefix),
 	}
 	if pull.BaseCommit == "" {
 		pull.BaseCommit = lastMarker(tail, baseCommitPrefix)
+	}
+	if pull.HeadCommit == "" {
+		pull.HeadCommit = lastMarker(tail, headCommitPrefix)
+	}
+	if pull.HeadCommit == "" {
+		pull.HeadCommit = lastMarker(head, headCommitPrefix)
 	}
 	if match := pullRequestNumber.FindStringSubmatch(url); len(match) == 2 {
 		if number, err := strconv.Atoi(match[1]); err == nil {
@@ -177,6 +208,33 @@ func pullRequestFromLog(head, tail string) *PullRequest {
 		}
 	}
 	return pull
+}
+
+// verificationFromLog reads the last pass/fail marker and bounded findings.
+func verificationFromLog(head, tail string) *Verification {
+	result := ""
+	for _, candidate := range []string{head, tail} {
+		for _, line := range strings.Split(candidate, "\n") {
+			line = strings.TrimSpace(line)
+			if line == verificationPassPrefix {
+				result = "pass"
+			} else if line == verificationFailPrefix {
+				result = "fail"
+			}
+		}
+	}
+	findingsValue := lastMarker(tail, verificationFindingsPrefix)
+	if findingsValue == "" {
+		findingsValue = lastMarker(head, verificationFindingsPrefix)
+	}
+	var findings json.RawMessage
+	if findingsValue != "" && len(findingsValue) <= maxVerificationFindings && json.Valid([]byte(findingsValue)) {
+		findings = json.RawMessage(findingsValue)
+	}
+	if result == "" && len(findings) == 0 {
+		return nil
+	}
+	return &Verification{Result: result, Findings: findings}
 }
 
 // lessonsFromLog reads the last lessons marker and splits its comma-separated

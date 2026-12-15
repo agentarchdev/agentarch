@@ -6,8 +6,10 @@ run-scoped LiteLLM virtual key, a Temporal workflow creates the Sandbox and
 owns the run's status, the pod reaches models only through agentgateway, and
 the workflow revokes the key when the run reaches a terminal state. A run can
 optionally hand its outcome to a GitHub Projects card: move it, comment on it,
-and read both changes back. The wider target platform is described by the
-design documents at the root; it is not what `deploy/` installs.
+and read both changes back. Card-started runs coordinate through durable
+Postgres claims and an append-only decision ledger, and can hand a coding
+result to an independent verify stage. The wider target platform is described
+by the design documents at the root; it is not what `deploy/` installs.
 
 Upgrading an existing install or runtime image from the old name? The
 `AGENTO_*` pod variables became `AGENTARCH_*` as a breaking change; see
@@ -19,7 +21,10 @@ Upgrading an existing install or runtime image from the old name? The
 
 - `cmd/control-plane` serves the frozen contract in
   `api/openapi/control-plane.yaml`: `POST /v1/runs`, `GET /v1/runs/{run_id}`,
-  cancel, approval, and the internal revoke route.
+  cancel, approval, ledger reads, and the internal revoke route. Run reads
+  carry `requested_by`, `compute`, card ownership/provenance
+  (`stage`/`role`/`claim_id`/`parent`), and for verify runs the target run,
+  commit, pull request, and verification result.
 - A Temporal workflow is the only writer of `Run.status`. It creates one
   Sandbox from the `agent-run` SandboxTemplate and walks the run through
   `pending`, `waiting_for_approval` when the workspace policy requires it,
@@ -61,10 +66,26 @@ Upgrading an existing install or runtime image from the old name? The
   the GitHub HMAC signature over the raw body, deduplicates by delivery id,
   resolves the project to the workspace whose published squad owns the board,
   and wakes that card's Temporal workflow. The card workflow maps columns
-  through `squad.yaml` (`leader`, `agent`, `human`, `none`), enforces human
-  gates and rework attempt caps, and can opt into child cards and runs; its
-  workflow id is the card's claim. Neither hook reads a card body to start
-  work.
+  through `squad.yaml` (`leader`, `agent`, `verify`, `human`, `none`, with
+  optional success/failure destinations), validates verify-agent bindings and
+  action edges, enforces human gates and rework attempt caps, and can opt into
+  child cards and runs. Card work holds a durable Postgres claim with a
+  workflow/run holder and fencing token; a second create for a live card is
+  refused with `409 card_claimed`, and a stale holder's board mutation fails
+  naming the stale token without moving or commenting on the card. Duplicate
+  deliveries resolve claims idempotently. A signed `issue_comment` delivery
+  (`/answer <question-id> <option> [reason]`) records an answer to a parked
+  leader question and posts one confirmation; it starts no pod, asks no model,
+  and a second distinct answer is refused. The board and pull-request hooks
+  never read a card body to start work; the comment route reads only the
+  delivery's comment payload and never mutates GitHub itself.
+- Card and workflow ledger reads are served by
+  `GET /v1/decisions?card=...|run=...|pull_request=...` and
+  `factoryctl ledger --card|--run|--pr`, oldest-first with cursor paging.
+  Entries carry attributed principals from `members.yaml` (or a workspace/
+  service resolution), claim events, question and answer outcomes,
+  verification results, runs, handoffs, and rejection signals. Reads require
+  the bearer; the ledger is append-only in Postgres.
 - The signed pull-request hook `POST /v1/hooks/github/pull` uses a separate
   HMAC secret and excludes configured platform board logins
   (`GITHUB_BOARD_LOGINS`, chart value `githubBoardLogins`) from human-reviewer
@@ -95,9 +116,21 @@ Upgrading an existing install or runtime image from the old name? The
   [docs/team-config.md](docs/team-config.md).
 - Each workspace owns a folder under `factory/<workspace>/`: a `factory.yaml`
   with defaults and optional `board:` and `policy:` blocks, one file per agent
-  under `agents/`, and optional `runtime.yaml`, `mcp.yaml` and `skills/`
-  content. `factory/catalog.yaml` is platform-owned and lists the runtime
-  bundles, models, and bundle skills a team may name.
+  under `agents/`, and optional `runtime.yaml`, `mcp.yaml`, `squad.yaml`,
+  `members.yaml`, `lessons/`, and `skills/` content. `factory/catalog.yaml` is
+  platform-owned and lists the runtime bundles, models, and bundle skills a
+  team may name.
+- `runtime.yaml` may pin a bundle image by digest and declare `compute.mode`.
+  Only `ephemeral` is accepted; `persistent` is refused naming the file, field,
+  slice limit, and supported value. An absent block resolves to `ephemeral`,
+  which workspaces and older snapshots keep. `members.yaml` maps GitHub logins
+  to stable member ids for provenance on runs, `runmeta`, claims, and the
+  ledger. A verify stage binds an agent from a `kind: verify` bundle and starts
+  from the latest implementing run with a linked pull request and non-empty
+  head commit; a missing target posts a refusal and starts no pod. The
+  repository catalogue has no `verify` bundle yet: publish the verify image
+  with `runtime-image.yml` and pin its immutable digest before adding one; the
+  acceptance validates verify and compute trees through temporary fixtures.
 - One loader validates the tree in CI, in `make factory-validate`, and in the
   platform. It rejects unknown keys, unresolved references, a max policy
   without its default, and oversized instructions, naming the file and the
@@ -154,10 +187,14 @@ Willow, kagent, Promptfoo, and ArgoCD. Those components are not deployed by
 `values-local.yaml` is target design, not the profile the Makefile installs;
 that profile is `deploy/values-local.yaml`.
 
-Board ingress, the squad card workflow, and the lesson loop are built as
-described above. Claims or leases on a card (beyond the card workflow id
-claiming one live Temporal execution), labels or properties, Jira or Linear,
-card-body startup, and more than one project per workspace are not built.
+Board ingress, the squad card workflow (including durable card claims and
+fencing), the question/answer loop, the decision ledger, workspace member
+attribution, and the lesson loop are built as described above. Labels or
+properties, Jira or Linear, card-body startup, more than one project per
+workspace, and a persistent compute implementation are not built. The verify
+stage code path, runtime image recipe, and fixtures are built, but no verify
+image is published and the repository catalogue carries no verify bundle until
+one is published and pinned by digest.
 
 ## Repository layout
 
@@ -166,14 +203,17 @@ card-body startup, and more than one project per workspace are not built.
 ├── api/openapi/control-plane.yaml   # Frozen Run API contract
 ├── cmd/
 │   ├── control-plane/               # Run API and Temporal worker
-│   ├── factoryctl/                  # Validate, publish, and create board views
+│   ├── factoryctl/                  # Validate, publish, inspect, and ledger reads
+│   ├── migrate/                     # Embedded Postgres migrations and runtime grant
 │   ├── board-stub/                  # In-memory GitHub Projects double
 │   ├── board-smoke/                 # One-shot live GitHub board check
 │   └── meta-agent/                  # Liveness/version stub only
 ├── internal/                        # config, httpapi, runs, workflow, litellm,
 │                                    # claims, sandbox, telemetry, handoff, auth,
 │                                    # keys, board/{github,githubapp}, boardconfig,
-│                                    # factory, metrics
+│                                    # factory, cardclaim, ledger, postgres,
+│                                    # principal, members, metrics
+├── runtimes/verify/                 # Verify runner Dockerfile and Go entrypoint
 ├── deploy/                          # Runnable umbrella chart and local values
 │   ├── charts/control-plane/        # Control-plane subchart
 │   └── values-local.yaml            # Profile used by the local install
@@ -202,8 +242,9 @@ card-body startup, and more than one project per workspace are not built.
   image pulls. `make verify` itself does not touch a cluster.
 - For `make acceptance`: a reachable `kubectl` context, `DEEPSEEK_API_KEY` in
   `dev/.env.local`, and free local ports. The script uses `:18080` for the host
-  control plane and picks free ports for the LiteLLM, Temporal, and Tempo
-  port-forwards.
+  control plane and picks free ports for the LiteLLM, Temporal, Tempo, and
+  bundled Postgres port-forwards. It runs the embedded migrations and grants
+  the `agentarch_runtime` role before starting the host control plane.
 
 ## Run it locally
 
@@ -240,11 +281,12 @@ bash scripts/dev/bootstrap-secrets.sh
 The chart's control-plane subchart is disabled by `deploy/values-local.yaml`,
 and no control-plane image is published. `make acceptance` is the maintained
 way to run the control plane locally: it builds `cmd/control-plane` and starts
-it on `:18080` with the in-cluster LiteLLM, Temporal, and Tempo
-port-forwarded. For a manual process, build `go build ./cmd/control-plane` and
-use the environment and port-forward setup in
-`scripts/acceptance/run-slice.sh`; the configuration keys are listed in
-[docs/run-api.md](docs/run-api.md#configuration).
+it on `:18080` with the in-cluster LiteLLM, Temporal, Tempo, and Postgres
+port-forwarded after running `cmd/migrate`. For a manual process, build
+`go build ./cmd/control-plane`, port-forward Postgres and run the migrator as
+shown in [docs/secrets.md](docs/secrets.md), and use the remaining environment
+and port-forward setup in `scripts/acceptance/run-slice.sh`; the configuration
+keys are listed in [docs/run-api.md](docs/run-api.md#configuration).
 
 Tear down the cluster with `make dev-down`. Use `colima delete` when you need to
 remove the VM and all cluster state.
@@ -315,16 +357,27 @@ make acceptance
 
 The acceptance needs the k3s cluster and takes several minutes; it is not a
 cluster-free unit test. It runs `make telemetry-prereqs` and
-`make telemetry-install` again (both are idempotent), waits for the workloads,
-port-forwards LiteLLM, Temporal, and Tempo, builds the host control plane,
-and drives nineteen checks: create and replay, Sandbox and pod environment,
-a real model call through the gateway, the status timeline, key revocation,
-and the Tempo trace and redaction (1-6); the board handoff scenarios (7);
-definition validation and publication, the agent-default and explicit-model
-paths, and config versioning across a definition change (8-11); signed board
-delivery, leader plan and child card, human gate, and rework attempt cap
-(12-15); and the pull-request rejection signal, lesson turn and draft PR,
-lesson publication and selection, and card-text/missing-role bounds (16-19).
+`make telemetry-install` again (both are idempotent), waits for the workloads
+including the bundled Postgres pod, port-forwards LiteLLM, Temporal, Tempo, and
+Postgres, runs the migrations with the owner URL without printing database
+URLs, grants the runtime role, builds the host control plane, and drives
+twenty-five checks: create and replay, Sandbox and pod environment, a real
+model call through the gateway, the status timeline, key revocation, and the
+Tempo trace and redaction (1-6); the board handoff scenarios (7); definition
+validation and publication, the agent-default and explicit-model paths, and
+config versioning across a definition change (8-11); signed board delivery,
+leader plan and child card, human gate, and rework attempt cap (12-15); the
+pull-request rejection signal, lesson turn and draft PR, lesson publication and
+selection, and card-text/missing-role bounds (16-19); durable card claim
+contention and stale-token fencing (20); card, run, and pull-request ledger
+reads with cursor paging and `factoryctl ledger` (21); principal attribution on
+runs, `runmeta`, and ledger entries, including unknown and non-user actors
+(22); the leader question park, `/answer issue_comment` confirmation, replay
+and refusal, ledger record, and gate survival (23); strict `compute`
+validation for ephemeral, persistent, and unknown fields (24); and verify
+bundle/stage validation through temporary fixtures (25). The pod-level verify
+run is not exercised because no published verify bundle digest exists; the
+fixture uses a clearly fake digest and validates configuration only.
 The board handoff, inbound board, and pull-request checks drive
 `cmd/board-stub`, not live GitHub; lesson turns in checks 16-17 use a local
 lesson gateway stub, while checks 18-19 drive leader turns through the
@@ -336,7 +389,9 @@ confirmed the coding App subscribes to both `pull_request` and
 delivery has been captured, and no GitHub App board handoff has been recorded.
 The transcript is written to
 `ledger/evidence/acceptance-<timestamp>.md`; `KEEP_RESOURCES=1` keeps the run's
-Sandbox and Secret for debugging.
+Sandbox and Secret for debugging. On exit without `KEEP_RESOURCES=1`, the
+script deletes only test rows whose card key starts with
+`card-ws-acceptance-`.
 
 Narrower targets are available when you do not need the whole gate:
 

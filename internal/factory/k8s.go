@@ -44,6 +44,14 @@ const (
 	// including each lesson's file digest. A workspace without lessons has no
 	// such key.
 	DataLessons = "lessons"
+	// DataMembers carries the workspace's optional members.yaml directory. A
+	// snapshot written before members existed has no such key and reads as no
+	// directory.
+	DataMembers = "members"
+	// DataCompute carries the workspace's optional runtime.yaml compute block.
+	// A snapshot written before compute existed has no such key and reads as
+	// ephemeral.
+	DataCompute = "compute"
 
 	// AgentKeyPrefix prefixes one ConfigMap data key per agent. Kubernetes
 	// forbids "/" in a ConfigMap key, so the key is agent.<name> rather than
@@ -282,6 +290,24 @@ func (r Reader) snapshotFromConfigMap(workspace string, object *corev1.ConfigMap
 			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
 				ErrNotConfigured, r.Namespace, current, DataLessons, err)
 		}
+	}
+	// A snapshot written before members existed carries no members key, which
+	// reads as a workspace with no directory.
+	if raw, ok := object.Data[DataMembers]; ok && strings.TrimSpace(raw) != "" {
+		var members MemberDirectory
+		if err := json.Unmarshal([]byte(raw), &members); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
+				ErrNotConfigured, r.Namespace, current, DataMembers, err)
+		}
+		snapshot.Members = &members
+	}
+	if raw, ok := object.Data[DataCompute]; ok && strings.TrimSpace(raw) != "" {
+		var compute Compute
+		if err := json.Unmarshal([]byte(raw), &compute); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
+				ErrNotConfigured, r.Namespace, current, DataCompute, err)
+		}
+		snapshot.Compute = &compute
 	}
 	return snapshot, nil
 }

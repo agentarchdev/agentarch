@@ -73,6 +73,13 @@ spec:
             - name: PORT
               value: {{ .Values.containerPort | quote }}
             # Secrets are referenced, never inlined. See docs/secrets.md.
+            # Control-plane runtime database URL (runtime role). Missing or
+            # unreachable fails startup fast.
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "control-plane.secretName" . }}
+                  key: databaseUrl
             - name: LITELLM_MASTER_KEY
               valueFrom:
                 secretKeyRef:

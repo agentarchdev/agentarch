@@ -62,6 +62,9 @@ func TestLessonTurnMintsOneScopedKeyRecordsSpendAndRevokesOnSuccess(t *testing.T
 	if req.Metadata["rejection_id"] != "R-ABC" {
 		t.Fatalf("key metadata = %v, want rejection id", req.Metadata)
 	}
+	if req.UserID != testWorkspace {
+		t.Fatalf("key UserID = %q, want workspace %q", req.UserID, testWorkspace)
+	}
 	if deleted[0] != minted[0] || deleteCalls != 1 || infoCalls != 1 {
 		t.Fatalf("delete/info = %d/%d, want deleted minted key %q", deleteCalls, infoCalls, minted[0])
 	}

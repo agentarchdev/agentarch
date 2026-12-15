@@ -11,6 +11,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/boardroute"
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
+	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/lesson"
@@ -65,6 +66,10 @@ func (f *fakeDeliveries) Record(_ context.Context, id string) (bool, error) {
 	return true, nil
 }
 
+func (f *fakeDeliveries) RecordIntake(_ context.Context, intake delivery.Intake) (bool, error) {
+	return f.Record(context.Background(), intake.DeliveryID)
+}
+
 func (f *fakeDeliveries) Handled(_ context.Context, id string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -96,6 +101,10 @@ func routedIndex(t *testing.T) *boardroute.Index {
 				Column: "development", Action: factory.SquadActionAgent, Role: "writer",
 			}},
 		},
+		Members: &factory.MemberDirectory{Members: []factory.Member{
+			{ID: "alice", DisplayName: "Alice", GitHubLogins: []string{"alice", "Alice-Old"}},
+			{ID: "bob", DisplayName: "Bob", GitHubLogins: []string{"bob"}},
+		}},
 		Agents: map[string]factory.SnapshotAgent{
 			"lead": {Name: "lead", Model: "deepseek-flash", Instructions: "plan the card"},
 		},

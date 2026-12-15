@@ -3,7 +3,7 @@
 # End-to-end acceptance for the run-api vertical slice. It brings the cluster
 # telemetry stack to the state `make telemetry-install` describes, starts a
 # host control plane on :18080 against in-cluster LiteLLM and Temporal, creates
-# a run, and checks the nineteen results in order:
+# a run, and checks the twenty-five results in order:
 #
 #   1. create returns a key, a replay is stable, and reads hide it
 #   2. one Ready Sandbox, env from the run Secret, no provider key in the pod
@@ -47,6 +47,26 @@
 #      them; conflicting, expired and superseded lessons are omitted and logged
 #  19. card text cannot create a lesson candidate, and a role-less workspace
 #      records role_unresolved without proposing anything
+#  20. a signed delivery claims a card and records one intake and claim; a
+#      duplicate delivery adds none; a direct run on the same card is refused
+#      with 409 card_claimed naming the holder; a stale fencing token refuses
+#      the handoff side effect and leaves the card alone
+#  21. GET /v1/decisions and factoryctl ledger return card, run, and
+#      pull-request decisions oldest first with working pagination and a user
+#      bearer requirement
+#  22. a workspace members.yaml maps the sender to a stable member id in the
+#      run read, runmeta, and ledger; an unmapped user shows the workspace
+#      unknown_user reason and a bot shows the service non_user_actor reason
+#  23. a leader ask posts a question comment and parks; a signed /answer
+#      records the option, reason, and member, posts a confirmation, resumes
+#      the leader to noop, records question_asked/answer_recorded once, and a
+#      gate park records no answer
+#  24. compute is strict: persistent and unknown fields fail naming the file
+#      and field; an ephemeral workspace pins and records compute: ephemeral
+#  25. verify configuration validates with a verify bundle, verify agent and
+#      stage, on_success/on_failure edges and a digest-pinned runtime image;
+#      invalid verify binding is refused. A real verify pod is skipped until a
+#      published verify image digest is pinned in factory/catalog.yaml.
 #
 # Checks 8-11 drive a host-side factory source directory that the control
 # plane's own sync loop reads, so the change reaches a run the way a merged
@@ -144,6 +164,10 @@ LESSON_FIXTURES_ADDED=0
 LESSON_BASE_CURRENT=""
 LESSON_BASE_VERSION=""
 LESSON_BASE_SKILLS=""
+# Check 23 temporarily rewrites the generated leader's instructions to ask a
+# question, then restores the plan prompt. Cleanup restores it too if the check
+# fails midway.
+LEADER_AGENT_BACKUP=""
 
 CP_PID=""
 LITELLM_PF_PID=""
@@ -151,6 +175,10 @@ TEMPORAL_PF_PID=""
 TEMPO_PF_PID=""
 GRAFANA_PF_PID=""
 GATEWAY_PF_PID=""
+POSTGRES_PF_PID=""
+POSTGRES_PORT=""
+POSTGRES_POD="agentarch-postgresql-0"
+CODING_RUN_ID=""
 # How many times ensure_forward had to replace a dead forward; recorded in the
 # transcript so a pass that needed a recovery is not read as a clean one.
 PF_RESTARTS=0
@@ -224,6 +252,10 @@ BOARD_LESSON_ITEM="PVTI_lesson_${ACCEPT_STAMP}"
 BOARD_CODING_ITEM="PVTI_coding_${ACCEPT_STAMP}"
 BOARD_BOUNDARY_ITEM="PVTI_boundary_${ACCEPT_STAMP}"
 BOARD_REJECTION_ITEM="PVTI_rejection_${ACCEPT_STAMP}"
+# Checks 20 and 23 drive cards of their own: claim/fence and question/answer.
+BOARD_CLAIM_ITEM="PVTI_claim_${ACCEPT_STAMP}"
+BOARD_STALE_ITEM="PVTI_stale_${ACCEPT_STAMP}"
+BOARD_QUESTION_ITEM="PVTI_question_${ACCEPT_STAMP}"
 # The approver the generated squad names on its human stage. The gate accepts
 # this login, refuses every other login, and refuses a bot that is not named.
 BOARD_APPROVER="octocat"
@@ -258,6 +290,24 @@ EXTRA_FACTORY_WORKSPACES="ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-
 # every workspace the acceptance source tree publishes, including ws-acceptance.
 ACCEPT_FACTORY_WORKSPACES="ws-acceptance,ws-teamconfig,ws-unconfigured,ws-nosecret,ws-nokey,ws-badcolumn"
 FACTORYCTL_BIN=""
+
+# cleanup_acceptance_db deletes only the claim, mapping, run, and ledger rows
+# this workspace's cards created. The workspace id is fixed and every card key
+# starts with card-ws-acceptance-, so other cards on a shared cluster are never
+# touched. Errors are ignored: a run that failed before Postgres was reachable
+# has nothing to clean up.
+cleanup_acceptance_db() {
+  kubectl -n control-plane exec -i "$POSTGRES_POD" -- \
+    psql -U litellm -d litellm -v ON_ERROR_STOP=1 >/dev/null 2>&1 <<SQL || true
+BEGIN;
+DELETE FROM claim_pull_requests WHERE card_key LIKE 'card-$WORKSPACE_ID-%';
+DELETE FROM claim_runs WHERE card_key LIKE 'card-$WORKSPACE_ID-%';
+DELETE FROM card_issues WHERE card_key LIKE 'card-$WORKSPACE_ID-%';
+DELETE FROM decisions WHERE card_key LIKE 'card-$WORKSPACE_ID-%';
+DELETE FROM card_claims WHERE card_key LIKE 'card-$WORKSPACE_ID-%';
+COMMIT;
+SQL
+}
 
 cleanup() {
   local rc=$?
@@ -313,6 +363,12 @@ cleanup() {
       fail "cleanup could not restore ws-acceptance fixture lessons to a clean snapshot"
     fi
   fi
+  if [ -n "${LEADER_AGENT_BACKUP:-}" ] && [ -f "$LEADER_AGENT_BACKUP" ]; then
+    cp "$LEADER_AGENT_BACKUP" "$ACCEPT_TMP/factory/$WORKSPACE_ID/agents/$LEAD_AGENT.yaml" 2>/dev/null || true
+  fi
+  if [ "${KEEP_RESOURCES:-0}" != "1" ] && [ -n "${POSTGRES_PORT:-}" ]; then
+    cleanup_acceptance_db
+  fi
   # Stop the control plane before deleting the test-only factory snapshots:
   # its sync loop would republish a snapshot it still sees in the source
   # directory. The repository's own ws-acceptance snapshots stay.
@@ -329,6 +385,7 @@ cleanup() {
   stop_pid "$TEMPO_PF_PID"
   stop_pid "$GATEWAY_PF_PID"
   stop_pid "$GRAFANA_PF_PID"
+  stop_pid "$POSTGRES_PF_PID"
   rm -rf "$ACCEPT_TMP"
   exit "$rc"
 }
@@ -353,7 +410,7 @@ finish() {
     fi
     exit 1
   fi
-  record "**RESULT: PASS** — all nineteen checks passed."
+  record "**RESULT: PASS** — all twenty-five checks passed."
   record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
   exit 0
 }
@@ -405,6 +462,7 @@ start_forward() {
     tempo) TEMPO_PF_PID="$pid" ;;
     grafana) GRAFANA_PF_PID="$pid" ;;
     gateway) GATEWAY_PF_PID="$pid" ;;
+    postgres) POSTGRES_PF_PID="$pid" ;;
   esac
   if wait_for_port "$local_port" 20; then
     pass "port-forward $name on 127.0.0.1:$local_port"
@@ -427,7 +485,7 @@ forward_ok() {
     # Grafana keeps /api/health public; it needs no credential to prove the
     # forward carries traffic.
     grafana) curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/api/health" 2>/dev/null ;;
-    temporal) port_open "$port" ;;
+    temporal | postgres) port_open "$port" ;;
     # The gateway answers 401 without a key, which is a live path: any HTTP
     # status at all means the forward carried the request through.
     gateway) curl -sS --max-time 3 -o /dev/null "http://127.0.0.1:$port/v1/models" 2>/dev/null ;;
@@ -447,6 +505,7 @@ ensure_forward() {
     tempo) pid="$TEMPO_PF_PID" ;;
     grafana) pid="$GRAFANA_PF_PID" ;;
     gateway) pid="$GATEWAY_PF_PID" ;;
+    postgres) pid="$POSTGRES_PF_PID" ;;
     *) fail "ensure_forward: unknown forward $name"; return 1 ;;
   esac
   if forward_ok "$name" "$port"; then
@@ -466,6 +525,7 @@ ensure_forward() {
     tempo) TEMPO_PF_PID="" ;;
     grafana) GRAFANA_PF_PID="" ;;
     gateway) GATEWAY_PF_PID="" ;;
+    postgres) POSTGRES_PF_PID="" ;;
   esac
   start_forward "$ns" "$svc" "$mapping" "$name"
 }
@@ -612,6 +672,32 @@ board:
   project_number: "$BOARD_PROJECT"
   success_column: $BOARD_SUCCESS_COLUMN
   failure_column: $BOARD_FAILURE_COLUMN
+EOF
+  fi
+  # Checks 21-22 assert member attribution and the ephemeral compute slot.
+  # These files are generated in the acceptance tree only; the repository's
+  # example workspace stays a minimal fixture.
+  if [ ! -f "$root/ws-acceptance/members.yaml" ]; then
+    cat >"$root/ws-acceptance/members.yaml" <<EOF
+members:
+  - id: member-acceptance
+    display_name: Acceptance User
+    github_logins:
+      - acceptance
+  - id: member-alice
+    display_name: Alice Reviewer
+    github_logins:
+      - alice
+  - id: member-octocat
+    display_name: Octo Approver
+    github_logins:
+      - $BOARD_APPROVER
+EOF
+  fi
+  if [ ! -f "$root/ws-acceptance/runtime.yaml" ]; then
+    cat >"$root/ws-acceptance/runtime.yaml" <<EOF
+compute:
+  mode: ephemeral
 EOF
   fi
   # Check 12 needs a squad: a move into the stage column starts the workspace's
@@ -868,6 +954,54 @@ cancel_and_await() {
   await_run "$id" || true
 }
 
+# localize_db_url rewrites a Secret's in-cluster Postgres URL to a host-side
+# loopback URL for the forwarded Service. The URL arrives on stdin rather than
+# argv, so it is not exposed in the process list; the port is the only
+# argument. It preserves credentials and only prints the rewritten value to
+# stdout; callers keep it in variables and never write it to the transcript.
+localize_db_url() {
+  local port="$1"
+  python3 - "$port" <<'PY'
+import sys
+port = sys.argv[1]
+url = sys.stdin.read()
+scheme, sep, rest = url.partition("://")
+if not sep or scheme not in ("postgres", "postgresql") or "/" not in rest:
+    raise SystemExit("invalid postgres URL")
+authority, path = rest.split("/", 1)
+userinfo, at, _ = authority.rpartition("@")
+host = "127.0.0.1:" + port
+if at:
+    host = userinfo + "@" + host
+print(scheme + "://" + host + "/" + path)
+PY
+}
+
+# ensure_postgres_runtime_role makes the runtime role and its password match
+# the runtime URL stored in the control-plane Secret. The local bootstrap script
+# already does this; repeating it here keeps an existing cluster stable when
+# the Secret was rotated or the role was never created. The URL never appears
+# on the command line or in output.
+ensure_postgres_runtime_role() {
+  local runtime_url="$1" log="$ACCEPT_TMP/postgres-role.log"
+  if ! printf '%s' "$runtime_url" | python3 -c '
+import sys, urllib.parse, shlex
+url = sys.stdin.read()
+parts = urllib.parse.urlsplit(url)
+if not parts.password:
+    raise SystemExit("runtime database URL has no password")
+password = urllib.parse.unquote(parts.password)
+escaped = password.replace("\x27", "\x27\x27")
+print("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = \x27agentarch_runtime\x27) THEN CREATE ROLE agentarch_runtime LOGIN; END IF; END $$;")
+print("ALTER ROLE agentarch_runtime LOGIN PASSWORD \x27" + escaped + "\x27;")
+' | kubectl -n control-plane exec -i "$POSTGRES_POD" -- \
+    psql -U litellm -d litellm -v ON_ERROR_STOP=1 >"$log" 2>&1; then
+    fail "could not ensure the agentarch_runtime Postgres role"
+    return 1
+  fi
+  pass "Postgres runtime role agentarch_runtime exists and matches the Secret"
+}
+
 preflight() {
   section "Preflight"
   require_cmd kubectl helm curl jq make go python3 openssl base64 git || return 1
@@ -900,6 +1034,12 @@ preflight() {
   wait_workload deployment temporal-matching 240
   wait_workload deployment temporal-worker 240
   wait_workload deployment agentgateway 180
+  if kubectl -n control-plane wait --for=condition=ready "pod/$POSTGRES_POD" --timeout=240s >/dev/null 2>&1; then
+    pass "pod/$POSTGRES_POD ready"
+  else
+    fail "pod/$POSTGRES_POD did not become ready in 240s"
+    return 1
+  fi
   local tpl
   tpl=$(kubectl -n control-plane get sandboxtemplate agent-run -o jsonpath='{.spec.podTemplate.spec.containers[0].command[2]}' 2>/dev/null || true)
   if [ -n "$tpl" ] && printf '%s' "$tpl" | grep -q 'chat/completions' &&
@@ -912,6 +1052,7 @@ preflight() {
   TEMPORAL_PORT=$(free_port)
   TEMPO_PORT=$(free_port)
   GATEWAY_PORT=$(free_port)
+  POSTGRES_PORT=$(free_port)
   LITELLM_URL="http://127.0.0.1:$LITELLM_PORT"
   TEMPORAL_HOSTPORT="127.0.0.1:$TEMPORAL_PORT"
   TEMPO_URL="http://127.0.0.1:$TEMPO_PORT"
@@ -919,6 +1060,7 @@ preflight() {
   start_forward control-plane litellm "$LITELLM_PORT:4000" litellm || return 1
   start_forward control-plane temporal-frontend "$TEMPORAL_PORT:7233" temporal || return 1
   start_forward control-plane tempo "$TEMPO_PORT:3200" tempo || return 1
+  start_forward control-plane agentarch-postgresql "$POSTGRES_PORT:5432" postgres || return 1
   # The Grafana release is optional (its own release, not part of the platform
   # chart), so a card's trace link is checked only when it is installed. With
   # no GRAFANA_URL the handoff writes no Trace line, which is the documented
@@ -943,7 +1085,36 @@ preflight() {
     fail "control-plane Secret is missing devAuthToken, internalToken, or litellmMasterKey"
     return 1
   fi
-  pass "control-plane credentials read from the agentarch-control-plane Secret"
+  local migration_secret_url runtime_secret_url
+  migration_secret_url=$(kget_secret control-plane agentarch-control-plane migrationDatabaseUrl || true)
+  runtime_secret_url=$(kget_secret control-plane agentarch-control-plane databaseUrl || true)
+  if [ -z "$migration_secret_url" ] || [ -z "$runtime_secret_url" ]; then
+    fail "control-plane Secret is missing migrationDatabaseUrl or databaseUrl"
+    return 1
+  fi
+  if ! MIGRATION_LOCAL_URL=$(printf '%s' "$migration_secret_url" | localize_db_url "$POSTGRES_PORT"); then
+    fail "migrationDatabaseUrl is not a valid postgres URL"
+    return 1
+  fi
+  if ! DATABASE_LOCAL_URL=$(printf '%s' "$runtime_secret_url" | localize_db_url "$POSTGRES_PORT"); then
+    fail "databaseUrl is not a valid postgres URL"
+    return 1
+  fi
+  ensure_postgres_runtime_role "$runtime_secret_url" || return 1
+  local migrate_bin="$ACCEPT_TMP/migrate"
+  if ! go build -o "$migrate_bin" ./cmd/migrate >"$ACCEPT_TMP/migrate-build.log" 2>&1; then
+    fail "go build ./cmd/migrate failed"
+    tail -n 20 "$ACCEPT_TMP/migrate-build.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  if ! MIGRATION_DATABASE_URL="$MIGRATION_LOCAL_URL" "$migrate_bin" \
+    --runtime-role agentarch_runtime >"$ACCEPT_TMP/migrate.log" 2>&1; then
+    fail "cmd/migrate did not apply migrations and grant the runtime role"
+    return 1
+  fi
+  unset MIGRATION_LOCAL_URL migration_secret_url
+  pass "Postgres migrations applied and runtime privileges granted"
+  pass "control-plane credentials and database URLs read from the agentarch-control-plane Secret"
   # Install-time assertion for the trace export: Tempo answers its readiness
   # path and the Collector's rendered config still names its OTLP exporter. The
   # end-to-end proof is check 6; this catches a values mistake before the run.
@@ -1037,6 +1208,13 @@ preflight() {
     printf 'LESSON_MODEL=%s\n' "$LESSON_MODEL"
     printf 'GIT_REPOSITORIES=%s\n' "$WORKSPACE_ID=agentarchdev/agentarch"
     printf 'GITHUB_BOARD_LOGINS=%s\n' "$BOARD_PLATFORM_LOGIN"
+    # Durable claims, card mappings, and the decision ledger. The host control
+    # plane reaches the forwarded Postgres Service on loopback through the
+    # runtime role; the owner URL was used only by cmd/migrate above and is
+    # not part of the serving process environment. The URL stays out of the
+    # transcript.
+    printf 'DATABASE_URL=%s\n' "$DATABASE_LOCAL_URL"
+    printf 'DATABASE_RUNTIME_ROLE=%s\n' agentarch_runtime
   } >"$env_file"
   ( set -a; . "$env_file"; set +a; rm -f "$env_file"; exec "$cp_bin" ) >"$ACCEPT_TMP/control-plane.log" 2>&1 &
   CP_PID=$!
@@ -1067,7 +1245,7 @@ preflight() {
   else
     pass "unlisted workspace ws-unlisted stayed unpublished"
   fi
-  note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Tempo $TEMPO_PORT, Grafana ${GRAFANA_PORT:-unset}, gateway $GATEWAY_PORT, board stub $BOARD_STUB_PORT; control plane :$CP_PORT"
+  note "ports: LiteLLM $LITELLM_PORT, Temporal $TEMPORAL_PORT, Tempo $TEMPO_PORT, Grafana ${GRAFANA_PORT:-unset}, gateway $GATEWAY_PORT, Postgres $POSTGRES_PORT, board stub $BOARD_STUB_PORT; control plane :$CP_PORT"
 }
 
 check_create() {
@@ -2535,10 +2713,10 @@ sign_webhook_body() {
 # post_board_delivery posts one payload and prints the HTTP status. Signature
 # and delivery id are optional so the same helper can drive the unsigned case.
 post_board_delivery() {
-  local payload="$1" signature="$2" delivery="$3" out="$4"
+  local payload="$1" signature="$2" delivery="$3" out="$4" event="${5:-projects_v2_item}"
   local args=(-sS -o "$out" -w '%{http_code}' -X POST "$API/v1/hooks/github"
     -H 'Content-Type: application/json' -H "X-GitHub-Delivery: $delivery"
-    -H 'X-GitHub-Event: projects_v2_item')
+    -H "X-GitHub-Event: $event")
   if [ -n "$delivery" ]; then
     track_delivery_id "$delivery"
   fi
@@ -2763,6 +2941,37 @@ print(json.dumps({
     }},
     "sender": {"login": login, "type": kind},
 }, separators=(",", ":")))
+PY
+}
+
+# issue_comment_payload writes a synthetic issue_comment.created delivery for one
+# card item. The issue node id follows the projects delivery's content_node_id
+# convention, so the control plane's card_issues mapping resolves the card.
+issue_comment_payload() {
+  local out="$1" item="$2" body="$3" login="$4" kind="$5" comment_id="$6"
+  python3 - "$out" "$item" "$body" "$login" "$kind" "$comment_id" <<'PY'
+import json, sys
+out, item, body, login, kind, comment_id = sys.argv[1:7]
+node_id = "I_" + item.removeprefix("PVTI_")
+payload = {
+    "action": "created",
+    "issue": {"node_id": node_id, "number": 42},
+    "comment": {
+        "id": int(comment_id) if comment_id.isdigit() else comment_id,
+        "node_id": "IC_acceptance_" + comment_id,
+        "body": body,
+        "html_url": "https://github.com/agentarchdev/agentarch/issues/42#issuecomment-" + comment_id,
+    },
+    "repository": {"full_name": "agentarchdev/agentarch"},
+    "sender": {
+        "login": login,
+        "type": kind,
+        "id": 12345,
+        "node_id": "U_acceptance_" + login,
+    },
+}
+with open(out, "w", encoding="utf-8") as handle:
+    json.dump(payload, handle, separators=(",", ":"))
 PY
 }
 
@@ -4596,6 +4805,7 @@ PY
   fi
   state=$(card_state "$BOARD_CODING_ITEM")
   coding_run=$(printf '%s' "$state" | jq -r ".runs[\"$CODING_STAGE_COLUMN\"] // empty")
+  CODING_RUN_ID="$coding_run"
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $coding_run"
   code=$(curl -sS -o "$ACCEPT_TMP/coding-run.json" -w '%{http_code}' \
     "$API/v1/runs/$coding_run" -H "Authorization: Bearer $DEV_TOKEN" || true)
@@ -4716,6 +4926,743 @@ check_boundaries() {
   assert_eq "$(board_state | jq -r '.github.forbidden | length')" 0 "role-less workspace made no forbidden GitHub call"
 }
 
+
+# check_claim_and_fence proves the durable claim and its fencing token: a
+# signed delivery holds the card; a second direct run on the same card is
+# refused with 409 naming the holder; a duplicate delivery adds no second
+# intake or claim decision; and a stale token refuses the handoff's board
+# side effect.
+check_claim_and_fence() {
+  section "Check 20 — durable claim, 409 holder refusal, duplicate delivery, and stale fence"
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
+  ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
+  ensure_forward postgres control-plane agentarch-postgresql "$POSTGRES_PORT:5432" || true
+  local card_key code run_id idem request state
+  local stale_run stale_card_key stale_token token run_error deadline stale_sandbox=0 body
+
+  # --- A signed delivery acquires the claim and starts one run. ---
+  retire_card "$BOARD_CLAIM_ITEM"
+  start_card_stub "$BOARD_CLAIM_ITEM" claim || return 1
+  card_key=$(card_workflow_id "$BOARD_CLAIM_ITEM")
+  note "claim card key: $card_key"
+  code=$(deliver_move "$BOARD_CLAIM_ITEM" "Todo" "$BOARD_STAGE_COLUMN" "alice" "User" claim-start)
+  assert_eq "$code" 202 "claim signed delivery HTTP"
+  stub_move "$BOARD_STAGE_COLUMN"
+  if ! wait_card_state "$BOARD_CLAIM_ITEM" ".runs[\"$BOARD_STAGE_COLUMN\"] // empty" 90; then
+    fail "claim delivery did not start a run in $BOARD_STAGE_COLUMN"
+    return 1
+  fi
+  state=$CARD_STATE
+  run_id=$(printf '%s' "$state" | jq -r --arg c "$BOARD_STAGE_COLUMN" '.runs[$c] // empty')
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $run_id"
+  pass "claim delivery started run $run_id"
+  assert_eq "$(printf '%s' "$state" | jq -r '.claim_id // empty')" "$card_key" "card state carries the claim id"
+
+  # A direct API run naming the same card is refused before minting or
+  # storing anything, and the refusal names the card's holder.
+  idem="acceptance-claim-409-$ACCEPT_STAMP"
+  request=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s,"external_ref":{"provider":"github","board":"%s","item":"%s"}}' \
+    "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS" \
+    "$BOARD_PROJECT" "$BOARD_CLAIM_ITEM")
+  code=$(curl -sS -o "$ACCEPT_TMP/claim-409.json" -w '%{http_code}' \
+    -X POST "$API/v1/runs" -H "Authorization: Bearer $DEV_TOKEN" \
+    -H "Idempotency-Key: $idem" -H 'Content-Type: application/json' \
+    -d "$request" || true)
+  assert_eq "$code" 409 "direct run on a claimed card HTTP"
+  body=$(cat "$ACCEPT_TMP/claim-409.json" 2>/dev/null || true)
+  assert_contains "$body" "card_claimed" "409 body"
+  assert_contains "$body" "card:$card_key" "409 holder"
+  assert_contains "$body" "claimed by" "409 explanation"
+
+  # The same delivery again adds no run, no intake decision, and no second
+  # claim decision.
+  code=$(deliver_move "$BOARD_CLAIM_ITEM" "Todo" "$BOARD_STAGE_COLUMN" "alice" "User" claim-start)
+  assert_eq "$code" 202 "duplicate claim delivery HTTP"
+  sleep 2
+  state=$(card_state "$BOARD_CLAIM_ITEM")
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 1 "runs after duplicate delivery"
+  assert_eq "$(printf '%s' "$state" | jq -r --arg c "$BOARD_STAGE_COLUMN" '.runs[$c]')" "$run_id" \
+    "duplicate delivery kept the same run"
+
+  await_run "$run_id" || return 1
+  assert_eq "$LAST_STATUS" succeeded "claim card run status"
+  await_card "$BOARD_SUCCESS_COLUMN" 1 || fail "claim card did not land on $BOARD_SUCCESS_COLUMN with one comment"
+  assert_eq "$CARD_COLUMN" "$BOARD_SUCCESS_COLUMN" "claim card column after handoff"
+
+  # Read the card's ledger: exactly one intake and one claim acquisition.
+  code=$(curl -sS -G -o "$ACCEPT_TMP/claim-decisions.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$card_key" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "GET claim card decisions HTTP"
+  local decisions
+  decisions=$(cat "$ACCEPT_TMP/claim-decisions.json")
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "intake_resolved")] | length')" 1 "one intake decision after duplicate delivery"
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "claim_acquired")] | length')" 1 "one claim_acquired decision"
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "intake_resolved")][0].source_delivery_id')" \
+    "delivery-$ACCEPT_STAMP-claim-start" "intake decision names the delivery"
+  retire_card "$BOARD_CLAIM_ITEM"
+
+  # --- A stale token refuses the handoff side effect. ---
+  retire_card "$BOARD_STALE_ITEM"
+  start_card_stub "$BOARD_STALE_ITEM" stale || return 1
+  stale_card_key=$(card_workflow_id "$BOARD_STALE_ITEM")
+  idem="acceptance-stale-$ACCEPT_STAMP"
+  request=$(printf '{"workspace_id":"%s","project_id":"%s","spec_id":"%s","agent":"%s","model":"%s","budget_usd":%s,"timeout_seconds":%s,"external_ref":{"provider":"github","board":"%s","item":"%s"}}' \
+    "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS" \
+    "$BOARD_PROJECT" "$BOARD_STALE_ITEM")
+  code=$(curl -sS -o "$ACCEPT_TMP/stale-create.json" -w '%{http_code}' \
+    -X POST "$API/v1/runs" -H "Authorization: Bearer $DEV_TOKEN" \
+    -H "Idempotency-Key: $idem" -H 'Content-Type: application/json' \
+    -d "$request" || true)
+  assert_eq "$code" 201 "direct run for stale-fence card HTTP"
+  if [ "$code" != 201 ]; then
+    detail "$(head -c 300 "$ACCEPT_TMP/stale-create.json" 2>/dev/null || true)"
+    return 1
+  fi
+  stale_run=$(jq -r '.id // empty' "$ACCEPT_TMP/stale-create.json")
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $stale_run"
+  pass "direct run $stale_run acquired the fresh card claim"
+
+  # Wait until CreateRun has created the Sandbox (and therefore verified the
+  # current token), then bump the fencing token before the pod finishes and
+  # the deferred handoff runs.
+  deadline=$(( $(date +%s) + 60 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if kubectl -n control-plane get sandbox "run-$stale_run" >/dev/null 2>&1; then
+      stale_sandbox=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [ "$stale_sandbox" != 1 ]; then
+    fail "stale-fence run never created its Sandbox"
+    return 1
+  fi
+  stale_token=$(kubectl -n control-plane exec "$POSTGRES_POD" -- \
+    psql -U litellm -d litellm -v ON_ERROR_STOP=1 -tAc \
+    "UPDATE card_claims SET fencing_token = fencing_token + 5 WHERE card_key = '$stale_card_key' RETURNING fencing_token;" 2>/dev/null | tr -d '[:space:]')
+  if [[ ! "$stale_token" =~ ^[0-9]+$ ]]; then
+    fail "could not bump the card claim fencing token for $stale_card_key"
+    return 1
+  fi
+  pass "fencing token bumped to $stale_token before the handoff"
+
+  await_run "$stale_run" || return 1
+  assert_eq "$LAST_STATUS" succeeded "stale-fence run execution status"
+  if ! await_handoff_error "$stale_run" "board_move_unconfirmed:"; then
+    fail "stale-fence run recorded no board_move_unconfirmed handoff error"
+    return 1
+  fi
+  run_error=$(jq -r '.error // empty' "$LAST_BODY")
+  assert_contains "$run_error" "board_move_unconfirmed:" "stale-fence run error"
+  assert_contains "$run_error" "card claim" "stale-fence run error names the claim"
+  assert_contains "$run_error" "stale" "stale-fence run error names the stale token"
+  assert_contains "$run_error" "token $stale_token" "stale-fence run error names the stale token value"
+  assert_eq "$(board_field '.column')" Todo "stale-fence card column"
+  assert_eq "$(board_field '.moves')" 0 "stale-fence board writes"
+  assert_eq "$(board_field '.comments | length')" 0 "stale-fence board comments"
+  note "stale-fence error: $(printf '%s' "$run_error" | cut -c1-240)"
+  retire_card "$BOARD_STALE_ITEM"
+}
+
+# check_ledger_read proves the decisions read route and the factoryctl ledger
+# command return card, run, and pull-request views in order, page with the
+# opaque cursor, and require the user bearer.
+check_ledger_read() {
+  section "Check 21 — decision ledger API and factoryctl ledger read, order, and pagination"
+  local card_key coding_card pr_pos code cursor ids1 ids2 overlap id out
+  local coding_run="${CODING_RUN_ID:-}"
+  card_key=$(card_workflow_id "$BOARD_CODING_ITEM")
+  coding_card="$card_key"
+  if [ -z "$coding_run" ]; then
+    fail "ledger check has no coding run id from check 18"
+    return 1
+  fi
+
+  # Missing bearer is 401; a multiple filter and a malformed cursor are 400.
+  code=$(curl -sS -o /dev/null -w '%{http_code}' \
+    -G "$API/v1/decisions" --data-urlencode "card=$coding_card" || true)
+  assert_eq "$code" 401 "decisions without bearer HTTP"
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -G "$API/v1/decisions" \
+    -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$coding_card" --data-urlencode "run=$coding_run" || true)
+  assert_eq "$code" 400 "decisions with two filters HTTP"
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -G "$API/v1/decisions" \
+    -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$coding_card" --data-urlencode "cursor=not-a-cursor" || true)
+  assert_eq "$code" 400 "decisions with a malformed cursor HTTP"
+
+  # Card view: first page of two entries and the opaque cursor to the next.
+  code=$(curl -sS -G -o "$ACCEPT_TMP/ledger-card-1.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$coding_card" --data-urlencode "limit=2" || true)
+  assert_eq "$code" 200 "decisions card page 1 HTTP"
+  assert_eq "$(jq -r '.entries | length' "$ACCEPT_TMP/ledger-card-1.json")" 2 "card page 1 entries"
+  assert_eq "$(jq -e '.entries | map(.occurred_at) == (map(.occurred_at) | sort)' "$ACCEPT_TMP/ledger-card-1.json" >/dev/null 2>&1 && echo yes || echo no)" yes \
+    "card page 1 oldest-first ordering"
+  cursor=$(jq -r '.next_cursor // empty' "$ACCEPT_TMP/ledger-card-1.json")
+  if [ -z "$cursor" ]; then
+    fail "card page 1 returned no next_cursor with more entries"
+    return 1
+  fi
+  pass "card page 1 returned an opaque next_cursor"
+  code=$(curl -sS -G -o "$ACCEPT_TMP/ledger-card-2.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$coding_card" --data-urlencode "limit=2" \
+    --data-urlencode "cursor=$cursor" || true)
+  assert_eq "$code" 200 "decisions card page 2 HTTP"
+  ids1=$(jq -r '.entries[].id' "$ACCEPT_TMP/ledger-card-1.json")
+  ids2=$(jq -r '.entries[].id' "$ACCEPT_TMP/ledger-card-2.json")
+  overlap=0
+  for id in $ids1; do
+    if printf '%s\n' "$ids2" | grep -Fxq "$id"; then overlap=1; fi
+  done
+  assert_eq "$overlap" 0 "card pages do not repeat an entry"
+  if [ "$(jq -r '.entries | length' "$ACCEPT_TMP/ledger-card-2.json")" -gt 0 ]; then
+    pass "card page 2 returned entries"
+  else
+    fail "card page 2 was empty"
+  fi
+  code=$(curl -sS -G -o "$ACCEPT_TMP/ledger-card-all.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$coding_card" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "decisions card all HTTP"
+  local kinds
+  kinds=$(jq -r '[.entries[].kind] | join(",")' "$ACCEPT_TMP/ledger-card-all.json")
+  assert_contains "$kinds" "intake_resolved" "card ledger kinds"
+  assert_contains "$kinds" "run_started" "card ledger kinds"
+  note "card ledger kinds: $kinds"
+
+  # Run view: entries are linked to the exact run and carry start and finish.
+  code=$(curl -sS -G -o "$ACCEPT_TMP/ledger-run.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "run=$coding_run" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "decisions run view HTTP"
+  assert_eq "$(jq -r --arg r "$coding_run" '[.entries[] | select(.run_id != $r)] | length' "$ACCEPT_TMP/ledger-run.json")" 0 \
+    "run ledger entries name the run"
+  local run_kinds
+  run_kinds=$(jq -r '[.entries[].kind] | join(",")' "$ACCEPT_TMP/ledger-run.json")
+  assert_contains "$run_kinds" "run_started" "run ledger kinds"
+  assert_contains "$run_kinds" "run_finished" "run ledger kinds"
+  note "run ledger kinds: $run_kinds"
+
+  # Pull-request view: check 16's positive review recorded a rejection.
+  pr_pos=$(acceptance_number 16-positive-pr)
+  code=$(curl -sS -G -o "$ACCEPT_TMP/ledger-pr.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "pull_request=agentarchdev/agentarch#$pr_pos" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "decisions pull-request view HTTP"
+  if [ "$(jq -r '.entries | length' "$ACCEPT_TMP/ledger-pr.json")" -gt 0 ]; then
+    pass "pull-request ledger returned entries"
+  else
+    fail "pull-request ledger returned no entries for check 16's review"
+  fi
+  assert_eq "$(jq -r --argjson n "$pr_pos" '[.entries[] | select(.pull_request_number != $n)] | length' "$ACCEPT_TMP/ledger-pr.json")" 0 \
+    "pull-request ledger entries name the PR number"
+  assert_contains "$(jq -r '[.entries[].kind] | join(",")' "$ACCEPT_TMP/ledger-pr.json")" "rejection_recorded" "pull-request ledger kinds"
+
+  # factoryctl ledger transports the same views over HTTP and never prints the
+  # bearer. It must not need a database credential.
+  if ! CONTROL_PLANE_DEV_AUTH_TOKEN="$DEV_TOKEN" "$FACTORYCTL_BIN" ledger \
+    --card "$coding_card" --url "$API" --limit 2 >"$ACCEPT_TMP/factoryctl-ledger-card.txt" 2>"$ACCEPT_TMP/factoryctl-ledger-card.err"; then
+    fail "factoryctl ledger --card failed: $(head -c 200 "$ACCEPT_TMP/factoryctl-ledger-card.err" 2>/dev/null || true)"
+    return 1
+  fi
+  out=$(cat "$ACCEPT_TMP/factoryctl-ledger-card.txt")
+  assert_contains "$out" "$coding_card" "factoryctl ledger --card output"
+  assert_contains "$out" "intake_resolved" "factoryctl ledger --card output"
+  assert_not_contains "$out" "$DEV_TOKEN" "factoryctl ledger output"
+  assert_eq "$(printf '%s\n' "$out" | grep -c . || true)" 2 "factoryctl ledger --card limit"
+
+  if ! CONTROL_PLANE_DEV_AUTH_TOKEN="$DEV_TOKEN" "$FACTORYCTL_BIN" ledger \
+    --run "$coding_run" --url "$API" --limit 200 >"$ACCEPT_TMP/factoryctl-ledger-run.txt" 2>"$ACCEPT_TMP/factoryctl-ledger-run.err"; then
+    fail "factoryctl ledger --run failed: $(head -c 200 "$ACCEPT_TMP/factoryctl-ledger-run.err" 2>/dev/null || true)"
+    return 1
+  fi
+  out=$(cat "$ACCEPT_TMP/factoryctl-ledger-run.txt")
+  assert_contains "$out" "$coding_run" "factoryctl ledger --run output"
+  assert_contains "$out" "run_started" "factoryctl ledger --run output"
+  assert_contains "$out" "run_finished" "factoryctl ledger --run output"
+
+  if ! CONTROL_PLANE_DEV_AUTH_TOKEN="$DEV_TOKEN" "$FACTORYCTL_BIN" ledger \
+    --pr "agentarchdev/agentarch#$pr_pos" --url "$API" --limit 200 >"$ACCEPT_TMP/factoryctl-ledger-pr.txt" 2>"$ACCEPT_TMP/factoryctl-ledger-pr.err"; then
+    fail "factoryctl ledger --pr failed: $(head -c 200 "$ACCEPT_TMP/factoryctl-ledger-pr.err" 2>/dev/null || true)"
+    return 1
+  fi
+  out=$(cat "$ACCEPT_TMP/factoryctl-ledger-pr.txt")
+  assert_contains "$out" "rejection_recorded" "factoryctl ledger --pr output"
+
+  code=0
+  CONTROL_PLANE_DEV_AUTH_TOKEN="" "$FACTORYCTL_BIN" ledger --card "$coding_card" --url "$API" \
+    >"$ACCEPT_TMP/factoryctl-ledger-notoken.txt" 2>&1 || code=$?
+  assert_eq "$code" 1 "factoryctl ledger with an empty token env exit"
+}
+
+# check_attribution proves principal attribution from members.yaml and the
+# unknown/service fallback reasons across run read, runmeta, and ledger.
+check_attribution() {
+  section "Check 22 — member attribution in run read, runmeta, ledger, and unknown/service actors"
+  local coding_run="${CODING_RUN_ID:-}" code run_json record gate_card decisions
+  if [ -z "$coding_run" ]; then
+    fail "attribution check has no coding run id from check 18"
+    return 1
+  fi
+  code=$(curl -sS -o "$ACCEPT_TMP/attribution-run.json" -w '%{http_code}' \
+    "$API/v1/runs/$coding_run" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET coding run for attribution HTTP"
+  run_json=$(cat "$ACCEPT_TMP/attribution-run.json")
+  assert_eq "$(printf '%s' "$run_json" | jq -r '.requested_by.kind // empty')" member "run requested_by.kind"
+  assert_eq "$(printf '%s' "$run_json" | jq -r '.requested_by.id // empty')" member-acceptance "run requested_by.id"
+  assert_eq "$(printf '%s' "$run_json" | jq -r '.requested_by.login // empty')" acceptance "run requested_by.login"
+  assert_eq "$(printf '%s' "$run_json" | jq -r '.requested_by.resolution // empty')" member_login "run requested_by.resolution"
+  assert_eq "$(printf '%s' "$run_json" | jq -r '.compute // empty')" ephemeral "run compute"
+  assert_eq "$(printf '%s' "$run_json" | jq -r '.stage // empty')" "$CODING_STAGE_COLUMN" "run stage"
+  assert_eq "$(printf '%s' "$run_json" | jq -r '.role // empty')" "$CODING_ROLE" "run role"
+
+  local runmeta_name
+  runmeta_name=$(runmeta_configmap_name "$coding_run")
+  record=$(kubectl -n control-plane get configmap "$runmeta_name" -o jsonpath='{.data.record}' 2>/dev/null || true)
+  if [ -z "$record" ]; then
+    fail "runmeta ConfigMap $runmeta_name has no record for the coding run"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$record" | jq -r '.requested_by.kind // empty')" member "runmeta requested_by.kind"
+  assert_eq "$(printf '%s' "$record" | jq -r '.requested_by.id // empty')" member-acceptance "runmeta requested_by.id"
+  assert_eq "$(printf '%s' "$record" | jq -r '.requested_by.login // empty')" acceptance "runmeta requested_by.login"
+  assert_eq "$(printf '%s' "$record" | jq -r '.requested_by.resolution // empty')" member_login "runmeta requested_by.resolution"
+  assert_eq "$(printf '%s' "$record" | jq -r '.compute // empty')" ephemeral "runmeta compute"
+
+  # Ledger intake names the mapped member.
+  code=$(curl -sS -G -o "$ACCEPT_TMP/attribution-card-decisions.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$(card_workflow_id "$BOARD_CODING_ITEM")" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "GET coding card decisions for attribution HTTP"
+  local intake
+  intake=$(jq -c '[.entries[] | select(.kind == "intake_resolved")][0] // empty' "$ACCEPT_TMP/attribution-card-decisions.json")
+  if [ -z "$intake" ] || [ "$intake" = "null" ]; then
+    fail "coding card ledger has no intake_resolved entry"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$intake" | jq -r '.actor_kind // empty')" member "intake actor_kind"
+  assert_eq "$(printf '%s' "$intake" | jq -r '.actor_id // empty')" member-acceptance "intake actor_id"
+  assert_eq "$(printf '%s' "$intake" | jq -r '.actor_login // empty')" acceptance "intake actor_login"
+  assert_eq "$(printf '%s' "$intake" | jq -r '.actor_resolution // empty')" member_login "intake actor_resolution"
+
+  # An unmapped User and a Bot both surface their non-member reasons, and the
+  # gate refusals never answered a question.
+  gate_card=$(card_workflow_id "$BOARD_GATE_ITEM")
+  code=$(curl -sS -G -o "$ACCEPT_TMP/attribution-gate-decisions.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$gate_card" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "GET gate card decisions for attribution HTTP"
+  decisions=$(cat "$ACCEPT_TMP/attribution-gate-decisions.json")
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "answer_recorded")] | length')" 0 \
+    "gate card ledger has no answer_recorded"
+  local stranger bot
+  stranger=$(printf '%s' "$decisions" | jq -c '[.entries[] | select(.kind == "gate_refused" and .actor_login == "mallory")][0] // empty')
+  bot=$(printf '%s' "$decisions" | jq -c '[.entries[] | select(.kind == "gate_refused" and .actor_login == "dependabot[bot]")][0] // empty')
+  if [ -z "$stranger" ] || [ "$stranger" = "null" ] || [ -z "$bot" ] || [ "$bot" = "null" ]; then
+    fail "gate ledger is missing the unmapped user or bot gate_refused entry"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$stranger" | jq -r '.actor_kind // empty')" workspace "unmapped user actor_kind"
+  assert_eq "$(printf '%s' "$stranger" | jq -r '.actor_id // empty')" "$WORKSPACE_ID" "unmapped user actor_id"
+  assert_eq "$(printf '%s' "$stranger" | jq -r '.actor_login // empty')" mallory "unmapped user actor_login"
+  assert_eq "$(printf '%s' "$stranger" | jq -r '.actor_resolution // empty')" unknown_user "unmapped user actor_resolution"
+  assert_eq "$(printf '%s' "$bot" | jq -r '.actor_kind // empty')" service "bot actor_kind"
+  assert_eq "$(printf '%s' "$bot" | jq -r '.actor_id // empty')" "bot:dependabot[bot]" "bot actor_id"
+  assert_eq "$(printf '%s' "$bot" | jq -r '.actor_login // empty')" "dependabot[bot]" "bot actor_login"
+  assert_eq "$(printf '%s' "$bot" | jq -r '.actor_resolution // empty')" non_user_actor "bot actor_resolution"
+}
+
+# check_questions proves an ask decision posts one question comment and parks,
+# a signed /answer records option/reason/member once, resumes to noop, a
+# duplicate delivery adds none, a second answer is refused, and a gate move
+# neither records nor clears the answer.
+check_questions() {
+  section "Check 23 — leader question, signed /answer, resume, dedupe, refusal, and gate separation"
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
+  ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
+  ensure_forward gateway agentgateway-system agentgateway "$GATEWAY_PORT:80" gateway || true
+  local leader_file="$ACCEPT_TMP/factory/$WORKSPACE_ID/agents/$LEAD_AGENT.yaml"
+  local backup="$ACCEPT_TMP/leader-agent-plan.yaml"
+  local before_version new_version code state signature answer_sig answer_delivery card_key decision
+  local validate_log="$ACCEPT_TMP/check23-validate.log" validate_code=0
+
+  cp "$leader_file" "$backup"
+  LEADER_AGENT_BACKUP="$backup"
+  before_version=$(config_pointer_version "$WORKSPACE_ID")
+  cat >"$leader_file" <<'EOF'
+agent: agent-lead-acceptance
+runtime: stub-shell
+model: deepseek-flash
+instructions: |
+  If the brief's prior_answers is empty, return exactly this JSON decision and
+  nothing else, with no code fence and no prose:
+  {"kind":"ask","reason":"The card needs a person's choice.","question":{"prompt":"Which path should the card take?","options":[{"id":"fast","label":"Fast path","detail":"Take the small change."},{"id":"safe","label":"Safe path","detail":"Take the slower path."}],"allow_other":true}}
+  If the brief's prior_answers is not empty, return exactly this JSON decision
+  and nothing else, with no code fence and no prose:
+  {"kind":"noop","reason":"The answer resolves the question and no further work is needed."}
+EOF
+  validate_code=0
+  "$FACTORYCTL_BIN" validate --source "$ACCEPT_TMP/factory" >"$validate_log" 2>&1 || validate_code=$?
+  if [ "$validate_code" -ne 0 ]; then
+    fail "ask leader fixture did not validate"
+    tail -n 20 "$validate_log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  pass "ask leader fixture validates"
+  if ! wait_factory_version "$WORKSPACE_ID" "$before_version" 60; then
+    fail "watcher did not publish the ask leader snapshot"
+    return 1
+  fi
+  new_version=$(config_pointer_version "$WORKSPACE_ID")
+  if ! wait_boardroute_snapshot "$new_version" 120; then
+    fail "board-route index did not serve the ask leader snapshot"
+    return 1
+  fi
+
+  retire_card "$BOARD_QUESTION_ITEM"
+  start_card_stub "$BOARD_QUESTION_ITEM" question || return 1
+  card_key=$(card_workflow_id "$BOARD_QUESTION_ITEM")
+  code=$(deliver_move "$BOARD_QUESTION_ITEM" "Todo" "Todo" "stranger" "User" question-ask)
+  assert_eq "$code" 202 "question card delivery HTTP"
+  if ! wait_card_state "$BOARD_QUESTION_ITEM" \
+    'select(.waiting_question == "q-1") | .waiting_question' 120; then
+    fail "leader ask did not park the card on WaitingQuestion q-1"
+    detail "$(printf '%s' "${CARD_STATE:-}" | head -c 400)"
+    return 1
+  fi
+  state=$CARD_STATE
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions | length')" 1 "card question count"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].id')" q-1 "question id"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].prompt')" "Which path should the card take?" "question prompt"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].options | length')" 2 "question option count"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].options[0].id')" fast "question first option"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].options[1].id')" safe "question second option"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].allow_other // false')" true "question allow_other"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs a leader ask starts"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate // "none"')" none "gate while waiting on a question"
+
+  if ! wait_board_comment_text "### Question q-1" 60; then
+    fail "board stub shows no question comment"
+    return 1
+  fi
+  local comments
+  comments=$(board_state | jq -r '.comments | join("\n")')
+  assert_contains "$comments" "Which path should the card take?" "question comment"
+  assert_contains "$comments" '`fast`' "question comment"
+  assert_contains "$comments" '`safe`' "question comment"
+  assert_contains "$comments" '/answer q-1 other <reason>' "question comment"
+
+  # A signed issue_comment /answer records option other with a reason, posts a
+  # confirmation naming the member, and resumes the same leader stage to noop.
+  issue_comment_payload "$ACCEPT_TMP/question-answer.json" "$BOARD_QUESTION_ITEM" \
+    "/answer q-1 other Because the slower path is safer" "alice" "User" "9001"
+  signature=$(sign_webhook_body "$ACCEPT_TMP/question-answer.json")
+  answer_delivery="delivery-$ACCEPT_STAMP-question-answer"
+  code=$(post_board_delivery "$ACCEPT_TMP/question-answer.json" "$signature" "$answer_delivery" \
+    "$ACCEPT_TMP/hook-question-answer.json" issue_comment)
+  assert_eq "$code" 202 "signed /answer issue_comment HTTP"
+  if ! wait_card_state "$BOARD_QUESTION_ITEM" \
+    'select(.questions[0].answer.option_id == "other" and ((.turns | length) >= 2) and .turns[1].outcome == "noop") | .turns[1].outcome' 150; then
+    fail "answer did not resume the leader to a noop turn"
+    detail "$(printf '%s' "${CARD_STATE:-}" | jq -c '{questions, waiting_question, turns}' 2>/dev/null | head -c 500 || true)"
+    return 1
+  fi
+  state=$CARD_STATE
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.option_id')" other "answer option"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.reason')" "Because the slower path is safer" "answer reason"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.principal.kind')" member "answer principal kind"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.principal.id')" member-alice "answer principal id"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.principal.login')" alice "answer principal login"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.principal.resolution')" member_login "answer principal resolution"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.comment_id')" "9001" "answer comment id"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.delivery_id')" "$answer_delivery" "answer delivery id"
+  assert_eq "$(printf '%s' "$state" | jq -r '.waiting_question // ""')" "" "waiting question cleared"
+  assert_eq "$(printf '%s' "$state" | jq -r '.turns[0].outcome')" asked "first turn outcome"
+  assert_eq "$(printf '%s' "$state" | jq -r '.turns[1].outcome')" noop "resumed turn outcome"
+  assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "approvals after an answer"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 0 "runs after an answer"
+
+  if ! wait_board_comment_text "Recorded answer to question" 60; then
+    fail "board stub shows no answer confirmation comment"
+    return 1
+  fi
+  comments=$(board_state | jq -r '.comments | join("\n")')
+  assert_contains "$comments" 'Recorded answer to question `q-1`: `other`' "answer confirmation"
+  assert_contains "$comments" "Because the slower path is safer" "answer confirmation"
+  assert_contains "$comments" "Answered by alice (member-alice)" "answer confirmation"
+  assert_contains "$comments" "does not approve any gate or move the card" "answer confirmation"
+
+  # The ledger has exactly one question_asked and one answer_recorded with the
+  # chosen option, reason, principal, and delivery.
+  code=$(curl -sS -G -o "$ACCEPT_TMP/question-decisions.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$card_key" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "GET question card decisions HTTP"
+  assert_eq "$(jq -r '[.entries[] | select(.kind == "question_asked")] | length' "$ACCEPT_TMP/question-decisions.json")" 1 \
+    "question_asked ledger count"
+  assert_eq "$(jq -r '[.entries[] | select(.kind == "answer_recorded")] | length' "$ACCEPT_TMP/question-decisions.json")" 1 \
+    "answer_recorded ledger count"
+  decision=$(jq -c '[.entries[] | select(.kind == "answer_recorded")][0]' "$ACCEPT_TMP/question-decisions.json")
+  assert_eq "$(printf '%s' "$decision" | jq -r '.actor_kind')" member "answer ledger actor_kind"
+  assert_eq "$(printf '%s' "$decision" | jq -r '.actor_id')" member-alice "answer ledger actor_id"
+  assert_eq "$(printf '%s' "$decision" | jq -r '.source_delivery_id')" "$answer_delivery" "answer ledger delivery"
+  assert_eq "$(printf '%s' "$decision" | jq -r '.outcome.option_id')" other "answer ledger option"
+  assert_eq "$(printf '%s' "$decision" | jq -r '.outcome.reason')" "Because the slower path is safer" "answer ledger reason"
+  assert_eq "$(printf '%s' "$decision" | jq -r '.outcome.principal.id')" member-alice "answer ledger principal"
+  assert_eq "$(jq -r '[.entries[] | select(.kind == "approval_recorded")] | length' "$ACCEPT_TMP/question-decisions.json")" 0 \
+    "answer ledger approval count"
+
+  # Replaying the same delivery adds no answer comment and no ledger entry.
+  code=$(post_board_delivery "$ACCEPT_TMP/question-answer.json" "$signature" "$answer_delivery" \
+    "$ACCEPT_TMP/hook-question-answer-replay.json" issue_comment)
+  assert_eq "$code" 202 "replayed /answer delivery HTTP"
+  sleep 2
+  assert_eq "$(board_state | jq -r '[.comments[] | select(contains("Recorded answer to question"))] | length')" 1 \
+    "answer confirmation count after replay"
+  state=$(card_state "$BOARD_QUESTION_ITEM")
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.option_id')" other "answer after replay"
+  assert_eq "$(printf '%s' "$state" | jq -r '.turns | length')" 2 "leader turns after replay"
+
+  # A second answer to the same question is refused and leaves the first
+  # answer in place.
+  issue_comment_payload "$ACCEPT_TMP/question-answer-again.json" "$BOARD_QUESTION_ITEM" \
+    "/answer q-1 fast" "alice" "User" "9002"
+  answer_sig=$(sign_webhook_body "$ACCEPT_TMP/question-answer-again.json")
+  code=$(post_board_delivery "$ACCEPT_TMP/question-answer-again.json" "$answer_sig" \
+    "delivery-$ACCEPT_STAMP-question-answer-again" \
+    "$ACCEPT_TMP/hook-question-answer-again.json" issue_comment)
+  assert_eq "$code" 202 "second /answer issue_comment HTTP"
+  if ! wait_board_comment_text "already answered" 60; then
+    fail "second answer to the same question posted no refusal comment"
+    return 1
+  fi
+  state=$(card_state "$BOARD_QUESTION_ITEM")
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.option_id')" other "answer after refused second answer"
+  code=$(curl -sS -G -o "$ACCEPT_TMP/question-decisions-after.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$card_key" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "GET question card decisions after refusal HTTP"
+  assert_eq "$(jq -r '[.entries[] | select(.kind == "answer_recorded")] | length' "$ACCEPT_TMP/question-decisions-after.json")" 1 \
+    "answer_recorded ledger count after second answer"
+
+  # A gate park after the answer neither rewrites the answer nor records an
+  # approval; the ledger has no answer_recorded before this park either.
+  code=$(deliver_move "$BOARD_QUESTION_ITEM" "Todo" "$BOARD_SUCCESS_COLUMN" "acceptance" "User" question-gate)
+  assert_eq "$code" 202 "question card gate park delivery HTTP"
+  if ! wait_card_state "$BOARD_QUESTION_ITEM" '.gate.column // empty' 120; then
+    fail "question card did not park at the gate"
+    return 1
+  fi
+  state=$CARD_STATE
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column')" "$BOARD_SUCCESS_COLUMN" "question card gate column"
+  assert_eq "$(printf '%s' "$state" | jq -r '.questions[0].answer.option_id')" other "answer survives a gate park"
+  assert_eq "$(printf '%s' "$state" | jq -r '.approvals | length')" 0 "gate park records no approval"
+  code=$(curl -sS -G -o "$ACCEPT_TMP/question-decisions-gate.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$card_key" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "GET question card decisions after gate park HTTP"
+  assert_eq "$(jq -r '[.entries[] | select(.kind == "approval_recorded")] | length' "$ACCEPT_TMP/question-decisions-gate.json")" 0 \
+    "gate park ledger approval count"
+  assert_eq "$(jq -r '[.entries[] | select(.kind == "answer_recorded")] | length' "$ACCEPT_TMP/question-decisions-gate.json")" 1 \
+    "gate park did not add an answer"
+  retire_card "$BOARD_QUESTION_ITEM"
+
+  # Restore the plan prompt and wait for the watcher and board route to serve
+  # it, so the temporary edit does not outlive its check.
+  before_version=$(config_pointer_version "$WORKSPACE_ID")
+  cp "$backup" "$leader_file"
+  validate_code=0
+  "$FACTORYCTL_BIN" validate --source "$ACCEPT_TMP/factory" >"$validate_log" 2>&1 || validate_code=$?
+  if [ "$validate_code" -ne 0 ]; then
+    fail "restored leader fixture did not validate"
+    return 1
+  fi
+  if ! wait_factory_version "$WORKSPACE_ID" "$before_version" 60; then
+    fail "watcher did not restore the plan leader snapshot"
+    return 1
+  fi
+  new_version=$(config_pointer_version "$WORKSPACE_ID")
+  if ! wait_boardroute_snapshot "$new_version" 120; then
+    fail "board-route index did not serve the restored leader snapshot"
+    return 1
+  fi
+  LEADER_AGENT_BACKUP=""
+  pass "ws-acceptance restored the plan leader prompt"
+}
+
+# check_compute_validation proves the strict runtime.yaml compute block through
+# the shared validator and that an ephemeral workspace records the mode.
+check_compute_validation() {
+  section "Check 24 — strict compute configuration and ephemeral pinning"
+  local root="$ACCEPT_TMP/factory" bad="$ACCEPT_TMP/compute-bad" code out
+  if ! "$FACTORYCTL_BIN" validate --source "$root" >"$ACCEPT_TMP/compute-valid.log" 2>&1; then
+    fail "factoryctl validate rejected the acceptance tree with compute: ephemeral"
+    tail -n 20 "$ACCEPT_TMP/compute-valid.log" | sed 's/^/    /' | tee -a "$ACCEPT_TRANSCRIPT" || true
+    return 1
+  fi
+  pass "factoryctl validate accepts compute.mode: ephemeral"
+
+  rm -rf "$bad"
+  cp -R "$ACCEPT_ROOT/factory" "$bad"
+  cat >"$bad/ws-acceptance/runtime.yaml" <<'EOF'
+compute:
+  mode: persistent
+EOF
+  code=0
+  out=$("$FACTORYCTL_BIN" validate --source "$bad" 2>&1) || code=$?
+  if [ "$code" -ne 0 ]; then
+    pass "validator rejected compute.mode: persistent (exit $code)"
+  else
+    fail "validator accepted compute.mode: persistent"
+  fi
+  assert_contains "$out" "ws-acceptance/runtime.yaml" "persistent error file"
+  assert_contains "$out" "compute.mode" "persistent error field"
+  assert_contains "$out" "persistent compute is not supported in this slice" "persistent error slice limit"
+  assert_contains "$out" 'ephemeral' "persistent error supported mode"
+  note "persistent error: $(printf '%s' "$out" | head -n 1)"
+
+  cat >"$bad/ws-acceptance/runtime.yaml" <<'EOF'
+compute:
+  mode: ephemeral
+  backend: local
+EOF
+  code=0
+  out=$("$FACTORYCTL_BIN" validate --source "$bad" 2>&1) || code=$?
+  if [ "$code" -ne 0 ]; then
+    pass "validator rejected an unknown compute field (exit $code)"
+  else
+    fail "validator accepted an unknown compute field"
+  fi
+  assert_contains "$out" "ws-acceptance/runtime.yaml" "unknown field error file"
+  assert_contains "$out" "compute.backend" "unknown field error field"
+  assert_contains "$out" "not found" "unknown field error reason"
+  note "unknown compute field error: $(printf '%s' "$out" | head -n 1)"
+}
+
+# check_verify_configuration proves the verify catalogue bundle, agent, stage,
+# destination edges, and runtime image pin validate through the shared loader.
+# It does not start a verify pod: no published verify image digest exists yet,
+# so factory/catalog.yaml deliberately carries no verify bundle. The exact
+# publish/pin step is in docs/team-config.md and the completion report.
+check_verify_configuration() {
+  section "Check 25 — verify configuration fixture validation (cluster verify pod skipped: no published digest)"
+  local root="$ACCEPT_TMP/verify-fixture" bad="$ACCEPT_TMP/verify-fixture-bad"
+  local digest="ghcr.io/agentarchdev/agentarch/verify-runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  local code out
+  rm -rf "$root" "$bad"
+  cp -R "$ACCEPT_ROOT/factory" "$root"
+  python3 - "$root/catalog.yaml" "$digest" <<'PY'
+import sys
+path, image = sys.argv[1:3]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+block = f"""  verify:
+    kind: verify
+    image: {image}
+    default_model: deepseek-chat
+    models:
+      - deepseek-flash
+      - deepseek-chat
+    skills:
+      - go-testing
+    checks:
+      - go test ./...
+    max_execution_seconds: 900
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+        ephemeral-storage: 2Gi
+"""
+marker = "\nmodels:"
+if marker not in text:
+    raise SystemExit("catalog.yaml has no models section")
+index = text.index(marker)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text[:index] + "\n" + block + text[index:])
+PY
+  cat >"$root/ws-acceptance/runtime.yaml" <<EOF
+images:
+  verify: $digest
+compute:
+  mode: ephemeral
+EOF
+  cat >"$root/ws-acceptance/agents/agent-verifier-fixture.yaml" <<'EOF'
+agent: agent-verifier-fixture
+runtime: verify
+model: deepseek-chat
+instructions: |
+  Review the change independently and verify it without editing it.
+EOF
+  cat >"$root/ws-acceptance/squad.yaml" <<'EOF'
+leader: agent-acceptance
+members:
+  - role: writer
+    agent: agent-acceptance
+  - role: verifier
+    agent: agent-verifier-fixture
+stages:
+  - column: Coding
+    action: agent
+    role: writer
+    on_success: Verify
+    on_failure: Blocked
+  - column: Verify
+    action: verify
+    role: verifier
+    on_success: Review
+    on_failure: Blocked
+  - column: Blocked
+    action: agent
+    role: writer
+  - column: Review
+    action: human
+    approvers:
+      - alice
+EOF
+  code=0
+  out=$("$FACTORYCTL_BIN" validate --source "$root" --allowed-registries ghcr.io 2>&1) || code=$?
+  if [ "$code" -eq 0 ]; then
+    pass "verify fixture validates with a verify bundle, agent, stage, edges, and digest pin"
+  else
+    fail "verify fixture did not validate"
+    detail "$(printf '%s' "$out" | head -c 500)"
+    return 1
+  fi
+
+  cp -R "$root" "$bad"
+  python3 - "$bad/ws-acceptance/squad.yaml" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+old = "  - column: Verify\n    action: verify\n    role: verifier"
+new = "  - column: Verify\n    action: verify\n    role: writer"
+if old not in text:
+    raise SystemExit("verify stage missing from fixture")
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text.replace(old, new, 1))
+PY
+  code=0
+  out=$("$FACTORYCTL_BIN" validate --source "$bad" --allowed-registries ghcr.io 2>&1) || code=$?
+  if [ "$code" -ne 0 ]; then
+    pass "validator rejected a verify stage bound to a non-verify agent (exit $code)"
+  else
+    fail "validator accepted a verify stage bound to a non-verify agent"
+  fi
+  assert_contains "$out" "squad.yaml" "verify binding error file"
+  assert_contains "$out" "not a verify bundle" "verify binding error reason"
+  note "verify binding error: $(printf '%s' "$out" | head -n 1)"
+  note "cluster verify pod run skipped: no digest-pinned verify image is published in factory/catalog.yaml; this fixture uses a clearly fake test digest and never starts a pod"
+}
+
+preflight || finish
 preflight || finish
 if ! check_create; then
   finish
@@ -4738,4 +5685,10 @@ check_pull_rejections || true
 check_lesson_turn || true
 check_lesson_snapshot || true
 check_boundaries || true
+check_claim_and_fence || true
+check_ledger_read || true
+check_attribution || true
+check_questions || true
+check_compute_validation || true
+check_verify_configuration || true
 finish

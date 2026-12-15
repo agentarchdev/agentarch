@@ -32,6 +32,10 @@ type SnapshotAgent struct {
 	MaxExecutionSeconds int        `json:"max_execution_seconds,omitempty"`
 	Resources           *Resources `json:"resources,omitempty"`
 	Env                 []EnvVar   `json:"env,omitempty"`
+	// Checks are the verify bundle's platform-owned commands. They are part of
+	// the digest so changing what a verifier runs is a new configuration
+	// version.
+	Checks []string `json:"checks,omitempty"`
 }
 
 // Snapshot is one immutable configuration version of one workspace.
@@ -55,7 +59,13 @@ type Snapshot struct {
 	Squad *Squad
 	// Lessons are the workspace's lessons, sorted by id, with each file digest.
 	// Nil keeps today's behavior and the snapshot digest.
-	Lessons    []lesson.Lesson
+	Lessons []lesson.Lesson
+	// Members is the workspace's optional people directory from members.yaml.
+	// Nil keeps today's behavior and the snapshot digest.
+	Members *MemberDirectory
+	// Compute is the workspace's optional runtime.yaml compute block. Nil is
+	// an old snapshot and reads as ephemeral.
+	Compute    *Compute
 	Agents     map[string]SnapshotAgent
 	Provenance Provenance
 	// MCPServers are the workspace's declared MCP endpoints, as mcp.yaml
@@ -108,6 +118,18 @@ func (s Snapshot) RoleForAgent(agent string) string {
 // before kinds existed has an empty kind and is a shell run.
 func (a SnapshotAgent) Coding() bool { return a.Kind == KindCoding }
 
+// Verify reports whether the agent runs the read-only verification runner.
+func (a SnapshotAgent) Verify() bool { return a.Kind == KindVerify }
+
+// ComputeMode is the effective compute mode: a snapshot without a compute
+// block is ephemeral, matching the behavior before the block existed.
+func (s Snapshot) ComputeMode() string {
+	if s.Compute != nil && strings.TrimSpace(s.Compute.Mode) != "" {
+		return strings.TrimSpace(s.Compute.Mode)
+	}
+	return ComputeModeEphemeral
+}
+
 // payload is the canonical form the digest covers. Agents are sorted, so file
 // order and map iteration cannot change a version.
 type snapshotPayload struct {
@@ -127,6 +149,11 @@ type snapshotPayload struct {
 	// a lesson file, including a comment-only edit, publishes a new immutable
 	// snapshot version and a new read-back digest.
 	Lessons []lesson.Lesson `json:"lessons,omitempty"`
+	// Members is nil when the workspace declares no members.yaml, so an
+	// untouched tree keeps the digest it had before the directory existed.
+	Members *MemberDirectory `json:"members,omitempty"`
+	// Compute is nil unless runtime.yaml declares it, preserving old digests.
+	Compute *Compute `json:"compute,omitempty"`
 }
 
 // BuildSnapshot resolves one workspace into a deterministic, versioned
@@ -146,6 +173,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 			MaxExecutionSeconds: agent.MaxExecutionSeconds,
 			Resources:           agent.Resources,
 			Env:                 agent.Bundle.Env,
+			Checks:              append([]string(nil), agent.Bundle.Checks...),
 		})
 	}
 	sort.Slice(agents, func(i, j int) bool { return agents[i].Name < agents[j].Name })
@@ -160,6 +188,8 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Skills:     skillDigests,
 		MCPServers: workspace.MCPServers,
 		Lessons:    lessons,
+		Members:    workspace.Members,
+		Compute:    workspace.Compute,
 	})
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("canonicalise workspace %q: %w", workspace.Name, err)
@@ -174,6 +204,8 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Settings:   workspace.Settings,
 		Squad:      workspace.Squad,
 		Lessons:    lessons,
+		Members:    workspace.Members,
+		Compute:    workspace.Compute,
 		Agents:     make(map[string]SnapshotAgent, len(agents)),
 		MCPServers: workspace.MCPServers,
 	}
@@ -259,6 +291,20 @@ func (s Snapshot) data() (map[string]string, error) {
 			return nil, fmt.Errorf("encode workspace %q lessons: %w", s.Workspace, err)
 		}
 		data[DataLessons] = string(lessons)
+	}
+	if s.Members != nil {
+		members, err := json.Marshal(s.Members)
+		if err != nil {
+			return nil, fmt.Errorf("encode workspace %q members: %w", s.Workspace, err)
+		}
+		data[DataMembers] = string(members)
+	}
+	if s.Compute != nil {
+		compute, err := json.Marshal(s.Compute)
+		if err != nil {
+			return nil, fmt.Errorf("encode workspace %q compute: %w", s.Workspace, err)
+		}
+		data[DataCompute] = string(compute)
 	}
 	return data, nil
 }

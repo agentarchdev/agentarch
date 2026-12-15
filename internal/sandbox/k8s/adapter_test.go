@@ -1063,6 +1063,27 @@ func TestRunEnvUsesDefaultNoProxy(t *testing.T) {
 	}
 }
 
+// Verify runs receive the platform-configured checks as a JSON list; coding
+// runs never receive the verify-only variable even if a request carries it.
+func TestRunEnvInjectsVerifyChecksOnlyForVerifyRuns(t *testing.T) {
+	adapter := newTestAdapter(t, newFakeClient(t, templateObject()))
+	req := testRequest()
+	req.Kind = "verify"
+	req.Checks = []string{"make verify", "go test ./..."}
+	env := envMap(adapter.runEnv("run-"+testRunID, req))
+	want, _ := json.Marshal(req.Checks)
+	if got := env[envVerifyChecks]; got != string(want) {
+		t.Fatalf("%s = %q, want %q", envVerifyChecks, got, want)
+	}
+
+	coding := testRequest()
+	coding.Kind = "coding"
+	coding.Checks = []string{"go test ./..."}
+	if got, found := envMap(adapter.runEnv("run-"+testRunID, coding))[envVerifyChecks]; found {
+		t.Fatalf("coding run received %s = %q, want none", envVerifyChecks, got)
+	}
+}
+
 // envMap flattens a pod env list into name -> literal value. Secret-backed
 // entries have no value and are skipped.
 func envMap(entries []map[string]any) map[string]string {

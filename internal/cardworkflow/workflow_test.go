@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/sdk/testsuite"
 
 	"github.com/agentarchdev/agentarch/internal/board"
+	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -38,6 +39,10 @@ func (f *fakeRecorder) Record(_ context.Context, id string) (bool, error) {
 	return true, nil
 }
 
+func (f *fakeRecorder) RecordIntake(_ context.Context, intake delivery.Intake) (bool, error) {
+	return f.Record(context.Background(), intake.DeliveryID)
+}
+
 func (f *fakeRecorder) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -55,6 +60,11 @@ func (f *fakeRecorder) Handled(_ context.Context, id string) (bool, error) {
 type alreadyRecorded struct{ calls int }
 
 func (f *alreadyRecorded) Record(context.Context, string) (bool, error) {
+	f.calls++
+	return false, nil
+}
+
+func (f *alreadyRecorded) RecordIntake(context.Context, delivery.Intake) (bool, error) {
 	f.calls++
 	return false, nil
 }
@@ -132,13 +142,14 @@ func (f *fakeCreator) count() int {
 }
 
 type fakeBoard struct {
-	mu       sync.Mutex
-	comments []string
-	resolved []string
+	mu        sync.Mutex
+	comments  []string
+	resolved  []string
+	contentID string
 }
 
 func (f *fakeBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
-	return board.Item{}, errors.New("fakeBoard: Read is not used")
+	return board.Item{ContentID: f.contentID}, nil
 }
 
 func (f *fakeBoard) Move(context.Context, board.ItemRef, string) error {

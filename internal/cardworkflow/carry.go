@@ -30,6 +30,7 @@ func carryInput(in Input, state CardState) Input {
 	// empty, so writing the decision into the state cannot diverge from it. The
 	// card is gated from this execution on.
 	carried.GatePatch = 1
+	carried.ClaimPatch = 1
 	next := in
 	next.State = &carried
 	return next

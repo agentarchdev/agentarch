@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/agentarchdev/agentarch/internal/credscan"
+	"github.com/agentarchdev/agentarch/internal/principal"
 )
 
 // Object naming and labels. The name is derived from the run id, so the only
@@ -73,29 +74,42 @@ type CardRef struct {
 	URL      string `json:"url,omitempty"`
 }
 
+// PullRequestRef is the pull request a verify run targets.
+type PullRequestRef struct {
+	URL        string `json:"url,omitempty"`
+	Number     int    `json:"number,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	HeadCommit string `json:"head_commit,omitempty"`
+}
+
 // Record is the non-secret metadata of one run.
 type Record struct {
-	RunID         string    `json:"run_id"`
-	Workspace     string    `json:"workspace"`
-	Repository    string    `json:"repository,omitempty"`
-	Agent         string    `json:"agent,omitempty"`
-	Model         string    `json:"model,omitempty"`
-	Stage         string    `json:"stage,omitempty"`
-	Role          string    `json:"role,omitempty"`
-	ClaimID       string    `json:"claim_id,omitempty"`
-	Attempt       int       `json:"attempt,omitempty"`
-	Parent        string    `json:"parent,omitempty"`
-	CardProvider  string    `json:"card_provider,omitempty"`
-	CardProject   string    `json:"card_project,omitempty"`
-	CardItem      string    `json:"card_item,omitempty"`
-	CardURL       string    `json:"card_url,omitempty"`
-	ConfigVersion string    `json:"config_version,omitempty"`
-	BudgetUSD     float64   `json:"budget_usd,omitempty"`
-	PlanSummary   string    `json:"plan_summary,omitempty"`
-	TaskTitles    []string  `json:"task_titles,omitempty"`
-	BriefDigest   string    `json:"brief_digest,omitempty"`
-	TurnReason    string    `json:"turn_reason,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
+	RunID             string              `json:"run_id"`
+	Workspace         string              `json:"workspace"`
+	Repository        string              `json:"repository,omitempty"`
+	Agent             string              `json:"agent,omitempty"`
+	Model             string              `json:"model,omitempty"`
+	Stage             string              `json:"stage,omitempty"`
+	Role              string              `json:"role,omitempty"`
+	ClaimID           string              `json:"claim_id,omitempty"`
+	Attempt           int                 `json:"attempt,omitempty"`
+	Parent            string              `json:"parent,omitempty"`
+	CardProvider      string              `json:"card_provider,omitempty"`
+	CardProject       string              `json:"card_project,omitempty"`
+	CardItem          string              `json:"card_item,omitempty"`
+	CardURL           string              `json:"card_url,omitempty"`
+	ConfigVersion     string              `json:"config_version,omitempty"`
+	Compute           string              `json:"compute,omitempty"`
+	TargetRunID       string              `json:"target_run_id,omitempty"`
+	TargetCommit      string              `json:"target_commit,omitempty"`
+	TargetPullRequest *PullRequestRef     `json:"target_pull_request,omitempty"`
+	BudgetUSD         float64             `json:"budget_usd,omitempty"`
+	PlanSummary       string              `json:"plan_summary,omitempty"`
+	TaskTitles        []string            `json:"task_titles,omitempty"`
+	BriefDigest       string              `json:"brief_digest,omitempty"`
+	TurnReason        string              `json:"turn_reason,omitempty"`
+	RequestedBy       principal.Principal `json:"requested_by,omitzero"`
+	CreatedAt         time.Time           `json:"created_at"`
 }
 
 // Card returns the record's card reference.
@@ -131,6 +145,9 @@ func (r Record) Validate() error {
 		{"card_item", r.CardItem, 256},
 		{"card_url", r.CardURL, 1024},
 		{"config_version", r.ConfigVersion, 256},
+		{"compute", r.Compute, 64},
+		{"target_run_id", r.TargetRunID, 128},
+		{"target_commit", r.TargetCommit, 128},
 	} {
 		if err := checkText(field.name, field.value, field.max); err != nil {
 			return err
@@ -153,6 +170,39 @@ func (r Record) Validate() error {
 	}
 	if err := checkRunes("brief_digest", r.BriefDigest, MaxBriefDigestChars); err != nil {
 		return err
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+		max   int
+	}{
+		{"requested_by.kind", r.RequestedBy.Kind, 64},
+		{"requested_by.id", r.RequestedBy.ID, 128},
+		{"requested_by.login", r.RequestedBy.Login, 128},
+		{"requested_by.actor_type", r.RequestedBy.ActorType, 64},
+		{"requested_by.resolution", r.RequestedBy.Resolution, 64},
+	} {
+		if err := checkText(field.name, field.value, field.max); err != nil {
+			return err
+		}
+	}
+	if r.TargetPullRequest != nil {
+		for _, field := range []struct {
+			name  string
+			value string
+			max   int
+		}{
+			{"target_pull_request.url", r.TargetPullRequest.URL, 1024},
+			{"target_pull_request.branch", r.TargetPullRequest.Branch, 256},
+			{"target_pull_request.head_commit", r.TargetPullRequest.HeadCommit, 128},
+		} {
+			if err := checkText(field.name, field.value, field.max); err != nil {
+				return err
+			}
+		}
+		if r.TargetPullRequest.Number < 0 {
+			return errors.New("runmeta: target_pull_request.number must not be negative")
+		}
 	}
 	if len(r.TaskTitles) > MaxTaskTitles {
 		return fmt.Errorf("runmeta: task_titles has %d entries, at most %d", len(r.TaskTitles), MaxTaskTitles)

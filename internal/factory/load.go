@@ -163,7 +163,11 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 			return []error{err}
 		}
 		workspace.RuntimeImages = raw.Images
-		return validateRuntimeImages(path, raw.Images, catalog, opts.AllowedRegistries)
+		workspace.Compute = raw.Compute
+		var runtimeErrs []error
+		runtimeErrs = append(runtimeErrs, validateRuntimeImages(path, raw.Images, catalog, opts.AllowedRegistries)...)
+		runtimeErrs = append(runtimeErrs, validateRuntimeCompute(path, raw.Compute)...)
+		return runtimeErrs
 	})
 
 	loadOptionalFile(filepath.Join(dir, "mcp.yaml"), &errs, func(path string) []error {
@@ -231,9 +235,13 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 
 	// The squad references agents, so it resolves after them. A workspace
 	// without squad.yaml keeps today's behavior: no column starts work.
-	agentNames := make(map[string]bool, len(workspace.Agents))
+	agentNames := make(map[string]string, len(workspace.Agents))
 	for _, agent := range workspace.Agents {
-		agentNames[agent.Name] = true
+		kind := agent.Kind
+		if kind == "" {
+			kind = KindShell
+		}
+		agentNames[agent.Name] = kind
 	}
 	loadOptionalFile(filepath.Join(dir, "squad.yaml"), &errs, func(path string) []error {
 		var raw squadFile
@@ -248,6 +256,19 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 		return nil
 	})
 
+	loadOptionalFile(filepath.Join(dir, "members.yaml"), &errs, func(path string) []error {
+		var raw membersFile
+		if err := decodeYAML(path, &raw); err != nil {
+			return []error{err}
+		}
+		directory, memberErrs := validateMembers(path, raw)
+		if len(memberErrs) > 0 {
+			return memberErrs
+		}
+		workspace.Members = &directory
+		return nil
+	})
+
 	// Lessons reference the squad's roles and columns, so they load after it.
 	lessons, lessonErrs := loadLessons(dir, name, workspace.Squad, opts.now())
 	workspace.Lessons = lessons
@@ -256,9 +277,9 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 }
 
 // checkWorkspaceEntries enforces the workspace shape: factory.yaml,
-// runtime.yaml, mcp.yaml, squad.yaml, agents/<agent>.yaml, skills/** and
-// lessons/<id>.yaml are the only files a workspace may hold. A typo'd file
-// name used to be ignored silently; now it fails review.
+// runtime.yaml, mcp.yaml, squad.yaml, members.yaml, agents/<agent>.yaml,
+// skills/** and lessons/<id>.yaml are the only files a workspace may hold. A
+// typo'd file name used to be ignored silently; now it fails review.
 func checkWorkspaceEntries(dir string) []error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -268,7 +289,7 @@ func checkWorkspaceEntries(dir string) []error {
 	for _, entry := range entries {
 		allowed := false
 		switch entry.Name() {
-		case "factory.yaml", "runtime.yaml", "mcp.yaml", "squad.yaml":
+		case "factory.yaml", "runtime.yaml", "mcp.yaml", "squad.yaml", "members.yaml":
 			allowed = !entry.IsDir()
 		case "agents", "skills", "lessons":
 			allowed = entry.IsDir()
@@ -277,7 +298,7 @@ func checkWorkspaceEntries(dir string) []error {
 			continue
 		}
 		errs = append(errs, fieldError(filepath.Join(dir, entry.Name()), "",
-			"is not a workspace file; a workspace holds factory.yaml, runtime.yaml, mcp.yaml, squad.yaml, agents/, skills/ and lessons/"))
+			"is not a workspace file; a workspace holds factory.yaml, runtime.yaml, mcp.yaml, squad.yaml, members.yaml, agents/, skills/ and lessons/"))
 	}
 	return errs
 }

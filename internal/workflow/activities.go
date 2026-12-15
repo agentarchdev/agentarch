@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -9,8 +10,10 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 
+	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/claims"
 	"github.com/agentarchdev/agentarch/internal/handoff"
+	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
@@ -29,6 +32,11 @@ type Activities struct {
 	Keys    litellm.Client
 	Store   runs.Store
 	Claims  claims.Signer
+	// CardClaims is the durable card claim store. Nil keeps pre-claim runs
+	// working with no fence check.
+	CardClaims cardclaim.Store
+	// Decisions is the append-only decision ledger. Nil discards decisions.
+	Decisions DecisionStore
 	// Handoff lands a finished run on its board card. Nil leaves board
 	// handoffs off, which is what a deployment without a board runs.
 	Handoff HandoffRunner
@@ -53,6 +61,37 @@ type Activities struct {
 	// Metrics records attempt counters and latencies. A nil Metrics records
 	// nothing.
 	Metrics *metrics.Metrics
+}
+
+// DecisionStore is the ledger seam the run workflow uses.
+type DecisionStore interface {
+	Append(ctx context.Context, entry ledger.Entry) (ledger.AppendResult, error)
+}
+
+// verifyCardFence checks the claim token before a fenced side effect. A stale
+// token is non-retryable: retrying cannot make the token current.
+func (a *Activities) verifyCardFence(ctx context.Context, cardKey, claimID string, token int64) error {
+	if a.CardClaims == nil || cardKey == "" || token == 0 {
+		return nil
+	}
+	if claimID == "" {
+		claimID = cardKey
+	}
+	// Holder identity is deliberately not required here: a card workflow
+	// claim is held by card:<claimID>, while a direct run claim is held by
+	// run:<runID>. The card, claim id, and fencing token still fence the write.
+	if _, err := a.CardClaims.Verify(ctx, cardclaim.VerifyRequest{
+		CardKey:      cardKey,
+		ClaimID:      claimID,
+		FencingToken: token,
+	}); err != nil {
+		if errors.Is(err, cardclaim.ErrStale) || errors.Is(err, cardclaim.ErrNotFound) || errors.Is(err, cardclaim.ErrInvalid) {
+			return temporal.NewNonRetryableApplicationError(
+				fmt.Sprintf("card claim %s is stale (token %d)", cardKey, token), "ClaimStale", err)
+		}
+		return err
+	}
+	return nil
 }
 
 // CreateRun creates the run's Sandbox. It signs the run claims here, so the
@@ -81,13 +120,18 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 	lifetime := in.Lifetime()
 	now := time.Now().UTC()
 	token, err := a.Claims.Sign(claims.Claims{
-		RunID:       in.RunID,
-		WorkspaceID: in.WorkspaceID,
-		ProjectID:   in.ProjectID,
-		SpecID:      in.SpecID,
-		Agent:       in.Agent,
-		IssuedAt:    now,
-		ExpiresAt:   now.Add(lifetime),
+		RunID:               in.RunID,
+		WorkspaceID:         in.WorkspaceID,
+		ProjectID:           in.ProjectID,
+		SpecID:              in.SpecID,
+		Agent:               in.Agent,
+		RequesterKind:       in.RequestedBy.Kind,
+		RequesterID:         in.RequestedBy.ID,
+		RequesterLogin:      in.RequestedBy.Login,
+		RequesterActorType:  in.RequestedBy.ActorType,
+		RequesterResolution: in.RequestedBy.Resolution,
+		IssuedAt:            now,
+		ExpiresAt:           now.Add(lifetime),
 	})
 	if err != nil {
 		return sandbox.RunRef{}, fmt.Errorf("sign claims for run %s: %w", in.RunID, err)
@@ -101,13 +145,19 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 	// it is minted here rather than at create: an unapproved run never holds
 	// one. The token goes into the run Secret, not workflow history.
 	gitToken := ""
-	if in.Definition.Coding() {
+	if in.Definition.Coding() || in.Definition.Verify() {
 		if a.GitTokens == nil {
 			return sandbox.RunRef{}, temporal.NewNonRetryableApplicationError(
-				"git access is not configured for coding runs", "GitTokenUnavailable", nil,
+				"git access is not configured for repository runs", "GitTokenUnavailable", nil,
 			)
 		}
-		token, err := a.GitTokens.Token(ctx, in.WorkspaceID, in.Repository)
+		mint := a.GitTokens.Token
+		if in.Definition.Verify() {
+			// A verifier only reads the target commit. It never gets the
+			// coding token, whose write permission could push or open a PR.
+			mint = a.GitTokens.ReadOnlyToken
+		}
+		token, err := mint(ctx, in.WorkspaceID, in.Repository)
 		if err != nil {
 			return sandbox.RunRef{}, temporal.NewNonRetryableApplicationError(
 				fmt.Sprintf("mint git token for workspace %q: %v", in.WorkspaceID, err),
@@ -119,6 +169,9 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 	lessons := in.Lessons
 	if len(lessons) == 0 {
 		lessons = in.Definition.Lessons
+	}
+	if err := a.verifyCardFence(ctx, in.CardKey, in.ClaimID, in.FencingToken); err != nil {
+		return sandbox.RunRef{}, err
 	}
 	started := time.Now()
 	ref, err := a.Runtime.Create(ctx, sandbox.RunRequest{
@@ -143,6 +196,11 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		CardTitle:       in.CardTitle,
 		CardURL:         in.CardURL,
 		Repository:      in.Repository,
+		TargetRunID:     in.TargetRunID,
+		TargetCommit:    in.TargetCommit,
+		TargetPRURL:     targetPRURL(in.TargetPullRequest),
+		TargetPRNumber:  targetPRNumber(in.TargetPullRequest),
+		Checks:          append([]string(nil), in.Definition.Checks...),
 		SkillsConfigMap: in.SkillsConfigMap,
 		MCPServers:      in.MCPServers,
 		Lessons:         append([]lesson.Selected(nil), lessons...),
@@ -417,6 +475,211 @@ func (a *Activities) ReadCard(ctx context.Context, req CardRequest) (Card, error
 // MaxCardBytes bounds the card body the platform copies into a run. It matches
 // the instructions cap: a truncated task would hide part of the request.
 const MaxCardBytes = 64 * 1024
+
+// LinkPullRequestRequest asks for one pull request to be linked under the
+// run's card claim. HeadCommit may be empty when the wrapper printed no
+// head-commit marker; an empty value is never fabricated.
+type LinkPullRequestRequest struct {
+	RunID        string
+	CardKey      string
+	ClaimID      string
+	FencingToken int64
+	Repo         string
+	Number       int64
+	URL          string
+	HeadCommit   string
+}
+
+// LinkPullRequest verifies the claim fence, then inserts the pull-request link
+// idempotently. A stale token refuses the link and records nothing.
+func (a *Activities) LinkPullRequest(ctx context.Context, req LinkPullRequestRequest) error {
+	if req.CardKey == "" || req.FencingToken == 0 || a.CardClaims == nil {
+		return nil
+	}
+	if req.Repo == "" || req.Number <= 0 || req.URL == "" {
+		return nil
+	}
+	if err := a.verifyCardFence(ctx, req.CardKey, req.ClaimID, req.FencingToken); err != nil {
+		return err
+	}
+	return a.CardClaims.LinkPullRequest(ctx, cardclaim.PullRequestLink{
+		CardKey:      req.CardKey,
+		ClaimID:      req.ClaimID,
+		FencingToken: req.FencingToken,
+		RunID:        req.RunID,
+		Repo:         req.Repo,
+		Number:       req.Number,
+		URL:          req.URL,
+		HeadCommit:   req.HeadCommit,
+	})
+}
+
+// EndClaimRun marks the run ended in claim_runs on every terminal path. It is
+// idempotent and best effort; an unknown run is left alone.
+func (a *Activities) EndClaimRun(ctx context.Context, runID string) error {
+	if a.CardClaims == nil || runID == "" {
+		return nil
+	}
+	return a.CardClaims.EndRun(ctx, runID)
+}
+
+func targetPRURL(pr *runs.PullRequest) string {
+	if pr == nil {
+		return ""
+	}
+	return pr.URL
+}
+
+func targetPRNumber(pr *runs.PullRequest) int {
+	if pr == nil {
+		return 0
+	}
+	return pr.Number
+}
+
+// VerificationRecordRequest is the structured verification ledger write.
+type VerificationRecordRequest struct {
+	OccurredAt        time.Time
+	RunID             string
+	CardKey           string
+	ClaimID           string
+	FencingToken      int64
+	CardProject       string
+	CardItem          string
+	TargetRunID       string
+	TargetCommit      string
+	PullRequestURL    string
+	PullRequestNumber int64
+	PullRequestRepo   string
+	VerifierAgent     string
+	VerifierModel     string
+	VerifierImage     string
+	Result            string
+	Findings          []byte
+}
+
+// RecordVerification appends verification_recorded with both implementer and
+// verifier identity, the exact checked commit, result and findings.
+func (a *Activities) RecordVerification(ctx context.Context, req VerificationRecordRequest) error {
+	if a.Decisions == nil {
+		return nil
+	}
+	if req.FencingToken != 0 {
+		if err := a.verifyCardFence(ctx, req.CardKey, req.ClaimID, req.FencingToken); err != nil {
+			return err
+		}
+	}
+	implementerModel, implementerImage := "", ""
+	if a.Store != nil && req.TargetRunID != "" {
+		if target, err := a.Store.Get(ctx, req.TargetRunID); err == nil {
+			implementerModel = target.Model
+			implementerImage = target.Definition.Image
+			if implementerModel == "" {
+				implementerModel = target.Definition.Model
+			}
+		}
+	}
+	outcome := map[string]any{
+		"target_run_id":     req.TargetRunID,
+		"verify_run_id":     req.RunID,
+		"target_commit":     req.TargetCommit,
+		"head_commit":       req.TargetCommit,
+		"implementer_model": implementerModel,
+		"implementer_image": implementerImage,
+		"verifier_agent":    req.VerifierAgent,
+		"verifier_model":    req.VerifierModel,
+		"verifier_image":    req.VerifierImage,
+		"result":            req.Result,
+	}
+	if len(req.Findings) > 0 {
+		outcome["findings"] = json.RawMessage(req.Findings)
+	}
+	occurred := req.OccurredAt.UTC()
+	if occurred.IsZero() {
+		occurred = time.Now().UTC()
+	}
+	_, err := a.Decisions.Append(ctx, ledger.Entry{
+		ID:                "verification:" + req.RunID,
+		Kind:              "verification_recorded",
+		OccurredAt:        occurred,
+		CardKey:           req.CardKey,
+		CardProvider:      "github",
+		CardProject:       req.CardProject,
+		CardItem:          req.CardItem,
+		RunID:             req.RunID,
+		SourceRunID:       req.TargetRunID,
+		PullRequestURL:    req.PullRequestURL,
+		PullRequestNumber: req.PullRequestNumber,
+		PullRequestRepo:   req.PullRequestRepo,
+		Outcome:           outcome,
+	})
+	return err
+}
+
+// RecordDecisionRequest is the serializable ledger write a run makes.
+type RecordDecisionRequest struct {
+	ID                string
+	Kind              string
+	OccurredAt        time.Time
+	CardKey           string
+	ClaimID           string
+	FencingToken      int64
+	CardProject       string
+	CardItem          string
+	RunID             string
+	PullRequestRepo   string
+	PullRequestNumber int64
+	PullRequestURL    string
+	HeadCommit        string
+	Outcome           any
+	Why               string
+	SourceRunID       string
+}
+
+// RecordDecision appends one immutable decision. The deterministic id makes a
+// retried activity a no-op.
+func (a *Activities) RecordDecision(ctx context.Context, req RecordDecisionRequest) error {
+	if a.Decisions == nil {
+		return nil
+	}
+	if req.FencingToken != 0 {
+		if err := a.verifyCardFence(ctx, req.CardKey, req.ClaimID, req.FencingToken); err != nil {
+			return err
+		}
+	}
+	occurred := req.OccurredAt
+	if occurred.IsZero() {
+		occurred = time.Now().UTC()
+	}
+	outcome := req.Outcome
+	if req.HeadCommit != "" {
+		if existing, ok := outcome.(map[string]any); ok {
+			copied := make(map[string]any, len(existing)+1)
+			for k, v := range existing {
+				copied[k] = v
+			}
+			copied["head_commit"] = req.HeadCommit
+			outcome = copied
+		}
+	}
+	_, err := a.Decisions.Append(ctx, ledger.Entry{
+		ID:                req.ID,
+		Kind:              req.Kind,
+		OccurredAt:        occurred,
+		CardKey:           req.CardKey,
+		CardProvider:      "github",
+		CardProject:       req.CardProject,
+		CardItem:          req.CardItem,
+		RunID:             req.RunID,
+		PullRequestRepo:   req.PullRequestRepo,
+		PullRequestNumber: req.PullRequestNumber,
+		PullRequestURL:    req.PullRequestURL,
+		Outcome:           outcome,
+		Why:               req.Why,
+		SourceRunID:       req.SourceRunID,
+	})
+	return err
+}
 
 // ReadArtifact reads the wrapper's result and pull-request markers from the
 // run pod's log. It is best effort: a missing pod log leaves the run's status

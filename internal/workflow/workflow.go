@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -22,6 +23,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
@@ -88,11 +90,20 @@ type Input struct {
 	// ApprovedBy names the approver once the platform can identify a person.
 	// It stays empty today.
 	ApprovedBy string `json:"approved_by,omitempty"`
+	// RequestedBy is the resolved principal that asked for this run.
+	RequestedBy principal.Principal `json:"requested_by,omitzero"`
 	// ConfigVersion is the factory snapshot the create resolved.
 	ConfigVersion string `json:"config_version,omitempty"`
 	// ModelSource records whether the agent's default or the request chose
 	// the model.
 	ModelSource string `json:"model_source,omitempty"`
+	// Compute is the resolved compute mode pinned at create.
+	Compute string `json:"compute,omitempty"`
+	// Verification target fields pin the implementing run, exact commit and
+	// pull request a verifier checks.
+	TargetRunID       string            `json:"target_run_id,omitempty"`
+	TargetCommit      string            `json:"target_commit,omitempty"`
+	TargetPullRequest *runs.PullRequest `json:"target_pull_request,omitempty"`
 	// Definition is the resolved agent pinned at create. It is copied into
 	// workflow state, so a later snapshot cannot change this run.
 	Definition runs.AgentConfig `json:"definition,omitempty"`
@@ -113,10 +124,12 @@ type Input struct {
 	// Stage, Role, ClaimID and Parent are set when a card started the run.
 	// They are the run's provenance: which column asked for it, under which
 	// squad role, for which claim.
-	Stage   string `json:"stage,omitempty"`
-	Role    string `json:"role,omitempty"`
-	ClaimID string `json:"claim_id,omitempty"`
-	Parent  string `json:"parent,omitempty"`
+	Stage        string `json:"stage,omitempty"`
+	Role         string `json:"role,omitempty"`
+	ClaimID      string `json:"claim_id,omitempty"`
+	Parent       string `json:"parent,omitempty"`
+	CardKey      string `json:"card_key,omitempty"`
+	FencingToken int64  `json:"fencing_token,omitempty"`
 	// Attempt is the card attempt the run serves. The first round of work is 1.
 	Attempt int `json:"attempt,omitempty"`
 	// CardTitle, CardBody and CardURL are the card read after approval. The
@@ -143,38 +156,45 @@ func InputFromRequest(req runs.StartRequest) Input {
 		refs = lessonRefs(lessons)
 	}
 	return Input{
-		RunID:           req.Run.ID,
-		WorkspaceID:     req.Run.WorkspaceID,
-		ProjectID:       req.Run.ProjectID,
-		SpecID:          req.Run.SpecID,
-		Agent:           req.Run.Agent,
-		Model:           req.Run.Model,
-		KeyAlias:        req.Run.KeyAlias,
-		PodName:         req.Run.PodName,
-		BudgetUSD:       req.Run.BudgetUSD,
-		ExternalRef:     req.Run.ExternalRef,
-		Board:           req.Board,
-		HumanColumns:    req.HumanColumns,
-		CreatedAt:       req.Run.CreatedAt,
-		Namespace:       req.Namespace,
-		Timeout:         req.Timeout,
-		TimeoutSeconds:  req.Run.TimeoutSeconds,
-		ApprovalTimeout: req.ApprovalTimeout,
-		ConfigSource:    req.Run.ConfigSource,
-		ApprovedBy:      req.Run.ApprovedBy,
-		ConfigVersion:   req.Run.ConfigVersion,
-		ModelSource:     req.Run.ModelSource,
-		Definition:      req.Run.Definition,
-		SkillsConfigMap: req.SkillsConfigMap,
-		MCPServers:      req.MCPServers,
-		Repository:      req.Repository,
-		Stage:           req.Run.Stage,
-		Role:            req.Run.Role,
-		ClaimID:         req.Run.ClaimID,
-		Parent:          req.Run.Parent,
-		Attempt:         req.Run.Attempt,
-		Lessons:         append([]lesson.Selected(nil), lessons...),
-		LessonRefs:      append([]lesson.LessonRef(nil), refs...),
+		RunID:             req.Run.ID,
+		WorkspaceID:       req.Run.WorkspaceID,
+		ProjectID:         req.Run.ProjectID,
+		SpecID:            req.Run.SpecID,
+		Agent:             req.Run.Agent,
+		Model:             req.Run.Model,
+		KeyAlias:          req.Run.KeyAlias,
+		PodName:           req.Run.PodName,
+		BudgetUSD:         req.Run.BudgetUSD,
+		ExternalRef:       req.Run.ExternalRef,
+		Board:             req.Board,
+		HumanColumns:      req.HumanColumns,
+		CreatedAt:         req.Run.CreatedAt,
+		Namespace:         req.Namespace,
+		Timeout:           req.Timeout,
+		TimeoutSeconds:    req.Run.TimeoutSeconds,
+		ApprovalTimeout:   req.ApprovalTimeout,
+		ConfigSource:      req.Run.ConfigSource,
+		ApprovedBy:        req.Run.ApprovedBy,
+		RequestedBy:       req.Run.RequestedBy,
+		ConfigVersion:     req.Run.ConfigVersion,
+		ModelSource:       req.Run.ModelSource,
+		Compute:           req.Run.Compute,
+		TargetRunID:       req.Run.TargetRunID,
+		TargetCommit:      req.Run.TargetCommit,
+		TargetPullRequest: cloneRunPullRequest(req.Run.TargetPullRequest),
+		Definition:        req.Run.Definition,
+		SkillsConfigMap:   req.SkillsConfigMap,
+		MCPServers:        req.MCPServers,
+		Repository:        req.Repository,
+		Stage:             req.Run.Stage,
+		Role:              req.Run.Role,
+		ClaimID:           req.Run.ClaimID,
+		Parent:            req.Run.Parent,
+		CardKey:           req.CardKey,
+		FencingToken:      req.FencingToken,
+		Attempt:           req.Run.Attempt,
+		Lessons:           append([]lesson.Selected(nil), lessons...),
+		LessonRefs:        append([]lesson.LessonRef(nil), refs...),
 	}
 }
 
@@ -205,32 +225,45 @@ func (in Input) run() runs.Run {
 		refs = lessonRefs(in.Lessons)
 	}
 	return runs.Run{
-		ID:             in.RunID,
-		WorkspaceID:    in.WorkspaceID,
-		ProjectID:      in.ProjectID,
-		SpecID:         in.SpecID,
-		Agent:          in.Agent,
-		Model:          in.Model,
-		Status:         runs.StatusPending,
-		KeyAlias:       in.KeyAlias,
-		PodName:        in.PodName,
-		BudgetUSD:      in.BudgetUSD,
-		ExternalRef:    in.ExternalRef,
-		TimeoutSeconds: in.TimeoutSeconds,
-		ConfigSource:   in.ConfigSource,
-		ApprovedBy:     in.ApprovedBy,
-		ConfigVersion:  in.ConfigVersion,
-		ModelSource:    in.ModelSource,
-		Definition:     in.Definition,
-		CreatedAt:      in.CreatedAt,
-		UpdatedAt:      in.CreatedAt,
-		Stage:          in.Stage,
-		Role:           in.Role,
-		ClaimID:        in.ClaimID,
-		Parent:         in.Parent,
-		Attempt:        in.Attempt,
-		Lessons:        append([]lesson.LessonRef(nil), refs...),
+		ID:                in.RunID,
+		WorkspaceID:       in.WorkspaceID,
+		ProjectID:         in.ProjectID,
+		SpecID:            in.SpecID,
+		Agent:             in.Agent,
+		Model:             in.Model,
+		Status:            runs.StatusPending,
+		KeyAlias:          in.KeyAlias,
+		PodName:           in.PodName,
+		BudgetUSD:         in.BudgetUSD,
+		ExternalRef:       in.ExternalRef,
+		TimeoutSeconds:    in.TimeoutSeconds,
+		ConfigSource:      in.ConfigSource,
+		ApprovedBy:        in.ApprovedBy,
+		RequestedBy:       in.RequestedBy,
+		ConfigVersion:     in.ConfigVersion,
+		ModelSource:       in.ModelSource,
+		Compute:           in.Compute,
+		TargetRunID:       in.TargetRunID,
+		TargetCommit:      in.TargetCommit,
+		TargetPullRequest: cloneRunPullRequest(in.TargetPullRequest),
+		Definition:        in.Definition,
+		CreatedAt:         in.CreatedAt,
+		UpdatedAt:         in.CreatedAt,
+		Stage:             in.Stage,
+		Role:              in.Role,
+		ClaimID:           in.ClaimID,
+		Parent:            in.Parent,
+		Attempt:           in.Attempt,
+		Lessons:           append([]lesson.LessonRef(nil), refs...),
 	}
+}
+
+func cloneRunPullRequest(pr *runs.PullRequest) *runs.PullRequest {
+	if pr == nil {
+		return nil
+	}
+	copied := *pr
+	return &copied
 }
 
 // RunWorkflow is the run state machine. It returns its final view, so tests
@@ -276,7 +309,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	// printed. artifactRead records a successful read so the deferred cleanup
 	// does not repeat it.
 	artifactRead := false
-	readArtifact := func(readCtx sdkworkflow.Context) {
+	readArtifact := func(readCtx sdkworkflow.Context) error {
 		artifactCtx := sdkworkflow.WithActivityOptions(readCtx, sdkworkflow.ActivityOptions{
 			StartToCloseTimeout: 30 * time.Second,
 			RetryPolicy: &temporal.RetryPolicy{
@@ -291,18 +324,105 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			artifactCtx, (*Activities).ReadArtifact, in.RunID,
 		).Get(artifactCtx, &artifact); artifactErr != nil {
 			sdkworkflow.GetLogger(ctx).Warn("read run artifact", "error", artifactErr)
-			return
+			return nil
 		}
 		artifactRead = true
 		view.Run.TraceID = artifact.TraceID
+		if artifact.Verification != nil {
+			view.Run.Verification = &runs.VerificationResult{
+				Result:   artifact.Verification.Result,
+				Findings: artifact.Verification.Findings,
+			}
+		}
+		if in.Definition.Verify() && artifact.Verification != nil {
+			recordCtx := sdkworkflow.WithActivityOptions(readCtx, sdkworkflow.ActivityOptions{
+				StartToCloseTimeout: 30 * time.Second,
+				RetryPolicy: &temporal.RetryPolicy{
+					InitialInterval:    time.Second,
+					BackoffCoefficient: 2,
+					MaximumInterval:    10 * time.Second,
+					MaximumAttempts:    3,
+				},
+			})
+			// Target commit is the exact requested commit; if the runner
+			// reported a checked commit, use that as the head_commit fact.
+			checkedCommit := in.TargetCommit
+			if artifact.HeadCommit != "" {
+				checkedCommit = artifact.HeadCommit
+			}
+			req := VerificationRecordRequest{
+				OccurredAt:    sdkworkflow.Now(ctx),
+				RunID:         in.RunID,
+				CardKey:       in.CardKey,
+				ClaimID:       in.ClaimID,
+				FencingToken:  in.FencingToken,
+				TargetRunID:   in.TargetRunID,
+				TargetCommit:  checkedCommit,
+				VerifierAgent: in.Agent,
+				VerifierModel: in.Model,
+				VerifierImage: in.Definition.Image,
+				Result:        artifact.Verification.Result,
+				Findings:      artifact.Verification.Findings,
+				CardProject:   "",
+				CardItem:      "",
+			}
+			if in.ExternalRef != nil {
+				req.CardProject = in.ExternalRef.Board
+				req.CardItem = in.ExternalRef.Item
+			}
+			if in.TargetPullRequest != nil {
+				req.PullRequestURL = in.TargetPullRequest.URL
+				req.PullRequestNumber = int64(in.TargetPullRequest.Number)
+				req.PullRequestRepo = repoFromPullURL(in.TargetPullRequest.URL)
+				if req.PullRequestRepo == "" {
+					req.PullRequestRepo = in.Repository
+				}
+			}
+			var ignored any
+			if recordErr := sdkworkflow.ExecuteActivity(
+				recordCtx, (*Activities).RecordVerification, req,
+			).Get(recordCtx, &ignored); recordErr != nil {
+				sdkworkflow.GetLogger(ctx).Error("record verification decision", "error", recordErr)
+				return fmt.Errorf("record verification decision: %w", recordErr)
+			}
+		}
 		if artifact.PullRequest != nil {
 			view.Run.PullRequest = &runs.PullRequest{
 				URL:        artifact.PullRequest.URL,
 				Number:     artifact.PullRequest.Number,
 				Branch:     artifact.PullRequest.Branch,
 				BaseCommit: artifact.PullRequest.BaseCommit,
+				HeadCommit: artifact.PullRequest.HeadCommit,
+			}
+			if in.CardKey != "" && in.FencingToken != 0 {
+				repo := in.Repository
+				if parsed := repoFromPullURL(artifact.PullRequest.URL); parsed != "" {
+					repo = parsed
+				}
+				linkCtx := sdkworkflow.WithActivityOptions(readCtx, sdkworkflow.ActivityOptions{
+					StartToCloseTimeout: 30 * time.Second,
+					RetryPolicy: &temporal.RetryPolicy{
+						InitialInterval:    time.Second,
+						BackoffCoefficient: 2,
+						MaximumAttempts:    3,
+					},
+				})
+				var linked any
+				if linkErr := sdkworkflow.ExecuteActivity(linkCtx, (*Activities).LinkPullRequest, LinkPullRequestRequest{
+					RunID:        in.RunID,
+					CardKey:      in.CardKey,
+					ClaimID:      in.ClaimID,
+					FencingToken: in.FencingToken,
+					Repo:         repo,
+					Number:       int64(artifact.PullRequest.Number),
+					URL:          artifact.PullRequest.URL,
+					HeadCommit:   artifact.PullRequest.HeadCommit,
+				}).Get(linkCtx, &linked); linkErr != nil {
+					sdkworkflow.GetLogger(ctx).Warn("link pull request", "error", linkErr)
+				}
 			}
 		}
+		return nil
 	}
 
 	var ref sandbox.RunRef
@@ -316,7 +436,9 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			// already printed.
 			if !artifactRead {
 				readCtx, cancelRead := sdkworkflow.NewDisconnectedContext(ctx)
-				readArtifact(readCtx)
+				if artifactErr := readArtifact(readCtx); artifactErr != nil {
+					view.Run.Error = appendError(view.Run.Error, "verification decision not recorded: "+artifactErr.Error())
+				}
 				cancelRead()
 			}
 			setStatus(runs.StatusCanceled)
@@ -406,6 +528,58 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		// The run is terminal by now on every path, so this is the one place
 		// the terminal observation is recorded.
 		recordTerminal(ctx, in, view)
+
+		// The completion-only facts live in the append-only ledger and the run
+		// record, never in the create-only run metadata. The disconnected
+		// context means cancellation still records them.
+		if in.RunID != "" && in.CardKey != "" {
+			decideCtx, cancelDecide := sdkworkflow.NewDisconnectedContext(ctx)
+			defer cancelDecide()
+			decideCtx = sdkworkflow.WithActivityOptions(decideCtx, sdkworkflow.ActivityOptions{
+				StartToCloseTimeout: 30 * time.Second,
+				RetryPolicy: &temporal.RetryPolicy{
+					InitialInterval:    time.Second,
+					BackoffCoefficient: 2,
+					MaximumAttempts:    3,
+				},
+			})
+			req := RecordDecisionRequest{
+				ID:           "run:" + in.RunID + ":finished",
+				Kind:         "run_finished",
+				OccurredAt:   sdkworkflow.Now(ctx),
+				CardKey:      in.CardKey,
+				ClaimID:      in.ClaimID,
+				FencingToken: in.FencingToken,
+				RunID:        in.RunID,
+				Outcome:      map[string]any{"status": string(view.Run.Status)},
+				Why:          "",
+				SourceRunID:  in.RunID,
+			}
+			if in.ExternalRef != nil {
+				req.CardProject = in.ExternalRef.Board
+				req.CardItem = in.ExternalRef.Item
+			}
+			if view.Run.Error != nil {
+				req.Why = *view.Run.Error
+			}
+			if pr := view.Run.PullRequest; pr != nil {
+				req.PullRequestURL = pr.URL
+				req.PullRequestNumber = int64(pr.Number)
+				req.PullRequestRepo = repoFromPullURL(pr.URL)
+				req.HeadCommit = pr.HeadCommit
+				if req.PullRequestRepo == "" {
+					req.PullRequestRepo = in.Repository
+				}
+			}
+			var ignored any
+			if err := sdkworkflow.ExecuteActivity(decideCtx, (*Activities).RecordDecision, req).Get(decideCtx, &ignored); err != nil {
+				sdkworkflow.GetLogger(ctx).Warn("record run_finished decision", "error", err)
+			}
+			var ended any
+			if err := sdkworkflow.ExecuteActivity(decideCtx, (*Activities).EndClaimRun, in.RunID).Get(decideCtx, &ended); err != nil {
+				sdkworkflow.GetLogger(ctx).Warn("end claim run", "error", err)
+			}
+		}
 	}()
 
 	// Creation belongs to the workflow. The handler has already minted the
@@ -519,7 +693,9 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		}
 		// The pod exists even though it never became ready; read whatever it
 		// printed before the failure becomes public.
-		readArtifact(ctx)
+		if artifactErr := readArtifact(ctx); artifactErr != nil {
+			view.Run.Error = appendError(view.Run.Error, "verification decision not recorded: "+artifactErr.Error())
+		}
 		setStatus(runs.StatusFailed)
 		if startupTimedOut(readyErr) {
 			recordStartup(ctx, "startup_timeout")
@@ -552,7 +728,9 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			}
 			// The pod ran even though its state could not be read; report the
 			// trace id it printed before publishing the failure.
-			readArtifact(ctx)
+			if artifactErr := readArtifact(ctx); artifactErr != nil {
+				view.Run.Error = appendError(view.Run.Error, "verification decision not recorded: "+artifactErr.Error())
+			}
 			setStatus(runs.StatusFailed)
 			view.Run.Error = errorPtr("could not observe the agent sandbox")
 			sdkworkflow.GetLogger(ctx).Error("await run sandbox", "error", finalErr)
@@ -568,7 +746,21 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	// read supplies the trace id on the run response, so a reader without the
 	// card still has a route to the trace; a coding harness prints no trace
 	// line and gets no id.
-	readArtifact(ctx)
+	if artifactErr := readArtifact(ctx); artifactErr != nil {
+		final = sandbox.RunFailed
+		view.Run.Error = errorPtr("verification decision could not be recorded: " + artifactErr.Error())
+	}
+
+	if in.Definition.Verify() && final == sandbox.RunSucceeded {
+		switch {
+		case view.Run.Verification == nil:
+			final = sandbox.RunFailed
+			view.Run.Error = errorPtr("verification result missing from the runner log")
+		case view.Run.Verification.Result != "pass":
+			final = sandbox.RunFailed
+			view.Run.Error = errorPtr("verification failed")
+		}
+	}
 
 	switch final {
 	case sandbox.RunSucceeded:
@@ -584,7 +776,9 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			view.Run.Error = errorPtr("run exhausted its budget")
 		} else {
 			setStatus(runs.StatusFailed)
-			view.Run.Error = errorPtr("agent pod exited unsuccessfully")
+			if view.Run.Error == nil {
+				view.Run.Error = errorPtr("agent pod exited unsuccessfully")
+			}
 		}
 	default:
 		setStatus(runs.StatusFailed)
@@ -675,6 +869,18 @@ func recordTerminal(ctx sdkworkflow.Context, in Input, view runs.View) {
 	if d := view.Run.UpdatedAt.Sub(in.CreatedAt); d > 0 {
 		handler.Timer(metrics.RunDurationName).Record(d)
 	}
+}
+
+// repoFromPullURL returns owner/repo from a GitHub pull request URL.
+func repoFromPullURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "https://")
+	trimmed = strings.TrimPrefix(trimmed, "http://")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) < 5 || !strings.Contains(parts[0], "github") || parts[3] != "pull" {
+		return ""
+	}
+	return parts[1] + "/" + parts[2]
 }
 
 func errorPtr(message string) *string {

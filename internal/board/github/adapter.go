@@ -121,11 +121,16 @@ func (a *Adapter) Read(ctx context.Context, ref board.ItemRef) (board.Item, erro
 	if err != nil {
 		return board.Item{}, err
 	}
+	contentID := ""
+	if item.Content != nil {
+		contentID = item.Content.ID
+	}
 	return board.Item{
 		Ref:        ref,
 		Column:     fieldValueName(item),
 		HasComment: item.Content != nil && item.Content.Comments.TotalCount > 0,
 		Draft:      item.Content != nil && item.Content.TypeName == draftIssueTypename,
+		ContentID:  contentID,
 	}, nil
 }
 
