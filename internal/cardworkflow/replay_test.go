@@ -33,6 +33,12 @@ func TestAPreSliceHistoryReplaysUnderThisCode(t *testing.T) {
 		// version bit: under an ungated gate this replay fails at the comment a
 		// park would post, because the history has no such command.
 		"pre-slice-human-history.json",
+		// Recorded by the v0.3.0 binary from claim-patched cards, before the
+		// delivery record carried command facts. They pin the old branch of the
+		// intake-command gate: the record and intake_resolved outcome a card
+		// replayed today must stay the ones its history holds.
+		"v030-claim-history.json",
+		"v030-question-history.json",
 	} {
 		t.Run(name, func(t *testing.T) {
 			replayer := worker.NewWorkflowReplayer()

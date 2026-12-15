@@ -7,6 +7,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
+	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -35,6 +36,10 @@ const (
 	patchRework = "slice-4-rework"
 	// patchClaim gates the durable card claim fence and its lease lifecycle.
 	patchClaim = "slice-5-card-claim"
+	// patchIntakeCommand is the version question a delivery recorded before
+	// command facts existed asks for, with the delivery id in the change id.
+	// See intakeCommandPatched.
+	patchIntakeCommand = "slice-5-intake-command:"
 )
 
 // The gate is gated like the others, and the reason is a recorded history: the
@@ -114,6 +119,18 @@ func gatedDelivery(ctx workflow.Context, state CardState, in Input, event CardEv
 		return false
 	}
 	return askVersion(ctx, patchGateDelivery+event.DeliveryID) >= 1
+}
+
+// intakeCommandPatched reports whether this delivery records command facts.
+//
+// Command facts were added to the claim-patched delivery record after v0.3.0.
+// The intake record and the intake_resolved outcome are commands in the card's
+// history, so the branch is gated per delivery, like gatedDelivery: a delivery
+// already in a recorded history answers DefaultVersion during replay and keeps
+// the record that history holds, while a delivery that arrives now records the
+// marker and carries its facts on every later replay.
+func intakeCommandPatched(ctx workflow.Context, event CardEvent) bool {
+	return askVersion(ctx, patchIntakeCommand+event.DeliveryID) >= 1
 }
 
 // settlementPatched reports whether this card uses the charge-on-finish
@@ -334,10 +351,16 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	// claim-patched card writes the full intake record once; a pre-claim
 	// history keeps its recorded activity call so replay matches.
 	var first bool
+	var command *delivery.CommandFacts
 	if patches.claim {
+		if intakeCommandPatched(ctx, event) {
+			command = commandFactsForEvent(event)
+		}
+		intake := intakeForEvent(in, event, pinnedPrincipal, workflow.Now(ctx))
+		intake.Command = command
 		var err error
 		err = workflow.ExecuteActivity(actx, (*Activities).RecordIntake, RecordIntakeRequest{
-			Intake: intakeForEvent(in, event, pinnedPrincipal, workflow.Now(ctx)),
+			Intake: intake,
 		}).Get(actx, &first)
 		if err != nil {
 			return err
@@ -352,16 +375,19 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		return nil
 	}
 	if patches.claim {
+		outcome := map[string]any{
+			"from":      event.From,
+			"to":        event.To,
+			"principal": pinnedPrincipal,
+		}
+		if command != nil {
+			outcome["command"] = command
+		}
 		intake := RecordDecisionRequest{
-			ID:         "intake:" + event.DeliveryID,
-			Kind:       "intake_resolved",
-			OccurredAt: workflow.Now(ctx),
-			Outcome: map[string]any{
-				"from":      event.From,
-				"to":        event.To,
-				"principal": pinnedPrincipal,
-				"command":   commandFactsForEvent(event),
-			},
+			ID:               "intake:" + event.DeliveryID,
+			Kind:             "intake_resolved",
+			OccurredAt:       workflow.Now(ctx),
+			Outcome:          outcome,
 			Why:              "delivery accepted for the card",
 			SourceDeliveryID: event.DeliveryID,
 		}
