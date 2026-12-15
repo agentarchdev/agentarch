@@ -247,9 +247,12 @@ func (a *Activities) ReleaseClaim(ctx context.Context, req ReleaseClaimRequest) 
 	return err
 }
 
-// RecordDecision appends one immutable decision. The deterministic id makes a
-// retried activity a no-op, and a token, when present, is checked first.
-func (a *Activities) RecordDecision(ctx context.Context, req RecordDecisionRequest) error {
+// RecordCardDecision appends one immutable decision. The deterministic id makes
+// a retried activity a no-op, and a token, when present, is checked first. The
+// name is distinct from workflow.Activities.RecordDecision because both
+// activity structs share one Temporal task queue, and the worker registers
+// activities by method name.
+func (a *Activities) RecordCardDecision(ctx context.Context, req RecordDecisionRequest) error {
 	if a.Decisions == nil {
 		return nil
 	}
@@ -258,7 +261,7 @@ func (a *Activities) RecordDecision(ctx context.Context, req RecordDecisionReque
 		cardKey = req.Card.Key()
 	}
 	if req.FencingToken != 0 && cardKey != "" {
-		if err := a.verifyFence(ctx, req.Card, cardKey, req.FencingToken); err != nil {
+		if err := a.verifyFence(ctx, cardKey, cardKey, req.FencingToken); err != nil {
 			return err
 		}
 	}
@@ -317,24 +320,30 @@ func (a *Activities) LinkIssue(ctx context.Context, req LinkIssueRequest) error 
 	})
 }
 
-// verifyFence checks the card's lease before a side effect. A stale token is a
-// non-retryable refusal: retrying the same write cannot make it current.
-func (a *Activities) verifyFence(ctx context.Context, card CardRef, claimID string, token int64) error {
+// verifyFence checks the claim's lease before a side effect. cardKey names the
+// claimed card row; it is the parent card's key when a parent workflow starts
+// a child run, whose own CardRef names the child item. claimID is the card
+// workflow holding the lease. A stale token is a non-retryable refusal:
+// retrying the same write cannot make it current.
+func (a *Activities) verifyFence(ctx context.Context, cardKey, claimID string, token int64) error {
 	if a.Claims == nil || token == 0 {
 		return nil
 	}
+	if cardKey == "" {
+		cardKey = claimID
+	}
 	if claimID == "" {
-		claimID = card.Key()
+		claimID = cardKey
 	}
 	if _, err := a.Claims.Verify(ctx, cardclaim.VerifyRequest{
-		CardKey:      card.Key(),
+		CardKey:      cardKey,
 		ClaimID:      claimID,
 		Holder:       &cardclaim.Holder{Kind: "card", ID: claimID},
 		FencingToken: token,
 	}); err != nil {
 		if errors.Is(err, cardclaim.ErrStale) || errors.Is(err, cardclaim.ErrNotFound) || errors.Is(err, cardclaim.ErrInvalid) {
 			return temporal.NewNonRetryableApplicationError(
-				fmt.Sprintf("card claim %s is stale (token %d)", card.Key(), token), "ClaimStale", err)
+				fmt.Sprintf("card claim %s is stale (token %d)", cardKey, token), "ClaimStale", err)
 		}
 		return err
 	}
@@ -595,7 +604,7 @@ func recordCardDecision(ctx workflow.Context, state *CardState, in Input, req Re
 		RetryPolicy:         cardRetryPolicy(),
 	})
 	var ignored any
-	return workflow.ExecuteActivity(actx, (*Activities).RecordDecision, req).Get(actx, &ignored)
+	return workflow.ExecuteActivity(actx, (*Activities).RecordCardDecision, req).Get(actx, &ignored)
 }
 
 // unleasedClaimToken is the fencing token returned for a claim-patched card

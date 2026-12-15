@@ -308,18 +308,20 @@ organization is recorded as `kind: service`, id `<lower actor type>:<login>`,
 with `resolution: non_user_actor`. A missing sender is `missing_actor`, and a
 direct API create is `api_request`.
 
-The shipped catalogue has no `verify` bundle until a verify runtime image is
-published. To add one: trigger the `runtime-image.yml` `verify-image` job to
-push and cosign `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:<digest>`
-for `linux/amd64` and `linux/arm64`; add a platform-owned `bundles.verify`
-entry with `kind: verify`, that digest image, allowed models, a non-empty
-`checks` list of command lines (for example `go test ./...`), positive
-`max_execution_seconds`, and resources requests/limits including
-`limits.ephemeral-storage`; run `go run ./cmd/factoryctl validate --source
-factory`; then add a verify agent, verifier role, and verify stage to the
-workspace. `checks` is required for a `kind: verify` bundle and rejected on
-other kinds, and the platform injects it into the verify pod as
-`AGENTARCH_VERIFY_COMMANDS`; the runner refuses to guess a default command.
+The shipped catalogue includes a platform-owned `bundles.verify` entry pinned
+by digest to the published `runtime-v0.3.0` verify runner:
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:684b28eb914c9556dce160b7d572d534b8e3539e983dc1bffb4da9b782a49a4b`.
+It carries `kind: verify`, allowed models, a non-empty `checks` list of command
+lines, positive `max_execution_seconds`, and resources requests/limits
+including `limits.ephemeral-storage`. `checks` is required for a `kind: verify`
+bundle and rejected on other kinds, and the platform injects it into the
+verify pod as `AGENTARCH_VERIFY_COMMANDS`; the runner refuses to guess a
+default command. A workspace adds a verify agent (`runtime: verify`), a
+verifier member role, and a verify stage with `on_success`/`on_failure`
+destinations. To publish a new verify runtime image, trigger the
+`runtime-image.yml` `verify-image` job to push and cosign a multi-arch digest,
+then update the catalogue digest and run `go run ./cmd/factoryctl validate
+--source factory`.
 
 ### MCP servers (`mcp.yaml`)
 
@@ -493,7 +495,7 @@ jobs:
     uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:138204537fcb0d4c50af8f4ed1482581aff4610e36e3f2b5771d1327846a448f
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd
 ```
 
 **A private platform repository** uses the workflow's source fallback

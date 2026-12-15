@@ -839,35 +839,28 @@ The twenty-five checks, in order:
 | 22 | `members.yaml` maps delivery senders to stable member ids; unknown users and bots keep their fallback reasons | coding run read and runmeta carry `requested_by` `member-acceptance`/`acceptance`/`member_login` and `compute: ephemeral`; coding intake ledger names the member; gate ledger shows `workspace`/`ws-acceptance`/`mallory`/`unknown_user` and `service`/`bot:dependabot[bot]`/`non_user_actor` with no `answer_recorded` |
 | 23 | A leader ask parks a card, a signed `/answer` resumes it once, and a gate move stays separate | question comment lists `fast`/`safe`/`other`; signed `issue_comment` records `other` + reason + member-alice, posts confirmation naming the member, clears `WaitingQuestion`, reaches a second `noop` leader turn with no run or approval; ledger has one `question_asked` and one `answer_recorded`; replay adds no comment/answer; a second distinct answer is refused as already answered; a later gate park keeps the answer and records no approval |
 | 24 | `compute` is strict and ephemeral is pinned | `factoryctl validate` accepts `compute.mode: ephemeral`; `persistent` fails naming `ws-acceptance/runtime.yaml`, `compute.mode`, the slice limit and supported mode; unknown `compute.backend` fails naming the file/field as not found; earlier checks prove the mode reaches the run and runmeta |
-| 25 | Verify configuration validates with a verify bundle, verify agent/stage, destinations, and digest pin; invalid binding is refused | fixture with a `kind: verify` bundle carrying required `checks`, verify runtime image pin, verify stage/agent and `on_success`/`on_failure` validates; binding the verify stage to a non-verify agent fails naming `squad.yaml` and `not a verify bundle`. A cluster verify pod run is intentionally skipped until a published verify image digest is pinned; the fixture uses a clearly fake digest and starts no pod |
+| 25 | A live verify pod checks out the pinned target commit, runs the catalogue checks and an independent model review, records `verification_recorded`, and routes pass/fail | pass and fail cards each get a synthetic implementing target (a shell implementer stage prints the PR/head-commit markers without touching GitHub), then a verify run starts from the repository catalogue's digest-pinned verify image; the pod checks out the exact commit, runs `go test ./runtimes/verify/entrypoint` and `bash -n scripts/acceptance/run-slice.sh`, calls the verifier model, prints no pull-request marker, mints only a read-only token, and records `verification_recorded` naming implementer/verifier models, images, commit, PR, result and findings; pass lands on `Review`, fail lands on `Blocked`; the real verify bundle validates and a verify stage bound to a non-verify agent fails naming `squad.yaml` and `not a verify bundle` |
 
 The preflight, before the numbered checks, also waits for the six listed
 workspace pointers and asserts that a valid but unlisted folder (`ws-unlisted`)
 never gets one. That assertion is not one of the twenty-five checks.
 
-**Verify image publish and pin step.** `factory/catalog.yaml` deliberately has
-no verify bundle because no verify runtime image has been published. To enable
-the real cluster verify run:
-
-1. Trigger `.github/workflows/runtime-image.yml` (`verify-image` job) with a
-   `runtime-v*` tag or `workflow_dispatch`. It builds
-   `runtimes/verify/Dockerfile` for `linux/amd64,linux/arm64`, pushes
-   `ghcr.io/agentarchdev/agentarch/verify-runner:<version>`, signs the digest
-   with cosign, asserts the multi-arch manifest, and prints
-   `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:<digest>`.
-2. Add a platform-owned `bundles.verify` entry to `factory/catalog.yaml` with
-   `kind: verify`, that immutable digest image, `default_model`, allowed
-   models, skills, the required `checks` command list, a positive
-   `max_execution_seconds`, and resource requests and limits (including
-   `limits.ephemeral-storage`). Keep the configuration repository's catalogue
-   in sync.
-3. Run `go run ./cmd/factoryctl validate --source factory` (and `make
-   factory-sync` for the local profile).
-4. Add a verify agent (`runtime: verify`), a verifier member and a
-   `stage: {action: verify}` with `on_success`/`on_failure` to a workspace, then
-   run a known passing and failing commit and confirm the board destination,
-   findings, ledger record, and that the verifier neither commits nor opens a
-   pull request.
+**Verify image publish and pin.** `factory/catalog.yaml` pins the published
+`runtime-v0.3.0` verify runner by digest:
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:684b28eb914c9556dce160b7d572d534b8e3539e983dc1bffb4da9b782a49a4b`.
+The catalogue bundle carries `kind: verify`, `default_model`, allowed models,
+skills, the required `checks` command list, `max_execution_seconds`, and
+resources requests and limits including `limits.ephemeral-storage`. Check 25
+runs that bundle live: a pass commit
+(`a8f6148faa3ce5b4dffe99d1151c58223c1022ed`) and a fail commit
+(`7277e2298e84c90b75c5881d6deb062ce22abf75`) each run a real verify pod and
+assert board routing, findings, the ledger decision, and read-only behavior.
+To publish a new verify runtime image, trigger
+`.github/workflows/runtime-image.yml` (`verify-image` job), update the catalogue
+digest, and run `go run ./cmd/factoryctl validate --source factory` (and `make
+factory-sync` for the local profile). A workspace still supplies its own
+verify agent (`runtime: verify`), verifier member, and `stage: {action:
+verify}` with `on_success`/`on_failure`.
 
 Check 7 runs the handoff against `cmd/board-stub`, a host process built from
 this tree that answers the same GraphQL shapes the adapter sends to GitHub. It

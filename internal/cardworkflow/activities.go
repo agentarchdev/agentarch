@@ -224,7 +224,11 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		return StartRunOutcome{}, errors.New("cardworkflow: no run creator")
 	}
 	if req.FencingToken != 0 {
-		if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+		cardKey := req.CardKey
+		if cardKey == "" {
+			cardKey = req.Card.Key()
+		}
+		if err := a.verifyFence(ctx, cardKey, req.ClaimID, req.FencingToken); err != nil {
 			return StartRunOutcome{}, err
 		}
 	}
@@ -612,7 +616,7 @@ func (a *Activities) LeaderTurn(ctx context.Context, req leaderturn.TurnRequest)
 // therefore posts the same version once, which is the guarantee the workflow
 // itself cannot give.
 func (a *Activities) MirrorPlan(ctx context.Context, req MirrorPlanRequest) (MirrorPlanResult, error) {
-	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+	if err := a.verifyFence(ctx, req.Card.Key(), req.ClaimID, req.FencingToken); err != nil {
 		return MirrorPlanResult{}, err
 	}
 	if req.Marker == "" {
@@ -661,7 +665,7 @@ func (a *Activities) MirrorPlan(ctx context.Context, req MirrorPlanRequest) (Mir
 // CommentNoStage posts one comment for an unconfigured column. The marker is
 // the column, so a retry or a repeat event does not post it twice.
 func (a *Activities) CommentNoStage(ctx context.Context, req UnconfiguredStageRequest) error {
-	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+	if err := a.verifyFence(ctx, req.Card.Key(), req.ClaimID, req.FencingToken); err != nil {
 		return err
 	}
 	if a.Boards == nil {
@@ -701,7 +705,7 @@ type GateCommentRequest struct {
 // as an argument is a comment the board accepts and then reports unconfirmed.
 // An HTML comment keeps it invisible to a reader.
 func (a *Activities) CommentGate(ctx context.Context, req GateCommentRequest) error {
-	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+	if err := a.verifyFence(ctx, req.Card.Key(), req.ClaimID, req.FencingToken); err != nil {
 		return err
 	}
 	if a.Boards == nil {
