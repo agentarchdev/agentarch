@@ -481,13 +481,15 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
 - **GitHub's filter escaping is unobserved.** This adapter reads by item id and
   does not filter, so the limit does not bite here; a future lookup that
   filters on a field value has to settle it first.
-- **GitHub's App semantics are unobserved.** A static-token handoff has run
-  against a live project (move, read-back, comment, read-back, restore; the
-  live board-smoke record is kept outside this repository), but not through an
-  App installation.
-  Concurrent-writer behaviour, read-after-write visibility for comments under
-  an App token, and rate-limit responses are not recorded; the automated check
-  exercises a stub that answers the same GraphQL shapes.
+- **Some GitHub App semantics remain unobserved.** A static-token handoff ran
+  against a live project on 2026-12-11 (move, read-back, comment, read-back,
+  restore). On 2026-12-15 an App credential pilot and the live App-path capture
+  verified the `agentarch-coding` App with `agentarch-board-agentarch-live` App
+  fields against project 1 (scratch issue create/add, Status read/move,
+  App-authored comment, cleanup). Concurrent-writer behaviour, read-after-write
+  visibility for comments under an App token, and rate-limit responses are not
+  recorded; the automated check exercises a stub that answers the same GraphQL
+  shapes.
 
 
 ## Decision ledger
@@ -712,18 +714,32 @@ The checked-in pull-delivery fixtures are synthetic/redacted GitHub-shaped
 payloads, not recorded live deliveries. A live check on 2026-12-14 verified
 GitHub-signed deliveries with the real cluster secret against a temporary host
 control plane — a `ping`, an `installation`, and an unlinked closed draft
-`pull_request` — which were HMAC-verified and accepted. The coding App's
-`issues: read` and `pull_request`/`pull_request_review` subscriptions are
-settled (U2); serving the unified route from the App requires operator
-configuration: a webhook URL on the stable named-tunnel edge, `issue_comment`
-and `projects_v2_item` subscribed alongside the pull events, and
-`githubWebhookSecret` in the cluster Secret. No live linked-run rejection
-delivery and no live App `pull_request_review` delivery have been captured
-yet; check 16 uses signed synthetic deliveries, including one posted to the
-unified App route with `GITHUB_WEBHOOK_SECRET`. A live check on 2026-12-15
-delivered real `projects_v2_item` and `issue_comment` payloads through a
-temporary organization webhook; App-path live capture is recorded in
-`ledger/evidence/` once it runs.
+`pull_request` — which were HMAC-verified and accepted. A live check on
+2026-12-15 delivered real `projects_v2_item` and `issue_comment` payloads
+through a temporary organization webhook. Later on 2026-12-15 the
+`agentarch-coding` App webhook URL was pointed at the stable edge
+`https://hooks.agentarch.dev/v1/hooks/github` (JSON content type, secret
+matching cluster `githubWebhookSecret` and `githubPullWebhookSecret`) with
+events `issues`, `issue_comment`, `projects_v2_item`, `pull_request`, and
+`pull_request_review` and permissions including `issues: write`,
+`repository_projects: write`, and `organization_projects: write`; a live
+App-path capture through that edge delivered a signed `projects_v2_item` move
+(HTTP 202, leader question comment authored by `agentarch-coding[bot]`), a
+signed `issue_comment` `/answer` (HTTP 202, App-bot confirmation, answer
+recorded for `member-bolacha`, one `answer_recorded`, board `Todo`), and a
+second distinct `/answer` (HTTP 202, App-bot refusal with state, ledger, and
+board unchanged). It also delivered a signed `pull_request.opened` for a
+draft PR (HTTP 202, accepted and ignored) and a signed
+`pull_request_review.submitted` for an unlinked `COMMENTED` review submitted
+after marking the PR ready (GitHub refuses `REQUEST_CHANGES` on one's own PR;
+HTTP 202, accepted and ignored as `review_state`, with no rejection, lesson,
+runmeta, or decisions row); scratch cleanup was verified. That live review was
+`COMMENTED` on an unlinked PR, so no live linked-run rejection or lesson
+publication turn has been captured; check 16 uses signed synthetic deliveries,
+including one posted to the unified App route with `GITHUB_WEBHOOK_SECRET`. The
+helper edge is manual-start and stopped when not running; GitHub does not
+retry while it is stopped, and App delivery history remains in GitHub. See
+`ledger/evidence/live-app-path-capture.md`.
 
 ## Runner
 
