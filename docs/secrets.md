@@ -39,7 +39,7 @@ would.
 
 | Secret | Keys | Source |
 | --- | --- | --- |
-| `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, `databaseUrl`, `migrationDatabaseUrl`, and optional `claimsPrivateKey`, `githubWebhookSecret`, and `githubPullWebhookSecret` | The master key, internal token, dev bearer, and local Postgres URLs are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `databaseUrl` is the runtime-role Postgres URL (`agentarch_runtime`); `migrationDatabaseUrl` is the owner/admin URL used only by `cmd/migrate` and the chart's pre-install/pre-upgrade hook. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true`. `githubWebhookSecret` signs board deliveries and `githubPullWebhookSecret` signs pull-request rejection deliveries; both are absent in local development, where acceptance supplies them directly. The two webhook secrets are separate so one route can be rotated or disabled without the other. |
+| `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, `databaseUrl`, `migrationDatabaseUrl`, and optional `claimsPrivateKey`, `githubWebhookSecret`, and `githubPullWebhookSecret` | The master key, internal token, dev bearer, and local Postgres URLs are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `databaseUrl` is the runtime-role Postgres URL (`agentarch_runtime`); `migrationDatabaseUrl` is the owner/admin URL used only by `cmd/migrate` and the chart's pre-install/pre-upgrade hook. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true`. `githubWebhookSecret` signs deliveries on the unified App route `POST /v1/hooks/github` (board and pull events); `githubPullWebhookSecret` signs deliveries on the dedicated pull route `POST /v1/hooks/github/pull`. Both are absent in local development, where acceptance supplies them directly. The routes read separate keys so the dedicated pull route can be rotated or disabled without the unified route; an App with one webhook URL can use the same secret value for both. |
 | `agentarch-litellm-upstream` | `OPENAI_COMPATIBLE_KEY`, `OPENAI_COMPATIBLE_URL`, `LITELLM_SALT_KEY` | The first run reads the upstream OpenAI-compatible key and URL from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
 | `agentarch-lessons` | `app_id`, `installation_id`, `private_key` | Platform-owned lesson publisher App. Absent in local development; the publisher then records a `failed` publish outcome naming the missing credential, and no draft PR is opened. Shared environments create it before P7 publishing. |
@@ -193,8 +193,8 @@ are named `agentarch-board-<workspace_id>` in the platform namespace. The
 | `DATABASE_RUNTIME_ROLE` | ConfigMap/flag, default `agentarch_runtime` | Runtime role the migrator grants privileges to; chart key `control-plane.database.runtimeRole`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
-| `GITHUB_WEBHOOK_SECRET` | Secret key `githubWebhookSecret`, optional | HMAC-SHA256 secret the board signs deliveries with. Absent, `POST /v1/hooks/github` answers 503 and no delivery is accepted. |
-| `GITHUB_PULL_WEBHOOK_SECRET` | Secret key `githubPullWebhookSecret`, optional | HMAC-SHA256 secret the pull-request webhook signs deliveries with. Separate from `GITHUB_WEBHOOK_SECRET`; absent, `POST /v1/hooks/github/pull` answers 503 and no pull delivery is accepted. |
+| `GITHUB_WEBHOOK_SECRET` | Secret key `githubWebhookSecret`, optional | HMAC-SHA256 secret for the unified App route `POST /v1/hooks/github`. The route verifies it once, then dispatches `projects_v2_item` and `issue_comment` to board intake and `pull_request` and `pull_request_review` to pull intake. Absent, the route answers 503 and accepts no delivery. |
+| `GITHUB_PULL_WEBHOOK_SECRET` | Secret key `githubPullWebhookSecret`, optional | HMAC-SHA256 secret for the dedicated pull route `POST /v1/hooks/github/pull`. Separate from `GITHUB_WEBHOOK_SECRET` so that route stays independently rotatable or disabled; the unified route does not read it. Absent, the dedicated route answers 503 and accepts no pull delivery. |
 | `AGENTARCH_CLAIMS_PRIVATE_KEY` | Secret key `claimsPrivateKey`, optional | PEM-encoded P-256 signing key. Absent, the binary generates an ephemeral key, or refuses to start when `AGENTARCH_ENV=production`. `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` takes a path instead, for a mounted volume. |
 
 The chart does not set `AGENTARCH_ENV`, `AGENTARCH_CLAIMS_ISSUER`, or
@@ -259,6 +259,26 @@ The dev literals are created by `scripts/dev/bootstrap-secrets.sh` through
 `make telemetry-install` and match `deploy/values-local.yaml`; they are not
 valid on a cluster with real data. The `LITELLM_MASTER_KEY` is also the
 in-cluster LiteLLM admin key; do not reuse it outside the dev cluster.
+
+`scripts/dev/inbound-edge.sh` starts the host control plane behind the named
+Cloudflare tunnel for inbound GitHub deliveries. It reads `devAuthToken`,
+`internalToken`, `litellmMasterKey`, `databaseUrl`, `migrationDatabaseUrl`,
+and `githubWebhookSecret` (required) plus optional `githubPullWebhookSecret`
+from the `agentarch-control-plane` Secret, never prints them or passes them
+in argv, keeps the runtime value in a mode-0600 env file under
+`~/.agentarch/inbound-edge/` (0700) outside the repository, and removes that
+file before the process starts. Only the runtime `databaseUrl` is localized
+to the forwarded Postgres port through stdin; `migrationDatabaseUrl` is
+checked for a valid URL shape and discarded, never passed to the serving
+process. The helper does not run `cmd/migrate` or set `FACTORY_SOURCE_DIR`; it
+resolves `FACTORY_WORKSPACES` from a caller override, the non-secret
+`agentarch-control-plane` ConfigMap when present, or cluster pointer ConfigMaps
+and fails clearly if the selection is unpublished, conflicts on a board
+project, or yields no board routes. It also passes non-secret platform settings
+(`GIT_REPOSITORIES`, `LESSON_MODEL`, `LESSON_GATEWAY_URL`,
+`ALLOWED_IMAGE_REGISTRIES`, `MCP_ALLOWED_HOSTS`,
+`POLICY_MAX_TIMEOUT_SECONDS`, `POLICY_MAX_BUDGET_USD`) from caller overrides or
+that ConfigMap, using chart defaults when the ConfigMap is absent.
 
 ## Local LiteLLM proxy
 

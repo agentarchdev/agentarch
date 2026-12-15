@@ -13,8 +13,9 @@ import (
 
 // Workflow types and id prefixes for the lesson loop. Both LessonWorkflow and
 // LessonRetireWorkflow are registered by the worker on the same task queue.
-// The pull webhook stays disabled (503) until GITHUB_PULL_WEBHOOK_SECRET is
-// configured for an enabled installation.
+// The dedicated pull route stays disabled (503) until
+// GITHUB_PULL_WEBHOOK_SECRET is configured; pull events on the unified App
+// route are verified with GITHUB_WEBHOOK_SECRET.
 const (
 	LessonWorkflowType       = "LessonWorkflow"
 	LessonRetireWorkflowType = "LessonRetireWorkflow"

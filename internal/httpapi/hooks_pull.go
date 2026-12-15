@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -70,7 +69,8 @@ type rejectionRecordWriter interface {
 	RecordRejection(ctx context.Context, record rejection.Record) (bool, error)
 }
 
-// githubPullHook is the lesson loop's inbound surface.
+// githubPullHook is the dedicated lesson-loop inbound surface with its own
+// GITHUB_PULL_WEBHOOK_SECRET.
 //
 // The order is deliberate: verify the body's HMAC before decoding, classify
 // and join before writing anything, write at most one durable signal, then
@@ -84,13 +84,8 @@ func (h *handlers) githubPullHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxHookBodyBytes+1))
-	if err != nil {
-		writeProblem(w, r, http.StatusBadRequest, "the webhook body could not be read")
-		return
-	}
-	if len(body) > maxHookBodyBytes {
-		writeProblem(w, r, http.StatusBadRequest, "the webhook body exceeds 1 MiB")
+	body, ok := readHookBody(w, r)
+	if !ok {
 		return
 	}
 	if err := webhook.Verify(deps.PullHookSecret, r.Header.Get(webhook.SignatureHeader), body); err != nil {
@@ -110,6 +105,14 @@ func (h *handlers) githubPullHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.handlePullDelivery(w, r, body, event)
+}
+
+// handlePullDelivery handles one verified pull event. The unified route calls
+// it after verifying the shared App secret once; the dedicated route calls it
+// after its own verification. The body is already read and verified here.
+func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, body []byte, event string) {
+	deps := h.deps
 	deliveryID := strings.TrimSpace(r.Header.Get(webhook.DeliveryHeader))
 	if deliveryID == "" {
 		writeProblem(w, r, http.StatusBadRequest, "the delivery id header is required")

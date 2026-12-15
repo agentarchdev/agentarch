@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -755,6 +756,11 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("load board route index: %w", err)
 	}
+	logger.Info("board route index loaded",
+		"provider", factoryProvider,
+		"workspaceCount", len(factoryWorkspaces),
+		"workspaces", strings.Join(factoryWorkspaces, ","),
+		"routes", boardRoutes.Len())
 	hookSecret, err := config.GitHubWebhookSecret()
 	if err != nil {
 		return err
@@ -768,6 +774,12 @@ func run(logger *slog.Logger) error {
 	}
 	if pullHookSecret == "" {
 		logger.Info("github pull webhook disabled: GITHUB_PULL_WEBHOOK_SECRET is unset")
+	}
+	if hookSecret != "" && len(factoryWorkspaces) == 0 {
+		logger.Warn("github webhook is configured but FACTORY_WORKSPACES is empty; board deliveries will be ignored as unrouted")
+	}
+	if hookSecret != "" && factoryProvider != "" && boardRoutes.Len() == 0 {
+		logger.Warn("board route index has no routes; board deliveries will be ignored as unrouted")
 	}
 
 	mux := httpapi.New(httpapi.Deps{

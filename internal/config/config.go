@@ -243,16 +243,18 @@ func DatabaseRuntimeRole() (string, error) {
 }
 
 // GitHubWebhookSecret returns GITHUB_WEBHOOK_SECRET, the shared secret the
-// board signs its deliveries with. Empty disables the hook: an installation
-// that has not registered a webhook should not accept one.
+// unified App route POST /v1/hooks/github verifies before dispatching board
+// and pull-request events. Empty disables that route: an installation that
+// has not registered a webhook should not accept one.
 func GitHubWebhookSecret() (string, error) {
 	return serviceToken("GITHUB_WEBHOOK_SECRET")
 }
 
 // GitHubPullWebhookSecret returns GITHUB_PULL_WEBHOOK_SECRET, the HMAC secret
-// the pull-request hook verifies. It is separate from the board hook's secret
-// so rotating or disabling one route does not affect the other. Empty leaves
-// POST /v1/hooks/github/pull answering 503.
+// the dedicated pull-request route POST /v1/hooks/github/pull verifies. It is
+// separate from the unified App route's secret so rotating or disabling the
+// dedicated route does not affect the unified route; the unified route does
+// not read it. Empty leaves the dedicated route answering 503.
 func GitHubPullWebhookSecret() (string, error) {
 	return serviceToken("GITHUB_PULL_WEBHOOK_SECRET")
 }

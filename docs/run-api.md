@@ -188,8 +188,9 @@ creation, pull-request links, and ledger appends; the run records
 `board_move_unconfirmed: card claim <key> is stale (token <n>) ...` and leaves
 the card untouched.
 
-`issue_comment.created` deliveries signed with `GITHUB_WEBHOOK_SECRET` wake the
-mapped card workflow for `/answer <question-id> <option-id> [reason]`. The
+`issue_comment.created` deliveries on `POST /v1/hooks/github`, signed with
+`GITHUB_WEBHOOK_SECRET`, wake the mapped card workflow for
+`/answer <question-id> <option-id> [reason]`. The
 handler looks up the issue node in the Postgres `card_issues` mapping, resolves
 the sender through the workspace `members.yaml`, and ignores comments that are
 not `/answer` commands or map to no card. A leader `ask` decision posts one
@@ -367,9 +368,11 @@ key must be present unless `token` replaces them. A missing object or key is a
 non-retryable failure whose message names the object, and the key when one is
 missing, because only the operator can create it. `webhook_secret` is required
 by this object shape but no outbound call reads it, and the shipped inbound
-hooks do not read it either: the board hook authenticates with the
-platform-level `GITHUB_WEBHOOK_SECRET` (`githubWebhookSecret`) and the pull
-hook with `GITHUB_PULL_WEBHOOK_SECRET` (`githubPullWebhookSecret`). In either
+routes do not read it either: the unified App route `POST /v1/hooks/github`
+authenticates with the platform-level `GITHUB_WEBHOOK_SECRET`
+(`githubWebhookSecret`) for both board and pull events, and the dedicated
+pull route `POST /v1/hooks/github/pull` with `GITHUB_PULL_WEBHOOK_SECRET`
+(`githubPullWebhookSecret`). In either
 mode the run's `external_ref.board` must equal the
 pinned (or, for fallback, ConfigMap) `project_number`; a card on another
 project is refused rather than moved.
@@ -459,11 +462,13 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
   carries no precondition; the platform fences its own writers through the
   claim.
 - **Webhook ingress is limited to board signals, `/answer` comments, and
-  pull-request rejection records.** The board hook wakes a card workflow after
-  an HMAC check; the issue-comment hook maps the issue node to a card and wakes
-  it only for a signed `/answer` command; the pull hook records a rejection
-  signal and starts a lesson or retirement workflow by a deterministic id. None
-  of the handlers reads a card to start a run, calls GitHub, or creates a pod.
+  pull-request rejection records.** The unified App route verifies one HMAC,
+  wakes a card workflow for board moves, maps the issue node to a card and
+  wakes it only for a signed `/answer` command, and dispatches pull events to
+  the pull handler; the dedicated pull route keeps its own HMAC check. The
+  pull handler records a rejection signal and starts a lesson or retirement
+  workflow by a deterministic id. None of the handlers reads a card to start a
+  run, calls GitHub, or creates a pod.
 - **The move and the comment are not atomic, and a retried comment can
   duplicate.** A lost response can leave a comment that the next attempt does
   not see in the first 100 comments. The run id in the body is the marker a
@@ -548,13 +553,22 @@ create ensures the metadata exists without overwriting the first record.
 Records are kept for 90 days and a best-effort hourly pruner deletes expired
 ones by annotation.
 
-The lesson loop's inbound surface is `POST /v1/hooks/github/pull`, configured
-with the optional `GITHUB_PULL_WEBHOOK_SECRET` (chart Secret key
-`githubPullWebhookSecret`). Absent, the route answers 503. A signed delivery
-is capped at 1 MiB, requires `X-GitHub-Delivery`, and is verified with HMAC
-before decoding. The handler accepts and ignores unrelated events, other pull
-actions, `COMMENTED`/`APPROVED` reviews, bot/organization authors, merged
-closes, and pull requests it cannot join. It also excludes configured
+The lesson loop's inbound pull events are handled by one pull handler reached
+through two routes. `POST /v1/hooks/github` is the unified GitHub App route:
+it verifies `GITHUB_WEBHOOK_SECRET` (`githubWebhookSecret`) once, dispatches
+`projects_v2_item` and `issue_comment` to board intake and `pull_request` and
+`pull_request_review` to the pull handler, and answers 202 for any other
+verified event; when that secret is absent the route answers 503. The
+dedicated `POST /v1/hooks/github/pull` route remains configured with the
+optional `GITHUB_PULL_WEBHOOK_SECRET` (`githubPullWebhookSecret`), verifies
+its own secret, and answers 503 when that secret is absent. Either route caps
+a signed delivery at 1 MiB and verifies the signature with HMAC before
+decoding; a handled pull or board event without `X-GitHub-Delivery` answers
+400, while any other verified event is acknowledged with 202 without a
+delivery id. The pull handler accepts and ignores
+unrelated events, other pull actions, `COMMENTED`/`APPROVED` reviews,
+bot/organization authors, merged closes, and pull requests it cannot join. It
+also excludes configured
 platform-owned board logins from the human-reviewer check on submitted reviews,
 dismissals and closed pull requests: `GITHUB_BOARD_LOGINS` is a comma-separated
 list (chart value `githubBoardLogins`, local umbrella default
@@ -698,12 +712,18 @@ The checked-in pull-delivery fixtures are synthetic/redacted GitHub-shaped
 payloads, not recorded live deliveries. A live check on 2026-12-14 verified
 GitHub-signed deliveries with the real cluster secret against a temporary host
 control plane — a `ping`, an `installation`, and an unlinked closed draft
-`pull_request` — which were HMAC-verified and accepted. The coding App has
-`issues: read` and is subscribed to both `pull_request` and
-`pull_request_review` (U2 settled). No live linked-run rejection delivery and
-no live `pull_request_review` delivery have been captured; checks 16-17 use
-signed synthetic deliveries. The App webhook URL points at the stopped
-temporary tunnel.
+`pull_request` — which were HMAC-verified and accepted. The coding App's
+`issues: read` and `pull_request`/`pull_request_review` subscriptions are
+settled (U2); serving the unified route from the App requires operator
+configuration: a webhook URL on the stable named-tunnel edge, `issue_comment`
+and `projects_v2_item` subscribed alongside the pull events, and
+`githubWebhookSecret` in the cluster Secret. No live linked-run rejection
+delivery and no live App `pull_request_review` delivery have been captured
+yet; check 16 uses signed synthetic deliveries, including one posted to the
+unified App route with `GITHUB_WEBHOOK_SECRET`. A live check on 2026-12-15
+delivered real `projects_v2_item` and `issue_comment` payloads through a
+temporary organization webhook; App-path live capture is recorded in
+`ledger/evidence/` once it runs.
 
 ## Runner
 

@@ -92,17 +92,19 @@ spec:
                   name: {{ include "control-plane.secretName" . }}
                   key: internalToken
                   optional: true
-            # The board's webhook secret. Absent leaves POST /v1/hooks/github
-            # answering 503, so a stack without a webhook accepts none.
+            # The unified App webhook secret. Absent leaves POST /v1/hooks/github
+            # answering 503; that route verifies this secret before dispatching
+            # board and pull-request events.
             - name: GITHUB_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ include "control-plane.secretName" . }}
                   key: githubWebhookSecret
                   optional: true
-            # The pull-request webhook secret used by the lesson loop. It is
-            # separate from the board's secret; absent leaves
-            # POST /v1/hooks/github/pull answering 503.
+            # The dedicated pull-request webhook secret used by
+            # POST /v1/hooks/github/pull. It is separate from the App secret;
+            # absent leaves that route answering 503, while the unified route
+            # does not read it.
             - name: GITHUB_PULL_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:

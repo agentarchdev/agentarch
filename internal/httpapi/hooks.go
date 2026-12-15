@@ -25,13 +25,13 @@ type CardStarter interface {
 	SignalWithStart(ctx context.Context, in cardworkflow.Input, event cardworkflow.CardEvent) error
 }
 
-// githubHook is the board's inbound surface.
+// githubHook is the unified App webhook surface.
 //
-// Order matters: the body is read once and verified before it is decoded, the
-// delivery is checked against the durable record before a card is woken, and
-// the handler returns as soon as the signal is delivered. GitHub allows ten
-// seconds and does not redeliver automatically, so no model or pod work
-// happens here.
+// Order matters: the body is read once and verified before it is decoded, then
+// the verified event is dispatched to the board or pull intake. The pull
+// handler runs on the same verified body rather than reading or verifying it
+// again. GitHub allows ten seconds and does not redeliver automatically, so no
+// model or pod work happens here.
 func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 	deps := h.deps
 	if len(deps.HookSecret) == 0 {
@@ -39,34 +39,55 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxHookBodyBytes+1))
-	if err != nil {
-		writeProblem(w, r, http.StatusBadRequest, "the webhook body could not be read")
+	body, ok := readHookBody(w, r)
+	if !ok {
 		return
 	}
-	if len(body) > maxHookBodyBytes {
-		writeProblem(w, r, http.StatusBadRequest, "the webhook body exceeds 1 MiB")
-		return
-	}
-
 	if err := webhook.Verify(deps.HookSecret, r.Header.Get(webhook.SignatureHeader), body); err != nil {
 		writeProblem(w, r, http.StatusUnauthorized, "the webhook signature does not match the body")
 		return
 	}
 
 	// GitHub sends a `ping` when the hook is created and may send other events
-	// if one is subscribed by mistake. A verified delivery the board cannot act
-	// on is accepted and ignored: answering an error would mark a healthy hook
-	// as failing in the repository's delivery log.
+	// if one is subscribed by mistake. A verified delivery the platform cannot
+	// act on is accepted and ignored: answering an error would mark a healthy
+	// hook as failing in the repository's delivery log.
 	eventName := strings.TrimSpace(r.Header.Get(webhook.EventHeader))
 	if eventName == "" {
+		// Preserve the board route's original default for deliveries that omit
+		// the event header.
 		eventName = webhook.EventProjectsV2Item
 	}
-	if eventName != webhook.EventProjectsV2Item && eventName != webhook.EventIssueComment {
+	switch eventName {
+	case webhook.EventPullRequest, webhook.EventPullRequestReview:
+		h.handlePullDelivery(w, r, body, eventName)
+	case webhook.EventProjectsV2Item, webhook.EventIssueComment:
+		h.handleBoardDelivery(w, r, body, eventName)
+	default:
 		writeAccepted(w)
-		return
 	}
+}
 
+// readHookBody reads the bounded webhook body. The same 1 MiB cap and problem
+// messages serve both the unified route and the dedicated pull route.
+func readHookBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxHookBodyBytes+1))
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "the webhook body could not be read")
+		return nil, false
+	}
+	if len(body) > maxHookBodyBytes {
+		writeProblem(w, r, http.StatusBadRequest, "the webhook body exceeds 1 MiB")
+		return nil, false
+	}
+	return body, true
+}
+
+// handleBoardDelivery handles a verified board event. The delivery is checked
+// against the durable record before a card is woken, and the handler returns as
+// soon as the signal is delivered.
+func (h *handlers) handleBoardDelivery(w http.ResponseWriter, r *http.Request, body []byte, eventName string) {
+	deps := h.deps
 	deliveryID := strings.TrimSpace(r.Header.Get(webhook.DeliveryHeader))
 	if deliveryID == "" {
 		writeProblem(w, r, http.StatusBadRequest, "the delivery id header is required")
@@ -89,6 +110,7 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var result webhook.Result
+	var err error
 	if eventName == webhook.EventIssueComment {
 		result, err = webhook.DecodeIssueComment(deliveryID, body, time.Now())
 		if err != nil {

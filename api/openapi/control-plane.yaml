@@ -269,11 +269,15 @@ paths:
   /v1/hooks/github:
     post:
       operationId: githubHook
-      summary: Receive a board delivery
+      summary: Receive an App webhook delivery
       description: |
-        The board's inbound surface. GitHub signs the raw body with the
-        deployment's GITHUB_WEBHOOK_SECRET; the request carries no user or
-        service token, so the signature is the authentication. A delivery is
+        The unified GitHub App webhook surface. GitHub signs the raw body with
+        the deployment's GITHUB_WEBHOOK_SECRET; the request carries no user or
+        service token, so the signature is the authentication. After verifying
+        the signature once, the handler dispatches pull_request and
+        pull_request_review deliveries to pull-request lesson intake and
+        projects_v2_item and issue_comment deliveries to board intake; any
+        other verified event is acknowledged with 202. Board deliveries are
         deduplicated by X-GitHub-Delivery, resolved from project to workspace
         through the published snapshots, and signalled to the card workflow.
         Anything the platform will not retry is acknowledged with 202,
@@ -290,14 +294,14 @@ paths:
             type: string
         - name: X-GitHub-Delivery
           in: header
-          required: true
-          description: Delivery id, the dedupe key.
+          required: false
+          description: Delivery id; required by the pull and board dispatches, while other verified events need none.
           schema:
             type: string
         - name: X-GitHub-Event
           in: header
           required: false
-          description: Event name; projects_v2_item carries a card move.
+          description: Event name; pull requests dispatch to pull intake, projects_v2_item and issue_comment to board intake.
           schema:
             type: string
       requestBody:
@@ -309,9 +313,9 @@ paths:
               additionalProperties: true
       responses:
         '202':
-          description: Accepted, already handled, or not for this platform.
+          description: Accepted, already handled, unhandled verified event, or not for this platform.
         '400':
-          description: Missing delivery id or an unreadable payload.
+          description: Missing delivery id for a handled event or an unreadable or oversized payload.
         '401':
           description: Missing or invalid signature.
         '503':
