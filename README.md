@@ -48,7 +48,7 @@ Upgrading an existing install or runtime image from the old name? The
   traces to Tempo. The acceptance checks the run's trace under five dimensions
   and checks the scrubbing path separately.
 
-**Board handoff**
+**Board handoff and inbound webhooks**
 
 - The outbound half is implemented for GitHub Projects v2. The run's workflow
   moves the card to the workspace's success or failure column, posts one
@@ -57,9 +57,29 @@ Upgrading an existing install or runtime image from the old name? The
   `board_move_unconfirmed:` and leaves the card where it is. The answer comes
   from the run pod's log, capped at 4,000 characters; a Grafana trace link is
   added when `GRAFANA_URL` is set.
+- The inbound board half is implemented as `POST /v1/hooks/github`: it verifies
+  the GitHub HMAC signature over the raw body, deduplicates by delivery id,
+  resolves the project to the workspace whose published squad owns the board,
+  and wakes that card's Temporal workflow. The card workflow maps columns
+  through `squad.yaml` (`leader`, `agent`, `human`, `none`), enforces human
+  gates and rework attempt caps, and can opt into child cards and runs; its
+  workflow id is the card's claim. Neither hook reads a card body to start
+  work.
+- The signed pull-request hook `POST /v1/hooks/github/pull` uses a separate
+  HMAC secret and excludes configured platform board logins
+  (`GITHUB_BOARD_LOGINS`, chart value `githubBoardLogins`) from human-reviewer
+  checks. It records create-only rejection signals for human review requests,
+  dismissals, and unmerged closes joined to coding runs, and starts the lesson
+  or retirement workflow. The lesson turn makes one tool-free model call
+  through a capped ephemeral key and can open one draft lesson PR in the
+  configuration repository through the separate `agentarch-lessons` App; it has
+  no ready, approve, merge, or label path. See [docs/run-api.md](docs/run-api.md)
+  and [docs/squad.md](docs/squad.md).
 - `cmd/board-stub` is an in-memory GitHub Projects endpoint used by the
-  acceptance. It drives the real adapter and workflow but not GitHub.
-- `cmd/board-smoke` performs the same handoff once against a live project.
+  acceptance (it also serves the deterministic GitHub REST surface the
+  pull-request checks need). It drives the real adapter and workflows but not
+  GitHub.
+- `cmd/board-smoke` performs the outbound handoff once against a live project.
   A live run with a static token at `2026-12-11T21:09Z` proved the GraphQL
   shapes and both read-backs. The GitHub App installation path remains
   unverified. See [docs/board-smoke.md](docs/board-smoke.md); the live
@@ -119,8 +139,9 @@ Upgrading an existing install or runtime image from the old name? The
 - The control-plane subchart exists, but this repository publishes no
   control-plane image. The local profile disables it and runs the control plane
   as a host process instead.
-- `cmd/meta-agent` is a liveness and version stub. The post-run
-  self-improvement loop is design, not implementation.
+- `cmd/meta-agent` is a liveness and version stub. The meta-agent
+  self-improvement loop described in the root design documents is design, not
+  implementation; the shipped lesson loop is separate and described above.
 - `scripts/acceptance/run-slice.sh`, `scripts/check_openapi.py`, and the
   Makefile targets below are the working test and verification paths.
 
@@ -133,13 +154,10 @@ Willow, kagent, Promptfoo, and ArgoCD. Those components are not deployed by
 `values-local.yaml` is target design, not the profile the Makefile installs;
 that profile is `deploy/values-local.yaml`.
 
-The board handoff is outbound; board and pull-request webhook ingress exist.
-The pull hook excludes configured platform board logins (`GITHUB_BOARD_LOGINS`,
-chart value `githubBoardLogins`) from human-reviewer checks. The lesson turn,
-outcome record, draft-PR publisher and dismissal retirement workflow are built;
-the publisher opens only a draft PR to the configuration repository and has no
-ready, approve or merge path. Card-initiated runs, claims or leases on a card,
-and more than one project per workspace are not built.
+Board ingress, the squad card workflow, and the lesson loop are built as
+described above. Claims or leases on a card (beyond the card workflow id
+claiming one live Temporal execution), labels or properties, Jira or Linear,
+card-body startup, and more than one project per workspace are not built.
 
 ## Repository layout
 
@@ -256,11 +274,12 @@ kubectl -n observability get secret agentarch-grafana-admin \
   -o jsonpath='{.data.admin-password}' | base64 -d
 ```
 
-Grafana opens on <http://localhost:13001> with five dashboards: runs and
-outcomes, platform health, model spend, board handoff, and pod resources and
-capacity. The control plane publishes metrics only when `METRICS_ADDR` is set,
-so run the acceptance (or a manual process) with `METRICS_ADDR=:9090` to feed
-them:
+Grafana opens on <http://localhost:13001> with six dashboards: runs and
+outcomes, platform health, model spend, board handoff, pod resources and
+capacity, and generations. The generations dashboard reads a run's prompt,
+completion, model, and tokens from its Tempo spans. The control plane publishes
+metrics only when `METRICS_ADDR` is set, so run the acceptance (or a manual
+process) with `METRICS_ADDR=:9090` to feed them:
 
 ```sh
 METRICS_ADDR=:9090 make acceptance
@@ -298,12 +317,24 @@ The acceptance needs the k3s cluster and takes several minutes; it is not a
 cluster-free unit test. It runs `make telemetry-prereqs` and
 `make telemetry-install` again (both are idempotent), waits for the workloads,
 port-forwards LiteLLM, Temporal, and Tempo, builds the host control plane,
-and drives eleven checks: create and replay; the Sandbox and pod environment; a
-real model call through the gateway; the status timeline; key revocation; the
-Tempo trace and redaction; the board handoff; definition validation and
-publication; the agent-default model path; the explicit-model path; and a
-definition change that versions the next run. The handoff checks use
-`cmd/board-stub`, not live GitHub. The transcript is written to
+and drives nineteen checks: create and replay, Sandbox and pod environment,
+a real model call through the gateway, the status timeline, key revocation,
+and the Tempo trace and redaction (1-6); the board handoff scenarios (7);
+definition validation and publication, the agent-default and explicit-model
+paths, and config versioning across a definition change (8-11); signed board
+delivery, leader plan and child card, human gate, and rework attempt cap
+(12-15); and the pull-request rejection signal, lesson turn and draft PR,
+lesson publication and selection, and card-text/missing-role bounds (16-19).
+The board handoff, inbound board, and pull-request checks drive
+`cmd/board-stub`, not live GitHub; lesson turns in checks 16-17 use a local
+lesson gateway stub, while checks 18-19 drive leader turns through the
+in-cluster model gateway. A live check on 2026-12-14 verified GitHub-signed
+pull-request deliveries (a ping, an installation, and an unlinked closed draft
+PR) with the real cluster secret against a temporary host control plane, and
+confirmed the coding App subscribes to both `pull_request` and
+`pull_request_review`; no live linked-run rejection or `pull_request_review`
+delivery has been captured, and no GitHub App board handoff has been recorded.
+The transcript is written to
 `ledger/evidence/acceptance-<timestamp>.md`; `KEEP_RESOURCES=1` keeps the run's
 Sandbox and Secret for debugging.
 

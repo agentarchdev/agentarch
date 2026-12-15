@@ -1,12 +1,15 @@
 # External board integration
 
-The platform's outbound board integration is implemented for GitHub Projects
-v2; inbound is not built. A run may name a project item, and its terminal
-status moves the card to the workspace's success or failure column and posts
-one comment naming the run, reading each mutation back. The user wants the
-fuller shape: agents working boards a team already uses (GitHub Projects,
-Jira, Linear), moving cards and landing handoffs on columns, with each team
-owning its runtime, agents, skills, and MCP servers.
+The platform's board integration is implemented for GitHub Projects v2 in both
+directions. Outbound, a run may name a project item, and its terminal status
+moves the card to the workspace's success or failure column and posts one
+comment naming the run, reading each mutation back. Inbound, signed board and
+pull-request webhooks wake the workspace's squad card workflow and feed the
+review lesson loop. Neither inbound handler reads a card body to start work,
+and only GitHub Projects is adapted. The user wants the fuller shape: agents
+working boards a team already uses (GitHub Projects, Jira, Linear), moving
+cards and landing handoffs on columns, with each team owning its runtime,
+agents, skills, and MCP servers.
 
 This note is scoping, not design. It records what the documents do and do not
 contain, isolates the decision that has to be made before any design work,
@@ -35,7 +38,7 @@ external board (`product_requirements_document_prd.md:4`, `:47`,
 | --- | --- | --- |
 | A board as the work queue | FR-4 names "task boards" and "persistent ticket threads" once, with no model | `product_requirements_document_prd.md:21` |
 | An external board the team already uses | No mention of any tracker; Paperclip and Multica are platform-owned | `product_requirements_document_prd.md:4`, `:47`, `infrastructure_helm_kubernetes_specification.md:19` |
-| Agents that move cards | A terminal run moves its card to a column and comments; nothing reads a card | `internal/workflow/workflow.go:235-249`, `internal/handoff/handoff.go:79-157` |
+| Agents that move cards | A terminal run moves its card to a column and comments; a signed board webhook now wakes the workspace squad's card workflow, but no handler reads a card body | `internal/workflow/workflow.go:235-249`, `internal/handoff/handoff.go:79-157`, `internal/httpapi/hooks.go`, `internal/cardworkflow/workflow.go` |
 | A handoff that lands on a column | Move and comment, each read back; a refused read-back records `board_move_unconfirmed:` | `internal/handoff/handoff.go:79-157` |
 | A per-team runtime | Isolation is designed: namespace, queue, and database per team | `product_requirements_document_prd.md:41`, `infrastructure_helm_kubernetes_specification.md:30-31`, `architecture_decision_records_adrs.md:6` |
 | Per-team agents, skills, and MCP servers as one unit | Skills are `SKILL.md` diffs the Meta-Agent proposes; MCP is gateway filtering keyed on JWT claims | `product_requirements_document_prd.md:37`, `architecture_decision_records_adrs.md:30`, `infrastructure_helm_kubernetes_specification.md:38-46` |
@@ -43,13 +46,15 @@ external board (`product_requirements_document_prd.md:4`, `:47`,
 The shipped slice makes the gap sharper. `RunCreate` requires `workspace_id`,
 `project_id`, `spec_id`, and `agent`; `model` is optional and, when present,
 overrides the resolved agent's default
-(`api/openapi/control-plane.yaml:273-315`). `workspace_id`, `project_id`, and
+(`api/openapi/control-plane.yaml:499-548`). `workspace_id`, `project_id`, and
 `spec_id` are attribution strings copied onto a run and its telemetry; `agent`
 selects one definition from the workspace snapshot. None of them describes the
-runtime, the skills, or the board connection. The contract has four paths, all
-about runs (`api/openapi/control-plane.yaml:24-123`). A per-team runtime, a
-per-team set of agents, skills, and MCP servers, and a board connection are new
-control-plane concerns, not a configuration flag on an existing resource.
+runtime, the skills, or the board connection. The contract has five run paths
+plus the board hook (`api/openapi/control-plane.yaml:25-256`), and the pull
+hook is served alongside them; neither hook is a per-team runtime or board
+configuration resource. A per-team runtime, a per-team set of agents, skills,
+and MCP servers, and a board connection are new control-plane concerns, not a
+configuration flag on an existing resource.
 
 ## The gating decision
 
@@ -152,10 +157,14 @@ default `SANDBOX_NAMESPACE` is `control-plane`, not a per-workspace namespace
 attribution dimensions are real in the slice; the per-team isolation story is
 still a target.
 
-What is missing is the join and the lease. Nothing maps a board item to a run,
-and nothing holds a claim with an expiry. FR-4 asserts atomic single-owner
-checkouts (`product_requirements_document_prd.md:21`) but no lease exists in the
-contract, the workflow, or the store.
+Part of the join now exists. A board delivery resolves a project to a workspace
+and wakes one Temporal workflow per card; the workflow id (`card-<workspace>-
+<project>-<item>`) is the claim for that card, and the card ledger and durable
+run metadata record the runs it started. That claim is a Temporal execution
+identity, not a lease with an expiry visible to the board or the run API:
+nothing prevents a public run create from naming the same card. FR-4 asserts
+atomic single-owner checkouts (`product_requirements_document_prd.md:21`) but
+no lease exists in the contract, the workflow, or the store.
 
 ## Creating a board view
 
@@ -333,7 +342,7 @@ checked against the tree on the same date and are not repeated in these tables.
 | U9 | Webhook ordering guarantees for all three trackers. For GitHub, whether an *automatic* redelivery ever happens (a failed delivery was not retried, see V10) and for how long a delivery stays available to redeliver by hand. | Provider webhook delivery docs, a longer observation of a failed GitHub delivery, or an observed out-of-order delivery. |
 | U10 | Whether each tracker can make a move plus a comment atomic, and whether any accepts an idempotency key or a delivery identifier that distinguishes "not applied" from "applied but unacknowledged". | The mutation and webhook docs, or a retry test after an induced timeout. |
 
-## Status on 2026-12-11
+## Status on 2026-12-14
 
 The outbound half is implemented on GitHub Projects v2 and committed in this
 repository. A run carries an optional `external_ref` naming a project item.
@@ -342,6 +351,50 @@ workspace's success or failure column, posts one comment naming the run id, the
 status, the workspace, and the budget, and reads each mutation back. The
 handoff runs after the run key is revoked, so a stalled board cannot keep a
 credential alive.
+
+The inbound half is also implemented for GitHub Projects v2 and committed in
+this repository:
+
+- **Board hook.** `POST /v1/hooks/github` verifies `X-Hub-Signature-256`
+  (HMAC-SHA256 over the raw body) against `GITHUB_WEBHOOK_SECRET` (Secret key
+  `githubWebhookSecret`), caps the body at 1 MiB, deduplicates by
+  `X-GitHub-Delivery` in a durable delivery record, decodes a
+  `projects_v2_item` column change, and resolves the project number to the
+  workspace whose published squad owns that board. Unhandled events and
+  unrouted boards are acknowledged with `202`. The handler signals the card's
+  Temporal workflow (workflow id `card-<workspace>-<project>-<item>`, the
+  claim) and returns `202` without reading the card, calling GitHub, calling a
+  model, or creating a pod. The card workflow maps columns through
+  `squad.yaml`: `leader` runs one leader turn, `agent` starts one run for the
+  stage's role, `human` parks the card until a named approver (or any `User`
+  when the approvers list is empty) moves it out, and `none` does nothing. It
+  also enforces rework and attempt caps and can opt into child cards and runs.
+  See [squad.md](squad.md).
+- **Pull-request hook and lesson loop.** `POST /v1/hooks/github/pull` verifies
+  a separate `GITHUB_PULL_WEBHOOK_SECRET` (`githubPullWebhookSecret`), caps the
+  body at 1 MiB, and returns `202` without a GitHub call, model call, or pod.
+  It joins a human `CHANGES_REQUESTED` review, a review dismissal, or an
+  unmerged closed pull request to its coding run by branch/body markers and
+  durable run metadata; stale-head reviews and unresolved roles start no
+  lesson, and configured platform board logins (`GITHUB_BOARD_LOGINS`, chart
+  `githubBoardLogins`) are excluded from the human-reviewer check. An eligible
+  delivery writes one create-only rejection signal and starts
+  `lesson-<rejection id>` or, on dismissal, `lesson-retire-<rejection id>` by
+  deterministic workflow id. The lesson turn makes one tool-free model call
+  through a capped ephemeral key and writes one create-only outcome; a valid
+  candidate opens at most one **draft** lesson PR in the configuration
+  repository through the separate `agentarch-lessons` App, which has no
+  ready, approve, merge, or label path. Dismissal retires an open draft by
+  closing it with a withdrawal comment. The checked-in pull-delivery fixtures
+  are synthetic/redacted GitHub-shaped payloads; on 2026-12-14 a live check
+  against a temporary host control plane verified GitHub-signed deliveries with
+  the real cluster secret — a `ping`, an `installation`, and an unlinked closed
+  draft `pull_request` — which were HMAC-verified and accepted. The coding App
+  is subscribed to both `pull_request` and `pull_request_review`, and its
+  webhook URL points at the stopped temporary tunnel. No live linked-run
+  rejection delivery or live `pull_request_review` delivery has been captured;
+  checks 16-17 use signed synthetic deliveries instead. See
+  [run-api.md](run-api.md#durable-run-metadata-and-pull-request-ingress).
 
 The comment also carries the run's own output, so a reader sees what the agent
 produced without opening the platform: a collapsed `<details>` block with the
@@ -357,9 +410,13 @@ output is absent; the handoff never fails because of the artifact.
 | --- | --- |
 | Outbound move and comment | Implemented on GitHub Projects v2; exercised against a stub |
 | Run output on the card | Implemented from the pod log, unit-tested; the live demo posts it to a real card |
-| Live GitHub semantics | Proven with a static token on 2026-12-11; the App installation path is unverified |
-| Claim or lease on a card | Not built |
-| Webhook ingress and card-initiated runs | Not built; next phase |
+| Inbound board hook and card workflow | Implemented: signed delivery wakes a squad card workflow; exercised against `cmd/board-stub` in checks 12-15 |
+| Inbound pull hook and lesson loop | Implemented: rejection signal, lesson turn, draft lesson PR and dismissal retirement; checks 16-19 use stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; no live linked-run rejection or `pull_request_review` delivery captured |
+| Live GitHub semantics | Outbound proven with a static token on 2026-12-11; the App installation path is unverified |
+| Claim or lease on a card | Not built as a board or contract field; the card workflow id claims one live Temporal execution, but there is no expiry and another run can name the same card |
+| Card-body startup | Not built; neither webhook reads a card body to start work |
+| Labels and properties | Not built |
+| Jira or Linear | Not built |
 | Several projects per workspace | Not supported |
 
 This applies Option A narrowly: the tracker owns the card's column and the
@@ -451,20 +508,23 @@ until a create-time board check exists.
 - **GitHub's filter escaping is unobserved.** This adapter reads by item id and
   does not filter, so the limit does not bite here; a future lookup that
   filters on a field value has to settle it first.
-- **A board is routed only when its workspace publishes a squad, and the route
-  table is built at boot.** The inbound route table maps (provider, project
-  number) to the workspace whose squad owns the board, and it is built once at
-  start (`cmd/control-plane`: "a workspace republished after boot takes effect
-  on the next restart"). Two consequences follow. A workspace whose factory
-  carries a `board:` block but no `squad.yaml` contributes no route at all, so
-  its deliveries are verified, recorded, and then ignored as unrouted — the
-  answer is a 202 and the log line is `webhook ignored an unrouted board`,
-  because a board this deployment does not manage is a normal answer. And a
-  workspace published or republished after the build is not routed until the
-  control plane restarts. Observed on 2026-12-14 while standing up a live card
-  against a real project: the delivery was accepted and ignored with those
-  words, and the snapshot the pointer named carried the board mapping with no
-  squad.
+- **A board is routed only when its workspace publishes a squad.** The inbound
+  route table maps (provider, project number) to the workspace whose squad owns
+  the board. A workspace whose factory carries a `board:` block but no
+  `squad.yaml` contributes no route at all, so its deliveries are verified,
+  recorded, and then ignored as unrouted — the answer is a 202 and the log line
+  is `webhook ignored an unrouted board`, because a board this deployment does
+  not manage is a normal answer. The index is loaded at start and rebuilt on
+  the factory sync cadence; a failed reload keeps the routes that already
+  worked. An earlier build built the table once at boot, so a workspace
+  republished after boot was not routed until a restart (observed on 2026-12-14
+  while standing up a live card against a real project: the delivery was
+  accepted and ignored with those words, and the snapshot the pointer named
+  carried the board mapping with no squad). The reload loop is the fix for the
+  republish case, not for the missing-squad case. The pull hook does not
+  require a squad route: it joins by run metadata and the workspace snapshot,
+  and a workspace with no metadata role and no unique squad role records
+  `role_unresolved` and starts no lesson.
 - **A reused connection to GitHub can fail once.** The adapter uses Go's
   default transport, which keeps an idle connection for 90 seconds while
   GitHub's edge closes its own earlier, so a mutation can find the socket
@@ -487,20 +547,52 @@ this project, so the credential choice stays open: `docs/board-smoke.md` records
 and the fallback. The manual run on 2026-12-11T21:09Z used a static token, so it proved the
 fallback rather than the App and did not settle the question. If the App path fails, a workspace
 supplies a static token with project write, and the "one installation per team" answer in
-decision 5 becomes a person's token until the inbound phase revisits it. The adapter is unaffected
-either way: the credential is a Secret field, not a second code path.
+decision 5 becomes a person's token; nothing in the shipped inbound phase settles it. The pull
+webhook uses a separate platform-level secret and excludes token-board logins from
+human-reviewer checks through `GITHUB_BOARD_LOGINS`. The outbound adapter is unaffected either
+way: the credential is a Secret field, not a second code path.
 
 ### What stays unbuilt
 
-The inbound half is the next phase and is deliberately not built. There is no
-claim or lease on a card, no webhook ingress, no signature verification, and no
-card-initiated run: nothing reads a card to start work. `webhook_secret` is
-part of the App key set because that phase will use it, but no outbound call
-reads it. The outbound half also does not create cards, and it does not write
-the run id onto the card as a field; the comment is the link in this direction.
+The inbound board and pull-request surfaces ship for GitHub Projects v2, but
+the following remain unbuilt:
+
+- **No claim or lease on a card.** The card workflow id claims one live
+  Temporal execution per card and a closed card is not reopened by a later
+  move, but the board, contract, and store hold no lease with an expiry; two
+  public runs can still name the same card and both move it.
+- **No card-body startup.** Neither webhook reads a card body to start work:
+  a board delivery starts work only by moving a card among the columns of a
+  workspace squad's configured stages, and pull deliveries only record
+  rejection signals.
+- **No labels or properties.** The platform neither reads nor writes labels
+  or project fields as routing or identity data.
+- **No Jira or Linear.** Only GitHub Projects v2 is adapted, in either
+  direction.
+- **No card creation or id field from the outbound half.** The outbound half
+  creates child cards when a squad opts into children, but does not create the
+  parent card and does not write the run id onto a card as a field; the
+  comment and run metadata are the link in this direction.
+- **No live linked-run rejection delivery or App handoff observation.** The
+  pull fixtures are synthetic/redacted; a live GitHub-signed `ping`,
+  `installation`, and unlinked closed draft `pull_request` were accepted through
+  a temporary tunnel on 2026-12-14, but no linked-run rejection or
+  `pull_request_review` delivery has been captured live, and the App webhook
+  URL points at the stopped temporary tunnel. The outbound live smoke run used
+  a static token, so no GitHub App board handoff has been observed.
+
+The per-workspace board Secret's `webhook_secret` field is still part of the
+App key shape but is not read by the shipped board hook; that hook authenticates
+with the platform-level `GITHUB_WEBHOOK_SECRET` (`githubWebhookSecret`).
 
 Q1 is settled for this adapter: the column is the `Status` single-select field.
 Q2 and Q10 are answered for GitHub (no precondition and no idempotency key, so
 a read-back is the only confirmation). Q3 and Q4 are partially answered by a
-per-workspace App installation or static token, with no rotation path. Q5, Q6,
-Q7, and Q9 remain open, and the Jira and Linear paths are untouched.
+per-workspace App installation or static token, with no rotation path. Q6 is
+answered for GitHub's board hook (HMAC-SHA256 over the raw body, delivery-id
+deduplication, no automatic redelivery) while ordering and redelivery history
+remain open; the pull route verifies its own secret and accepted live
+GitHub-signed ping, installation, and unlinked closed-PR deliveries on
+2026-12-14, while linked-run rejection and `pull_request_review` deliveries are
+covered by signed synthetic acceptance deliveries, not live captures. Q5, Q7,
+and Q9 remain open, and the Jira and Linear paths are untouched.

@@ -304,8 +304,11 @@ In fallback mode every ConfigMap key must be present and non-empty; every App
 key must be present unless `token` replaces them. A missing object or key is a
 non-retryable failure whose message names the object, and the key when one is
 missing, because only the operator can create it. `webhook_secret` is required
-by this object shape but no outbound call reads it; it is reserved for the
-inbound phase. In either mode the run's `external_ref.board` must equal the
+by this object shape but no outbound call reads it, and the shipped inbound
+hooks do not read it either: the board hook authenticates with the
+platform-level `GITHUB_WEBHOOK_SECRET` (`githubWebhookSecret`) and the pull
+hook with `GITHUB_PULL_WEBHOOK_SECRET` (`githubPullWebhookSecret`). In either
+mode the run's `external_ref.board` must equal the
 pinned (or, for fallback, ConfigMap) `project_number`; a card on another
 project is refused rather than moved.
 
@@ -580,9 +583,15 @@ publisher's own pre-write and post-create dismissal checks plus the retirement
 wait bound, not replay healing.
 
 The checked-in pull-delivery fixtures are synthetic/redacted GitHub-shaped
-payloads, not recorded live deliveries. No real signed pull delivery has been
-recorded, and U2 (granting the coding App `issues: read` and subscribing it to
-`pull_request`/`pull_request_review`) remains open.
+payloads, not recorded live deliveries. A live check on 2026-12-14 verified
+GitHub-signed deliveries with the real cluster secret against a temporary host
+control plane — a `ping`, an `installation`, and an unlinked closed draft
+`pull_request` — which were HMAC-verified and accepted. The coding App has
+`issues: read` and is subscribed to both `pull_request` and
+`pull_request_review` (U2 settled). No live linked-run rejection delivery and
+no live `pull_request_review` delivery have been captured; checks 16-17 use
+signed synthetic deliveries. The App webhook URL points at the stopped
+temporary tunnel.
 
 ## Runner
 
