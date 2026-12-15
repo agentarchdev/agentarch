@@ -196,11 +196,22 @@ Prerequisites:
 - a DNS route for that hostname (`cloudflared tunnel route dns <tunnel> <hostname>`)
 - `githubWebhookSecret` in the cluster Secret
   `control-plane/agentarch-control-plane`
+- published factory pointer ConfigMaps whose current snapshots have board
+  mappings and squads; select the routed workspace(s) explicitly when stale
+  pointers conflict
 
 ```sh
-bash scripts/dev/inbound-edge.sh start
+# Bind workspaces explicitly; one route per board. Production example:
+FACTORY_WORKSPACES=agentarch-live \
+  GIT_REPOSITORIES=agentarch-live=agentarchdev/agentarch \
+  bash scripts/dev/inbound-edge.sh start
 bash scripts/dev/inbound-edge.sh status
 bash scripts/dev/inbound-edge.sh stop
+
+# A scratch workspace for a live capture:
+FACTORY_WORKSPACES=<scratch-workspace> \
+  GIT_REPOSITORIES=<scratch-workspace>=agentarchdev/agentarch \
+  bash scripts/dev/inbound-edge.sh start
 ```
 
 `start` builds `cmd/control-plane` from the working tree under
@@ -209,17 +220,53 @@ Postgres, agentgateway, and (when the Service exists) Grafana on free local
 ports, reads `devAuthToken`, `internalToken`, `litellmMasterKey`,
 `migrationDatabaseUrl`, `databaseUrl`, and `githubWebhookSecret` (plus
 optional `githubPullWebhookSecret`) from the cluster Secret, and starts the
-control plane on `:18280`. It serves the cluster-published factory snapshots
-and does not set `FACTORY_SOURCE_DIR` or `FACTORY_WORKSPACES`. The runtime
-database URL is localized to the Postgres forward and kept in a mode-0600 env
-file that is removed before the process starts; secrets are never printed or
-placed in argv, and `migrationDatabaseUrl` is never passed to the serving
-process. `stop` kills only the PIDs the helper started. State, build output,
+control plane on `:18280`. It serves the cluster-published factory snapshots:
+it does not set `FACTORY_SOURCE_DIR`, so no local sync runs, but it sets
+`FACTORY_WORKSPACES` for the child control plane and its board-route index.
+Workspaces resolve in this order:
+
+1. `FACTORY_WORKSPACES` in the caller's environment (explicit override; must
+   name published pointer workspaces).
+2. `FACTORY_WORKSPACES` in ConfigMap
+   `control-plane/agentarch-control-plane` when that ConfigMap exists and the
+   value is non-empty.
+3. The workspace labels on cluster pointer ConfigMaps
+   (`-l agentarch/factory=pointer`, label `agentarch/factory.workspace`).
+
+Before starting anything, the helper validates the selection against each
+workspace's current snapshot and fails clearly if a named workspace has no
+pointer, if selected workspaces claim the same board project (for example the
+stale `ws-acceptance` and `ws-leader` pointers both claiming project 7), or if
+the selection yields zero board routes. On the current cluster, use
+`FACTORY_WORKSPACES=agentarch-live` for production routing or
+`FACTORY_WORKSPACES=<scratch-workspace>` for a live capture. `status` and the
+startup output print the selected workspaces, count, source, and resolved board
+routes without printing any secret.
+
+Platform settings use precedence caller environment override > ConfigMap
+`control-plane/agentarch-control-plane` key > chart default. Supported keys:
+`GIT_REPOSITORIES`, `LESSON_MODEL` (default `deepseek-flash`),
+`LESSON_GATEWAY_URL` (default empty, falling back to `GATEWAY_URL`),
+`ALLOWED_IMAGE_REGISTRIES`, `MCP_ALLOWED_HOSTS`,
+`POLICY_MAX_TIMEOUT_SECONDS` (default `86400`), and `POLICY_MAX_BUDGET_USD`
+(default `50`). With no control-plane ConfigMap on this cluster, supply
+`GIT_REPOSITORIES=<workspace>=<owner>/<repo>` explicitly for a production edge
+that starts coding runs; for example
+`GIT_REPOSITORIES=agentarch-live=agentarchdev/agentarch`.
+
+The runtime database URL is localized to the Postgres forward and kept in a
+mode-0600 env file that is removed before the process starts; secrets are never
+printed or placed in argv, and `migrationDatabaseUrl` is never passed to the
+serving process. `stop` kills only the PIDs the helper started (allowing the
+control plane's 10-second graceful shutdown to finish). State, build output,
 and logs live under `~/.agentarch/inbound-edge/` (0700).
 
 Overrides: `EDGE_PORT` (default `18280`), `INBOUND_EDGE_STATE_DIR`,
 `CLOUDFLARED_CONFIG`, `INBOUND_EDGE_TUNNEL`, `INBOUND_EDGE_HOSTNAME`,
-`GITHUB_BOARD_LOGINS`, `GRAFANA_URL`, `RUN_KEY_TTL`, and
+`GITHUB_BOARD_LOGINS`, `GRAFANA_URL`, `FACTORY_WORKSPACES`,
+`GIT_REPOSITORIES`, `LESSON_MODEL`, `LESSON_GATEWAY_URL`,
+`ALLOWED_IMAGE_REGISTRIES`, `MCP_ALLOWED_HOSTS`,
+`POLICY_MAX_TIMEOUT_SECONDS`, `POLICY_MAX_BUDGET_USD`, `RUN_KEY_TTL`, and
 `RUN_STARTUP_TIMEOUT`. `start` fails with a clear error if the tunnel config is
 missing, has no ingress hostname routed to `EDGE_PORT`, or
 `githubWebhookSecret` is absent. The helper does not run `cmd/migrate`; run the

@@ -26,6 +26,15 @@
 #                                    ingress hostname routed to EDGE_PORT
 #   GITHUB_BOARD_LOGINS=...          platform board logins (default agentarch-board)
 #   GRAFANA_URL=...                  trace link base; default forwarded Grafana
+#   FACTORY_WORKSPACES=...           comma-separated routed workspaces; default
+#                                    from ConfigMap agentarch-control-plane or
+#                                    cluster pointer ConfigMaps (conflicts fail)
+#   GIT_REPOSITORIES=...             workspace=owner/repo map; default from the
+#                                    ConfigMap, then empty
+#   LESSON_MODEL, LESSON_GATEWAY_URL, ALLOWED_IMAGE_REGISTRIES,
+#   MCP_ALLOWED_HOSTS, POLICY_MAX_TIMEOUT_SECONDS, POLICY_MAX_BUDGET_USD
+#                                    env overrides; default from the ConfigMap
+#                                    or chart defaults
 #   RUN_KEY_TTL=24h
 #   RUN_STARTUP_TIMEOUT=360s
 
@@ -49,8 +58,62 @@ TUNNEL_NAME_OVERRIDE="${INBOUND_EDGE_TUNNEL:-}"
 BOARD_LOGINS_VALUE="${GITHUB_BOARD_LOGINS:-agentarch-board}"
 GRAFANA_URL_OVERRIDE="${GRAFANA_URL:-}"
 
+# Caller environment overrides for platform settings. A set-but-empty value is
+# an explicit override; FACTORY_WORKSPACES itself must not resolve empty.
+FACTORY_WORKSPACES_FROM_ENV=0
+FACTORY_WORKSPACES_ENV_VALUE=""
+if [ "${FACTORY_WORKSPACES+x}" = x ]; then
+  FACTORY_WORKSPACES_FROM_ENV=1
+  FACTORY_WORKSPACES_ENV_VALUE="$FACTORY_WORKSPACES"
+fi
+GIT_REPOSITORIES_FROM_ENV=0
+GIT_REPOSITORIES_ENV_VALUE=""
+if [ "${GIT_REPOSITORIES+x}" = x ]; then
+  GIT_REPOSITORIES_FROM_ENV=1
+  GIT_REPOSITORIES_ENV_VALUE="$GIT_REPOSITORIES"
+fi
+LESSON_MODEL_FROM_ENV=0
+LESSON_MODEL_ENV_VALUE=""
+if [ "${LESSON_MODEL+x}" = x ]; then
+  LESSON_MODEL_FROM_ENV=1
+  LESSON_MODEL_ENV_VALUE="$LESSON_MODEL"
+fi
+LESSON_GATEWAY_URL_FROM_ENV=0
+LESSON_GATEWAY_URL_ENV_VALUE=""
+if [ "${LESSON_GATEWAY_URL+x}" = x ]; then
+  LESSON_GATEWAY_URL_FROM_ENV=1
+  LESSON_GATEWAY_URL_ENV_VALUE="$LESSON_GATEWAY_URL"
+fi
+ALLOWED_IMAGE_REGISTRIES_FROM_ENV=0
+ALLOWED_IMAGE_REGISTRIES_ENV_VALUE=""
+if [ "${ALLOWED_IMAGE_REGISTRIES+x}" = x ]; then
+  ALLOWED_IMAGE_REGISTRIES_FROM_ENV=1
+  ALLOWED_IMAGE_REGISTRIES_ENV_VALUE="$ALLOWED_IMAGE_REGISTRIES"
+fi
+MCP_ALLOWED_HOSTS_FROM_ENV=0
+MCP_ALLOWED_HOSTS_ENV_VALUE=""
+if [ "${MCP_ALLOWED_HOSTS+x}" = x ]; then
+  MCP_ALLOWED_HOSTS_FROM_ENV=1
+  MCP_ALLOWED_HOSTS_ENV_VALUE="$MCP_ALLOWED_HOSTS"
+fi
+POLICY_MAX_TIMEOUT_SECONDS_FROM_ENV=0
+POLICY_MAX_TIMEOUT_SECONDS_ENV_VALUE=""
+if [ "${POLICY_MAX_TIMEOUT_SECONDS+x}" = x ]; then
+  POLICY_MAX_TIMEOUT_SECONDS_FROM_ENV=1
+  POLICY_MAX_TIMEOUT_SECONDS_ENV_VALUE="$POLICY_MAX_TIMEOUT_SECONDS"
+fi
+POLICY_MAX_BUDGET_USD_FROM_ENV=0
+POLICY_MAX_BUDGET_USD_ENV_VALUE=""
+if [ "${POLICY_MAX_BUDGET_USD+x}" = x ]; then
+  POLICY_MAX_BUDGET_USD_FROM_ENV=1
+  POLICY_MAX_BUDGET_USD_ENV_VALUE="$POLICY_MAX_BUDGET_USD"
+fi
+
+CONTROL_PLANE_CONFIGMAP_PRESENT=0
+CONTROL_PLANE_CONFIGMAP_JSON=""
+
 usage() {
-  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR > 1 { if ($0 ~ /^#/) { sub(/^# ?/, ""); print } else if ($0 != "") { exit } }' "$0"
 }
 
 die() {
@@ -92,7 +155,7 @@ pid_file_running() {
 }
 
 stop_pid_file() {
-  local file="$1" marker="${2:-}" pid cmd i
+  local file="$1" marker="${2:-}" wait_tenths="${3:-20}" pid cmd i=0
   [ -f "$file" ] || return 0
   pid=$(pid_from_file "$file" || true)
   rm -f "$file" 2>/dev/null || true
@@ -106,17 +169,20 @@ stop_pid_file() {
     esac
   fi
   kill "$pid" 2>/dev/null || true
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  while [ "$i" -lt "$wait_tenths" ]; do
     kill -0 "$pid" 2>/dev/null || return 0
     sleep 0.1
+    i=$((i + 1))
   done
   kill -9 "$pid" 2>/dev/null || true
   return 0
 }
 
 stop_all_processes() {
-  stop_pid_file "$PIDS_DIR/cloudflared.pid" "$CLOUDFLARED_CONFIG"
-  stop_pid_file "$PIDS_DIR/control-plane.pid" "$BIN_PATH"
+  stop_pid_file "$PIDS_DIR/cloudflared.pid" "$CLOUDFLARED_CONFIG" 50
+  # The control plane drains HTTP and Temporal for up to 10 seconds; allow 15
+  # seconds before escalating so a normal stop does not truncate shutdown.
+  stop_pid_file "$PIDS_DIR/control-plane.pid" "$BIN_PATH" 150
   stop_pid_file "$PIDS_DIR/litellm.pid" "svc/litellm"
   stop_pid_file "$PIDS_DIR/temporal.pid" "svc/temporal-frontend"
   stop_pid_file "$PIDS_DIR/tempo.pid" "svc/tempo"
@@ -209,6 +275,205 @@ load_secret() {
   value=$(kget_secret control-plane agentarch-control-plane "$key" || true)
   [ -n "$value" ] || return 1
   printf '%s' "$value"
+}
+
+load_control_plane_configmap() {
+  local raw
+  if ! raw=$(kubectl -n control-plane get configmap agentarch-control-plane -o json --ignore-not-found 2>/dev/null); then
+    die "could not read ConfigMap control-plane/agentarch-control-plane"
+  fi
+  if [ -n "$raw" ]; then
+    CONTROL_PLANE_CONFIGMAP_PRESENT=1
+    CONTROL_PLANE_CONFIGMAP_JSON="$raw"
+  else
+    CONTROL_PLANE_CONFIGMAP_PRESENT=0
+    CONTROL_PLANE_CONFIGMAP_JSON=""
+  fi
+}
+
+configmap_value() {
+  local key="$1"
+  [ "$CONTROL_PLANE_CONFIGMAP_PRESENT" = "1" ] || return 0
+  printf '%s' "$CONTROL_PLANE_CONFIGMAP_JSON" | python3 -c '
+import json, sys
+cm = json.load(sys.stdin)
+data = cm.get("data") or {}
+value = data.get(sys.argv[1], "")
+sys.stdout.write("" if value is None else str(value))
+' "$key"
+}
+
+# resolve_platform_setting applies caller env override > control-plane
+# ConfigMap value > chart default. A set-but-empty caller value is explicit.
+resolve_platform_setting() {
+  local env_set="$1" env_value="$2" cm_key="$3" default_value="$4" cm_value=""
+  if [ "$env_set" = "1" ]; then
+    printf '%s' "$env_value"
+    return 0
+  fi
+  if [ "$CONTROL_PLANE_CONFIGMAP_PRESENT" = "1" ]; then
+    cm_value=$(configmap_value "$cm_key")
+    if [ -n "$cm_value" ]; then
+      printf '%s' "$cm_value"
+      return 0
+    fi
+  fi
+  printf '%s' "$default_value"
+}
+
+# resolve_workspaces selects the workspaces the child control plane loads its
+# board routes from. Without an explicit override or ConfigMap value it derives
+# them from cluster pointer ConfigMaps, then rejects duplicates and zero routes
+# so the edge never starts silently unable to route board deliveries.
+resolve_workspaces() {
+  local mode candidate source resolution
+  if [ "$FACTORY_WORKSPACES_FROM_ENV" = "1" ]; then
+    mode="list"
+    candidate="$FACTORY_WORKSPACES_ENV_VALUE"
+    source="environment override"
+  else
+    candidate=""
+    if [ "$CONTROL_PLANE_CONFIGMAP_PRESENT" = "1" ]; then
+      candidate=$(configmap_value FACTORY_WORKSPACES)
+    fi
+    if [ -n "$candidate" ]; then
+      mode="list"
+      source="ConfigMap control-plane/agentarch-control-plane"
+    else
+      mode="pointers"
+      candidate=""
+      source="cluster pointer ConfigMaps"
+    fi
+  fi
+
+  if ! resolution=$(python3 - "$mode" "$candidate" <<'PY'
+import json, subprocess, sys
+
+mode = sys.argv[1]
+raw = sys.argv[2]
+
+
+def fail(message):
+    sys.stderr.write("inbound-edge: " + message + "\n")
+    raise SystemExit(1)
+
+
+def kube(*args):
+    proc = subprocess.run(
+        ["kubectl", "-n", "control-plane", *args, "-o", "json"],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        fail("kubectl " + " ".join(args) + " failed: " + detail)
+    try:
+        return json.loads(proc.stdout)
+    except Exception as exc:
+        fail("could not parse kubectl output for " + " ".join(args) + ": " + str(exc))
+
+
+def pointer_workspaces():
+    listing = kube("get", "configmaps", "-l", "agentarch/factory=pointer")
+    pointers = {}
+    for item in listing.get("items", []):
+        meta = item.get("metadata") or {}
+        labels = meta.get("labels") or {}
+        workspace = (labels.get("agentarch/factory.workspace") or "").strip()
+        if not workspace:
+            fail("pointer ConfigMap %s has no agentarch/factory.workspace label" % meta.get("name", "?"))
+        if workspace in pointers:
+            fail("multiple pointer ConfigMaps name workspace %s" % workspace)
+        pointers[workspace] = item
+    return pointers
+
+
+def parse_list(value):
+    if value.strip() == "":
+        fail("FACTORY_WORKSPACES is empty; set one or more workspace names (for example FACTORY_WORKSPACES=agentarch-live)")
+    names = []
+    for part in value.split(","):
+        name = part.strip()
+        if not name:
+            fail("FACTORY_WORKSPACES %r contains an empty entry" % value)
+        if any(ch.isspace() for ch in name):
+            fail("FACTORY_WORKSPACES workspace %r contains whitespace" % name)
+        if name not in names:
+            names.append(name)
+    return names
+
+
+pointers = pointer_workspaces()
+if mode == "pointers":
+    names = sorted(pointers)
+    if not names:
+        fail("no factory pointer ConfigMaps found in namespace control-plane (label agentarch/factory=pointer); publish a workspace and set FACTORY_WORKSPACES=<workspace>")
+else:
+    names = parse_list(raw)
+    missing = [name for name in names if name not in pointers]
+    if missing:
+        available = ", ".join(sorted(pointers)) or "(none)"
+        fail("FACTORY_WORKSPACES names workspace(s) %s with no factory pointer ConfigMap in namespace control-plane; available pointer workspaces: %s" % (", ".join(missing), available))
+
+owners = {}
+routes = []
+unrouted = []
+for name in names:
+    pointer = pointers[name]
+    data = pointer.get("data") or {}
+    current = (data.get("current") or "").strip()
+    if not current:
+        fail("pointer ConfigMap for workspace %s has no current snapshot" % name)
+    snapshot = kube("get", "configmap", current)
+    sdata = snapshot.get("data") or {}
+    raw_factory = sdata.get("factory") or ""
+    if not str(raw_factory).strip():
+        fail("snapshot %s for workspace %s has no factory data" % (current, name))
+    try:
+        factory = json.loads(raw_factory)
+    except Exception as exc:
+        fail("snapshot %s for workspace %s has invalid factory JSON: %s" % (current, name, exc))
+    board = factory.get("board") or {}
+    provider = str(board.get("provider") or "").strip()
+    project = str(board.get("project_number") or "").strip()
+    squad = sdata.get("squad")
+    has_squad = bool(str(squad).strip()) if squad is not None else False
+    if provider and project and has_squad:
+        key = (provider, project)
+        if key in owners and owners[key] != name:
+            fail(
+                "selected workspaces %s and %s both claim %s project %s; one board belongs to one workspace. "
+                "Old or scratch pointer ConfigMaps can conflict; set FACTORY_WORKSPACES=<workspace> explicitly "
+                "(for example FACTORY_WORKSPACES=agentarch-live)" % (owners[key], name, provider, project)
+            )
+        owners[key] = name
+        routes.append("%s -> %s project %s" % (name, provider, project))
+    else:
+        unrouted.append(name)
+
+if not routes:
+    fail(
+        "selected workspaces %s have no board route (a current snapshot with a board mapping and a squad is required); "
+        "board deliveries would be silently unrouted. Set FACTORY_WORKSPACES to a routed workspace "
+        "(for example FACTORY_WORKSPACES=agentarch-live)" % ", ".join(names)
+    )
+if unrouted:
+    sys.stderr.write(
+        "inbound-edge: note: selected workspace(s) %s have no board route and will not receive board deliveries\n"
+        % ", ".join(unrouted)
+    )
+sys.stdout.write(",".join(names) + "\n")
+sys.stdout.write("; ".join(routes) + "\n")
+sys.stdout.write(str(len(names)) + "\n")
+PY
+  ); then
+    return 1
+  fi
+
+  WORKSPACES_CSV=$(printf '%s\n' "$resolution" | sed -n '1p')
+  ROUTE_SUMMARY=$(printf '%s\n' "$resolution" | sed -n '2p')
+  WORKSPACE_COUNT=$(printf '%s\n' "$resolution" | sed -n '3p')
+  WORKSPACE_SOURCE="$source"
+  [ -n "$WORKSPACES_CSV" ] || die "workspace resolution returned no workspaces"
 }
 
 forward_ready() {
@@ -348,6 +613,11 @@ write_state() {
     printf 'GATEWAY_PORT=%q\n' "$GATEWAY_PORT"
     printf 'GRAFANA_PORT=%q\n' "${GRAFANA_PORT_VALUE:-}"
     printf 'GRAFANA_URL=%q\n' "${GRAFANA_URL_VALUE:-}"
+    printf 'FACTORY_WORKSPACES=%q\n' "$WORKSPACES_CSV"
+    printf 'WORKSPACE_COUNT=%q\n' "$WORKSPACE_COUNT"
+    printf 'WORKSPACE_SOURCE=%q\n' "$WORKSPACE_SOURCE"
+    printf 'BOARD_ROUTES=%q\n' "$ROUTE_SUMMARY"
+    printf 'PLATFORM_CONFIG_SOURCE=%q\n' "$PLATFORM_CONFIG_SOURCE"
   } >"$STATE_FILE"
   chmod 600 "$STATE_FILE"
 }
@@ -380,6 +650,14 @@ write_control_plane_env() {
     printf 'GITHUB_WEBHOOK_SECRET=%q\n' "$WEBHOOK_SECRET"
     printf 'GITHUB_PULL_WEBHOOK_SECRET=%q\n' "$PULL_WEBHOOK_SECRET"
     printf 'GITHUB_BOARD_LOGINS=%q\n' "$BOARD_LOGINS_VALUE"
+    printf 'FACTORY_WORKSPACES=%q\n' "$WORKSPACES_CSV"
+    printf 'GIT_REPOSITORIES=%q\n' "$PLATFORM_GIT_REPOSITORIES"
+    printf 'LESSON_MODEL=%q\n' "$PLATFORM_LESSON_MODEL"
+    printf 'LESSON_GATEWAY_URL=%q\n' "$PLATFORM_LESSON_GATEWAY_URL"
+    printf 'ALLOWED_IMAGE_REGISTRIES=%q\n' "$PLATFORM_ALLOWED_IMAGE_REGISTRIES"
+    printf 'MCP_ALLOWED_HOSTS=%q\n' "$PLATFORM_MCP_ALLOWED_HOSTS"
+    printf 'POLICY_MAX_TIMEOUT_SECONDS=%q\n' "$PLATFORM_POLICY_MAX_TIMEOUT_SECONDS"
+    printf 'POLICY_MAX_BUDGET_USD=%q\n' "$PLATFORM_POLICY_MAX_BUDGET_USD"
     printf 'DATABASE_URL=%q\n' "$DATABASE_LOCAL_URL"
     printf 'DATABASE_RUNTIME_ROLE=%q\n' agentarch_runtime
   } >"$ENV_FILE"
@@ -405,6 +683,10 @@ cleanup_failed_start() {
 }
 
 start_edge() {
+  local WORKSPACES_CSV ROUTE_SUMMARY WORKSPACE_COUNT WORKSPACE_SOURCE PLATFORM_CONFIG_SOURCE
+  local PLATFORM_GIT_REPOSITORIES PLATFORM_LESSON_MODEL PLATFORM_LESSON_GATEWAY_URL
+  local PLATFORM_ALLOWED_IMAGE_REGISTRIES PLATFORM_MCP_ALLOWED_HOSTS
+  local PLATFORM_POLICY_MAX_TIMEOUT_SECONDS PLATFORM_POLICY_MAX_BUDGET_USD
   require_cmd kubectl
   require_cmd curl
   require_cmd go
@@ -427,6 +709,9 @@ start_edge() {
   ensure_not_running "postgres forward" "$PIDS_DIR/postgres.pid" "svc/agentarch-postgresql"
   ensure_not_running "gateway forward" "$PIDS_DIR/gateway.pid" "svc/agentgateway"
   ensure_not_running "grafana forward" "$PIDS_DIR/grafana.pid" "svc/agentarch-observability-grafana"
+
+  load_control_plane_configmap
+  resolve_workspaces || exit 1
 
   umask 077
   mkdir -p "$BIN_DIR" "$PIDS_DIR" "$LOGS_DIR"
@@ -474,9 +759,21 @@ start_edge() {
     GRAFANA_PORT_VALUE="$GRAFANA_PORT"
     GRAFANA_URL_VALUE="http://127.0.0.1:$GRAFANA_PORT"
   else
-    GRAFANA_URL_VALUE=$(kubectl -n control-plane get configmap agentarch-control-plane \
-      -o jsonpath='{.data.GRAFANA_URL}' 2>/dev/null || true)
+    GRAFANA_URL_VALUE=$(configmap_value GRAFANA_URL)
     GRAFANA_URL_VALUE="${GRAFANA_URL_VALUE%/}"
+  fi
+
+  PLATFORM_GIT_REPOSITORIES=$(resolve_platform_setting "$GIT_REPOSITORIES_FROM_ENV" "$GIT_REPOSITORIES_ENV_VALUE" GIT_REPOSITORIES "")
+  PLATFORM_LESSON_MODEL=$(resolve_platform_setting "$LESSON_MODEL_FROM_ENV" "$LESSON_MODEL_ENV_VALUE" LESSON_MODEL deepseek-flash)
+  PLATFORM_LESSON_GATEWAY_URL=$(resolve_platform_setting "$LESSON_GATEWAY_URL_FROM_ENV" "$LESSON_GATEWAY_URL_ENV_VALUE" LESSON_GATEWAY_URL "")
+  PLATFORM_ALLOWED_IMAGE_REGISTRIES=$(resolve_platform_setting "$ALLOWED_IMAGE_REGISTRIES_FROM_ENV" "$ALLOWED_IMAGE_REGISTRIES_ENV_VALUE" ALLOWED_IMAGE_REGISTRIES "")
+  PLATFORM_MCP_ALLOWED_HOSTS=$(resolve_platform_setting "$MCP_ALLOWED_HOSTS_FROM_ENV" "$MCP_ALLOWED_HOSTS_ENV_VALUE" MCP_ALLOWED_HOSTS "")
+  PLATFORM_POLICY_MAX_TIMEOUT_SECONDS=$(resolve_platform_setting "$POLICY_MAX_TIMEOUT_SECONDS_FROM_ENV" "$POLICY_MAX_TIMEOUT_SECONDS_ENV_VALUE" POLICY_MAX_TIMEOUT_SECONDS 86400)
+  PLATFORM_POLICY_MAX_BUDGET_USD=$(resolve_platform_setting "$POLICY_MAX_BUDGET_USD_FROM_ENV" "$POLICY_MAX_BUDGET_USD_ENV_VALUE" POLICY_MAX_BUDGET_USD 50)
+  if [ "$CONTROL_PLANE_CONFIGMAP_PRESENT" = "1" ]; then
+    PLATFORM_CONFIG_SOURCE="ConfigMap control-plane/agentarch-control-plane with environment overrides"
+  else
+    PLATFORM_CONFIG_SOURCE="chart defaults with environment overrides"
   fi
 
   trap cleanup_failed_start EXIT
@@ -497,7 +794,7 @@ start_edge() {
 
   write_control_plane_env
   ( set -a; . "$ENV_FILE"; set +a; rm -f "$ENV_FILE"; \
-    unset FACTORY_SOURCE_DIR FACTORY_WORKSPACES; \
+    unset FACTORY_SOURCE_DIR; \
     exec "$BIN_PATH" ) >"$CONTROL_LOG" 2>&1 &
   local cp_pid=$!
   printf '%s\n' "$cp_pid" >"$PIDS_DIR/control-plane.pid"
@@ -518,6 +815,9 @@ start_edge() {
   printf 'inbound edge started\n'
   printf '  local:  http://127.0.0.1:%s/healthz\n' "$EDGE_PORT"
   printf '  public: https://%s/healthz\n' "$EDGE_HOSTNAME"
+  printf '  workspaces: %s (%s; source: %s)\n' "$WORKSPACES_CSV" "$WORKSPACE_COUNT" "$WORKSPACE_SOURCE"
+  printf '  board routes: %s\n' "$ROUTE_SUMMARY"
+  printf '  platform config: %s\n' "$PLATFORM_CONFIG_SOURCE"
   printf '  state:  %s\n' "$STATE_DIR"
   printf '  logs:   %s\n' "$LOGS_DIR"
   printf 'Stop it with: bash %s stop\n' "$0"
@@ -558,6 +858,18 @@ status_edge() {
   # shellcheck disable=SC1090
   . "$STATE_FILE"
   printf 'state dir: %s\n' "$STATE_DIR"
+  if [ -n "${FACTORY_WORKSPACES:-}" ]; then
+    printf 'workspaces:            %s (%s; source: %s)\n' \
+      "$FACTORY_WORKSPACES" "${WORKSPACE_COUNT:-?}" "${WORKSPACE_SOURCE:-?}"
+  else
+    printf 'workspaces:            (not recorded)\n'
+  fi
+  if [ -n "${BOARD_ROUTES:-}" ]; then
+    printf 'board routes:          %s\n' "$BOARD_ROUTES"
+  fi
+  if [ -n "${PLATFORM_CONFIG_SOURCE:-}" ]; then
+    printf 'platform config:       %s\n' "$PLATFORM_CONFIG_SOURCE"
+  fi
   local cf_running=0
   status_process "control plane" "$PIDS_DIR/control-plane.pid" "$BIN_PATH" || true
   if status_process "cloudflared tunnel" "$PIDS_DIR/cloudflared.pid" "$CLOUDFLARED_CONFIG"; then
@@ -609,4 +921,6 @@ main() {
   esac
 }
 
-main "$@"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

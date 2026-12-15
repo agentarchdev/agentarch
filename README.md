@@ -293,14 +293,33 @@ and port-forward setup in `scripts/acceptance/run-slice.sh`; the configuration
 keys are listed in [docs/run-api.md](docs/run-api.md#configuration).
 
 For inbound GitHub deliveries, a manual host edge is available:
-`bash scripts/dev/inbound-edge.sh start` builds `cmd/control-plane` from the
-working tree, port-forwards the cluster services, reads the cluster Secret
-without printing secrets, runs the control plane on `:18280` against the
-cluster-published factory snapshots, and starts `cloudflared tunnel` for the
-named tunnel in `~/.cloudflared/config.yml`. `status` reports processes and
-health; `stop` stops only its own processes. It is manual only, and GitHub does
-not retry while the edge is stopped. Create the named tunnel and DNS route
-first; see
+
+```sh
+FACTORY_WORKSPACES=agentarch-live \
+  GIT_REPOSITORIES=agentarch-live=agentarchdev/agentarch \
+  bash scripts/dev/inbound-edge.sh start
+bash scripts/dev/inbound-edge.sh status
+bash scripts/dev/inbound-edge.sh stop
+```
+
+`start` builds `cmd/control-plane` from the working tree, port-forwards the
+cluster services, reads the cluster Secret without printing secrets, runs the
+control plane on `:18280` against the cluster-published factory snapshots, and
+starts `cloudflared tunnel` for the named tunnel in `~/.cloudflared/config.yml`.
+It resolves `FACTORY_WORKSPACES` from the caller override, the cluster
+`agentarch-control-plane` ConfigMap when present, or pointer ConfigMaps, and
+fails before starting if a workspace is unpublished, workspaces conflict on a
+board, or the selection yields no board routes; use
+`FACTORY_WORKSPACES=<scratch-workspace>` for a live capture. It also propagates
+`GIT_REPOSITORIES`, `LESSON_MODEL`, `LESSON_GATEWAY_URL`,
+`ALLOWED_IMAGE_REGISTRIES`, `MCP_ALLOWED_HOSTS`,
+`POLICY_MAX_TIMEOUT_SECONDS`, and `POLICY_MAX_BUDGET_USD` from caller overrides
+or the ConfigMap, falling back to chart defaults; with no ConfigMap on this
+cluster, supply `GIT_REPOSITORIES=<workspace>=<owner>/<repo>` explicitly for
+coding runs. `status` reports processes, health, workspaces, board routes, and
+platform configuration source without printing secrets; `stop` stops only its
+own processes. It is manual only, and GitHub does not retry while the edge is
+stopped. Create the named tunnel and DNS route first; see
 [docs/dev-environment.md](docs/dev-environment.md#manual-inbound-edge).
 
 Tear down the cluster with `make dev-down`. Use `colima delete` when you need to
@@ -400,13 +419,15 @@ lesson gateway stub, while checks 18-19 drive leader turns through the
 in-cluster model gateway. A live check on 2026-12-14 verified GitHub-signed
 pull-request deliveries (a ping, an installation, and an unlinked closed draft
 PR) with the real cluster secret against a temporary host control plane, and
-confirmed the coding App subscribes to both `pull_request` and
-`pull_request_review`; a live check on 2026-12-15 delivered real
+confirmed pull-event subscriptions (`pull_request`, `pull_request_review`) for
+the coding App; a live check on 2026-12-15 delivered real
 `projects_v2_item` and `issue_comment` payloads through a temporary
 organization webhook. No live linked-run rejection or App
-`pull_request_review` delivery has been captured, the coding App is not
-subscribed to `issue_comment`, and no GitHub App board handoff has been
-recorded.
+`pull_request_review` delivery has been captured yet, and no GitHub App board
+handoff has been recorded. Serving these events on the stable edge is operator
+configuration: point the coding App's webhook URL at the named tunnel and
+subscribe `issue_comment`/`projects_v2_item` alongside the pull events; a live
+App-path capture is recorded under `ledger/evidence/` once it runs.
 The transcript is written to
 `ledger/evidence/acceptance-<timestamp>.md`; `KEEP_RESOURCES=1` keeps the run's
 Sandbox and Secret for debugging. On exit without `KEEP_RESOURCES=1`, the

@@ -270,8 +270,15 @@ in argv, keeps the runtime value in a mode-0600 env file under
 file before the process starts. Only the runtime `databaseUrl` is localized
 to the forwarded Postgres port through stdin; `migrationDatabaseUrl` is
 checked for a valid URL shape and discarded, never passed to the serving
-process. The helper does not run `cmd/migrate` or set `FACTORY_SOURCE_DIR`,
-`FACTORY_WORKSPACES`.
+process. The helper does not run `cmd/migrate` or set `FACTORY_SOURCE_DIR`; it
+resolves `FACTORY_WORKSPACES` from a caller override, the non-secret
+`agentarch-control-plane` ConfigMap when present, or cluster pointer ConfigMaps
+and fails clearly if the selection is unpublished, conflicts on a board
+project, or yields no board routes. It also passes non-secret platform settings
+(`GIT_REPOSITORIES`, `LESSON_MODEL`, `LESSON_GATEWAY_URL`,
+`ALLOWED_IMAGE_REGISTRIES`, `MCP_ALLOWED_HOSTS`,
+`POLICY_MAX_TIMEOUT_SECONDS`, `POLICY_MAX_BUDGET_USD`) from caller overrides or
+that ConfigMap, using chart defaults when the ConfigMap is absent.
 
 ## Local LiteLLM proxy
 
