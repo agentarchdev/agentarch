@@ -8,21 +8,26 @@ model_list:
   - model_name: deepseek-flash
     litellm_params:
       # The upstream is OpenAI-compatible and its base URL ends in /v1. The
-      # deepseek/ provider carries LiteLLM 1.110.4's cost map for
-      # deepseek-flash: $0.30/1M input and $1.20/1M output, the published
-      # peak rate (DeepSeek pricing page, 2026-11-18; off-peak is half). The
-      # peak rate keeps max_budget conservative.
-      model: deepseek/deepseek-flash
+      # upstream does not serve deepseek-flash; it serves the
+      # deepseek-v4.1-flash-1214 snapshot through the deepseek/ provider route.
+      # model_info pins that family's rate ($0.30/1M input and $1.20/1M output)
+      # so spend is tracked and max_budget can be enforced.
+      model: deepseek/deepseek-v4.1-flash-1214
       api_base: os.environ/OPENAI_COMPATIBLE_URL
       api_key: os.environ/OPENAI_COMPATIBLE_KEY
+    model_info:
+      input_cost_per_token: 0.0000003
+      output_cost_per_token: 0.0000012
   - model_name: deepseek-chat
     litellm_params:
-      # Kept as the legacy alias while the upstream still answers it. The
-      # deepseek/ provider carries LiteLLM's cost map, so spend is tracked and
-      # max_budget can be enforced.
-      model: deepseek/deepseek-chat
+      # Kept as the legacy app alias; the upstream endpoint serves the same
+      # deepseek-v4.1-flash-1214 snapshot for it.
+      model: deepseek/deepseek-v4.1-flash-1214
       api_base: os.environ/OPENAI_COMPATIBLE_URL
       api_key: os.environ/OPENAI_COMPATIBLE_KEY
+    model_info:
+      input_cost_per_token: 0.0000003
+      output_cost_per_token: 0.0000012
 
 litellm_settings:
   # One status means "out of budget" everywhere (design question 6).
