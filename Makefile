@@ -92,6 +92,12 @@ helm-template: helm-deps
 	@helm template agentarch deploy | grep -q 'GITHUB_PULL_WEBHOOK_SECRET'
 	@helm template agentarch deploy | grep -q 'githubPullWebhookSecret'
 	@helm template agentarch deploy | grep -q 'GITHUB_BOARD_LOGINS: "agentarch-board"'
+	@helm template agentarch deploy | grep -q 'name: DATABASE_URL'
+	@helm template agentarch deploy | grep -q 'key: databaseUrl'
+	@helm template agentarch deploy | grep -q 'name: MIGRATION_DATABASE_URL'
+	@helm template agentarch deploy | grep -q 'key: migrationDatabaseUrl'
+	@helm template agentarch deploy | grep -q 'helm.sh/hook": pre-install,pre-upgrade'
+	@helm template agentarch deploy | grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl:0.2.0'
 
 # The run pod's egress boundary is a platform control, so it is checked against
 # the rendered chart rather than trusted to review. The policy and proxy are on
@@ -137,6 +143,9 @@ telemetry-install: telemetry-prereqs
 	bash scripts/dev/bootstrap-secrets.sh
 	helm upgrade --install agentarch deploy -f deploy/values-local.yaml --set control-plane.enabled=false --set temporal.enabled=false -n control-plane --timeout 15m
 	kubectl -n control-plane wait --for=condition=ready pod/agentarch-postgresql-0 --timeout=5m
+	# Re-run bootstrap now that Postgres exists so the local runtime role is
+	# created before the control plane or migrations connect.
+	bash scripts/dev/bootstrap-secrets.sh
 	helm upgrade --install agentarch deploy -f deploy/values-local.yaml --set control-plane.enabled=false -n control-plane --timeout 15m
 
 # End-to-end proof of the run API slice. It is re-runnable on an installed

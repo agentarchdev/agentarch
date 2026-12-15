@@ -11,6 +11,7 @@ func TestBuildArtifactReadsThePullRequestMarkers(t *testing.T) {
 		"working",
 		"agentarch-run: branch agentarch/run-run-1",
 		"agentarch-run: pull-request https://github.com/agentarchdev/agentarch/pull/42",
+		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
 		"agentarch-run: result Opened a draft pull request.",
 	}, "\n")
 
@@ -30,6 +31,9 @@ func TestBuildArtifactReadsThePullRequestMarkers(t *testing.T) {
 	}
 	if pull.BaseCommit != "0123456789abcdef0123456789abcdef01234567" {
 		t.Fatalf("BaseCommit = %q", pull.BaseCommit)
+	}
+	if pull.HeadCommit != "abcdef0123456789abcdef0123456789abcdef01" {
+		t.Fatalf("HeadCommit = %q", pull.HeadCommit)
 	}
 	if artifact.Answer != "Opened a draft pull request." {
 		t.Fatalf("Answer = %q, want the result line", artifact.Answer)
@@ -93,5 +97,21 @@ func TestBodyKeepsTheGenericReasonForAShellRun(t *testing.T) {
 	}
 	if strings.Contains(body, "produced no pull request") {
 		t.Fatalf("Body() = %q, want no coding wording for a shell run", body)
+	}
+}
+
+// A log without the head-commit marker leaves HeadCommit empty: the agent
+// records no commit it did not see printed.
+func TestBuildArtifactWithoutHeadCommitDoesNotFabricateOne(t *testing.T) {
+	log := strings.Join([]string{
+		"agentarch-run: pull-request https://github.com/agentarchdev/agentarch/pull/43",
+		"agentarch-run: result Opened a draft pull request.",
+	}, "\n")
+	artifact := BuildArtifact(log, "")
+	if artifact.PullRequest == nil {
+		t.Fatal("artifact.PullRequest = nil")
+	}
+	if artifact.PullRequest.HeadCommit != "" {
+		t.Fatalf("HeadCommit = %q, want empty", artifact.PullRequest.HeadCommit)
 	}
 }

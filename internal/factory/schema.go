@@ -23,6 +23,14 @@ import "github.com/agentarchdev/agentarch/internal/lesson"
 // for Kubernetes' own encoding overhead.
 const MaxInstructionsBytes = 64 * 1024
 
+// Verify bundle checks are platform-owned command lines. The bounds keep a
+// published verify bundle small enough to carry in snapshot state and a pod
+// environment entry.
+const (
+	MaxVerifyChecks      = 32
+	MaxVerifyCheckLength = 4096
+)
+
 // MaxNameLength keeps workspace and agent names inside Kubernetes object and
 // label limits.
 const MaxNameLength = 63
@@ -40,7 +48,20 @@ type Catalog struct {
 const (
 	KindShell  = "shell"
 	KindCoding = "coding"
+	KindVerify = "verify"
 )
+
+// Compute modes. Only ephemeral compute exists in this slice: a run pod is a
+// Kubernetes Sandbox, never a persistent worker.
+const (
+	ComputeModeEphemeral  = "ephemeral"
+	ComputeModePersistent = "persistent"
+)
+
+// Compute is one workspace's runtime.yaml compute block.
+type Compute struct {
+	Mode string `yaml:"mode" json:"mode"`
+}
 
 // Bundle is one pinned runtime a team may select. The platform owns its image,
 // tools, environment, and the model allowance; a team only names it.
@@ -70,6 +91,10 @@ type Bundle struct {
 	// Resources is the container profile a coding bundle needs. The shell
 	// template's 100m/64Mi cannot run a build or a harness.
 	Resources *Resources `yaml:"resources" json:"resources,omitempty"`
+	// Checks are the commands a verify bundle runs in the read-only checkout.
+	// They are platform-owned and required for kind verify; other bundle kinds
+	// must not carry them.
+	Checks []string `yaml:"checks" json:"checks,omitempty"`
 }
 
 // Resources is one bundle's container resource profile. Every field is a
@@ -169,6 +194,9 @@ type Agent struct {
 // Coding reports whether the resolved agent runs a coding harness.
 func (a Agent) Coding() bool { return a.Kind == KindCoding }
 
+// Verify reports whether the resolved agent runs the read-only verifier.
+func (a Agent) Verify() bool { return a.Kind == KindVerify }
+
 // Workspace is one validated workspace folder.
 type Workspace struct {
 	Name     string
@@ -187,6 +215,12 @@ type Workspace struct {
 	// Lessons are the workspace's validated lessons from lessons/<id>.yaml,
 	// sorted by id. Nil keeps today's behavior and the snapshot digest.
 	Lessons []lesson.Lesson
+	// Members is the workspace's optional people directory from members.yaml.
+	// Nil keeps today's behavior and the snapshot digest.
+	Members *MemberDirectory
+	// Compute is the workspace's optional runtime.yaml compute block. Nil
+	// means the effective mode is ephemeral and keeps the old digest.
+	Compute *Compute
 }
 
 // Tree is a fully validated source tree.

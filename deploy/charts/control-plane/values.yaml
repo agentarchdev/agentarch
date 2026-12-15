@@ -35,6 +35,25 @@ runKeyTTL: 24h
 # run's timeout_seconds, which measures execution from Ready.
 runStartupTimeout: 15m
 
+# Control-plane Postgres. The existing Secret (or devSecrets) must carry
+# databaseUrl (runtime role) and migrationDatabaseUrl (owner/admin role).
+# The pre-install/pre-upgrade migrate job runs cmd/migrate with the admin URL
+# and grants database.runtimeRole SELECT/INSERT on decisions (append-only) plus
+# claim-table privileges.
+database:
+  runtimeRole: agentarch_runtime
+  migrate:
+    enabled: true
+    # The published factoryctl image is built by this repository's Dockerfile
+    # and contains /migrate beside /factoryctl. Override this to use a dedicated
+    # migration image or a pinned digest.
+    image:
+      repository: ghcr.io/agentarchdev/agentarch/factoryctl
+      tag: "0.2.0"
+      pullPolicy: IfNotPresent
+    command:
+      - /migrate
+
 # Temporal frontend for run workflows. The workflow is the run record, so
 # replicaCount above must stay 1 while the store is in memory. worker runs the
 # Temporal worker in this pod; disable it only when a separate worker process

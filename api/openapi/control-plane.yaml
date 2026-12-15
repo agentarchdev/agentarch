@@ -22,6 +22,8 @@ tags:
     description: Service-to-service lifecycle calls.
   - name: hooks
     description: Inbound board deliveries, authenticated by provider signature.
+  - name: decisions
+    description: Read-only append-only decision history.
 paths:
   /v1/runs:
     post:
@@ -169,6 +171,66 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '422':
           description: The request body failed validation.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/decisions:
+    get:
+      operationId: listDecisions
+      summary: List decisions
+      description: |
+        Read-only decision history. Exactly one of card, run, or
+        pull_request selects the view. Entries are returned in recorded time
+        order oldest first; cursor paging returns the next page without
+        skipping or duplicating a row.
+      tags:
+        - decisions
+      parameters:
+        - name: card
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: run
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: pull_request
+          in: query
+          required: false
+          description: Pull request as owner/repo#number.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: One page of decisions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionList'
+        '400':
+          description: Missing or multiple filters, bad cursor, or bad limit.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid bearer token.
           content:
             application/problem+json:
               schema:
@@ -382,6 +444,41 @@ components:
             account is the board's answer, not a verified platform identity.
             A run started by a public create never has one, because the user
             verifier is a static bearer token with no subject.
+        requested_by:
+          type: object
+          readOnly: true
+          description: |
+            The resolved principal that asked for this run: a workspace member,
+            the workspace itself, or a service actor. Omitted on runs created
+            before principals were recorded.
+          properties:
+            kind:
+              type: string
+              enum: [member, workspace, service, user, system, run]
+            id:
+              type: string
+            login:
+              type: string
+            actor_type:
+              type: string
+            resolution:
+              type: string
+        stage:
+          type: string
+          readOnly: true
+          description: The card column whose stage started this run.
+        role:
+          type: string
+          readOnly: true
+          description: The squad role this run served.
+        claim_id:
+          type: string
+          readOnly: true
+          description: The card claim this run executed under.
+        parent:
+          type: string
+          readOnly: true
+          description: The parent card of the work item this run serves.
         model_source:
           type: string
           readOnly: true
@@ -391,8 +488,37 @@ components:
           description: |
             Who chose the model: "agent" when the agent's default applied, or
             "request" when RunCreate.model overrode it.
+        compute:
+          type: string
+          readOnly: true
+          enum:
+            - ephemeral
+          description: |
+            The runtime.yaml compute mode pinned at create. Only ephemeral
+            compute exists in this slice; the run pod is an ordinary Sandbox.
         pull_request:
           $ref: '#/components/schemas/PullRequest'
+        target_run_id:
+          type: string
+          readOnly: true
+          description: The implementing run a verify run checks.
+        target_commit:
+          type: string
+          readOnly: true
+          description: The exact head commit a verify run checks.
+        target_pull_request:
+          $ref: '#/components/schemas/PullRequest'
+        verification:
+          type: object
+          readOnly: true
+          description: Structured verification result and bounded findings.
+          properties:
+            result:
+              type: string
+              enum: [pass, fail]
+            findings:
+              type: object
+              additionalProperties: true
         lessons:
           type: array
           readOnly: true
@@ -402,6 +528,72 @@ components:
             only the refs, never the lesson text or full record.
           items:
             $ref: '#/components/schemas/LessonRef'
+    Decision:
+      type: object
+      readOnly: true
+      required:
+        - id
+        - kind
+        - recorded_at
+        - occurred_at
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+        recorded_at:
+          type: string
+          format: date-time
+        occurred_at:
+          type: string
+          format: date-time
+        card_key:
+          type: string
+        card_provider:
+          type: string
+        card_project:
+          type: string
+        card_item:
+          type: string
+        run_id:
+          type: string
+        pull_request_repo:
+          type: string
+        pull_request_number:
+          type: integer
+        pull_request_url:
+          type: string
+        actor_kind:
+          type: string
+        actor_id:
+          type: string
+        actor_login:
+          type: string
+        actor_type:
+          type: string
+        actor_resolution:
+          type: string
+        outcome: {}
+        why:
+          type: string
+        options: {}
+        source_delivery_id:
+          type: string
+        source_run_id:
+          type: string
+        source_turn_id:
+          type: string
+    DecisionList:
+      type: object
+      required:
+        - entries
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Decision'
+        next_cursor:
+          type: string
     LessonRef:
       type: object
       readOnly: true
@@ -460,6 +652,11 @@ components:
         base_commit:
           type: string
           description: The commit the branch was created from.
+        head_commit:
+          type: string
+          description: |
+            The commit the coding wrapper pushed, read from its head-commit
+            marker. Omitted when no marker was printed.
     ExternalRef:
       type: object
       description: |

@@ -17,6 +17,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
 	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -42,6 +43,12 @@ type Activities struct {
 	Creator    RunCreator
 	Boards     BoardFor
 	Deliveries delivery.Recorder
+	// Claims is the durable card-claim store. Nil keeps a test card working
+	// without a database: the workflow still acquires a synthetic lease, and
+	// every fence check is a no-op.
+	Claims ClaimStore
+	// Decisions is the append-only decision ledger. Nil discards decisions.
+	Decisions DecisionStore
 	// Runs reads a child run's status. It is the projection the public read
 	// uses, so a child's terminal status is the same answer a person gets.
 	Runs runs.Projection
@@ -58,12 +65,16 @@ type Activities struct {
 // task names the task instead, and carries the parent claim and the reservation
 // the run may spend.
 type StartRunRequest struct {
-	Card       CardRef
-	Stage      string
-	Role       string
-	Agent      string
-	ClaimID    string
-	DeliveryID string
+	Card    CardRef
+	Stage   string
+	Role    string
+	Agent   string
+	ClaimID string
+	// CardKey is the card whose claim fences this start. For a child run it is
+	// the parent card; for a stage run it is the card itself.
+	CardKey      string
+	FencingToken int64
+	DeliveryID   string
 	// TaskKey names the plan task a child run serves. Empty for a run the card
 	// starts for itself.
 	TaskKey string
@@ -85,6 +96,13 @@ type StartRunRequest struct {
 	// delivery and this create cannot make the run land somewhere the card does
 	// not recognize as failure.
 	FailureColumn string
+	// SuccessColumn is the destination the card pins for a successful run.
+	SuccessColumn string
+	// TargetRunID, TargetCommit and TargetPullRequest pin what a verify run
+	// checks. They are empty for non-verify starts.
+	TargetRunID       string
+	TargetCommit      string
+	TargetPullRequest *runs.PullRequest
 	// PlanSummary, TaskTitles, BriefDigest and TurnReason are bounded plan
 	// context copied from CardState at StartRun. They are stored in run metadata
 	// from P3 and never appear in the public run read.
@@ -92,6 +110,8 @@ type StartRunRequest struct {
 	TaskTitles  []string
 	BriefDigest string
 	TurnReason  string
+	// RequestedBy is the principal the card pins as the requester of this run.
+	RequestedBy principal.Principal `json:"requested_by,omitzero"`
 }
 
 // Start states. A start reports what exists, not what an error suggests.
@@ -136,8 +156,10 @@ type StartRunOutcome struct {
 // UnconfiguredStageRequest is the one-time comment for a column the squad does
 // not configure.
 type UnconfiguredStageRequest struct {
-	Card   CardRef
-	Column string
+	Card         CardRef
+	Column       string
+	ClaimID      string
+	FencingToken int64
 }
 
 // PinColumnsRequest asks the board for the option id behind each of the
@@ -170,12 +192,28 @@ func (a *Activities) PinColumns(ctx context.Context, req PinColumnsRequest) (map
 
 // RecordDelivery marks a delivery handled and reports whether it was the
 // first. The record outlives the workflow, so a redelivery that arrives after
-// the workflow closed is still a duplicate.
+// the workflow closed is still a duplicate. It is the pre-claim path's
+// activity; new cards use RecordIntake.
 func (a *Activities) RecordDelivery(ctx context.Context, deliveryID string) (bool, error) {
 	if a.Deliveries == nil {
 		return false, errors.New("cardworkflow: no delivery recorder")
 	}
 	return a.Deliveries.Record(ctx, deliveryID)
+}
+
+// RecordIntakeRequest carries the full delivery intake record through the
+// activity boundary.
+type RecordIntakeRequest struct {
+	Intake delivery.Intake
+}
+
+// RecordIntake writes the delivery's full intake record once and reports
+// whether this call created it. A duplicate never rewrites the record.
+func (a *Activities) RecordIntake(ctx context.Context, req RecordIntakeRequest) (bool, error) {
+	if a.Deliveries == nil {
+		return false, errors.New("cardworkflow: no delivery recorder")
+	}
+	return a.Deliveries.RecordIntake(ctx, req.Intake)
 }
 
 // StartRun creates one run for a stage. The idempotency key is the claim plus
@@ -184,6 +222,11 @@ func (a *Activities) RecordDelivery(ctx context.Context, deliveryID string) (boo
 func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRunOutcome, error) {
 	if a.Creator == nil {
 		return StartRunOutcome{}, errors.New("cardworkflow: no run creator")
+	}
+	if req.FencingToken != 0 {
+		if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+			return StartRunOutcome{}, err
+		}
 	}
 	reference := &runs.ExternalRef{
 		Provider: "github",
@@ -202,23 +245,31 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		budget = &req.BudgetUSD
 	}
 	request := runcreate.Request{
-		WorkspaceID:   req.Card.Workspace,
-		ProjectID:     req.Card.Project,
-		SpecID:        req.Card.Item,
-		Agent:         req.Agent,
-		BudgetUSD:     budget,
-		ExternalRef:   reference,
-		Stage:         req.Stage,
-		Role:          req.Role,
-		Parent:        req.Parent,
-		ClaimID:       req.ClaimID,
-		Attempt:       req.Attempt,
-		ApprovedBy:    req.ApprovedBy,
-		FailureColumn: req.FailureColumn,
-		PlanSummary:   req.PlanSummary,
-		TaskTitles:    append([]string(nil), req.TaskTitles...),
-		BriefDigest:   req.BriefDigest,
-		TurnReason:    req.TurnReason,
+		WorkspaceID:       req.Card.Workspace,
+		ProjectID:         req.Card.Project,
+		SpecID:            req.Card.Item,
+		Agent:             req.Agent,
+		BudgetUSD:         budget,
+		ExternalRef:       reference,
+		Stage:             req.Stage,
+		Role:              req.Role,
+		Parent:            req.Parent,
+		ClaimID:           req.ClaimID,
+		CardKey:           req.CardKey,
+		FencingToken:      req.FencingToken,
+		Attempt:           req.Attempt,
+		ApprovedBy:        req.ApprovedBy,
+		FailureColumn:     req.FailureColumn,
+		SuccessColumn:     req.SuccessColumn,
+		TargetRunID:       req.TargetRunID,
+		TargetCommit:      req.TargetCommit,
+		TargetPullRequest: clonePullRequest(req.TargetPullRequest),
+		PlanSummary:       req.PlanSummary,
+		TaskTitles:        append([]string(nil), req.TaskTitles...),
+		BriefDigest:       req.BriefDigest,
+		TurnReason:        req.TurnReason,
+		RequestedBy:       req.RequestedBy,
+		Requester:         requesterFromPrincipal(req.RequestedBy),
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {
@@ -265,6 +316,105 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 
 // logStartFailure records a create the card could not act on, with the facts it
 // carried, so a stuck child can be traced without reading the card.
+func clonePullRequest(pr *runs.PullRequest) *runs.PullRequest {
+	if pr == nil {
+		return nil
+	}
+	copied := *pr
+	return &copied
+}
+
+// runLater reports whether a is later than b by CreatedAt, then ID.
+func runLater(a, b runs.Run) bool {
+	if !a.CreatedAt.Equal(b.CreatedAt) {
+		return a.CreatedAt.After(b.CreatedAt)
+	}
+	return a.ID > b.ID
+}
+
+// VerificationTargetRequest asks for the latest implementing run and its linked
+// pull request and head commit.
+type VerificationTargetRequest struct {
+	Card   CardRef
+	RunIDs []string
+}
+
+// VerificationTargetResult reports the verify target, or why none exists.
+type VerificationTargetResult struct {
+	Found        bool
+	RunID        string
+	TargetCommit string
+	PullRequest  *runs.PullRequest
+	Reason       string
+	MissingHead  bool
+}
+
+// ResolveVerificationTarget resolves the latest implementing run and linked PR
+// from the runs the card started. A missing head commit is reported as such so
+// the workflow posts a fenced refusal and starts no pod.
+func (a *Activities) ResolveVerificationTarget(ctx context.Context, req VerificationTargetRequest) (VerificationTargetResult, error) {
+	if a.Runs == nil {
+		return VerificationTargetResult{Reason: "the run projection is not configured"}, nil
+	}
+	var latestImplementing, latestLinked, latestComplete *runs.Run
+	for _, id := range req.RunIDs {
+		if id == "" {
+			continue
+		}
+		run, err := a.Runs.Get(ctx, id)
+		if errors.Is(err, runs.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return VerificationTargetResult{}, err
+		}
+		if run.Definition.Verify() {
+			continue
+		}
+		copied := run
+		if latestImplementing == nil || runLater(copied, *latestImplementing) {
+			latestImplementing = &copied
+		}
+		if run.PullRequest == nil || strings.TrimSpace(run.PullRequest.URL) == "" {
+			continue
+		}
+		linked := copied
+		if latestLinked == nil || runLater(linked, *latestLinked) {
+			latestLinked = &linked
+		}
+		if strings.TrimSpace(run.PullRequest.HeadCommit) == "" {
+			continue
+		}
+		complete := copied
+		if latestComplete == nil || runLater(complete, *latestComplete) {
+			latestComplete = &complete
+		}
+	}
+	if latestComplete != nil {
+		return VerificationTargetResult{
+			Found:        true,
+			RunID:        latestComplete.ID,
+			TargetCommit: strings.TrimSpace(latestComplete.PullRequest.HeadCommit),
+			PullRequest:  clonePullRequest(latestComplete.PullRequest),
+		}, nil
+	}
+	if latestLinked != nil {
+		return VerificationTargetResult{
+			RunID:       latestLinked.ID,
+			PullRequest: clonePullRequest(latestLinked.PullRequest),
+			Reason:      fmt.Sprintf("target run %s has no head commit to verify", latestLinked.ID),
+			MissingHead: true,
+		}, nil
+	}
+	if latestImplementing == nil {
+		return VerificationTargetResult{Reason: "no implementing run exists for this card"}, nil
+	}
+	return VerificationTargetResult{
+		RunID:  latestImplementing.ID,
+		Reason: fmt.Sprintf("target run %s has no linked pull request", latestImplementing.ID),
+	}, nil
+}
+
 func (a *Activities) logStartFailure(req StartRunRequest, failure *runcreate.Failure, err error) {
 	if a.Logger == nil {
 		return
@@ -424,10 +574,12 @@ func (a *Activities) PriceTurn(ctx context.Context, req PriceTurnRequest) (Price
 
 // MirrorPlanRequest asks for one plan version to be rendered on the card.
 type MirrorPlanRequest struct {
-	Card   CardRef
-	Plan   leaderturn.Plan
-	Marker string
-	Spend  leaderturn.Spend
+	Card         CardRef
+	Plan         leaderturn.Plan
+	Marker       string
+	Spend        leaderturn.Spend
+	ClaimID      string
+	FencingToken int64
 }
 
 // MirrorPlanResult reports what the mirror did.
@@ -460,6 +612,9 @@ func (a *Activities) LeaderTurn(ctx context.Context, req leaderturn.TurnRequest)
 // therefore posts the same version once, which is the guarantee the workflow
 // itself cannot give.
 func (a *Activities) MirrorPlan(ctx context.Context, req MirrorPlanRequest) (MirrorPlanResult, error) {
+	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+		return MirrorPlanResult{}, err
+	}
 	if req.Marker == "" {
 		return MirrorPlanResult{}, errors.New("cardworkflow: a plan mirror needs its version marker")
 	}
@@ -506,6 +661,9 @@ func (a *Activities) MirrorPlan(ctx context.Context, req MirrorPlanRequest) (Mir
 // CommentNoStage posts one comment for an unconfigured column. The marker is
 // the column, so a retry or a repeat event does not post it twice.
 func (a *Activities) CommentNoStage(ctx context.Context, req UnconfiguredStageRequest) error {
+	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+		return err
+	}
 	if a.Boards == nil {
 		return nil
 	}
@@ -529,9 +687,11 @@ func (a *Activities) CommentNoStage(ctx context.Context, req UnconfiguredStageRe
 // makes it idempotent: a retried activity, a redelivered event, or a handoff
 // that re-reads the state posts it once.
 type GateCommentRequest struct {
-	Card   CardRef
-	Marker string
-	Body   string
+	Card         CardRef
+	Marker       string
+	Body         string
+	ClaimID      string
+	FencingToken int64
 }
 
 // CommentGate posts one comment with a marker the board de-duplicates on.
@@ -541,6 +701,9 @@ type GateCommentRequest struct {
 // as an argument is a comment the board accepts and then reports unconfirmed.
 // An HTML comment keeps it invisible to a reader.
 func (a *Activities) CommentGate(ctx context.Context, req GateCommentRequest) error {
+	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+		return err
+	}
 	if a.Boards == nil {
 		return nil
 	}
@@ -576,6 +739,8 @@ func requestHash(req runcreate.Request) string {
 		req.Role,
 		req.ClaimID,
 		strconv.Itoa(req.Attempt),
+		req.TargetRunID,
+		req.TargetCommit,
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])

@@ -7,15 +7,32 @@ import (
 	"strings"
 )
 
-// Decision kinds. This slice acts on a plan or on nothing; assignments, human
-// questions and rework arrive with the slices that can carry them out, so an
-// unknown kind is refused rather than half-applied.
+// Decision kinds. An unknown kind is refused rather than half-applied.
 const (
 	// KindPlan replaces the card's plan with the one the decision carries.
 	KindPlan = "plan"
 	// KindNoop records that the leader chose to do nothing, with a reason.
 	KindNoop = "noop"
+	// KindAsk asks one bounded question with ordered options. The card parks
+	// until a signed comment answers it.
+	KindAsk = "ask"
 )
+
+// Question is one bounded leader question. The platform assigns ID from the
+// turn number, so a retried turn produces the same id and comment marker.
+type Question struct {
+	ID         string   `json:"id"`
+	Prompt     string   `json:"prompt"`
+	Options    []Option `json:"options"`
+	AllowOther bool     `json:"allow_other,omitempty"`
+}
+
+// Option is one answer a person may choose.
+type Option struct {
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Detail string `json:"detail,omitempty"`
+}
 
 // TaskBudgetDefaultUSD is what a task that names no budget is judged on and
 // what the card commits for it. The validator and the card use one number, so a
@@ -61,9 +78,10 @@ type Plan struct {
 // the model fills it, the workflow validates it, and anything it does not
 // understand is a refused turn.
 type Decision struct {
-	Kind   string `json:"kind"`
-	Reason string `json:"reason,omitempty"`
-	Plan   *Plan  `json:"plan,omitempty"`
+	Kind     string    `json:"kind"`
+	Reason   string    `json:"reason,omitempty"`
+	Plan     *Plan     `json:"plan,omitempty"`
+	Question *Question `json:"question,omitempty"`
 }
 
 // Policy is what a decision is judged against: the squad pinned on the card,
@@ -105,13 +123,25 @@ func Validate(decision Decision, policy Policy) (Plan, []string) {
 
 	switch decision.Kind {
 	case KindNoop:
-		return Plan{}, nil
+		if decision.Question != nil {
+			refuse("kind noop must not carry a question")
+		}
+		return Plan{}, findings
 	case KindPlan:
+		if decision.Question != nil {
+			refuse("kind plan must not carry a question")
+		}
+	case KindAsk:
+		if decision.Plan != nil {
+			refuse("kind ask must not carry a plan")
+		}
+		findings = append(findings, validateQuestion(decision.Question)...)
+		return Plan{}, findings
 	case "":
-		refuse("kind is required: one of %s or %s", KindPlan, KindNoop)
+		refuse("kind is required: one of %s, %s or %s", KindPlan, KindNoop, KindAsk)
 		return Plan{}, findings
 	default:
-		refuse("kind %q is not one this slice acts on: one of %s or %s", decision.Kind, KindPlan, KindNoop)
+		refuse("kind %q is not one this slice acts on: one of %s, %s or %s", decision.Kind, KindPlan, KindNoop, KindAsk)
 		return Plan{}, findings
 	}
 
@@ -245,6 +275,52 @@ func Validate(decision Decision, policy Policy) (Plan, []string) {
 		return plan.Tasks[i].Key < plan.Tasks[j].Key
 	})
 	return plan, nil
+}
+
+// validateQuestion judges one ask question and normalizes its bounded text in
+// place. The platform assigns the id later from the turn number; a model may
+// omit it.
+func validateQuestion(question *Question) []string {
+	if question == nil {
+		return []string{"kind ask needs a question"}
+	}
+	var findings []string
+	refuse := func(format string, args ...any) {
+		findings = append(findings, fmt.Sprintf(format, args...))
+	}
+	question.Prompt = cut(question.Prompt, MaxQuestionPromptChars)
+	if question.Prompt == "" {
+		refuse("the question needs a prompt")
+	}
+	if question.ID != "" && !safeTaskKey(question.ID) {
+		refuse("question id %q is not a safe token", question.ID)
+	}
+	if len(question.Options) < MinQuestionOptions || len(question.Options) > MaxQuestionOptions {
+		refuse("the question has %d options, need between %d and %d",
+			len(question.Options), MinQuestionOptions, MaxQuestionOptions)
+	}
+	seen := make(map[string]bool, len(question.Options))
+	for i := range question.Options {
+		option := &question.Options[i]
+		option.ID = strings.TrimSpace(option.ID)
+		option.Label = cut(option.Label, MaxOptionLabelChars)
+		option.Detail = cut(option.Detail, MaxOptionDetailChars)
+		switch {
+		case option.ID == "":
+			refuse("option %d has no id", i+1)
+		case !safeTaskKey(option.ID):
+			refuse("option id %q is not a safe token: letters, digits, dot, dash and underscore only", option.ID)
+		case seen[option.ID]:
+			refuse("option id %q appears twice", option.ID)
+		}
+		if option.ID != "" {
+			seen[option.ID] = true
+		}
+		if option.Label == "" {
+			refuse("option %q has no label", option.ID)
+		}
+	}
+	return findings
 }
 
 // taskDepths computes each task's depth from the dependency graph. Depth is a

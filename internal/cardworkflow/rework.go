@@ -28,13 +28,36 @@ func failureColumn(in Input, from string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if stage.Stage.Action != factory.SquadActionAgent && stage.Stage.Action != factory.SquadActionLeader {
+	if stage.Stage.Action != factory.SquadActionAgent &&
+		stage.Stage.Action != factory.SquadActionLeader &&
+		stage.Stage.Action != factory.SquadActionVerify {
 		return "", false
 	}
 	if target := strings.TrimSpace(stage.Stage.OnFailure); target != "" {
 		return target, true
 	}
 	if target := strings.TrimSpace(in.FailureColumn); target != "" {
+		return target, true
+	}
+	return "", false
+}
+
+// successColumn is the column a stage's success lands the card on: the stage's
+// own on_success when it names one, and the board's success column otherwise.
+func successColumn(in Input, from string) (string, bool) {
+	stage, ok := in.Columns[from]
+	if !ok {
+		return "", false
+	}
+	if stage.Stage.Action != factory.SquadActionAgent &&
+		stage.Stage.Action != factory.SquadActionLeader &&
+		stage.Stage.Action != factory.SquadActionVerify {
+		return "", false
+	}
+	if target := strings.TrimSpace(stage.Stage.OnSuccess); target != "" {
+		return target, true
+	}
+	if target := strings.TrimSpace(in.SuccessColumn); target != "" {
 		return target, true
 	}
 	return "", false
@@ -88,6 +111,7 @@ func reworkStage(ctx workflow.Context, state *CardState, in Input, event CardEve
 		Trigger:   trigger,
 		By:        strings.TrimSpace(event.Actor),
 		ActorType: strings.TrimSpace(event.ActorType),
+		Principal: eventPrincipal(state, in, event),
 		At:        workflow.Now(ctx),
 	}
 	if trigger == TriggerFailure {
@@ -102,7 +126,17 @@ func reworkStage(ctx workflow.Context, state *CardState, in Input, event CardEve
 			"and the work it replaces stays readable.",
 		next, cap, event.To, reworkCause(record), next,
 	)
-	return false, commentCard(ctx, in.Card, "rework:"+AttemptKey(event.To, next), body)
+	if err := commentCard(ctx, state, in.Card, "rework:"+AttemptKey(event.To, next), body); err != nil {
+		return false, err
+	}
+	recorded := RecordDecisionRequest{
+		ID: "rework_recorded:" + event.DeliveryID, Kind: "rework_recorded",
+		OccurredAt: workflow.Now(ctx),
+		Outcome:    map[string]any{"attempt": next, "from": event.From, "to": event.To, "trigger": trigger},
+		Why:        reworkCause(record), SourceDeliveryID: event.DeliveryID,
+	}
+	applyPrincipal(&recorded, eventPrincipal(state, in, event))
+	return false, recordCardDecision(ctx, state, in, recorded)
 }
 
 // stopRework records the cap and posts the one comment that says so. It runs
@@ -126,7 +160,17 @@ func stopRework(ctx workflow.Context, state *CardState, in Input, event CardEven
 			"this attempt has not run, and that stage starts its own run.",
 		attempt, cap, event.To, reworkCause(ReworkRecord{Trigger: trigger, From: event.From, By: event.Actor}),
 	)
-	return commentCard(ctx, in.Card, "rework-stop:"+strconv.Itoa(attempt), body)
+	if err := commentCard(ctx, state, in.Card, "rework-stop:"+strconv.Itoa(attempt), body); err != nil {
+		return err
+	}
+	recorded := RecordDecisionRequest{
+		ID: "rework_stopped:" + event.DeliveryID, Kind: "rework_recorded",
+		OccurredAt: workflow.Now(ctx),
+		Outcome:    map[string]any{"attempt": attempt, "cap": cap, "to": event.To, "trigger": trigger, "stopped": true},
+		Why:        "rework stopped at the attempt cap", SourceDeliveryID: event.DeliveryID,
+	}
+	applyPrincipal(&recorded, eventPrincipal(state, in, event))
+	return recordCardDecision(ctx, state, in, recorded)
 }
 
 // reworkCause is the sentence a rework comment uses for why the card went back.

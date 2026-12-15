@@ -21,6 +21,8 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/board/githubapp"
 	"github.com/agentarchdev/agentarch/internal/boardconfig"
+	"github.com/agentarchdev/agentarch/internal/cardclaim"
+	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lesson"
 )
 
@@ -73,6 +75,14 @@ type Request struct {
 	// Coding marks a run that implements a card and may open a pull request.
 	// It changes the "no pull request" sentence, not the move or the marker.
 	Coding bool
+	// Verification is the verifier's structured result when a verify run
+	// produced one. Verifier toggles the identity lines in the comment.
+	Verification  *Verification
+	VerifierAgent string
+	VerifierModel string
+	VerifierImage string
+	TargetRunID   string
+	TargetCommit  string
 	// Lessons are the traceability refs for the lessons the run cited. The
 	// workflow carries them so the comment names each id and reviewer.
 	Lessons []lesson.LessonRef
@@ -102,6 +112,15 @@ type Request struct {
 	// stage column, not because a person moved it away from its started
 	// column. Handoff fills it.
 	KeptAtHuman bool
+	// CardKey, ClaimID and FencingToken fence the board writes and the handoff
+	// decision. Empty/zero means a run created before the card claim existed.
+	CardKey      string
+	ClaimID      string
+	FencingToken int64
+	// OccurredAt is the workflow's deterministic terminal time. A retried
+	// handoff uses the same instant, so its decision entry keeps the same
+	// digest. Zero falls back to the activity's clock for direct callers.
+	OccurredAt time.Time
 }
 
 // Outcome records what the handoff did, for the workflow log and for tests.
@@ -139,6 +158,11 @@ func humanColumn(columns []string, column string) bool {
 	return false
 }
 
+// HandoffDecisions is the ledger seam the handoff uses.
+type HandoffDecisions interface {
+	Append(ctx context.Context, entry ledger.Entry) (ledger.AppendResult, error)
+}
+
 // Tokens turns a workspace's credentials into a usable token.
 type Tokens interface {
 	Token(ctx context.Context, creds githubapp.Credentials) (string, error)
@@ -169,10 +193,38 @@ type Service struct {
 	GrafanaURL string
 	// Logger records the one-time fallback warning. Nil discards it.
 	Logger *slog.Logger
+	// Claims verifies the card fence before a board mutation or ledger write.
+	// Nil keeps a pre-claim handoff working.
+	Claims cardclaim.Store
+	// Decisions appends the handoff_recorded entry. Nil discards it.
+	Decisions HandoffDecisions
 
 	// deprecated remembers which workspaces have already logged the fallback,
 	// so the line appears once per workspace rather than once per run.
 	deprecated sync.Map
+}
+
+// verifyClaim checks the card fencing token before one side effect. A stale
+// token is permanent: the same write can never become current by retrying.
+func (s *Service) verifyClaim(ctx context.Context, req Request) error {
+	if s.Claims == nil || req.CardKey == "" || req.FencingToken == 0 {
+		return nil
+	}
+	claimID := strings.TrimSpace(req.ClaimID)
+	if claimID == "" {
+		claimID = req.CardKey
+	}
+	if _, err := s.Claims.Verify(ctx, cardclaim.VerifyRequest{
+		CardKey:      req.CardKey,
+		ClaimID:      claimID,
+		FencingToken: req.FencingToken,
+	}); err != nil {
+		if errors.Is(err, cardclaim.ErrStale) || errors.Is(err, cardclaim.ErrNotFound) || errors.Is(err, cardclaim.ErrInvalid) {
+			return permanentf("card claim %s is stale (token %d): %v", req.CardKey, req.FencingToken, err)
+		}
+		return err
+	}
+	return nil
 }
 
 // Handoff resolves the workspace, moves the card, and comments on it.
@@ -215,6 +267,12 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 		// The workflow records the marker in Run.PullRequest; a caller that
 		// did not pass it still gets the line from the same log read.
 		req.PullRequest = req.Artifact.PullRequest
+	}
+	if req.Verification == nil {
+		req.Verification = req.Artifact.Verification
+	}
+	if req.TargetCommit == "" && req.Artifact.HeadCommit != "" {
+		req.TargetCommit = req.Artifact.HeadCommit
 	}
 	if len(req.Lessons) == 0 && len(req.Artifact.Lessons) > 0 {
 		// A caller that did not carry the refs still gets the ids from the
@@ -286,15 +344,63 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 		req.KeptColumn = item.Column
 	}
 	if item.Column != column && !outcome.Kept {
+		if err := s.verifyClaim(ctx, req); err != nil {
+			return outcome, err
+		}
 		if err := adapter.Move(ctx, req.Ref, column); err != nil {
 			return outcome, classify(fmt.Errorf("move card %s to %q: %w", req.Ref.Item, column, err))
 		}
 		outcome.Moved = true
 	}
+	if err := s.verifyClaim(ctx, req); err != nil {
+		return outcome, err
+	}
 	if err := adapter.Comment(ctx, req.Ref, Body(req), req.RunID); err != nil {
 		return outcome, classify(fmt.Errorf("comment on card %s: %w", req.Ref.Item, err))
 	}
 	outcome.Commented = true
+	if s.Decisions != nil && req.RunID != "" {
+		if err := s.verifyClaim(ctx, req); err != nil {
+			return outcome, err
+		}
+		occurred := req.OccurredAt.UTC()
+		if occurred.IsZero() {
+			occurred = time.Now().UTC()
+		}
+		entry := ledger.Entry{
+			ID:           "handoff:" + req.RunID + ":" + column,
+			Kind:         "handoff_recorded",
+			OccurredAt:   occurred,
+			CardKey:      req.CardKey,
+			CardProvider: req.Provider,
+			CardProject:  req.Ref.Board,
+			CardItem:     req.Ref.Item,
+			RunID:        req.RunID,
+			Outcome:      map[string]any{"column": column, "moved": outcome.Moved, "commented": outcome.Commented, "kept": outcome.Kept},
+			SourceRunID:  req.RunID,
+		}
+		if entry.CardKey == "" {
+			entry.CardKey = "card-" + req.WorkspaceID + "-" + req.Ref.Board + "-" + req.Ref.Item
+		}
+		if req.PullRequest != nil {
+			entry.PullRequestURL = req.PullRequest.URL
+			entry.PullRequestNumber = int64(req.PullRequest.Number)
+			if entry.PullRequestNumber > 0 {
+				if repo := repositoryFromPRURL(req.PullRequest.URL); repo != "" {
+					entry.PullRequestRepo = repo
+				}
+			}
+			if req.PullRequest.HeadCommit != "" {
+				entry.Outcome = map[string]any{
+					"column": column, "moved": outcome.Moved, "commented": outcome.Commented,
+					"kept": outcome.Kept, "head_commit": req.PullRequest.HeadCommit,
+				}
+			}
+		}
+		if _, err := s.Decisions.Append(ctx, entry); err != nil {
+			return outcome, classify(fmt.Errorf("record handoff decision for run %s: %w", req.RunID, err))
+		}
+	}
 	return outcome, nil
 }
 
@@ -478,6 +584,33 @@ func Body(req Request) string {
 	if req.PullRequest != nil && req.PullRequest.URL != "" {
 		fmt.Fprintf(&b, "- Pull request: <%s>\n", req.PullRequest.URL)
 	}
+	if req.Verification != nil {
+		result := req.Verification.Result
+		if result == "" {
+			result = "unknown"
+		}
+		fmt.Fprintf(&b, "- Verification: **%s**", result)
+		if req.VerifierAgent != "" || req.VerifierModel != "" {
+			identity := req.VerifierAgent
+			if req.VerifierModel != "" {
+				if identity != "" {
+					identity += " / "
+				}
+				identity += req.VerifierModel
+			}
+			fmt.Fprintf(&b, " by %s", identity)
+		}
+		if req.TargetCommit != "" {
+			fmt.Fprintf(&b, " on target commit `%s`", req.TargetCommit)
+		}
+		if req.TargetRunID != "" {
+			fmt.Fprintf(&b, " (target run `%s`)", req.TargetRunID)
+		}
+		b.WriteString("\n")
+		if len(req.Verification.Findings) > 0 {
+			fmt.Fprintf(&b, "- Findings: `%s`\n", strings.ReplaceAll(string(req.Verification.Findings), "`", "'"))
+		}
+	}
 	if line := lessonsLine(req); line != "" {
 		fmt.Fprintf(&b, "- Lessons: %s\n", line)
 	}
@@ -522,4 +655,17 @@ func lessonsLine(req Request) string {
 		}
 	}
 	return strings.Join(parts, ", ")
+}
+
+// repositoryFromPRURL returns owner/repo from a GitHub pull request URL, or
+// empty when the URL does not have that shape.
+func repositoryFromPRURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "https://")
+	trimmed = strings.TrimPrefix(trimmed, "http://")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) < 5 || !strings.Contains(parts[0], "github") || parts[3] != "pull" {
+		return ""
+	}
+	return parts[1] + "/" + parts[2]
 }

@@ -321,13 +321,15 @@ func startChild(
 	})
 
 	record = childByKey(*state, task.Key)
+	claimID, fencingToken := claimFence(state)
 	var materialized MaterializeTaskResult
 	err := workflow.ExecuteActivity(actx, (*Activities).MaterializeTask, MaterializeTaskRequest{
-		Card:       in.Card,
-		ClaimID:    state.ClaimID,
-		Attempt:    currentAttempt(*state),
-		Task:       task,
-		KnownIssue: board.IssueRef{ID: record.Issue, URL: record.URL},
+		Card:         in.Card,
+		ClaimID:      claimID,
+		FencingToken: fencingToken,
+		Attempt:      currentAttempt(*state),
+		Task:         task,
+		KnownIssue:   board.IssueRef{ID: record.Issue, URL: record.URL},
 	}).Get(actx, &materialized)
 	if err != nil {
 		failStart(state, task.Key, "the child card", err, now)
@@ -347,13 +349,27 @@ func startChild(
 		record.Status = ChildCreated
 		record.Note = materialized.Detail
 	})
+	if fencingToken != 0 && materialized.Issue != "" {
+		var ignored any
+		if err := workflow.ExecuteActivity(actx, (*Activities).LinkIssue, LinkIssueRequest{
+			Card:         in.Card,
+			ClaimID:      claimID,
+			FencingToken: fencingToken,
+			IssueNodeID:  materialized.Issue,
+			IssueURL:     materialized.URL,
+		}).Get(actx, &ignored); err != nil {
+			failStart(state, task.Key, "the child issue mapping", err, now)
+			return nil
+		}
+	}
 
 	var attached AttachChildResult
 	err = workflow.ExecuteActivity(actx, (*Activities).AttachChild, AttachChildRequest{
-		Card:    in.Card,
-		ClaimID: state.ClaimID,
-		TaskKey: task.Key,
-		Issue:   board.IssueRef{ID: materialized.Issue, URL: materialized.URL},
+		Card:         in.Card,
+		ClaimID:      claimID,
+		FencingToken: fencingToken,
+		TaskKey:      task.Key,
+		Issue:        board.IssueRef{ID: materialized.Issue, URL: materialized.URL},
 		// A known item is either recorded by an earlier attempt or found on
 		// the parent's project by the marker search. Either way the issue must
 		// not be added again, and with no item the activity searches the
@@ -375,10 +391,11 @@ func startChild(
 	// The link is its own step so its failure leaves the item recorded.
 	var linkNote string
 	err = workflow.ExecuteActivity(actx, (*Activities).LinkChild, LinkChildRequest{
-		Card:    in.Card,
-		ClaimID: state.ClaimID,
-		TaskKey: task.Key,
-		Issue:   board.IssueRef{ID: materialized.Issue, URL: materialized.URL},
+		Card:         in.Card,
+		ClaimID:      claimID,
+		FencingToken: fencingToken,
+		TaskKey:      task.Key,
+		Issue:        board.IssueRef{ID: materialized.Issue, URL: materialized.URL},
 	}).Get(actx, &linkNote)
 	if err != nil {
 		failStart(state, task.Key, "the child's link under the parent card", err, now)
@@ -391,19 +408,21 @@ func startChild(
 	var outcome StartRunOutcome
 	planSummary, taskTitles, briefDigest, turnReason := planContextForRun(*state)
 	err = workflow.ExecuteActivity(actx, (*Activities).StartRun, StartRunRequest{
-		Card:        childCard(in.Card, attached.Item),
-		Stage:       childStage(task, state.Stage, in),
-		Role:        task.Role,
-		Agent:       agent,
-		ClaimID:     state.ClaimID,
-		Parent:      state.ClaimID,
-		TaskKey:     task.Key,
-		BudgetUSD:   amount,
-		Attempt:     currentAttempt(*state),
-		PlanSummary: planSummary,
-		TaskTitles:  taskTitles,
-		BriefDigest: briefDigest,
-		TurnReason:  turnReason,
+		Card:         childCard(in.Card, attached.Item),
+		Stage:        childStage(task, state.Stage, in),
+		Role:         task.Role,
+		Agent:        agent,
+		ClaimID:      state.ClaimID,
+		CardKey:      in.Card.Key(),
+		FencingToken: fencingToken,
+		Parent:       state.ClaimID,
+		TaskKey:      task.Key,
+		BudgetUSD:    amount,
+		Attempt:      currentAttempt(*state),
+		PlanSummary:  planSummary,
+		TaskTitles:   taskTitles,
+		BriefDigest:  briefDigest,
+		TurnReason:   turnReason,
 	}).Get(actx, &outcome)
 	if err != nil {
 		// Nothing is known: not a refusal, not a fact about what exists. The

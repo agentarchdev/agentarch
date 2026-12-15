@@ -106,8 +106,9 @@ func stripMarkerLines(text string) string {
 
 // MaterializeTaskRequest asks for one plan task's issue.
 type MaterializeTaskRequest struct {
-	Card    CardRef
-	ClaimID string
+	Card         CardRef
+	ClaimID      string
+	FencingToken int64
 	// Attempt is the card attempt that asked for the child. It is part of the
 	// marker, so a reworked card's second attempt does not adopt the child its
 	// first attempt already ran.
@@ -147,6 +148,9 @@ type MaterializeTaskResult struct {
 // (adoptionWait) before it reports the ambiguity, which is the residual window
 // in which a duplicate is possible.
 func (a *Activities) MaterializeTask(ctx context.Context, req MaterializeTaskRequest) (MaterializeTaskResult, error) {
+	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+		return MaterializeTaskResult{}, err
+	}
 	marker := ChildMarker(req.ClaimID, req.Attempt, req.Task.Key)
 	if strings.TrimSpace(req.KnownIssue.ID) != "" {
 		return MaterializeTaskResult{
@@ -258,9 +262,10 @@ func awaitChild(
 
 // AttachChildRequest asks for a child's project item.
 type AttachChildRequest struct {
-	Card    CardRef
-	ClaimID string
-	TaskKey string
+	Card         CardRef
+	ClaimID      string
+	FencingToken int64
+	TaskKey      string
 	// Issue is the issue the card recorded for this task.
 	Issue board.IssueRef
 	// KnownItem is the project item the card already recorded, or the item a
@@ -291,6 +296,9 @@ type AttachChildResult struct {
 // purpose: a link that fails must not throw away the item this activity just
 // learned, because a retry would then add the issue a second time.
 func (a *Activities) AttachChild(ctx context.Context, req AttachChildRequest) (AttachChildResult, error) {
+	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+		return AttachChildResult{}, err
+	}
 	if strings.TrimSpace(req.Issue.ID) == "" {
 		return AttachChildResult{}, errors.New("cardworkflow: the child issue is missing")
 	}
@@ -340,15 +348,19 @@ func (a *Activities) AttachChild(ctx context.Context, req AttachChildRequest) (A
 
 // LinkChildRequest asks for a child issue to be linked under the parent.
 type LinkChildRequest struct {
-	Card    CardRef
-	ClaimID string
-	TaskKey string
-	Issue   board.IssueRef
+	Card         CardRef
+	ClaimID      string
+	FencingToken int64
+	TaskKey      string
+	Issue        board.IssueRef
 }
 
 // LinkChild links a child issue under the parent issue. The adapter makes the
 // link idempotent: a child already under the parent is a read.
 func (a *Activities) LinkChild(ctx context.Context, req LinkChildRequest) (string, error) {
+	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(req.Issue.ID) == "" {
 		return "", errors.New("cardworkflow: the child issue is missing")
 	}

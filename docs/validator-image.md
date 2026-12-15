@@ -7,7 +7,9 @@ developer on a laptop run the same binary at the same version.
 
 The image is a static binary on distroless, running as a non-root user
 (UID/GID 65532), with no shell and no credentials. Its entrypoint is
-`factoryctl`, so its arguments are `factoryctl` arguments.
+`factoryctl`, so its arguments are `factoryctl` arguments. The same image also
+carries `/migrate` for the control-plane chart's pre-install/pre-upgrade
+migration Job, which overrides the command.
 
 ## Image reference
 

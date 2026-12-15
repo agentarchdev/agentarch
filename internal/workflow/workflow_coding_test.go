@@ -22,14 +22,28 @@ func codingInput() Input {
 }
 
 type fakeGitTokens struct {
-	token string
-	err   error
-	got   [2]string
+	token     string
+	readToken string
+	err       error
+	got       [2]string
+	readGot   [2]string
+	tokens    int
+	readOnly  int
 }
 
 func (f *fakeGitTokens) Token(_ context.Context, workspace, repository string) (string, error) {
 	f.got = [2]string{workspace, repository}
+	f.tokens++
 	return f.token, f.err
+}
+
+func (f *fakeGitTokens) ReadOnlyToken(_ context.Context, workspace, repository string) (string, error) {
+	f.readGot = [2]string{workspace, repository}
+	f.readOnly++
+	if f.readToken == "" {
+		return f.token, f.err
+	}
+	return f.readToken, f.err
 }
 
 // A coding run reads the card after approval and before the Sandbox. The card

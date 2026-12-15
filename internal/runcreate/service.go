@@ -17,9 +17,13 @@ import (
 
 	"go.temporal.io/api/serviceerror"
 
+	"github.com/agentarchdev/agentarch/internal/cardclaim"
+	"github.com/agentarchdev/agentarch/internal/cardref"
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -50,7 +54,17 @@ type Deps struct {
 	// RunMeta is the durable, non-secret join record written for a coding run
 	// before its workflow starts.
 	RunMeta runmeta.Recorder
-	Logger  *slog.Logger
+	// Claims is the durable card claim store. Nil keeps creates working
+	// without a database, which is what existing unit tests use.
+	Claims cardclaim.Store
+	// Decisions is the append-only decision ledger. Nil discards decisions.
+	Decisions DecisionStore
+	Logger    *slog.Logger
+}
+
+// DecisionStore is the ledger seam run creation uses.
+type DecisionStore interface {
+	Append(ctx context.Context, entry ledger.Entry) (ledger.AppendResult, error)
 }
 
 // Service owns run creation. It is safe for concurrent use: creates that share
@@ -83,6 +97,17 @@ type Request struct {
 	Role    string
 	Parent  string
 	ClaimID string
+	// CardKey and FencingToken are the card claim the run executes under. A
+	// card-started run carries the parent token and verifies it; a direct API
+	// run with an external_ref and no token acquires the claim as run:<id>.
+	CardKey      string
+	FencingToken int64
+	// Requester is who asked for this run, when known.
+	Requester cardclaim.Requester
+	// RequestedBy is the resolved principal that asked for this run. A create
+	// with neither a card event nor a requester is workspace-attributed with
+	// resolution api_request.
+	RequestedBy principal.Principal
 	// Attempt is the card attempt the run serves, and ApprovedBy is the person
 	// who let the card through the gate that unlocked it. Both travel on the
 	// run record; empty and zero mean "no gate was crossed".
@@ -101,6 +126,13 @@ type Request struct {
 	TaskTitles  []string
 	BriefDigest string
 	TurnReason  string
+	// TargetRunID, TargetCommit and TargetPullRequest pin what a verify run
+	// checks: the latest implementing run, its exact head commit and its PR.
+	TargetRunID       string
+	TargetCommit      string
+	TargetPullRequest *runs.PullRequest
+	// SuccessColumn is the success column the caller pinned for this run.
+	SuccessColumn string
 }
 
 // Result is a created or replayed run and the metric label for it.
@@ -209,7 +241,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		// A replay must leave the same join record a first create wrote. The
 		// record is create-only, so ensuring it is one idempotent write: a
 		// present record is a duplicate, a pruned or lost one is healed.
-		if creation.Run.Definition.Coding() {
+		if runNeedsMeta(creation.Run) {
 			if err := s.ensureRunMeta(ctx, creation.Run, ""); err != nil {
 				s.logErrorArgs("record replayed run metadata failed", err, "run_id", creation.Run.ID)
 				return Result{}, &Failure{
@@ -362,6 +394,137 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	}
 
 	now := time.Now().UTC()
+
+	requestedBy := req.RequestedBy
+	if requestedBy.IsZero() && req.Requester.Kind != "" {
+		requestedBy = principal.Principal{
+			Kind: req.Requester.Kind, ID: req.Requester.ID, Login: req.Requester.Login,
+			ActorType: req.Requester.ActorType, Resolution: req.Requester.Resolution,
+		}
+	}
+	if requestedBy.IsZero() {
+		requestedBy = principal.APIRequest(req.WorkspaceID)
+	}
+	req.RequestedBy = requestedBy
+
+	// The card claim fences this create. A card-started run verifies the
+	// parent token before anything is minted or stored; a direct run with an
+	// external_ref acquires the claim as its own holder or is refused with
+	// 409 card_claimed, before a key is minted or a record written.
+	cardKey := strings.TrimSpace(req.CardKey)
+	if cardKey == "" && req.ExternalRef != nil && req.ExternalRef.Provider == "github" {
+		cardKey = cardref.Ref{Workspace: req.WorkspaceID, Project: req.ExternalRef.Board, Item: req.ExternalRef.Item}.Key()
+	}
+	cardStarted := strings.TrimSpace(req.ClaimID) != "" || req.FencingToken != 0
+	directClaim := false
+	claimToken := req.FencingToken
+	if s.deps.Claims != nil && cardKey != "" {
+		if cardStarted {
+			claimID := strings.TrimSpace(req.ClaimID)
+			if claimID == "" {
+				claimID = cardKey
+			}
+			_, err := s.deps.Claims.Verify(ctx, cardclaim.VerifyRequest{
+				CardKey:      cardKey,
+				ClaimID:      claimID,
+				Holder:       &cardclaim.Holder{Kind: "card", ID: claimID},
+				FencingToken: req.FencingToken,
+			})
+			if err != nil {
+				if errors.Is(err, cardclaim.ErrStale) || errors.Is(err, cardclaim.ErrNotFound) ||
+					errors.Is(err, cardclaim.ErrInvalid) {
+					return Result{}, &Failure{
+						Status:  409,
+						Problem: "card_claim_stale: the card claim token is stale",
+						Outcome: "card_claim_stale",
+						Err:     err,
+						Refused: true,
+					}
+				}
+				s.logErrorArgs("verify card claim before run create failed", err, "card_key", cardKey)
+				return Result{}, &Failure{
+					Status:  500,
+					Problem: "could not verify the card claim",
+					Outcome: "error",
+					Err:     err,
+				}
+			}
+		} else if req.ExternalRef != nil {
+			lease := plan.Timeout + s.deps.StartupTimeout + time.Hour
+			if lease < time.Hour {
+				lease = time.Hour
+			}
+			requester := req.Requester
+			if requester.Kind == "" {
+				requester = cardclaim.Requester{
+					Kind:       requestedBy.Kind,
+					ID:         requestedBy.ID,
+					Login:      requestedBy.Login,
+					ActorType:  requestedBy.ActorType,
+					Resolution: requestedBy.Resolution,
+				}
+			}
+			acquired, err := s.deps.Claims.Acquire(ctx, cardclaim.AcquireRequest{
+				Card:      cardref.Ref{Workspace: req.WorkspaceID, Project: req.ExternalRef.Board, Item: req.ExternalRef.Item},
+				Provider:  req.ExternalRef.Provider,
+				ClaimID:   cardKey,
+				Holder:    cardclaim.Holder{Kind: "run", ID: id},
+				Requester: requester,
+				Lease:     lease,
+			})
+			if err != nil {
+				var held cardclaim.HeldError
+				if errors.As(err, &held) || errors.Is(err, cardclaim.ErrHeld) {
+					holder := ""
+					if !held.Claim.Holder.IsZero() {
+						holder = held.Claim.Holder.String()
+					}
+					problem := fmt.Sprintf("card_claimed: card %s is claimed by %s", cardKey, holder)
+					if holder == "" {
+						problem = fmt.Sprintf("card_claimed: card %s is already claimed", cardKey)
+					}
+					return Result{}, &Failure{
+						Status:  409,
+						Problem: problem,
+						Outcome: "card_claimed",
+						Err:     err,
+						Refused: true,
+					}
+				}
+				s.logErrorArgs("acquire card claim failed", err, "card_key", cardKey)
+				return Result{}, &Failure{
+					Status:  500,
+					Problem: "could not acquire the card claim",
+					Outcome: "error",
+					Err:     err,
+				}
+			}
+			directClaim = true
+			claimToken = acquired.FencingToken
+			if acquired.ClaimID != "" {
+				req.ClaimID = acquired.ClaimID
+			} else {
+				req.ClaimID = cardKey
+			}
+			req.Requester = requester
+		}
+	}
+	releaseDirectClaim := func(cleanupCtx context.Context) {
+		if !directClaim || s.deps.Claims == nil || claimToken == 0 {
+			return
+		}
+		claimID := req.ClaimID
+		if claimID == "" {
+			claimID = cardKey
+		}
+		_, _ = s.deps.Claims.Release(cleanupCtx, cardclaim.ReleaseRequest{
+			CardKey:      cardKey,
+			ClaimID:      claimID,
+			Holder:       cardclaim.Holder{Kind: "run", ID: id},
+			FencingToken: claimToken,
+		})
+	}
+
 	run := runs.Run{
 		ID:          id,
 		WorkspaceID: req.WorkspaceID,
@@ -382,18 +545,23 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		ConfigVersion: resolved.version,
 		ConfigSource:  configSource(resolved.provenance),
 		ModelSource:   resolved.modelSource,
+		Compute:       resolved.compute,
 		Definition:    resolved.definition,
 		// The adapter names the Sandbox and its pod run-<id>.
-		PodName:    "run-" + id,
-		CreatedAt:  now,
-		UpdatedAt:  now,
-		Stage:      req.Stage,
-		Role:       req.Role,
-		Parent:     req.Parent,
-		ClaimID:    req.ClaimID,
-		Attempt:    req.Attempt,
-		ApprovedBy: req.ApprovedBy,
-		Lessons:    append([]lesson.LessonRef(nil), resolved.lessonRefs...),
+		PodName:           "run-" + id,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		Stage:             req.Stage,
+		Role:              req.Role,
+		Parent:            req.Parent,
+		ClaimID:           req.ClaimID,
+		Attempt:           req.Attempt,
+		ApprovedBy:        req.ApprovedBy,
+		RequestedBy:       req.RequestedBy,
+		Lessons:           append([]lesson.LessonRef(nil), resolved.lessonRefs...),
+		TargetRunID:       req.TargetRunID,
+		TargetCommit:      req.TargetCommit,
+		TargetPullRequest: clonePullRequest(req.TargetPullRequest),
 		// Bounded plan context is stored in run metadata from P3; the fields
 		// stay hidden from the public run read.
 		PlanSummary: req.PlanSummary,
@@ -421,6 +589,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		func(ctx context.Context) (string, error) {
 			generated, err := s.deps.Keys.Generate(ctx, litellm.GenerateRequest{
 				Alias:     run.KeyAlias,
+				UserID:    run.RequestedBy.UserID(run.WorkspaceID),
 				Models:    []string{run.Model},
 				MaxBudget: run.BudgetUSD,
 				Duration:  keyDuration,
@@ -444,6 +613,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	}
 	if err != nil {
 		s.logErrorArgs("create run failed", err, "run_id", run.ID)
+		releaseDirectClaim(context.WithoutCancel(ctx))
 		return Result{}, &Failure{
 			Status:  500,
 			Problem: "could not create the run",
@@ -458,11 +628,93 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		}
 	}
 
+	// Link the run under the card claim. The claim transaction enforces the
+	// card's live-run limit; a refusal cleans the run up before any workflow
+	// starts, so no pod and no execution can spend it.
+	if s.deps.Claims != nil && cardKey != "" {
+		limit := 0
+		if resolved.squad != nil {
+			limit = resolved.squad.Limits.MaxConcurrency
+		}
+		linkClaimID := strings.TrimSpace(req.ClaimID)
+		if linkClaimID == "" {
+			linkClaimID = cardKey
+		}
+		if _, err := s.deps.Claims.LinkRun(ctx, cardclaim.RunLink{
+			RunID:        creation.Run.ID,
+			CardKey:      cardKey,
+			ClaimID:      linkClaimID,
+			FencingToken: claimToken,
+			Stage:        req.Stage,
+			Role:         req.Role,
+			Kind:         resolved.kind,
+		}, limit); err != nil {
+			switch {
+			case errors.Is(err, cardclaim.ErrConcurrency):
+				if !creation.Replayed {
+					_ = s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+				}
+				releaseDirectClaim(context.WithoutCancel(ctx))
+				return Result{}, &Failure{
+					Status:   409,
+					Problem:  fmt.Sprintf("card_concurrency_limit: card %s already has its maximum of %d live runs", cardKey, limit),
+					Outcome:  "card_concurrency_limit",
+					Err:      err,
+					Recorded: creation.Stored,
+					Kept:     false,
+					Refused:  true,
+				}
+			case errors.Is(err, cardclaim.ErrStale), errors.Is(err, cardclaim.ErrNotFound), errors.Is(err, cardclaim.ErrInvalid):
+				if !creation.Replayed {
+					_ = s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+				}
+				releaseDirectClaim(context.WithoutCancel(ctx))
+				return Result{}, &Failure{
+					Status:  409,
+					Problem: "card_claim_stale: the card claim token is stale",
+					Outcome: "card_claim_stale",
+					Err:     err,
+					Refused: true,
+				}
+			default:
+				s.logErrorArgs("link run to card claim failed", err, "run_id", creation.Run.ID, "card_key", cardKey)
+				if !creation.Replayed {
+					_ = s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+				}
+				releaseDirectClaim(context.WithoutCancel(ctx))
+				return Result{}, &Failure{
+					Status:   500,
+					Problem:  "could not link the run to its card claim",
+					Outcome:  "error",
+					Err:      err,
+					Recorded: creation.Stored,
+				}
+			}
+		}
+		if !creation.Replayed {
+			if err := s.recordRunStarted(ctx, req, creation.Run, cardKey, resolved.kind); err != nil {
+				kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+				s.endFailedClaimRun(context.WithoutCancel(ctx), creation.Run.ID)
+				releaseDirectClaim(context.WithoutCancel(ctx))
+				s.logErrorArgs("record run start decision failed", err, "run_id", creation.Run.ID)
+				return Result{}, &Failure{
+					Status:   500,
+					Problem:  "could not record the run start decision",
+					Outcome:  "start_failed",
+					Err:      err,
+					RunID:    creation.Run.ID,
+					Recorded: true,
+					Kept:     kept,
+				}
+			}
+		}
+	}
+
 	if creation.Replayed {
 		// A store that decided the key was already handled (a race outside
 		// this service's lock) still ensures the join record exists, but it
 		// must never clean up the run the first create owns.
-		if creation.Run.Definition.Coding() {
+		if runNeedsMeta(creation.Run) {
 			if err := s.ensureRunMeta(ctx, creation.Run, resolved.repository); err != nil {
 				s.logErrorArgs("record replayed run metadata failed", err, "run_id", creation.Run.ID)
 				return Result{}, &Failure{
@@ -484,9 +736,11 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		// and before any workflow can start. A pull-request delivery can
 		// therefore only ever join a run that exists, and a metadata failure
 		// is cleaned up with the same facts as a failed start.
-		if creation.Run.Definition.Coding() {
+		if runNeedsMeta(creation.Run) {
 			if err := s.ensureRunMeta(ctx, creation.Run, resolved.repository); err != nil {
-				kept := s.cleanupFailedStart(ctx, creation, idempotencyKey)
+				kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+				s.endFailedClaimRun(ctx, creation.Run.ID)
+				releaseDirectClaim(context.WithoutCancel(ctx))
 				s.logErrorArgs("record run metadata failed", err, "run_id", creation.Run.ID)
 				return Result{}, &Failure{
 					Status:   500,
@@ -508,14 +762,18 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Namespace:       namespace,
 			Timeout:         plan.Timeout,
 			ApprovalTimeout: plan.ApprovalTimeout,
-			Board:           resolved.boardConfig(req.Stage, req.FailureColumn),
+			Board:           resolved.boardConfigPinned(req.Stage, req.FailureColumn, req.SuccessColumn),
 			HumanColumns:    resolved.humanColumns(),
 			SkillsConfigMap: resolved.skillsConfigMap,
 			MCPServers:      resolved.mcpServers,
 			Repository:      resolved.repository,
 			Lessons:         append([]lesson.Selected(nil), resolved.lessons...),
+			CardKey:         cardKey,
+			FencingToken:    claimToken,
 		}); err != nil {
-			kept := s.cleanupFailedStart(ctx, creation, idempotencyKey)
+			kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+			s.endFailedClaimRun(ctx, creation.Run.ID)
+			releaseDirectClaim(context.WithoutCancel(ctx))
 			s.logErrorArgs("start run workflow failed", err, "run_id", creation.Run.ID)
 			return Result{}, &Failure{
 				Status:   500,
@@ -540,6 +798,80 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	return Result{Creation: creation, Outcome: outcome}, nil
 }
 
+// endFailedClaimRun marks the claim run ended on a failed start cleanup.
+func (s *Service) endFailedClaimRun(ctx context.Context, runID string) {
+	if s.deps.Claims == nil || runID == "" {
+		return
+	}
+	_ = s.deps.Claims.EndRun(context.WithoutCancel(ctx), runID)
+}
+
+// recordRunStarted writes the deterministic stage_started and run_started
+// decisions for a newly created run. A retried create is a no-op under the
+// same ids and content.
+func (s *Service) recordRunStarted(ctx context.Context, req Request, run runs.Run, cardKey, kind string) error {
+	if s.deps.Decisions == nil {
+		return nil
+	}
+	now := run.CreatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	actor := req.Requester
+	if req.RequestedBy.Kind != "" || req.RequestedBy.ID != "" {
+		actor = cardclaim.Requester{
+			Kind:       req.RequestedBy.Kind,
+			ID:         req.RequestedBy.ID,
+			Login:      req.RequestedBy.Login,
+			ActorType:  req.RequestedBy.ActorType,
+			Resolution: req.RequestedBy.Resolution,
+		}
+	}
+	project, item := "", ""
+	if run.ExternalRef != nil {
+		project, item = run.ExternalRef.Board, run.ExternalRef.Item
+	}
+	if run.Stage != "" {
+		if _, err := s.deps.Decisions.Append(ctx, ledger.Entry{
+			ID:              fmt.Sprintf("stage:%s:%s:%d:started", cardKey, run.Stage, run.Attempt),
+			Kind:            "stage_started",
+			OccurredAt:      now,
+			CardKey:         cardKey,
+			CardProject:     project,
+			CardItem:        item,
+			RunID:           run.ID,
+			ActorKind:       actor.Kind,
+			ActorID:         actor.ID,
+			ActorLogin:      actor.Login,
+			ActorType:       actor.ActorType,
+			ActorResolution: actor.Resolution,
+			Outcome:         map[string]any{"stage": run.Stage, "role": run.Role, "attempt": run.Attempt, "kind": kind},
+			SourceRunID:     run.ID,
+		}); err != nil {
+			return fmt.Errorf("record stage_started decision for run %s: %w", run.ID, err)
+		}
+	}
+	if _, err := s.deps.Decisions.Append(ctx, ledger.Entry{
+		ID:              fmt.Sprintf("run:%s:started", run.ID),
+		Kind:            "run_started",
+		OccurredAt:      now,
+		CardKey:         cardKey,
+		CardProject:     project,
+		CardItem:        item,
+		RunID:           run.ID,
+		ActorKind:       actor.Kind,
+		ActorID:         actor.ID,
+		ActorLogin:      actor.Login,
+		ActorType:       actor.ActorType,
+		ActorResolution: actor.Resolution,
+		Outcome:         map[string]any{"agent": run.Agent, "stage": run.Stage, "attempt": run.Attempt, "kind": kind},
+		SourceRunID:     run.ID,
+	}); err != nil {
+		return fmt.Errorf("record run_started decision for run %s: %w", run.ID, err)
+	}
+	return nil
+}
+
 // cleanupFailedStart revokes the key of a stored run whose start could not
 // finish. Only when the key is gone is the record discarded, so an
 // unrecoverable key stays discoverable. The returned kept fact tells the
@@ -555,7 +887,7 @@ func (s *Service) cleanupFailedStart(ctx context.Context, creation runs.Creation
 	if revokeErr := s.deps.Keys.Delete(cleanupCtx, creation.Key); revokeErr == nil {
 		if discardErr := s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey); discardErr == nil {
 			kept = false
-			if creation.Run.Definition.Coding() {
+			if runNeedsMeta(creation.Run) {
 				if deleter, ok := s.deps.RunMeta.(runMetaDeleter); ok {
 					if deleteErr := deleter.Delete(cleanupCtx, creation.Run.ID); deleteErr != nil {
 						kept = true
@@ -580,6 +912,20 @@ func (s *Service) cleanupFailedStart(ctx context.Context, creation runs.Creation
 
 type runMetaDeleter interface {
 	Delete(ctx context.Context, runID string) error
+}
+
+// runNeedsMeta reports whether the run writes create-only metadata. Coding
+// and verification runs both do: verification pins its target there.
+func runNeedsMeta(run runs.Run) bool {
+	return run.Definition.Coding() || run.Definition.Verify()
+}
+
+func clonePullRequest(pr *runs.PullRequest) *runs.PullRequest {
+	if pr == nil {
+		return nil
+	}
+	copied := *pr
+	return &copied
 }
 
 // ensureRunMeta writes the coding run's create-only metadata record. A record
@@ -613,11 +959,23 @@ func runMetaRecord(run runs.Run, repository string) runmeta.Record {
 		Attempt:       run.Attempt,
 		Parent:        run.Parent,
 		ConfigVersion: run.ConfigVersion,
+		Compute:       run.Compute,
+		TargetRunID:   run.TargetRunID,
+		TargetCommit:  run.TargetCommit,
 		BudgetUSD:     run.BudgetUSD,
 		PlanSummary:   boundText(run.PlanSummary, runmeta.MaxPlanSummaryChars),
 		BriefDigest:   boundPlain(run.BriefDigest, runmeta.MaxBriefDigestChars),
 		TurnReason:    boundText(run.TurnReason, runmeta.MaxTurnReasonChars),
+		RequestedBy:   run.RequestedBy,
 		CreatedAt:     run.CreatedAt,
+	}
+	if run.TargetPullRequest != nil {
+		record.TargetPullRequest = &runmeta.PullRequestRef{
+			URL:        run.TargetPullRequest.URL,
+			Number:     run.TargetPullRequest.Number,
+			Branch:     run.TargetPullRequest.Branch,
+			HeadCommit: run.TargetPullRequest.HeadCommit,
+		}
 	}
 	if run.ExternalRef != nil {
 		// CardURL is intentionally not written here: create happens before

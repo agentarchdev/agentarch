@@ -35,6 +35,9 @@ type Item struct {
 	// A draft issue can be moved but never commented on, so a handoff refuses
 	// one before it mutates the board.
 	Draft bool
+	// ContentID is the node id of the issue or pull request behind the card,
+	// when the board reports one. It is the durable issue-node mapping.
+	ContentID string
 }
 
 // Board is the narrow seam to one tracker. The run workflow is its only

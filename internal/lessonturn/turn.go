@@ -117,6 +117,7 @@ func (t *Turn) LessonTurn(ctx context.Context, req TurnRequest) (result TurnResu
 	alias := TurnKeyAliasPrefix + id
 	generated, err := t.Keys.Generate(ctx, litellm.GenerateRequest{
 		Alias:     alias,
+		UserID:    strings.TrimSpace(req.Context.Workspace),
 		Models:    []string{t.Model.name},
 		MaxBudget: TurnBudgetUSD,
 		Duration:  TurnKeyLifetime,

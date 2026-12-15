@@ -30,6 +30,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board/githubapp"
 	"github.com/agentarchdev/agentarch/internal/boardconfig"
 	"github.com/agentarchdev/agentarch/internal/boardroute"
+	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
 	"github.com/agentarchdev/agentarch/internal/claims"
 	"github.com/agentarchdev/agentarch/internal/config"
@@ -39,11 +40,13 @@ import (
 	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lessonapp"
 	"github.com/agentarchdev/agentarch/internal/lessonpublish"
 	"github.com/agentarchdev/agentarch/internal/lessonturn"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/postgres"
 	"github.com/agentarchdev/agentarch/internal/prread"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
@@ -402,6 +405,24 @@ func run(logger *slog.Logger) error {
 	// workflow code record into it unconditionally.
 	metricSet := metrics.New()
 
+	// The durable claim and ledger stores are required. A control plane with no
+	// database cannot fence a card or record a decision, so startup fails fast
+	// instead of serving a partial platform.
+	databaseURL, err := config.DatabaseURL()
+	if err != nil {
+		return err
+	}
+	if databaseURL == "" {
+		return errors.New("DATABASE_URL is required: the card claim and decision ledger live in Postgres")
+	}
+	dbPool, err := postgres.Open(context.Background(), databaseURL)
+	if err != nil {
+		return fmt.Errorf("open control-plane database: %w", err)
+	}
+	defer dbPool.Close()
+	decisions := ledger.New(dbPool)
+	claimStore := cardclaim.New(dbPool, decisions)
+
 	environment, err := config.Environment(config.EnvDevelopment)
 	if err != nil {
 		return err
@@ -538,12 +559,18 @@ func run(logger *slog.Logger) error {
 		PolicyMaxTimeoutSeconds: factoryPolicyTimeout,
 		PolicyMaxBudgetUSD:      factoryPolicyBudget,
 		RunMeta:                 runMeta,
+		Claims:                  claimStore,
+		Decisions:               decisions,
 		Logger:                  logger,
 	})
 
 	handoffRunner, err := buildHandoff(logger, namespace)
 	if err != nil {
 		return err
+	}
+	if handoffRunner != nil {
+		handoffRunner.Claims = claimStore
+		handoffRunner.Decisions = decisions
 	}
 	cardBoards, err := buildCardBoards(logger, namespace)
 	if err != nil {
@@ -566,6 +593,8 @@ func run(logger *slog.Logger) error {
 		Creator:    creation,
 		Boards:     cardBoards,
 		Deliveries: deliveries,
+		Claims:     claimStore,
+		Decisions:  decisions,
 		// A child run's status comes from the same projection a person reads,
 		// so the card settles a child on the status the API would show.
 		Runs: projection,
@@ -678,6 +707,8 @@ func run(logger *slog.Logger) error {
 		Keys:        keys,
 		Store:       store,
 		Claims:      signer,
+		CardClaims:  claimStore,
+		Decisions:   decisions,
 		Handoff:     runner,
 		Cards:       cards,
 		GitTokens:   gitTokens,
@@ -766,6 +797,9 @@ func run(logger *slog.Logger) error {
 		LessonStarter:           runworkflow.NewLessonStarter(temporalClient, taskQueue),
 		BoardLogins:             boardLogins,
 		Cards:                   httpapi.CardResolver(lessonCards),
+		Claims:                  claimStore,
+		IssueCards:              claimStore,
+		Decisions:               decisions,
 	})
 
 	// The public half of the claims key, for any workload that verifies a

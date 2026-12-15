@@ -44,6 +44,13 @@ type Claims struct {
 	ProjectID   string    `json:"project_id"`
 	SpecID      string    `json:"spec_id"`
 	Agent       string    `json:"agent"`
+	// Requester fields identify the principal that asked for the run. They
+	// are additive and omitempty so old tokens and tests stay unchanged.
+	RequesterKind       string `json:"requester_kind,omitempty"`
+	RequesterID         string `json:"requester_id,omitempty"`
+	RequesterLogin      string `json:"requester_login,omitempty"`
+	RequesterActorType  string `json:"requester_actor_type,omitempty"`
+	RequesterResolution string `json:"requester_resolution,omitempty"`
 }
 
 // Signer mints run tokens. The control plane depends on this interface so a

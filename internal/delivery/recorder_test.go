@@ -2,10 +2,15 @@ package delivery
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/principal"
 )
 
 const testNamespace = "control-plane"
@@ -78,6 +83,61 @@ func TestHandledDoesNotWrite(t *testing.T) {
 	}
 	if !handled {
 		t.Fatal("Handled() missed a recorded delivery")
+	}
+}
+
+func TestRecordIntakeWritesOnceAndNeverRewrites(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	recorder := K8s{Client: client, Namespace: testNamespace}
+	ctx := context.Background()
+	at := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	intake := Intake{
+		DeliveryID: "d-intake",
+		Provider:   "github",
+		Event:      "projects_v2_item",
+		Action:     "edited",
+		Sender:     Sender{Login: "alice", Type: "User", ID: "1"},
+		Principal: principal.Resolve("ws-1", "alice", "User", factory.MemberDirectory{Members: []factory.Member{{
+			ID: "alice", DisplayName: "Alice", GitHubLogins: []string{"alice"},
+		}}}),
+		Card:          CardTarget{Workspace: "ws-1", Provider: "github", Project: "7", Item: "PVTI_1"},
+		PayloadDigest: "abc",
+		ReceivedAt:    at,
+		Outcome:       "accepted",
+	}
+	first, err := recorder.RecordIntake(ctx, intake)
+	if err != nil || !first {
+		t.Fatalf("RecordIntake(first) = %v, %v, want true nil", first, err)
+	}
+	object, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, Name("d-intake"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get() unexpected error: %v", err)
+	}
+	var stored Intake
+	if err := json.Unmarshal([]byte(object.Data[DataRecord]), &stored); err != nil {
+		t.Fatalf("decode record: %v", err)
+	}
+	if stored.Principal.Kind != principal.KindMember || stored.Principal.ID != "alice" ||
+		stored.Event != "projects_v2_item" || stored.Card.Item != "PVTI_1" {
+		t.Fatalf("stored intake = %+v, want the resolved principal and card target", stored)
+	}
+	before := object.Data[DataRecord]
+
+	changed := intake
+	changed.Outcome = "changed"
+	second, err := recorder.RecordIntake(ctx, changed)
+	if err != nil || second {
+		t.Fatalf("RecordIntake(duplicate) = %v, %v, want false nil", second, err)
+	}
+	again, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, Name("d-intake"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get(again) unexpected error: %v", err)
+	}
+	if again.Data[DataRecord] != before {
+		t.Fatal("a duplicate intake rewrote the first record")
+	}
+	if handled, err := recorder.Handled(ctx, "d-intake"); err != nil || !handled {
+		t.Fatalf("Handled() = %v, %v, want true nil", handled, err)
 	}
 }
 

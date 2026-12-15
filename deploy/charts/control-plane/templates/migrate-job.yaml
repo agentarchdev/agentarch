@@ -1,0 +1,60 @@
+{{- $db := .Values.database | default dict }}
+{{- $migrate := $db.migrate | default dict }}
+{{- if ne (toString $migrate.enabled) "false" }}
+{{- $image := $migrate.image | default .Values.image }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "control-plane.fullname" . }}-migrate
+  namespace: {{ include "control-plane.namespace" . }}
+  labels:
+    {{- include "control-plane.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "control-plane.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "control-plane.serviceAccountName" . }}
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: "{{ $image.repository }}:{{ $image.tag }}"
+          imagePullPolicy: {{ $image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          command:
+            {{- toYaml ($migrate.command | default (list "/migrate")) | nindent 12 }}
+          args:
+            - --runtime-role
+            - {{ $db.runtimeRole | default "agentarch_runtime" | quote }}
+          env:
+            # Migrations connect with the owner/admin URL. The value is
+            # referenced from the existing Secret and never rendered inline.
+            - name: MIGRATION_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "control-plane.secretName" . }}
+                  key: migrationDatabaseUrl
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+{{- end }}

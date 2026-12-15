@@ -62,6 +62,17 @@ control-plane:
   # reachable LiteLLM URL when the control plane runs in-cluster; an empty
   # value leaves the key client stubbed. See scripts/dev/key-lifecycle.sh.
   litellmURL: ""
+  # Control-plane Postgres. The local cluster uses the bundled LiteLLM
+  # Postgres; scripts/dev/bootstrap-secrets.sh creates the agentarch_runtime
+  # role and writes databaseUrl/migrationDatabaseUrl into the
+  # agentarch-control-plane Secret without printing either URL. When running
+  # the control plane on the host, override with port-forwarded URLs, e.g.
+  # DATABASE_URL=postgresql://agentarch_runtime:<dev-password>@localhost:15432/litellm?sslmode=disable
+  # MIGRATION_DATABASE_URL=postgresql://litellm:<dev-password>@localhost:15432/litellm?sslmode=disable
+  database:
+    runtimeRole: agentarch_runtime
+    migrate:
+      enabled: true
   # Used only when control-plane.enabled is true. The local flow creates the
   # same literals imperatively; see scripts/dev/bootstrap-secrets.sh.
   devSecrets:

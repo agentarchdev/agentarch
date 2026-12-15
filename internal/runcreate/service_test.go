@@ -74,14 +74,18 @@ func (s *faultStore) ReleaseIdempotency(ctx context.Context, id, key string) err
 }
 
 type fakeKeys struct {
-	err     error
-	deleted int
+	err       error
+	deleted   int
+	generated int
+	requests  []litellm.GenerateRequest
 }
 
-func (f *fakeKeys) Generate(context.Context, litellm.GenerateRequest) (litellm.Generated, error) {
+func (f *fakeKeys) Generate(_ context.Context, req litellm.GenerateRequest) (litellm.Generated, error) {
 	if f.err != nil {
 		return litellm.Generated{}, f.err
 	}
+	f.generated++
+	f.requests = append(f.requests, req)
 	return litellm.Generated{Key: "sk-test"}, nil
 }
 

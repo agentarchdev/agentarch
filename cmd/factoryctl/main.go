@@ -38,6 +38,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSync(args[1:], stdout, stderr)
 	case "board-view":
 		return runBoardView(args[1:], stdout, stderr)
+	case "ledger":
+		return runLedger(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -375,4 +377,5 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  validate   validate a factory source tree")
 	fmt.Fprintln(w, "  sync       publish a validated tree as versioned snapshots and pointers")
 	fmt.Fprintln(w, "  board-view create or update a GitHub project view")
+	fmt.Fprintln(w, "  ledger     read a card, run, or pull request decision ledger view")
 }

@@ -29,5 +29,8 @@ type CardReader interface {
 // scoped to the one repository, lasts an hour, and never enters workflow
 // history or the run record.
 type GitTokens interface {
+	// Token mints the write-capable coding credential for one repository.
 	Token(ctx context.Context, workspace, repository string) (string, error)
+	// ReadOnlyToken mints the read-only verify credential for one repository.
+	ReadOnlyToken(ctx context.Context, workspace, repository string) (string, error)
 }

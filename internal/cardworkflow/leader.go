@@ -73,16 +73,18 @@ func leaderStage(
 			Model:        in.Leader.Model,
 			Instructions: in.Leader.Instructions,
 		},
-		Roster:    roster(in.Squad),
-		Limits:    limits(in.Squad),
-		Budget:    budget,
-		Plan:      state.Plan,
-		Decisions: decisionLog(*state),
-		Notebook:  state.Notebook,
-		Lessons:   in.Lessons,
-		Stage:     column,
-		Policy:    in.Policy.LessonPolicy(),
-		Now:       workflow.Now(ctx),
+		Roster:       roster(in.Squad),
+		Limits:       limits(in.Squad),
+		Budget:       budget,
+		Plan:         state.Plan,
+		Decisions:    decisionLog(*state),
+		Notebook:     state.Notebook,
+		Lessons:      in.Lessons,
+		Stage:        column,
+		Policy:       in.Policy.LessonPolicy(),
+		Now:          workflow.Now(ctx),
+		PriorAnswers: priorAnswers(*state),
+		RequestedBy:  state.RequestedBy,
 	}
 
 	var result leaderturn.TurnResult
@@ -161,6 +163,9 @@ func leaderStage(
 		state.LeaderTurns[stageScope(column, attempt)] = 0
 		return nil
 	}
+	if result.Decision.Kind == leaderturn.KindAsk {
+		return askStage(ctx, state, in, column, attempt, event, &turn, result.Decision)
+	}
 	if result.Decision.Kind != leaderturn.KindPlan {
 		turn.Outcome = TurnNoop
 		turn.Reason = cutText(result.Decision.Reason, leaderturn.MaxReasonChars)
@@ -192,10 +197,13 @@ func leaderStage(
 		},
 	})
 	var mirrored MirrorPlanResult
+	claimID, fencingToken := claimFence(state)
 	mirrorErr := workflow.ExecuteActivity(mirrorCtx, (*Activities).MirrorPlan, MirrorPlanRequest{
-		Card:   in.Card,
-		Plan:   plan,
-		Marker: leaderturn.Marker(state.ClaimID, version),
+		Card:         in.Card,
+		Plan:         plan,
+		Marker:       leaderturn.Marker(state.ClaimID, version),
+		ClaimID:      claimID,
+		FencingToken: fencingToken,
 		Spend: leaderturn.Spend{
 			Model:            result.Model,
 			USD:              result.SpendUSD,
@@ -218,6 +226,107 @@ func leaderStage(
 	}
 	appendTurn(state, turn)
 	return nil
+}
+
+// askStage records one validated ask question, posts its fenced question
+// comment, records the question_asked decision and parks the card on
+// WaitingQuestion. It starts no pod or run and never touches Gate.
+func askStage(
+	ctx workflow.Context, state *CardState, in Input, column string, attempt int,
+	event CardEvent, turn *TurnRecord, decision leaderturn.Decision,
+) error {
+	question := *decision.Question
+	question.ID = fmt.Sprintf("q-%d", turn.Version)
+	options := append([]leaderturn.Option(nil), question.Options...)
+	question.Options = options
+	state.WaitingQuestion = question.ID
+	appendQuestion(state, QuestionRecord{
+		ID:         question.ID,
+		Prompt:     question.Prompt,
+		Options:    options,
+		AllowOther: question.AllowOther,
+		AskedBy:    "leader",
+		AskedTurn:  turn.Version,
+	})
+	state.LeaderTurns[stageScope(column, attempt)] = turn.Version
+	turn.Outcome = TurnAsked
+	turn.QuestionID = question.ID
+	turn.Reason = cutText(decision.Reason, leaderturn.MaxReasonChars)
+	appendTurn(state, *turn)
+
+	body := renderQuestionComment(question)
+	if err := commentCard(ctx, state, in.Card, "question:"+state.ClaimID+"/"+question.ID, body); err != nil {
+		return err
+	}
+	recorded := RecordDecisionRequest{
+		ID:         "question:" + state.ClaimID + "/" + question.ID,
+		Kind:       "question_asked",
+		OccurredAt: workflow.Now(ctx),
+		Outcome: map[string]any{
+			"question_id": question.ID,
+			"prompt":      question.Prompt,
+			"options":     options,
+			"allow_other": question.AllowOther,
+			"asked_turn":  turn.Version,
+			"asked_by":    "leader",
+		},
+		Why:              cutText(decision.Reason, leaderturn.MaxReasonChars),
+		SourceDeliveryID: event.DeliveryID,
+		SourceTurnID:     fmt.Sprintf("%s/turn-%d", state.ClaimID, turn.Version),
+	}
+	applyPrincipal(&recorded, eventPrincipal(state, in, event))
+	return recordCardDecision(ctx, state, in, recorded)
+}
+
+// renderQuestionComment lists a question and its ordered options as a card
+// comment a person can answer with /answer.
+func renderQuestionComment(question leaderturn.Question) string {
+	var body strings.Builder
+	fmt.Fprintf(&body, "### Question %s\n\n%s\n\n", question.ID, question.Prompt)
+	body.WriteString("Options:\n")
+	for _, option := range question.Options {
+		if option.Detail != "" {
+			fmt.Fprintf(&body, "- `%s` — %s: %s\n", option.ID, option.Label, option.Detail)
+		} else {
+			fmt.Fprintf(&body, "- `%s` — %s\n", option.ID, option.Label)
+		}
+	}
+	fmt.Fprintf(&body, "\nReply with `/answer %s <option-id> [reason]`.\n", question.ID)
+	if question.AllowOther {
+		fmt.Fprintf(&body, "\nYou may also choose `other` with a required reason: `/answer %s other <reason>`.\n", question.ID)
+	}
+	return body.String()
+}
+
+// priorAnswers returns the card's answered questions oldest first, reduced to
+// what the next leader turn's brief needs.
+func priorAnswers(state CardState) []leaderturn.PriorAnswer {
+	answers := make([]leaderturn.PriorAnswer, 0, len(state.Questions))
+	for _, question := range state.Questions {
+		if question.Answer == nil {
+			continue
+		}
+		label := ""
+		for _, option := range question.Options {
+			if option.ID == question.Answer.OptionID {
+				label = option.Label
+				break
+			}
+		}
+		actor := question.Answer.Principal.Login
+		if actor == "" {
+			actor = question.Answer.Principal.ID
+		}
+		answers = append(answers, leaderturn.PriorAnswer{
+			QuestionID:  question.ID,
+			Prompt:      question.Prompt,
+			OptionID:    question.Answer.OptionID,
+			OptionLabel: label,
+			Reason:      question.Answer.Reason,
+			Actor:       actor,
+		})
+	}
+	return answers
 }
 
 // priceTurn waits for the proxy to book one call and reads what it booked. It

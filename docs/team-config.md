@@ -51,13 +51,17 @@ The platform's own release is not a team artifact.
 | Project and board settings | `board:` in `factory.yaml`; the mapping is pinned into a run at create |
 | Per-team run policy | `policy:` in `factory.yaml`; create enforces timeout and budget bounds, and the workflow runs an approval gate |
 | A runtime image pinned by a team | Yes; `runtime.yaml`, digest-pinned and checked against the platform registry allow-list |
+| Execution compute slot | Yes; `runtime.yaml` `compute.mode`, strict and `ephemeral` only in this slice |
+| Squad and stage routing | Yes; `squad.yaml` maps board columns to leader, agent, verify, human or none stages, optional success/failure destinations, and child-card limits |
+| Workspace members | Yes; `members.yaml` maps GitHub logins to stable member ids for attribution |
+| Lessons | Yes; `lessons/*.yaml` selected by role/stage, expiry and supersession and omitted when conflicting |
 | Skill content | Yes; `skills/<name>/` published as an immutable ConfigMap and mounted at `/skills` |
 | MCP servers | Yes; `mcp.yaml`, rendered into `mcp.json` in the run Secret and mounted at `/run/secrets` |
-| Workflows | No; the run workflow is platform code |
+| Workflows | No; the run and card workflows are platform code |
 
-All five optional shapes ship: `board:`, `policy:`, `runtime.yaml`, `mcp.yaml`,
-and `skills/`. A tree that uses none keeps the behaviour it had before they
-existed. Per-team policy is enforced: create computes the effective timeout and
+All the optional shapes ship: `board:`, `policy:`, `runtime.yaml`, `mcp.yaml`,
+`skills/`, `squad.yaml`, `members.yaml`, and `lessons/`. A tree that uses none
+keeps the behaviour it had before they existed. Per-team policy is enforced: create computes the effective timeout and
 budget, refuses an over-cap request with `422`, and the workflow waits for an
 approval decision when the workspace requires one. A `max_seconds` or `max`
 must be paired with its `default_seconds` or `default`: publish rejects a max
@@ -80,10 +84,14 @@ factory/
 ├── catalog.yaml                  platform-owned: runtime bundles, model catalogue
 └── <workspace>/                  workspace slug; the folder name is the workspace id
     ├── factory.yaml              team defaults, optional board: and policy:
-    ├── runtime.yaml              optional: digest-pinned image per bundle
+    ├── runtime.yaml              optional: digest-pinned images and compute mode
     ├── mcp.yaml                  optional: MCP servers and credential slots
+    ├── squad.yaml                optional: leader, members, stages, limits, children
+    ├── members.yaml              optional: stable member ids and GitHub logins
     ├── agents/
     │   └── <agent>.yaml          one agent: bundle, model, skills, instructions
+    ├── lessons/
+    │   └── <lesson>.yaml         optional: reviewed lessons selected per run
     └── skills/
         └── <skill>/SKILL.md      optional: workspace skill content
 ```
@@ -196,12 +204,122 @@ The image replaces the bundle's catalogue image. The adapter removes the
 SandboxTemplate's `command` and `args` for a team image, so the image's
 `ENTRYPOINT` is the harness. A catalogue image keeps the template's shell
 runner. The bundle still supplies the model allowance, environment entries and
-skill contract; `runtime.yaml` changes only the image.
+skill contract; `runtime.yaml` changes only the image. For a coding or verify
+bundle the team pin may repeat the catalogue's digest but may not diverge from
+it.
 
 A tag is rejected because a moving tag would make the snapshot's digest lie
 about what runs. An unknown bundle and a registry outside the allow-list are
 publish errors. The allow-list fails closed: with `ALLOWED_IMAGE_REGISTRIES`
 empty, every team image is refused, while a catalogue-only tree still loads.
+
+`runtime.yaml` may also declare the compute slot:
+
+```yaml
+# factory/<workspace>/runtime.yaml
+compute:
+  mode: ephemeral
+```
+
+An absent `compute` block means the effective mode is `ephemeral`, so existing
+workspaces and old snapshots keep their behaviour and digest. A present block
+requires `mode`, and the only accepted value is `ephemeral`. `mode: persistent`
+is refused with a message naming the file, the field `compute.mode`, the slice
+limit, and the supported value; any other mode names the supported value. An
+unknown field under `compute` fails strict YAML decoding naming the file and
+field. The block is snapshot-pinned with `omitempty`, and the resolved mode
+travels on the run read as `compute`, in workflow input, and in `runmeta`; the
+sandbox adapter still creates the ordinary ephemeral Sandbox.
+
+### Squad, members, and verification (`squad.yaml`, `members.yaml`)
+
+`squad.yaml` routes a card's board columns. Each stage has a unique `column`
+and `priority`, and one of these actions:
+
+```yaml
+# factory/<workspace>/squad.yaml
+leader: coder
+members:
+  - role: developer
+    agent: coder
+  - role: verifier
+    agent: verifier
+stages:
+  - column: Development
+    action: agent
+    role: developer
+    on_success: Verify
+    on_failure: Blocked
+  - column: Verify
+    action: verify
+    role: verifier
+    on_success: Review
+    on_failure: Blocked
+  - column: Blocked
+    action: agent
+    role: developer
+  - column: Review
+    action: human
+    approvers: [alice]
+limits:
+  max_attempts: 2
+  human_timeout_seconds: 3600
+children:
+  enabled: true
+```
+
+- `action: agent` starts an agent run for the role; `action: leader` asks the
+  leader for a plan or question; `action: verify` starts a verifier run for the
+  role; `action: human` parks at a gate with optional `approvers`; `action:
+  none` only records the stage.
+- A verifier role must bind an agent whose runtime is a `kind: verify`
+  catalogue bundle. A non-verify stage may not bind a verify agent, and a
+  verify stage may not bind a coding or shell agent. A verify stage pins its
+  target from the card's latest implementing run with a linked pull request and
+  non-empty head commit; a missing target posts a fenced refusal and starts no
+  pod.
+- `on_success` and `on_failure` must name configured stages, never the stage
+  itself. `on_failure` must start work (`agent`, `leader`, or `verify`);
+  `on_success` must reach work or a human gate (`agent`, `leader`, `verify`, or
+  `human`). Omitted `on_success` keeps the workspace `success_column`; omitted
+  `on_failure` keeps the workspace `failure_column`. Both edge sets share one
+  cycle check, so `Development -> Verify -> Development` is refused and names
+  the cycle.
+- `limits.max_attempts` caps rework attempts (default 2, ceiling 8).
+
+`members.yaml` maps stable member ids to display names and GitHub logins:
+
+```yaml
+# factory/<workspace>/members.yaml
+members:
+  - id: member-alice
+    display_name: Alice Reviewer
+    github_logins:
+      - alice
+```
+
+Ids, display names and logins are required and non-empty; duplicate ids or
+logins (compared without case) are refused naming the file and field. A
+delivery sender whose GitHub login maps is recorded as `kind: member` with that
+stable id and `resolution: member_login` on the card, claim requester, run
+`requested_by`, `runmeta`, and ledger actor. An unmapped `User` is recorded as
+`kind: workspace` with the workspace id and `resolution: unknown_user`; a bot or
+organization is recorded as `kind: service`, id `<lower actor type>:<login>`,
+with `resolution: non_user_actor`. A missing sender is `missing_actor`, and a
+direct API create is `api_request`.
+
+The shipped catalogue has no `verify` bundle until a verify runtime image is
+published. To add one: trigger the `runtime-image.yml` `verify-image` job to
+push and cosign `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:<digest>`
+for `linux/amd64` and `linux/arm64`; add a platform-owned `bundles.verify`
+entry with `kind: verify`, that digest image, allowed models, a non-empty
+`checks` list of command lines (for example `go test ./...`), positive
+`max_execution_seconds`, and resources requests/limits including
+`limits.ephemeral-storage`; run `go run ./cmd/factoryctl validate --source
+factory`; then add a verify agent, verifier role, and verify stage to the
+workspace. `checks` is required for a `kind: verify` bundle and rejected on
+other kinds, and the platform injects it into the verify pod as
+`AGENTARCH_VERIFY_COMMANDS`; the runner refuses to guess a default command.
 
 ### MCP servers (`mcp.yaml`)
 
@@ -552,7 +670,11 @@ Each run returns and stores:
 - `model_source`: `agent` when the request omitted `model`, `request` when it
   supplied one;
 - the effective `timeout_seconds` and `budget_usd`, and the create's
-  `external_ref` when one was supplied.
+  `external_ref` when one was supplied;
+- the resolved `compute` mode, `requested_by` principal, and, for card-started
+  runs, `stage`/`role`/`claim_id`/`parent`/`attempt`;
+- for a verify run, `target_run_id`, `target_commit`,
+  `target_pull_request` and the structured `verification` result.
 
 The resolved agent, the pinned board mapping, the skills ConfigMap name and the
 MCP server endpoints travel in the workflow input. The workflow holds the
@@ -576,6 +698,10 @@ the version it started with.
 | Request above the workspace policy max | The create returns 422 naming the field, the requested value and the cap; no run, key or workflow is created. |
 | Approval required but the snapshot has no window | The create returns 422; a malformed or pre-check snapshot cannot run unapproved. |
 | Skills ConfigMap or MCP credential Secret missing | The create returns 422 naming the missing object before a key is minted. |
+| `runtime.yaml` sets `compute.mode: persistent` or an unknown field | Validation and publish fail, naming the file, field, slice limit or unsupported mode/field; no run can be created from that tree. |
+| Verify stage binds a non-verify agent or verify agent sits on a non-verify stage | Validation and publish fail naming `squad.yaml` and the stage field; no run starts. |
+| `on_success`/`on_failure` names a missing, self, non-work failure, or cyclic edge | Validation fails naming the stage field and the column or cycle; the tree publishes nothing. |
+| `members.yaml` repeats an id or login | Validation fails naming the file and field; no snapshot is published. |
 | Definition changes while a run is in flight | The run keeps its recorded `config_version`; the next create uses the new one. |
 | Source is not a Git checkout | Published normally; no repository or commit is recorded, and the sync prints `source unknown@unknown`. |
 | More than five versions for one workspace | The sync retains five, ordered by creation time then object name, and never deletes the current pointer's target. |
@@ -584,7 +710,7 @@ the version it started with.
 
 | Path | Owner |
 | --- | --- |
-| `factory/<workspace>/**` (including `runtime.yaml`, `mcp.yaml`, `skills/`) | the workspace's team |
+| `factory/<workspace>/**` (including `runtime.yaml`, `mcp.yaml`, `skills/`, `squad.yaml`, `members.yaml`, `lessons/`) | the workspace's team |
 | `factory/catalog.yaml` | platform |
 | `.github/workflows/factory-validate.yml` | platform |
 | `deploy/` runtime images, model allowance, credentials | platform |
@@ -727,9 +853,12 @@ image's `--dest` flag is deprecated in favour of `--link`, and the chart's
 `factory/ws-acceptance` is the acceptance fixture: it carries the required
 keys, a `board:` mapping to the acceptance's stub project, and a `policy:` with
 timeout and budget bounds but no approval gate. It deliberately does not carry
-`runtime.yaml`, `mcp.yaml` or `skills/`: the acceptance pins the catalogue
-image because its stub runner is the shell in the SandboxTemplate, runs with no
-MCP host or credential, and the shell does not read skill content. Adding any
-of those would change the path the acceptance is proving, not add coverage. The
-public `agentarchdev/agentarch-config` repository is the full reference tree,
-including board, policy and workspace skill content.
+`runtime.yaml`, `mcp.yaml`, `skills/`, `squad.yaml`, `members.yaml` or
+`lessons/`: the acceptance generates the minimal `squad.yaml`, `members.yaml`
+and `runtime.yaml` (`compute.mode: ephemeral`) it drives into a temporary
+source tree, because those files would otherwise claim real board columns,
+approvers and logins in the repository example. The repository fixture keeps
+`runtime.yaml` out so no unpublished image or unproven execution mode is
+implied. The public `agentarchdev/agentarch-config` repository is the full
+reference tree, including board, policy, squad, members, lessons and workspace
+skill content.

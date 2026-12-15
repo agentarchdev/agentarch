@@ -39,7 +39,7 @@ would.
 
 | Secret | Keys | Source |
 | --- | --- | --- |
-| `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, and optional `claimsPrivateKey`, `githubWebhookSecret`, and `githubPullWebhookSecret` | The first three are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true`. `githubWebhookSecret` signs board deliveries and `githubPullWebhookSecret` signs pull-request rejection deliveries; both are absent in local development, where acceptance supplies them directly. The two webhook secrets are separate so one route can be rotated or disabled without the other. |
+| `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, `databaseUrl`, `migrationDatabaseUrl`, and optional `claimsPrivateKey`, `githubWebhookSecret`, and `githubPullWebhookSecret` | The master key, internal token, dev bearer, and local Postgres URLs are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `databaseUrl` is the runtime-role Postgres URL (`agentarch_runtime`); `migrationDatabaseUrl` is the owner/admin URL used only by `cmd/migrate` and the chart's pre-install/pre-upgrade hook. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true`. `githubWebhookSecret` signs board deliveries and `githubPullWebhookSecret` signs pull-request rejection deliveries; both are absent in local development, where acceptance supplies them directly. The two webhook secrets are separate so one route can be rotated or disabled without the other. |
 | `agentarch-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
 | `agentarch-lessons` | `app_id`, `installation_id`, `private_key` | Platform-owned lesson publisher App. Absent in local development; the publisher then records a `failed` publish outcome naming the missing credential, and no draft PR is opened. Shared environments create it before P7 publishing. |
@@ -55,6 +55,48 @@ is absent the binary generates an ephemeral P-256 key at startup, which is what
 local development uses, so every restart invalidates tokens signed by the
 previous one. With `AGENTARCH_ENV=production` an absent key is a startup error
 instead (`cmd/control-plane/main.go:195-238`).
+
+### Database URLs and the runtime role
+
+Claims, card-to-issue mappings, pull-request links, and the decision ledger live
+in the bundled Postgres. The control plane reads `DATABASE_URL` (`databaseUrl`
+Secret key) at startup and fails fast when it is missing or unreachable. That
+URL uses the runtime role `agentarch_runtime` (configurable with
+`DATABASE_RUNTIME_ROLE`), which owns only the privileges the control plane
+needs: `SELECT`/`INSERT` on `decisions`, and the claim, run-link, pull-request
+link and issue-mapping tables. The runtime role has no `UPDATE` or `DELETE` on
+`decisions`; the ledger is append-only.
+
+`MIGRATION_DATABASE_URL` (`migrationDatabaseUrl` Secret key) is the owner/admin
+URL. It is never mounted into the control plane container except as the
+migration hook's own environment: the Helm pre-install/pre-upgrade `migrate-job`
+runs `cmd/migrate --runtime-role agentarch_runtime` with it, applies the
+embedded schema migrations idempotently, and grants the runtime role its
+privileges. On a host process such as the acceptance, run the same command
+before starting the control plane:
+
+```sh
+MIGRATION_DATABASE_URL="$OWNER_URL" go run ./cmd/migrate --runtime-role agentarch_runtime
+```
+
+`scripts/dev/bootstrap-secrets.sh` writes both local URLs and creates or
+updates the `agentarch_runtime` role through the in-cluster pod, without
+printing either URL. The local values are committed DEV ONLY literals and must
+never be used on a cluster with real data. For a shared cluster, an operator or
+chart-managed provisioning step owns creating the two roles, setting their
+passwords, and placing the two URLs in the pre-created `existingSecret`; rotate
+the runtime password and update `databaseUrl` (and rerun the migrator so the
+grant matches) without editing the Deployment pod spec. No script or log prints
+either database URL; the acceptance keeps the runtime URL in a `0600` env file
+for the host process, keeps the owner URL only in a shell variable for
+`cmd/migrate`, and deletes the file before starting the process.
+
+The local acceptance also reads the `agentarch-control-plane` Secret, rewrites
+only the host/port of both URLs to its free local Postgres port-forward, runs
+`cmd/migrate` with the owner URL, and sets only `DATABASE_URL` and
+`DATABASE_RUNTIME_ROLE` for the host control plane; the owner URL is not part
+of the serving environment. It deletes only the test rows whose card key starts
+with `card-ws-acceptance-` on exit.
 
 The board pair is re-applied on every run, like `agentarch-control-plane`: the
 stub accepts any token, so there is nothing to preserve. A workspace's objects
@@ -144,6 +186,9 @@ are named `agentarch-board-<workspace_id>` in the platform namespace. The
 | `POLICY_MAX_BUDGET_USD` | ConfigMap `POLICY_MAX_BUDGET_USD` | Platform ceiling on a workspace's budget maximum; default `50`. |
 | `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds` and the workspace policy declares no default. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m` (a 3m create-and-scheduling margin plus 1m for the revoke), plus the workspace's approval window when its policy requires approval, because the key is minted before the pod exists (`internal/runs/lifetime.go`). |
 | `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
+| `DATABASE_URL` | Secret key `databaseUrl` | Runtime-role Postgres URL for claims, issue mappings, pull-request links, and the decision ledger. Required; missing or unreachable fails startup fast. |
+| `MIGRATION_DATABASE_URL` | Secret key `migrationDatabaseUrl` | Owner/admin Postgres URL used by `cmd/migrate` and the Helm pre-install/pre-upgrade hook, never by the serving control-plane process. |
+| `DATABASE_RUNTIME_ROLE` | ConfigMap/flag, default `agentarch_runtime` | Runtime role the migrator grants privileges to; chart key `control-plane.database.runtimeRole`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Shared environments replace the dev verifier and omit this key. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
 | `GITHUB_WEBHOOK_SECRET` | Secret key `githubWebhookSecret`, optional | HMAC-SHA256 secret the board signs deliveries with. Absent, `POST /v1/hooks/github` answers 503 and no delivery is accepted. |
@@ -195,11 +240,14 @@ response must be 204.
 
 ## Acceptance and dev tokens
 
-`make acceptance` reads `devAuthToken`, `internalToken`, and
-`litellmMasterKey` from the `agentarch-control-plane` Secret. It starts a host
-control plane with `CONTROL_PLANE_DEV_AUTH_TOKEN` and
-`INTERNAL_SERVICE_TOKEN` in its environment, and calls the user routes with the
-dev bearer. It reads the run key only from the create response, keeps it in a
+`make acceptance` reads `devAuthToken`, `internalToken`,
+`litellmMasterKey`, `databaseUrl`, and `migrationDatabaseUrl` from the
+`agentarch-control-plane` Secret. It forwards the bundled Postgres Service,
+ensures the runtime role matches the runtime URL, runs `cmd/migrate` with the
+owner URL, and starts a host control plane with `CONTROL_PLANE_DEV_AUTH_TOKEN`,
+`INTERNAL_SERVICE_TOKEN`, `DATABASE_URL`, and `DATABASE_RUNTIME_ROLE` in its
+environment. The owner URL is not passed to the serving process, and the
+database URLs stay out of the process list, transcript and evidence. It calls the user routes with the dev bearer. It reads the run key only from the create response, keeps it in a
 shell variable, and records only the alias and shape in
 `ledger/evidence/acceptance-<timestamp>.md`. The key is used against the
 in-cluster LiteLLM port-forward; that is the same proxy agentgateway uses, not

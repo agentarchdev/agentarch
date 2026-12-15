@@ -10,13 +10,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/agentarchdev/agentarch/internal/principal"
 )
 
 // Recorder marks a delivery as handled.
@@ -24,10 +28,45 @@ type Recorder interface {
 	// Record marks deliveryID as handled and reports whether this call was
 	// the first. A false result with a nil error is a duplicate.
 	Record(ctx context.Context, deliveryID string) (bool, error)
+	// RecordIntake writes the full intake record for a delivery once and
+	// reports whether this call created it. A duplicate never rewrites the
+	// existing record.
+	RecordIntake(ctx context.Context, intake Intake) (bool, error)
 	// Handled reports whether deliveryID was already recorded, without
 	// writing. The webhook handler reads it before waking a card that may
 	// have closed.
 	Handled(ctx context.Context, deliveryID string) (bool, error)
+}
+
+// Sender is the provider actor a delivery named.
+type Sender struct {
+	Login  string `json:"login,omitempty"`
+	Type   string `json:"type,omitempty"`
+	ID     string `json:"id,omitempty"`
+	NodeID string `json:"node_id,omitempty"`
+}
+
+// CardTarget names the card a delivery was resolved to.
+type CardTarget struct {
+	Workspace string `json:"workspace,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+	Project   string `json:"project,omitempty"`
+	Item      string `json:"item,omitempty"`
+}
+
+// Intake is the durable record of one accepted delivery: what arrived, from
+// whom, which card it targeted, and how the sender was resolved.
+type Intake struct {
+	DeliveryID    string              `json:"delivery_id"`
+	Provider      string              `json:"provider,omitempty"`
+	Event         string              `json:"event,omitempty"`
+	Action        string              `json:"action,omitempty"`
+	Sender        Sender              `json:"sender,omitempty"`
+	Principal     principal.Principal `json:"principal,omitempty"`
+	Card          CardTarget          `json:"card,omitempty"`
+	PayloadDigest string              `json:"payload_digest,omitempty"`
+	ReceivedAt    time.Time           `json:"received_at"`
+	Outcome       string              `json:"outcome,omitempty"`
 }
 
 // Object naming. The name is derived from the delivery id, so a create is the
@@ -40,6 +79,8 @@ const (
 	// AnnotationID carries the provider's own id, which the object name
 	// hashes.
 	AnnotationID = "agentarch/delivery.id"
+	// DataRecord is the ConfigMap key holding the JSON intake record.
+	DataRecord = "record"
 )
 
 // Name is the ConfigMap name for one delivery id.
@@ -60,12 +101,35 @@ type K8s struct {
 // Record creates the delivery's ConfigMap. An existing object means the
 // delivery was already handled, which is a duplicate and not an error.
 func (k K8s) Record(ctx context.Context, deliveryID string) (bool, error) {
-	if k.Client == nil {
-		return false, errors.New("delivery: recorder has no Kubernetes client")
-	}
 	id := strings.TrimSpace(deliveryID)
 	if id == "" {
 		return false, errors.New("delivery: delivery id is required")
+	}
+	return k.createRecord(ctx, id, nil)
+}
+
+// RecordIntake creates the delivery's ConfigMap with the full JSON intake
+// record in its record key. The object stays create-only at the same
+// deterministic name, so a duplicate never rewrites the first record.
+func (k K8s) RecordIntake(ctx context.Context, intake Intake) (bool, error) {
+	id := strings.TrimSpace(intake.DeliveryID)
+	if id == "" {
+		return false, errors.New("delivery: delivery id is required")
+	}
+	if intake.ReceivedAt.IsZero() {
+		intake.ReceivedAt = time.Now().UTC()
+	}
+	intake.DeliveryID = id
+	raw, err := json.Marshal(intake)
+	if err != nil {
+		return false, err
+	}
+	return k.createRecord(ctx, id, map[string]string{DataRecord: string(raw)})
+}
+
+func (k K8s) createRecord(ctx context.Context, id string, data map[string]string) (bool, error) {
+	if k.Client == nil {
+		return false, errors.New("delivery: recorder has no Kubernetes client")
 	}
 	object := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -76,6 +140,7 @@ func (k K8s) Record(ctx context.Context, deliveryID string) (bool, error) {
 				AnnotationID: id,
 			},
 		},
+		Data: data,
 	}
 	if _, err := k.Client.CoreV1().ConfigMaps(k.Namespace).
 		Create(ctx, object, metav1.CreateOptions{}); err != nil {
