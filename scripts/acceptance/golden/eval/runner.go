@@ -3,6 +3,7 @@ package eval
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,8 +24,12 @@ type ContainerSpec struct {
 	RunID   string
 	Image   string
 	WorkDir string
-	Env     []string
-	Timeout time.Duration
+	// ChartsMaskDir, when set, is an empty read-only directory mounted over
+	// the image's baked charts. The fixture repository is not a chart repo, so
+	// masking the baked archives keeps them out of the generated diff.
+	ChartsMaskDir string
+	Env           []string
+	Timeout       time.Duration
 }
 
 // RunOutput is the result of one container invocation. A nonzero exit code is
@@ -36,10 +41,12 @@ type RunOutput struct {
 	TimedOut bool
 }
 
-// Runtime runs one coding-harness container. Production uses DockerRuntime;
+// Runtime runs one coding-harness container and checks that a host directory
+// is visible inside that container runtime. Production uses DockerRuntime;
 // tests inject a fake runtime so no model call can happen.
 type Runtime interface {
 	Run(ctx context.Context, spec ContainerSpec) (RunOutput, error)
+	ProbeWorkspace(ctx context.Context, image, hostDir string) error
 }
 
 // Advertiser tells the runner which host name a container can use to reach
@@ -55,6 +62,77 @@ type DockerRuntime struct {
 
 // AdvertiseHost is the Docker host alias for the local machine.
 func (DockerRuntime) AdvertiseHost() string { return "host.docker.internal" }
+
+// preflightMarkerName is the file a workspace probe writes on the host and
+// reads back from inside the container.
+const preflightMarkerName = ".golden-eval-preflight"
+
+// ProbeWorkspace verifies that hostDir is really shared with the local Docker
+// runtime. It writes a marker file in hostDir, bind-mounts the directory into
+// the pinned image, and reads the marker back with /bin/cat. A bind mount of a
+// directory the runtime cannot see (for example /tmp under Colima) appears
+// empty, so the marker is missing and the probe fails closed with an error
+// naming the path-visibility problem. No credentials, network or model calls
+// are involved.
+func (d DockerRuntime) ProbeWorkspace(ctx context.Context, image, hostDir string) error {
+	absDir, err := filepath.Abs(hostDir)
+	if err != nil {
+		return fmt.Errorf("resolve output directory %s: %w", hostDir, err)
+	}
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
+		return fmt.Errorf("create output directory %s: %w", absDir, err)
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Errorf("generate preflight marker token: %w", err)
+	}
+	token := hex.EncodeToString(raw[:])
+	marker := filepath.Join(absDir, preflightMarkerName)
+	if err := os.WriteFile(marker, []byte(token+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write preflight marker in %s: %w", absDir, err)
+	}
+	if err := os.Chmod(marker, 0o644); err != nil {
+		return fmt.Errorf("chmod preflight marker in %s: %w", absDir, err)
+	}
+	defer os.Remove(marker)
+
+	bin := d.DockerBin
+	if bin == "" {
+		bin = "docker"
+	}
+	args := []string{
+		"run", "--rm",
+		"--pull=never",
+		"--network=none",
+		"--entrypoint", "/bin/cat",
+		"-v", absDir + ":/workspace:ro",
+		image,
+		"/workspace/" + preflightMarkerName,
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, bin, args...).CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		} else {
+			detail = fmt.Sprintf("%v: %s", err, detail)
+		}
+		return pathVisibilityError(absDir, detail)
+	}
+	if got := strings.TrimSpace(string(out)); got != token {
+		return pathVisibilityError(absDir, fmt.Sprintf("container read %q, want the preflight marker token", got))
+	}
+	return nil
+}
+
+func pathVisibilityError(hostDir, detail string) error {
+	return fmt.Errorf(
+		"output directory %s is not visible inside the Docker runtime: %s; on macOS with Colima only host-shared paths such as /Users/<name> are mounted into the Docker VM (a path like /tmp is bind-mounted as an empty directory); choose an output directory under a shared path and retry",
+		hostDir, detail,
+	)
+}
 
 // Run executes one container. The container is always named, removed on exit,
 // and force-removed when the context deadline expires. The GitHub host names
@@ -116,6 +194,9 @@ func dockerRunArgs(spec ContainerSpec) []string {
 		"--add-host", "host.docker.internal:host-gateway",
 		"-v", spec.WorkDir + ":/workspace:rw",
 	}
+	if spec.ChartsMaskDir != "" {
+		args = append(args, "-v", spec.ChartsMaskDir+":/opt/agentarch/charts:ro")
+	}
 	env := append([]string{}, spec.Env...)
 	sort.Strings(env)
 	for _, entry := range env {
@@ -133,6 +214,10 @@ type Runner struct {
 	Keys      KeyManager
 	Now       func() time.Time
 	Force     bool
+	// SpendPollInterval and SpendPollTimeout bound the post-run wait for
+	// LiteLLM to settle asynchronous spend accounting. Zero uses ~1s/12s.
+	SpendPollInterval time.Duration
+	SpendPollTimeout  time.Duration
 }
 
 // Summary is the result of a sweep or pilot execution.
@@ -141,6 +226,7 @@ type Summary struct {
 	Completed         int               `json:"completed"`
 	Skipped           int               `json:"skipped"`
 	Failed            int               `json:"failed"`
+	Outcomes          map[string]int    `json:"outcomes,omitempty"`
 	SpentUSD          float64           `json:"spent_usd"`
 	BudgetHit         bool              `json:"budget_hit"`
 	ModelDrift        bool              `json:"model_drift,omitempty"`
@@ -212,6 +298,11 @@ func (r *Runner) Execute(ctx context.Context, runs []RunSpec) (Summary, error) {
 	}
 	if err := os.MkdirAll(filepath.Join(r.OutputDir, "runs"), 0o755); err != nil {
 		return Summary{}, err
+	}
+	// Fail closed before any fingerprint, key mint or container run when the
+	// Docker runtime cannot see the output directory the work trees live in.
+	if err := r.Runtime.ProbeWorkspace(ctx, r.Bundle.Manifest.Image, r.OutputDir); err != nil {
+		return Summary{Planned: len(runs), ArtifactsDir: r.OutputDir}, fmt.Errorf("preflight output directory: %w", err)
 	}
 	if err := r.writeMatrix(runs); err != nil {
 		return Summary{}, err
@@ -307,6 +398,15 @@ func (r *Runner) Execute(ctx context.Context, runs []RunSpec) (Summary, error) {
 			close(results)
 		}()
 		var records []RunRecord
+		addOutcome := func(outcome string) {
+			if outcome == "" {
+				outcome = "unknown"
+			}
+			if summary.Outcomes == nil {
+				summary.Outcomes = make(map[string]int)
+			}
+			summary.Outcomes[outcome]++
+		}
 		for item := range results {
 			if errors.Is(item.err, errBudgetExceeded) {
 				summary.Skipped++
@@ -314,17 +414,25 @@ func (r *Runner) Execute(ctx context.Context, runs []RunSpec) (Summary, error) {
 			}
 			if item.err != nil {
 				summary.Failed++
+				outcome := item.record.Outcome
+				if outcome == "" {
+					outcome = "infrastructure_error"
+				}
+				addOutcome(outcome)
 				continue
 			}
 			if item.record.Skipped {
 				summary.Skipped++
 				continue
 			}
-			summary.Completed++
-			if item.record.Outcome == "succeeded" {
-				summary.Committed = append(summary.Committed, item.record.RunID)
-			}
+			addOutcome(item.record.Outcome)
 			records = append(records, item.record)
+			if item.record.Outcome != "succeeded" {
+				summary.Failed++
+				continue
+			}
+			summary.Completed++
+			summary.Committed = append(summary.Committed, item.record.RunID)
 		}
 		sort.Slice(records, func(i, j int) bool { return records[i].OrderIndex < records[j].OrderIndex })
 		for _, record := range records {
@@ -505,10 +613,19 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 	if err := os.Chmod(workDir, 0o777); err != nil {
 		return RunRecord{}, err
 	}
+	// The coding-harness image bakes chart archives under /opt/agentarch/charts
+	// and copies them into deploy/charts before the gate. The fixture is not a
+	// chart repository, so mask that directory with an empty read-only mount
+	// from inside the shared output tree.
+	chartsMaskDir := filepath.Join(runDir, "empty-charts")
+	if err := os.MkdirAll(chartsMaskDir, 0o755); err != nil {
+		return RunRecord{}, err
+	}
 	defer func() {
 		// The work tree is oversized and contains outputs from the model. Only
 		// captured diffs and logs belong in artifacts.
 		_ = os.RemoveAll(workDir)
+		_ = os.RemoveAll(chartsMaskDir)
 	}()
 	origin, baseCommit, err := BuildOrigin(ctx, filepath.Join(r.Bundle.Root, r.Bundle.Manifest.Fixture.Path), workDir)
 	if err != nil {
@@ -554,13 +671,16 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 	started := r.Now()
 	timeoutCtx, cancel := context.WithTimeout(ctx, r.Bundle.Manifest.Limits.HarnessTimeout.Duration)
 	out, runErr := r.Runtime.Run(timeoutCtx, ContainerSpec{
-		RunID:   spec.RunID,
-		Image:   r.Bundle.Manifest.Image,
-		WorkDir: workDir,
-		Env:     env,
-		Timeout: r.Bundle.Manifest.Limits.HarnessTimeout.Duration,
+		RunID:         spec.RunID,
+		Image:         r.Bundle.Manifest.Image,
+		WorkDir:       workDir,
+		ChartsMaskDir: chartsMaskDir,
+		Env:           env,
+		Timeout:       r.Bundle.Manifest.Limits.HarnessTimeout.Duration,
 	})
 	cancel()
+	// Duration measures the container run only, not the asynchronous spend
+	// settlement poll below.
 	duration := r.Now().Sub(started)
 
 	record := RunRecord{
@@ -589,9 +709,7 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 	record.FakeGitHubRequests = fake.Requests()
 	record.RealGitHubBlocked = localGitHub(r.Bundle.Manifest, fake.BaseURL())
 	if r.Keys != nil {
-		spendCtx, spendCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		spend, spendErr := r.Keys.Spend(spendCtx, key)
-		spendCancel()
+		spend, spendErr := r.waitForSpend(ctx, key)
 		if spendErr != nil {
 			record.SpendError = spendErr.Error()
 		} else {
@@ -638,6 +756,40 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 	return record, nil
 }
 
+// waitForSpend polls the key's spend after a run because LiteLLM books spend
+// asynchronously. It stops as soon as a positive amount is observed, returns
+// an honest zero when the bounded wait expires, and returns a read error
+// immediately so the caller records it as before.
+func (r *Runner) waitForSpend(ctx context.Context, key string) (float64, error) {
+	interval := r.SpendPollInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	timeout := r.SpendPollTimeout
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		spendCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		spend, err := r.Keys.Spend(spendCtx, key)
+		cancel()
+		if err != nil {
+			return 0, err
+		}
+		if spend > 0 || !time.Now().Before(deadline) {
+			return spend, nil
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return spend, nil
+		case <-timer.C:
+		}
+	}
+}
+
 func (r *Runner) infrastructureFailure(runDir string, spec RunSpec, card Card, cause error) (RunRecord, error) {
 	record := RunRecord{
 		Schema: 1, RunID: spec.RunID, WrapperRunID: spec.WrapperRunID,
@@ -669,19 +821,22 @@ func buildRunEnv(m Manifest, card Card, spec RunSpec, key, lessonsJSON, githubBa
 	values := map[string]string{
 		// WrapperRunID is arm-neutral and opaque; the internal RunID never
 		// reaches the wrapper, prompt or harness environment.
-		"AGENTARCH_RUN_ID":          spec.WrapperRunID,
-		"AGENTARCH_WORKSPACE":       m.Workspace,
-		"AGENTARCH_AGENT":           m.Agent,
-		"AGENTARCH_REPOSITORY":      m.Repository,
-		"AGENTARCH_TASK":            card.Body,
-		"AGENTARCH_CARD_TITLE":      card.Title,
-		"AGENTARCH_CARD_URL":        cardURL,
-		"AGENTARCH_INSTRUCTIONS":    m.Instructions,
-		"AGENTARCH_MODEL":           m.Model,
-		"OPENAI_BASE_URL":           m.Runtime.GatewayURL,
-		"OPENAI_API_KEY":            key,
-		"GIT_TOKEN":                 "golden-eval-fake-token",
-		"HOME":                      "/tmp/agentarch-home",
+		"AGENTARCH_RUN_ID":       spec.WrapperRunID,
+		"AGENTARCH_WORKSPACE":    m.Workspace,
+		"AGENTARCH_AGENT":        m.Agent,
+		"AGENTARCH_REPOSITORY":   m.Repository,
+		"AGENTARCH_TASK":         card.Body,
+		"AGENTARCH_CARD_TITLE":   card.Title,
+		"AGENTARCH_CARD_URL":     cardURL,
+		"AGENTARCH_INSTRUCTIONS": m.Instructions,
+		"AGENTARCH_MODEL":        m.Model,
+		"OPENAI_BASE_URL":        m.Runtime.GatewayURL,
+		"OPENAI_API_KEY":         key,
+		"GIT_TOKEN":              "golden-eval-fake-token",
+		"HOME":                   "/tmp/agentarch-home",
+		// The image sets GOCACHE under /home/agent, which does not exist in
+		// the local runner's container; keep it under the writable HOME.
+		"GOCACHE":                   "/tmp/agentarch-home/.cache/go-build",
 		"AGENTARCH_CLONE_URL":       "/workspace/origin.git",
 		"AGENTARCH_GITHUB_API":      githubBase,
 		"AGENTARCH_HARNESS_TIMEOUT": m.Limits.HarnessTimeout.String(),

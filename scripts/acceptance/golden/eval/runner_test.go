@@ -22,6 +22,8 @@ type fakeKeyManager struct {
 	mintedRunIDs     []string
 	reaped           []string
 	spend            float64
+	spendCalls       int
+	spendFn          func(call int) (float64, error)
 	fingerprintCalls int
 	fingerprintFn    func(call int) (ModelFingerprint, error)
 }
@@ -58,6 +60,10 @@ func (f *fakeKeyManager) Fingerprint(_ context.Context, _ string) (ModelFingerpr
 func (f *fakeKeyManager) Spend(_ context.Context, key string) (float64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.spendCalls++
+	if f.spendFn != nil {
+		return f.spendFn(f.spendCalls)
+	}
 	return f.spend, nil
 }
 
@@ -72,14 +78,29 @@ func (f *fakeKeyManager) Reap(_ context.Context, key string) error {
 // clones the local origin, commits and pushes a fake change, and calls the
 // local fake GitHub API the same way the wrapper does.
 type fakeRuntime struct {
-	mode  string
-	delay time.Duration
-	mu    sync.Mutex
-	envs  map[string]map[string]string
-	errs  []string
+	mode       string
+	delay      time.Duration
+	mu         sync.Mutex
+	envs       map[string]map[string]string
+	specs      []ContainerSpec
+	maskEmpty  []bool
+	errs       []string
+	probeErr   error
+	probeCalls int
+	probeDir   string
+	probeImage string
 }
 
 func (f *fakeRuntime) AdvertiseHost() string { return "127.0.0.1" }
+
+func (f *fakeRuntime) ProbeWorkspace(_ context.Context, image, hostDir string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeCalls++
+	f.probeImage = image
+	f.probeDir = hostDir
+	return f.probeErr
+}
 
 func (f *fakeRuntime) Run(ctx context.Context, spec ContainerSpec) (RunOutput, error) {
 	env := envMap(spec.Env)
@@ -88,6 +109,14 @@ func (f *fakeRuntime) Run(ctx context.Context, spec ContainerSpec) (RunOutput, e
 		f.envs = make(map[string]map[string]string)
 	}
 	f.envs[spec.RunID] = env
+	f.specs = append(f.specs, spec)
+	emptyMask := false
+	if spec.ChartsMaskDir != "" {
+		if entries, err := os.ReadDir(spec.ChartsMaskDir); err == nil && len(entries) == 0 {
+			emptyMask = true
+		}
+	}
+	f.maskEmpty = append(f.maskEmpty, emptyMask)
 	f.mu.Unlock()
 	var task strings.Builder
 	fmt.Fprintf(&task, "# AgentArch coding run\n\n## Run rules (these override the workspace instructions)\n\n")
@@ -109,6 +138,9 @@ func (f *fakeRuntime) Run(ctx context.Context, spec ContainerSpec) (RunOutput, e
 	if f.mode == "timeout" {
 		<-ctx.Done()
 		return RunOutput{TimedOut: true, ExitCode: -1}, nil
+	}
+	if f.mode == "fail" {
+		return RunOutput{ExitCode: 1, Stderr: []byte("coding harness: clone failed: repository '/workspace/origin.git' does not exist\n")}, nil
 	}
 	origin := strings.Replace(env["AGENTARCH_CLONE_URL"], "/workspace", spec.WorkDir, 1)
 	repo := filepath.Join(spec.WorkDir, "repo")
@@ -212,6 +244,9 @@ func TestRunnerSelfTestWithFakeHarnessAndFakeGate(t *testing.T) {
 	}
 	if summary.Completed != 3 || summary.Failed != 0 || summary.Skipped != 0 || summary.BudgetHit {
 		t.Fatalf("summary = %+v", summary)
+	}
+	if summary.Outcomes["succeeded"] != 3 {
+		t.Fatalf("summary outcomes = %+v, want 3 succeeded", summary.Outcomes)
 	}
 	if summary.SpentUSD < 0.0374 || summary.SpentUSD > 0.0376 {
 		t.Fatalf("spent = %v, want 0.0375", summary.SpentUSD)
@@ -325,6 +360,27 @@ func TestRunnerSelfTestWithFakeHarnessAndFakeGate(t *testing.T) {
 	if offEnv["GIT_TOKEN"] == "" || offEnv["GIT_TOKEN"] == "real" {
 		t.Fatalf("GIT_TOKEN = %q, want the fake token", offEnv["GIT_TOKEN"])
 	}
+	wantGOCACHE := "/tmp/agentarch-home/.cache/go-build"
+	if offEnv["GOCACHE"] != wantGOCACHE || onEnv["GOCACHE"] != wantGOCACHE || negEnv["GOCACHE"] != wantGOCACHE {
+		t.Fatalf("GOCACHE = off:%q on:%q neg:%q, want writable %q under HOME", offEnv["GOCACHE"], onEnv["GOCACHE"], negEnv["GOCACHE"], wantGOCACHE)
+	}
+	if len(runtime.specs) != 3 {
+		t.Fatalf("runtime specs = %d, want 3", len(runtime.specs))
+	}
+	for i, spec := range runtime.specs {
+		if spec.ChartsMaskDir == "" {
+			t.Fatal("container spec did not mask baked charts")
+		}
+		if !strings.HasPrefix(spec.ChartsMaskDir, runner.OutputDir+string(os.PathSeparator)) {
+			t.Fatalf("charts mask dir %q is not under the shared output tree %q", spec.ChartsMaskDir, runner.OutputDir)
+		}
+		if !runtime.maskEmpty[i] {
+			t.Fatalf("charts mask dir %q was missing or non-empty at container start", spec.ChartsMaskDir)
+		}
+		if _, err := os.Stat(spec.ChartsMaskDir); !os.IsNotExist(err) {
+			t.Fatalf("charts mask dir %q was not cleaned up: %v", spec.ChartsMaskDir, err)
+		}
+	}
 	// Different arms wrote different task files.
 	if byArm["off"].TaskSHA256 == byArm["on"].TaskSHA256 || byArm["on"].TaskSHA256 == byArm["negative"].TaskSHA256 {
 		t.Fatal("off/on/negative task files should differ")
@@ -372,9 +428,16 @@ func TestRunnerCapturesGateFailureAndTimeout(t *testing.T) {
 	// Gate failure: the wrapper exits non-zero before committing, so the
 	// uncommitted working-tree diff is the artifact.
 	gateRun := FilterPlan(plan, []string{"G-03"}, 1, 1)[0]
-	runner := &Runner{Bundle: bundle, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "gatefail"}, Keys: &fakeKeyManager{}, Force: true}
-	if _, err := runner.Execute(context.Background(), []RunSpec{gateRun}); err != nil {
+	runner := &Runner{
+		Bundle: bundle, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "gatefail"},
+		Keys: &fakeKeyManager{}, Force: true, SpendPollInterval: 5 * time.Millisecond, SpendPollTimeout: 20 * time.Millisecond,
+	}
+	gateSummary, err := runner.Execute(context.Background(), []RunSpec{gateRun})
+	if err != nil {
 		t.Fatalf("Execute(): %v", err)
+	}
+	if gateSummary.Completed != 0 || gateSummary.Failed != 1 || gateSummary.Outcomes["gate_failed"] != 1 {
+		t.Fatalf("gate summary = %+v, want 1 failed gate_failed", gateSummary)
 	}
 	records, err := loadRecords(runner.OutputDir)
 	if err != nil || len(records) != 1 {
@@ -398,9 +461,16 @@ func TestRunnerCapturesGateFailureAndTimeout(t *testing.T) {
 	timed := testRunnerBundle(t)
 	timed.Manifest.Limits.HarnessTimeout = Duration{Duration: 50 * time.Millisecond}
 	timeoutRun := FilterPlan(plan, []string{"G-04"}, 1, 1)[0]
-	timeoutRunner := &Runner{Bundle: timed, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "timeout"}, Keys: &fakeKeyManager{}, Force: true}
-	if _, err := timeoutRunner.Execute(context.Background(), []RunSpec{timeoutRun}); err != nil {
+	timeoutRunner := &Runner{
+		Bundle: timed, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "timeout"},
+		Keys: &fakeKeyManager{}, Force: true, SpendPollInterval: 5 * time.Millisecond, SpendPollTimeout: 20 * time.Millisecond,
+	}
+	timeoutSummary, err := timeoutRunner.Execute(context.Background(), []RunSpec{timeoutRun})
+	if err != nil {
 		t.Fatalf("Execute(timeout): %v", err)
+	}
+	if timeoutSummary.Completed != 0 || timeoutSummary.Failed != 1 || timeoutSummary.Outcomes["timeout"] != 1 {
+		t.Fatalf("timeout summary = %+v, want 1 failed timeout", timeoutSummary)
 	}
 	timeoutRecords, err := loadRecords(timeoutRunner.OutputDir)
 	if err != nil || len(timeoutRecords) != 1 {
@@ -408,6 +478,252 @@ func TestRunnerCapturesGateFailureAndTimeout(t *testing.T) {
 	}
 	if timeoutRecords[0].Outcome != "timeout" || !timeoutRecords[0].TimedOut || timeoutRecords[0].GateStatus != "unknown" {
 		t.Fatalf("timeout record = %+v", timeoutRecords[0])
+	}
+}
+
+func TestRunnerCountsWrapperFailedOutcomesAsFailed(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := FilterPlan(plan, []string{"G-01"}, 1, 0)
+	if len(runs) != 3 {
+		t.Fatalf("runs = %d, want 3", len(runs))
+	}
+	runtime := &fakeRuntime{mode: "fail"}
+	keys := &fakeKeyManager{spend: 0.01}
+	runner := &Runner{Bundle: bundle, OutputDir: t.TempDir(), Runtime: runtime, Keys: keys, Force: true}
+	summary, err := runner.Execute(context.Background(), runs)
+	if err != nil {
+		t.Fatalf("Execute(): %v", err)
+	}
+	if summary.Completed != 0 || summary.Failed != 3 || summary.Skipped != 0 {
+		t.Fatalf("summary = %+v, want 0 completed, 3 failed", summary)
+	}
+	if summary.Outcomes["failed"] != 3 {
+		t.Fatalf("summary outcomes = %+v, want failed:3", summary.Outcomes)
+	}
+	if len(summary.Committed) != 0 {
+		t.Fatalf("failed runs were marked committed: %v", summary.Committed)
+	}
+	records, err := loadRecords(runner.OutputDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 3 {
+		t.Fatalf("records = %d, want 3", len(records))
+	}
+	for _, record := range records {
+		if record.Outcome != "failed" {
+			t.Fatalf("record %s outcome = %q, want failed", record.RunID, record.Outcome)
+		}
+	}
+}
+
+func TestRunnerPollsSpendUntilSettledWithoutInflatingDuration(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := FilterPlan(plan, []string{"G-01"}, 1, 1)[0]
+	keys := &fakeKeyManager{spendFn: func(call int) (float64, error) {
+		if call == 1 {
+			return 0, nil
+		}
+		return 0.0125, nil
+	}}
+	runner := &Runner{
+		Bundle: bundle, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "fail"},
+		Keys: keys, Force: true, SpendPollInterval: 100 * time.Millisecond, SpendPollTimeout: 2 * time.Second,
+	}
+	started := time.Now()
+	summary, err := runner.Execute(context.Background(), []RunSpec{run})
+	if err != nil {
+		t.Fatalf("Execute(): %v", err)
+	}
+	elapsed := time.Since(started)
+	if summary.SpentUSD != 0.0125 {
+		t.Fatalf("summary spend = %v, want settled 0.0125", summary.SpentUSD)
+	}
+	if keys.spendCalls != 2 {
+		t.Fatalf("spend calls = %d, want 2 (one zero then settled)", keys.spendCalls)
+	}
+	if elapsed < 90*time.Millisecond {
+		t.Fatalf("spend poll returned before waiting for settlement: elapsed %s", elapsed)
+	}
+	records, err := loadRecords(runner.OutputDir)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("records = %d, %v", len(records), err)
+	}
+	if records[0].SpendUSD != 0.0125 || records[0].SpendError != "" {
+		t.Fatalf("record spend = %v error=%q, want 0.0125", records[0].SpendUSD, records[0].SpendError)
+	}
+	if records[0].DurationMS >= 90 {
+		t.Fatalf("record duration %dms included the spend poll wait (%s)", records[0].DurationMS, elapsed)
+	}
+}
+
+func TestRunnerSpendPollReturnsHonestZeroAfterTimeout(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := FilterPlan(plan, []string{"G-01"}, 1, 1)[0]
+	keys := &fakeKeyManager{spendFn: func(_ int) (float64, error) { return 0, nil }}
+	runner := &Runner{
+		Bundle: bundle, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "fail"},
+		Keys: keys, Force: true, SpendPollInterval: 10 * time.Millisecond, SpendPollTimeout: 35 * time.Millisecond,
+	}
+	summary, err := runner.Execute(context.Background(), []RunSpec{run})
+	if err != nil {
+		t.Fatalf("Execute(): %v", err)
+	}
+	if summary.SpentUSD != 0 {
+		t.Fatalf("summary spend = %v, want 0", summary.SpentUSD)
+	}
+	if keys.spendCalls < 2 {
+		t.Fatalf("spend calls = %d, want bounded retries", keys.spendCalls)
+	}
+	records, err := loadRecords(runner.OutputDir)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("records = %d, %v", len(records), err)
+	}
+	if records[0].SpendUSD != 0 || records[0].SpendError != "" {
+		t.Fatalf("record spend = %v error=%q, want honest zero", records[0].SpendUSD, records[0].SpendError)
+	}
+}
+
+func TestRunnerRecordsSpendReadErrorWithoutRetrying(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := FilterPlan(plan, []string{"G-01"}, 1, 1)[0]
+	keys := &fakeKeyManager{spendFn: func(_ int) (float64, error) {
+		return 0, fmt.Errorf("admin API down")
+	}}
+	runner := &Runner{
+		Bundle: bundle, OutputDir: t.TempDir(), Runtime: &fakeRuntime{mode: "fail"},
+		Keys: keys, Force: true, SpendPollInterval: time.Millisecond, SpendPollTimeout: 100 * time.Millisecond,
+	}
+	if _, err := runner.Execute(context.Background(), []RunSpec{run}); err != nil {
+		t.Fatalf("Execute(): %v", err)
+	}
+	if keys.spendCalls != 1 {
+		t.Fatalf("spend calls = %d, want 1 (no retry on read error)", keys.spendCalls)
+	}
+	records, err := loadRecords(runner.OutputDir)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("records = %d, %v", len(records), err)
+	}
+	if !strings.Contains(records[0].SpendError, "admin API down") {
+		t.Fatalf("record spend error = %q, want admin API down", records[0].SpendError)
+	}
+}
+
+func TestRunnerPreflightFailsBeforeAnyKeyMintOrFingerprint(t *testing.T) {
+	bundle := testRunnerBundle(t)
+	plan, err := bundle.Expand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := FilterPlan(plan, []string{"G-01"}, 1, 0)
+	out := t.TempDir()
+	runtime := &fakeRuntime{
+		mode:     "success",
+		probeErr: fmt.Errorf("output directory /tmp/golden-pilot is not visible inside the Docker runtime: marker missing"),
+	}
+	keys := &fakeKeyManager{spend: 0.01}
+	runner := &Runner{Bundle: bundle, OutputDir: out, Runtime: runtime, Keys: keys, Force: true}
+	summary, err := runner.Execute(context.Background(), runs)
+	if err == nil || !strings.Contains(err.Error(), "not visible inside the Docker runtime") {
+		t.Fatalf("Execute() error = %v, want path visibility failure", err)
+	}
+	if summary.Planned != 3 || summary.Completed != 0 || summary.Failed != 0 || summary.Skipped != 0 {
+		t.Fatalf("summary = %+v, want only 3 planned", summary)
+	}
+	if runtime.probeCalls != 1 || runtime.probeDir != out || runtime.probeImage != bundle.Manifest.Image {
+		t.Fatalf("probe calls/dir/image = %d/%q/%q, want 1/%q/%q", runtime.probeCalls, runtime.probeDir, runtime.probeImage, out, bundle.Manifest.Image)
+	}
+	if len(keys.minted) != 0 || keys.fingerprintCalls != 0 {
+		t.Fatalf("preflight failure minted %d keys and made %d fingerprint calls, want 0/0", len(keys.minted), keys.fingerprintCalls)
+	}
+	if len(runtime.envs) != 0 {
+		t.Fatalf("preflight failure still ran %d containers", len(runtime.envs))
+	}
+	if _, err := os.Stat(filepath.Join(out, "matrix.json")); !os.IsNotExist(err) {
+		t.Fatalf("preflight failure wrote matrix.json: %v", err)
+	}
+}
+
+func TestDockerRuntimeProbeWorkspaceDetectsSharedAndUnsharedDirectories(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "probe-args.txt")
+	bin := filepath.Join(dir, "docker")
+	script := `#!/bin/sh
+printf '%s\n' "$@" >> "$DOCKER_ARGS_FILE"
+if [ "$FAKE_DOCKER_MODE" = "shared" ]; then
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-v" ]; then
+      host="${arg%%:/workspace*}"
+      cat "$host/.golden-eval-preflight"
+      exit 0
+    fi
+    prev="$arg"
+  done
+  exit 1
+fi
+if [ "$FAKE_DOCKER_MODE" = "empty" ]; then
+  exit 0
+fi
+echo "cat: /workspace/.golden-eval-preflight: No such file or directory" >&2
+exit 1
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_ARGS_FILE", argsFile)
+	runtime := DockerRuntime{DockerBin: bin}
+
+	sharedDir := filepath.Join(dir, "shared")
+	t.Setenv("FAKE_DOCKER_MODE", "shared")
+	if err := runtime.ProbeWorkspace(context.Background(), "img@sha256:abc", sharedDir); err != nil {
+		t.Fatalf("ProbeWorkspace(shared): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sharedDir, preflightMarkerName)); !os.IsNotExist(err) {
+		t.Fatalf("probe left marker file behind: %v", err)
+	}
+	raw := string(readFile(t, argsFile))
+	for _, required := range []string{
+		"--pull=never", "--network=none", "--entrypoint\n/bin/cat",
+		"-v\n" + sharedDir + ":/workspace:ro", "img@sha256:abc",
+		"/workspace/" + preflightMarkerName,
+	} {
+		if !strings.Contains(raw, required) {
+			t.Fatalf("probe args missing %q:\n%s", required, raw)
+		}
+	}
+
+	for _, mode := range []string{"unshared", "empty"} {
+		probeDir := filepath.Join(dir, mode)
+		t.Setenv("FAKE_DOCKER_MODE", mode)
+		err := runtime.ProbeWorkspace(context.Background(), "img@sha256:abc", probeDir)
+		if err == nil {
+			t.Fatalf("ProbeWorkspace(%s) succeeded, want path visibility failure", mode)
+		}
+		for _, want := range []string{probeDir, "not visible inside the Docker runtime", "Colima"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("ProbeWorkspace(%s) error = %q, want %q", mode, err, want)
+			}
+		}
+		if _, statErr := os.Stat(filepath.Join(probeDir, preflightMarkerName)); !os.IsNotExist(statErr) {
+			t.Fatalf("probe(%s) left marker file behind: %v", mode, statErr)
+		}
 	}
 }
 
@@ -462,6 +778,28 @@ func TestDockerRunArgsPinGitHubAndNeverPull(t *testing.T) {
 	}
 	if args[len(args)-1] != "ghcr.io/agentarchdev/agentarch/coding-harness@sha256:bcd95b8e2b9a59bfbec9dac23a344e5b27d57de86cf148b722319cc4d461ddfe" {
 		t.Fatalf("image must be the last arg, got %q", args[len(args)-1])
+	}
+	if strings.Contains(joined, "/opt/agentarch/charts") {
+		t.Fatalf("docker args unexpectedly mounted baked charts without a mask dir: %s", joined)
+	}
+}
+
+func TestDockerRunArgsMaskBakedChartsReadOnly(t *testing.T) {
+	maskDir := "/Users/bolacha/dev/golden-pilot/runs/run-1/empty-charts"
+	args := dockerRunArgs(ContainerSpec{
+		RunID:         "golden-0123456789abcdef",
+		Image:         "ghcr.io/agentarchdev/agentarch/coding-harness@sha256:bcd95b8e2b9a59bfbec9dac23a344e5b27d57de86cf148b722319cc4d461ddfe",
+		WorkDir:       "/Users/bolacha/dev/golden-pilot/runs/run-1/work",
+		ChartsMaskDir: maskDir,
+		Env:           []string{"A=1"},
+	})
+	joined := strings.Join(args, " ")
+	want := "-v " + maskDir + ":/opt/agentarch/charts:ro"
+	if !strings.Contains(joined, want) {
+		t.Fatalf("docker args missing read-only charts mask %q:\n%s", want, joined)
+	}
+	if index := indexOf(args, maskDir+":/opt/agentarch/charts:ro"); index < 0 {
+		t.Fatalf("charts mask mount is not a single -v argument: %v", args)
 	}
 }
 
