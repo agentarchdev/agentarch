@@ -1,0 +1,24 @@
+id: G-14
+group: feature-edge
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add Indent that leaves blank lines alone
+body: Add textutil.Indent(s, prefix string) string. It prefixes every non-blank line of s
+  with prefix and leaves a blank line (empty or containing only spaces or tabs) unchanged.
+  It must preserve the number of lines and whether s ends with a newline. The edge case is
+  blank lines, including a string that contains only whitespace. Add table-driven tests. Run
+  make verify.
+rubric:
+- Indent is exported from textutil with the requested signature.
+- Blank lines, including whitespace-only lines, are not prefixed.
+- The line count and trailing newline presence are preserved.
+- Tests include blank-only input and mixed blank/non-blank input.
+- make verify passes.
+required_assertions:
+- Indent("a\n\nb", "> ") == "> a\n\n> b"
+- Indent("a\n", "> ") ends with a newline
+- Indent("   \n\t\n", "> ") is unchanged
+- tests cover blank-only input
+- make verify passes
+expected_outcome: A new exported Indent helper that prefixes non-blank lines, preserves line
+  structure, and leaves whitespace-only lines unchanged.

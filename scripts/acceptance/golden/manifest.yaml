@@ -1,0 +1,50 @@
+# Golden-set evaluation manifest. Schema and validation live in eval/manifest.go.
+schema: 1
+name: golden-set-2026-12
+
+model: deepseek-flash
+image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:bcd95b8e2b9a59bfbec9dac23a344e5b27d57de86cf148b722319cc4d461ddfe
+agent: implementation
+workspace: golden
+repository: golden/fixture
+card_url_prefix: https://github.com/golden/fixture/issues/
+instructions: |
+  Work in the fixture Go module. Keep changes small and focused, preserve existing
+  behavior unless the request asks for a change, and run make verify before finishing.
+
+fixture:
+  path: fixture/repo
+  base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+  origin_branch: main
+
+cards_dir: cards
+
+lessons:
+  on_dir: lessons/on
+  negative_dir: lessons/negative
+
+# Matrix D from ledger/specs/golden-set-plan.md: 16 training cards x 3 arms x 5
+# repetitions plus 8 held-out cards x 2 arms x 5 repetitions = 320 runs.
+matrix:
+  repetitions: 5
+  arms: [off, on, negative]
+  train_arms: [off, on, negative]
+  held_out_arms: [off, on]
+  expected:
+    cards: 24
+    train_cards: 16
+    held_out_cards: 8
+    train_runs: 240
+    held_out_runs: 80
+    total_runs: 320
+
+limits:
+  harness_timeout: 15m
+  per_run_budget_usd: 0.50
+  sweep_budget_usd: 60.00
+
+runtime:
+  gateway_url: http://host.docker.internal:4000/v1
+  litellm_admin_url: http://127.0.0.1:4000
+  concurrency: 2
+  order_seed: golden-set-2026-12

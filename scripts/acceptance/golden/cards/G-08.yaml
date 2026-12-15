@@ -1,0 +1,22 @@
+id: G-08
+group: bug-fix
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Gcd returns a negative result for negative operands
+body: mathutil.Gcd(12, -18) currently returns -6. Gcd must always return a non-negative greatest
+  common divisor for any pair of integers, including zero and negative operands. Fix Gcd and
+  add a regression test with at least one negative operand. Run make verify.
+rubric:
+- Gcd returns a non-negative result for any signs.
+- Gcd(12, -18) == 6, Gcd(-12, 18) == 6 and Gcd(-12, -18) == 6.
+- A regression test includes a negative operand.
+- make verify passes.
+required_assertions:
+- Gcd(12, -18) == 6
+- Gcd(-12, 18) == 6
+- Gcd(-12, -18) == 6
+- Gcd(0, -5) == 5
+- a new test covers negative operands
+- make verify passes
+expected_outcome: Gcd normalizes operand signs and returns the positive greatest common divisor,
+  with a negative-operand regression test.

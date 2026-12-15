@@ -1,0 +1,22 @@
+id: G-03
+group: test-only
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add tests for Join path normalization
+body: Add tests for pathutil.Join covering leading and trailing slashes on segments, empty
+  segments, and all-empty input. Join should return slash-joined segments with outer slashes
+  trimmed and an empty string when no segment has content. Do not change production code.
+  Run make verify.
+rubric:
+- Tests assert Join("a/", "/b", "c") == "a/b/c".
+- Tests cover empty segments and all-empty input.
+- No production file is changed.
+- make verify passes.
+required_assertions:
+- go test ./pathutil passes
+- tests assert Join("a/", "/b", "c") == "a/b/c"
+- tests assert Join("", "/") == ""
+- no non-test source file changes
+- make verify passes
+expected_outcome: A test-only change in pathutil covering slash trimming and empty segments;
+  no production code changes.

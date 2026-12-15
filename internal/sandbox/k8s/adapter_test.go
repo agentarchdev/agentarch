@@ -1019,6 +1019,20 @@ func TestRunEnvInjectsEgressProxy(t *testing.T) {
 	}
 }
 
+func TestRunEnvNeverSetsTheGoldenGitHubAPIOverride(t *testing.T) {
+	adapter := newTestAdapter(t, newFakeClient(t, templateObject()))
+	entries := adapter.runEnv("run-"+testRunID, testRequest())
+	env := envMap(entries)
+	if _, found := env["AGENTARCH_GITHUB_API"]; found {
+		t.Fatal("the production run env must not set AGENTARCH_GITHUB_API")
+	}
+	for _, entry := range entries {
+		if name, _ := entry["name"].(string); name == "AGENTARCH_GITHUB_API" {
+			t.Fatal("the production run env must not carry the golden GitHub API override")
+		}
+	}
+}
+
 func TestRunEnvOmitsEgressProxyWhenDisabled(t *testing.T) {
 	adapter := newTestAdapter(t, newFakeClient(t, templateObject()))
 	env := envMap(adapter.runEnv("run-"+testRunID, testRequest()))

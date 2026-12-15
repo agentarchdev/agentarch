@@ -1,0 +1,21 @@
+id: G-11
+group: bug-fix
+split: held-out
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Mean of an empty slice returns NaN
+body: mathutil.Mean returns NaN for an empty slice because it divides zero by zero. Change
+  Mean so an empty input returns 0. Non-empty input keeps the current arithmetic mean behavior.
+  Add a regression test for the empty slice. Run make verify.
+rubric:
+- Mean(nil) == 0 and Mean([]float64{}) == 0.
+- Non-empty input keeps the current arithmetic mean.
+- A regression test covers the empty slice.
+- make verify passes.
+required_assertions:
+- Mean(nil) == 0
+- Mean([]float64{}) == 0
+- Mean([]float64{1, 2, 3}) == 2
+- a new test covers an empty slice
+- make verify passes
+expected_outcome: Mean returns 0 for empty input while preserving non-empty averages, with
+  an empty-slice regression test.

@@ -1,0 +1,18 @@
+id: L-GOLDEN0004
+workspace: golden
+role: implementation
+trigger: pr_changes_requested
+applies_to:
+  stages:
+  - in_progress
+sources:
+- run_id: golden-fixture-0004
+  review_id: '1004'
+  review_url: https://github.com/agentarchdev/agentarch/pull/1#pullrequestreview-1004
+  reviewed_by: bolacha
+  reviewed_at: '2026-11-30T12:00:00Z'
+text: Path helpers should ignore trailing slashes before selecting a path element, while still
+  handling the root path.
+created_at: '2026-12-01T00:00:00Z'
+expires_at: '2027-11-30T00:00:00Z'
+author: human:bolacha

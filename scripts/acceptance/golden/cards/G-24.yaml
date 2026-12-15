@@ -1,0 +1,23 @@
+id: G-24
+group: refactor
+split: held-out
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Refactor Range to preallocate its result
+body: 'Refactor mathutil.Range to preallocate the result slice for the known number of elements
+  instead of appending without a capacity, while preserving behavior exactly: ascending and
+  descending steps, zero step returns nil, and an empty range has length zero. Do not add
+  new parameters or change semantics. Run make verify.'
+rubric:
+- Behavior is identical for ascending, descending, zero-step and empty ranges.
+- The result slice is allocated with make and the computed capacity rather than grown by append
+  from nil.
+- No signature change and no semantic change.
+- make verify passes.
+required_assertions:
+- go test ./mathutil passes
+- Range(0, 5, 2) still returns [0 2 4]
+- Range(0, 5, 0) == nil
+- Range allocates the result with make at the computed length/capacity
+- make verify passes
+expected_outcome: A behavior-preserving refactor of Range that preallocates the result slice
+  for the known element count.

@@ -1,0 +1,19 @@
+id: G-04
+group: test-only
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add weekday coverage for IsWeekend
+body: Add a table-driven test for timeutil.IsWeekend covering Saturday, Sunday, Monday and
+  Friday using fixed UTC dates. Do not change production code. Run make verify.
+rubric:
+- Tests use fixed dates and cover Saturday, Sunday, Monday and Friday.
+- Expected values are true only for Saturday and Sunday.
+- No production file is changed.
+- make verify passes.
+required_assertions:
+- go test ./timeutil passes
+- tests include Saturday, Sunday, Monday and Friday
+- no non-test source file changes
+- make verify passes
+expected_outcome: A test-only change in timeutil covering all four named weekdays; no production
+  code changes.

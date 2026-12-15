@@ -1,0 +1,20 @@
+id: G-02
+group: test-only
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add boundary tests for Clamp
+body: Add table-driven tests for Clamp in the mathutil package. Cover a value below lo, a
+  value inside the inclusive range, a value above hi, and the degenerate range where lo equals
+  hi. Do not change production code. Run make verify.
+rubric:
+- Tests cover below, inside, above, and lo == hi.
+- Expected values match Clamp's inclusive bounds.
+- No production file is changed.
+- make verify passes.
+required_assertions:
+- go test ./mathutil passes
+- tests include lo == hi
+- no non-test source file changes
+- make verify passes
+expected_outcome: A test-only change in mathutil covering the four Clamp boundary cases; no
+  production code changes.

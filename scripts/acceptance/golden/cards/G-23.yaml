@@ -1,0 +1,21 @@
+id: G-23
+group: refactor
+split: held-out
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Refactor ReverseWords with the slices package
+body: Refactor textutil.ReverseWords to fill a slice from strings.Fields and reverse it in
+  place with slices.Reverse from the standard library. Preserve behavior exactly for normal
+  input, repeated whitespace and empty input (returns an empty string). Do not change the
+  signature or add options. Run make verify.
+rubric:
+- Behavior is identical for normal input, repeated whitespace and empty input.
+- The implementation reverses the field slice in place with slices.Reverse.
+- No signature change or new options.
+- make verify passes.
+required_assertions:
+- go test ./textutil passes
+- ReverseWords("one two three") == "three two one"
+- ReverseWords("   ") == ""
+- the implementation uses slices.Reverse
+- make verify passes
+expected_outcome: A behavior-preserving refactor of ReverseWords using slices.Reverse on strings.Fields.

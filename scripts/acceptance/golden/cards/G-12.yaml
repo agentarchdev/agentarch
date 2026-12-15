@@ -1,0 +1,22 @@
+id: G-12
+group: bug-fix
+split: held-out
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Ext returns everything from the first dot
+body: 'pathutil.Ext currently returns the substring from the first dot, so Ext("archive.tar.gz")
+  returns ".tar.gz". Make Ext use the last dot in the final path segment: Ext("archive.tar.gz")
+  == ".gz", Ext("notes.txt") == ".txt", and a leading-dot name such as ".bashrc" has no extension.
+  Add a regression test for a multi-dot name. Run make verify.'
+rubric:
+- Ext("archive.tar.gz") == ".gz" and Ext("notes.txt") == ".txt".
+- Ext(".bashrc") == "" and Ext("notes") == "".
+- A regression test covers a multi-dot name.
+- make verify passes.
+required_assertions:
+- Ext("archive.tar.gz") == ".gz"
+- Ext("notes.txt") == ".txt"
+- Ext(".bashrc") == ""
+- a new test covers a multi-dot name
+- make verify passes
+expected_outcome: Ext uses the last dot of the final segment and treats a leading dot as no
+  extension, with a multi-dot regression test.

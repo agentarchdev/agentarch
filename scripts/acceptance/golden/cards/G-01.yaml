@@ -1,0 +1,21 @@
+id: G-01
+group: test-only
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Add a test for whitespace normalization
+body: Add a focused test for NormalizeSpace in the textutil package. It should prove that
+  runs of spaces, tabs, and newlines collapse to a single space and that leading and trailing
+  whitespace is removed. Do not change production code. Use only the standard library and
+  run make verify.
+rubric:
+- A new test exercises NormalizeSpace with spaces, tabs and newlines in one input.
+- The test asserts leading and trailing whitespace is removed.
+- No production file is changed.
+- make verify passes.
+required_assertions:
+- go test ./textutil passes
+- the new test covers tabs and newlines as well as spaces
+- no non-test source file changes
+- make verify passes
+expected_outcome: A test-only change in textutil that asserts NormalizeSpace collapses spaces,
+  tabs and newlines and trims the ends; no production code changes.

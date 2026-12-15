@@ -1,0 +1,25 @@
+id: G-07
+group: bug-fix
+split: train
+base_commit: b7a55bed8721c07d49cb28cce6689050cb611006
+title: Make Truncate count runes and keep UTF-8 valid
+body: 'Truncate in the textutil package currently slices bytes, so multi-byte input can produce
+  invalid UTF-8 or a result longer than the requested rune limit. Change Truncate so its maximum
+  and ellipsis logic count runes: return the input unchanged when its rune count fits, otherwise
+  return a valid UTF-8 prefix ending in "..." whose rune length is at most max. Keep the existing
+  behavior for ASCII input. Add a regression test with multi-byte text that fails against
+  the old byte-slicing implementation. Run make verify.'
+rubric:
+- Truncate counts runes, never splits a UTF-8 sequence, and returns at most max runes when
+  max > 3.
+- 'Existing ASCII behavior is preserved: Truncate("abcdefgh", 5) == "ab...".'
+- A regression test uses multi-byte text and would fail with byte slicing.
+- make verify passes.
+required_assertions:
+- utf8.ValidString(Truncate("héllo wörld", 8)) is true
+- utf8.RuneCountInString(Truncate("héllo wörld", 8)) <= 8
+- Truncate("abcdefgh", 5) == "ab..."
+- a new test covers multi-byte input
+- make verify passes
+expected_outcome: Truncate operates on runes, preserves ASCII results, and includes a multi-byte
+  regression test.
