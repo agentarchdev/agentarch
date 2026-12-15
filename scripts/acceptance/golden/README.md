@@ -61,8 +61,20 @@ output directory into the pinned image and fails closed with an error naming
 the path-visibility problem when the marker is not readable.
 
 The `run` command's JSON summary includes `completed`, `skipped`, `failed` and
-a per-outcome `outcomes` count. Runs whose wrapper record has `outcome=failed`
-are counted in `failed` (and under `outcomes.failed`), not as completed.
+a per-outcome `outcomes` count. Runs whose wrapper record has a non-success
+outcome such as `failed`, `gate_failed` or `timeout` are counted in `failed`
+(and under their per-outcome key), not as completed.
+
+The local runner sets `HOME` and `GOCACHE` under `/tmp/agentarch-home` inside
+the container, matching the writable `HOME` emptyDir a production pod gets.
+The fixture repository is not a chart repository, so the local Docker runtime
+mounts an empty read-only directory from the run directory over
+`/opt/agentarch/charts`; this stops the wrapper from copying the image's baked
+chart archives into `deploy/charts` and polluting the fixture diff.
+
+After each container exits the runner polls LiteLLM spend for up to about
+twelve seconds and stops as soon as a positive amount appears, because LiteLLM
+books spend asynchronously; run duration remains the container wall time only.
 
 The `run` command reads `LITELLM_MASTER_KEY` from the environment and the local
 LiteLLM admin URL from the manifest. It never prints the key or stores it in a

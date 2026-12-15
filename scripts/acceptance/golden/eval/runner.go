@@ -24,8 +24,12 @@ type ContainerSpec struct {
 	RunID   string
 	Image   string
 	WorkDir string
-	Env     []string
-	Timeout time.Duration
+	// ChartsMaskDir, when set, is an empty read-only directory mounted over
+	// the image's baked charts. The fixture repository is not a chart repo, so
+	// masking the baked archives keeps them out of the generated diff.
+	ChartsMaskDir string
+	Env           []string
+	Timeout       time.Duration
 }
 
 // RunOutput is the result of one container invocation. A nonzero exit code is
@@ -190,6 +194,9 @@ func dockerRunArgs(spec ContainerSpec) []string {
 		"--add-host", "host.docker.internal:host-gateway",
 		"-v", spec.WorkDir + ":/workspace:rw",
 	}
+	if spec.ChartsMaskDir != "" {
+		args = append(args, "-v", spec.ChartsMaskDir+":/opt/agentarch/charts:ro")
+	}
 	env := append([]string{}, spec.Env...)
 	sort.Strings(env)
 	for _, entry := range env {
@@ -207,6 +214,10 @@ type Runner struct {
 	Keys      KeyManager
 	Now       func() time.Time
 	Force     bool
+	// SpendPollInterval and SpendPollTimeout bound the post-run wait for
+	// LiteLLM to settle asynchronous spend accounting. Zero uses ~1s/12s.
+	SpendPollInterval time.Duration
+	SpendPollTimeout  time.Duration
 }
 
 // Summary is the result of a sweep or pilot execution.
@@ -415,16 +426,13 @@ func (r *Runner) Execute(ctx context.Context, runs []RunSpec) (Summary, error) {
 				continue
 			}
 			addOutcome(item.record.Outcome)
-			if item.record.Outcome == "failed" || item.record.Outcome == "infrastructure_error" {
+			records = append(records, item.record)
+			if item.record.Outcome != "succeeded" {
 				summary.Failed++
-				records = append(records, item.record)
 				continue
 			}
 			summary.Completed++
-			if item.record.Outcome == "succeeded" {
-				summary.Committed = append(summary.Committed, item.record.RunID)
-			}
-			records = append(records, item.record)
+			summary.Committed = append(summary.Committed, item.record.RunID)
 		}
 		sort.Slice(records, func(i, j int) bool { return records[i].OrderIndex < records[j].OrderIndex })
 		for _, record := range records {
@@ -605,10 +613,19 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 	if err := os.Chmod(workDir, 0o777); err != nil {
 		return RunRecord{}, err
 	}
+	// The coding-harness image bakes chart archives under /opt/agentarch/charts
+	// and copies them into deploy/charts before the gate. The fixture is not a
+	// chart repository, so mask that directory with an empty read-only mount
+	// from inside the shared output tree.
+	chartsMaskDir := filepath.Join(runDir, "empty-charts")
+	if err := os.MkdirAll(chartsMaskDir, 0o755); err != nil {
+		return RunRecord{}, err
+	}
 	defer func() {
 		// The work tree is oversized and contains outputs from the model. Only
 		// captured diffs and logs belong in artifacts.
 		_ = os.RemoveAll(workDir)
+		_ = os.RemoveAll(chartsMaskDir)
 	}()
 	origin, baseCommit, err := BuildOrigin(ctx, filepath.Join(r.Bundle.Root, r.Bundle.Manifest.Fixture.Path), workDir)
 	if err != nil {
@@ -654,13 +671,16 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 	started := r.Now()
 	timeoutCtx, cancel := context.WithTimeout(ctx, r.Bundle.Manifest.Limits.HarnessTimeout.Duration)
 	out, runErr := r.Runtime.Run(timeoutCtx, ContainerSpec{
-		RunID:   spec.RunID,
-		Image:   r.Bundle.Manifest.Image,
-		WorkDir: workDir,
-		Env:     env,
-		Timeout: r.Bundle.Manifest.Limits.HarnessTimeout.Duration,
+		RunID:         spec.RunID,
+		Image:         r.Bundle.Manifest.Image,
+		WorkDir:       workDir,
+		ChartsMaskDir: chartsMaskDir,
+		Env:           env,
+		Timeout:       r.Bundle.Manifest.Limits.HarnessTimeout.Duration,
 	})
 	cancel()
+	// Duration measures the container run only, not the asynchronous spend
+	// settlement poll below.
 	duration := r.Now().Sub(started)
 
 	record := RunRecord{
@@ -689,9 +709,7 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 	record.FakeGitHubRequests = fake.Requests()
 	record.RealGitHubBlocked = localGitHub(r.Bundle.Manifest, fake.BaseURL())
 	if r.Keys != nil {
-		spendCtx, spendCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		spend, spendErr := r.Keys.Spend(spendCtx, key)
-		spendCancel()
+		spend, spendErr := r.waitForSpend(ctx, key)
 		if spendErr != nil {
 			record.SpendError = spendErr.Error()
 		} else {
@@ -738,6 +756,40 @@ func (r *Runner) runOne(ctx context.Context, spec RunSpec) (RunRecord, error) {
 	return record, nil
 }
 
+// waitForSpend polls the key's spend after a run because LiteLLM books spend
+// asynchronously. It stops as soon as a positive amount is observed, returns
+// an honest zero when the bounded wait expires, and returns a read error
+// immediately so the caller records it as before.
+func (r *Runner) waitForSpend(ctx context.Context, key string) (float64, error) {
+	interval := r.SpendPollInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	timeout := r.SpendPollTimeout
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		spendCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		spend, err := r.Keys.Spend(spendCtx, key)
+		cancel()
+		if err != nil {
+			return 0, err
+		}
+		if spend > 0 || !time.Now().Before(deadline) {
+			return spend, nil
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return spend, nil
+		case <-timer.C:
+		}
+	}
+}
+
 func (r *Runner) infrastructureFailure(runDir string, spec RunSpec, card Card, cause error) (RunRecord, error) {
 	record := RunRecord{
 		Schema: 1, RunID: spec.RunID, WrapperRunID: spec.WrapperRunID,
@@ -769,19 +821,22 @@ func buildRunEnv(m Manifest, card Card, spec RunSpec, key, lessonsJSON, githubBa
 	values := map[string]string{
 		// WrapperRunID is arm-neutral and opaque; the internal RunID never
 		// reaches the wrapper, prompt or harness environment.
-		"AGENTARCH_RUN_ID":          spec.WrapperRunID,
-		"AGENTARCH_WORKSPACE":       m.Workspace,
-		"AGENTARCH_AGENT":           m.Agent,
-		"AGENTARCH_REPOSITORY":      m.Repository,
-		"AGENTARCH_TASK":            card.Body,
-		"AGENTARCH_CARD_TITLE":      card.Title,
-		"AGENTARCH_CARD_URL":        cardURL,
-		"AGENTARCH_INSTRUCTIONS":    m.Instructions,
-		"AGENTARCH_MODEL":           m.Model,
-		"OPENAI_BASE_URL":           m.Runtime.GatewayURL,
-		"OPENAI_API_KEY":            key,
-		"GIT_TOKEN":                 "golden-eval-fake-token",
-		"HOME":                      "/tmp/agentarch-home",
+		"AGENTARCH_RUN_ID":       spec.WrapperRunID,
+		"AGENTARCH_WORKSPACE":    m.Workspace,
+		"AGENTARCH_AGENT":        m.Agent,
+		"AGENTARCH_REPOSITORY":   m.Repository,
+		"AGENTARCH_TASK":         card.Body,
+		"AGENTARCH_CARD_TITLE":   card.Title,
+		"AGENTARCH_CARD_URL":     cardURL,
+		"AGENTARCH_INSTRUCTIONS": m.Instructions,
+		"AGENTARCH_MODEL":        m.Model,
+		"OPENAI_BASE_URL":        m.Runtime.GatewayURL,
+		"OPENAI_API_KEY":         key,
+		"GIT_TOKEN":              "golden-eval-fake-token",
+		"HOME":                   "/tmp/agentarch-home",
+		// The image sets GOCACHE under /home/agent, which does not exist in
+		// the local runner's container; keep it under the writable HOME.
+		"GOCACHE":                   "/tmp/agentarch-home/.cache/go-build",
 		"AGENTARCH_CLONE_URL":       "/workspace/origin.git",
 		"AGENTARCH_GITHUB_API":      githubBase,
 		"AGENTARCH_HARNESS_TIMEOUT": m.Limits.HarnessTimeout.String(),
