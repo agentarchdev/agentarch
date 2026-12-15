@@ -4,9 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
+	"github.com/agentarchdev/agentarch/internal/commentcmd"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/principal"
 )
@@ -90,8 +93,57 @@ func intakeForEvent(in Input, event CardEvent, p principal.Principal, at time.Ti
 			Project:   in.Card.Project,
 			Item:      in.Card.Item,
 		},
+		Command:       commandFactsForEvent(event),
 		PayloadDigest: digest,
 		ReceivedAt:    at.UTC(),
 		Outcome:       "accepted",
 	}
+}
+
+// Bounds for command fact fields that do not already have a parser cap. The
+// reason and the /answer ids are capped by commentcmd, and these keep the
+// board columns, repository and comment ids from growing without limit.
+const (
+	maxColumnFactChars  = 200
+	maxCommentFactChars = 200
+	maxProblemFactChars = 300
+)
+
+// commandFactsForEvent extracts the bounded command facts of one delivery. An
+// issue comment records the parsed /answer command even when the parse is
+// malformed or the workflow later refuses it; a board event records the move.
+func commandFactsForEvent(event CardEvent) *delivery.CommandFacts {
+	if event.Kind == EventIssueComment {
+		facts := &delivery.CommandFacts{
+			CommentID:  cutFact(event.CommentID, maxCommentFactChars),
+			Repository: cutFact(event.Repository, maxCommentFactChars),
+		}
+		command, isCommand := commentcmd.ParseComment(event.CommentBody)
+		if !isCommand {
+			facts.Kind = "comment"
+			return facts
+		}
+		facts.Kind = "answer"
+		facts.QuestionID = cutFact(command.QuestionID, commentcmd.MaxQuestionIDChars)
+		facts.OptionID = cutFact(command.OptionID, commentcmd.MaxOptionIDChars)
+		facts.Reason = cutFact(command.Reason, commentcmd.MaxReasonChars)
+		facts.Valid = command.Valid
+		facts.Problem = cutFact(command.Problem, maxProblemFactChars)
+		return facts
+	}
+	return &delivery.CommandFacts{
+		Kind: "move",
+		From: cutFact(event.From, maxColumnFactChars),
+		To:   cutFact(event.To, maxColumnFactChars),
+	}
+}
+
+// cutFact trims and cuts a fact to at most max runes so the durable intake
+// record stays bounded.
+func cutFact(value string, max int) string {
+	value = strings.TrimSpace(value)
+	if max <= 0 || utf8.RuneCountInString(value) <= max {
+		return value
+	}
+	return strings.TrimSpace(string([]rune(value)[:max]))
 }

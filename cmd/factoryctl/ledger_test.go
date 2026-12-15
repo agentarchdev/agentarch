@@ -61,9 +61,42 @@ func TestLedgerCommandQueriesEachFilterAndPrintsEntriesWithoutToken(t *testing.T
 				t.Fatalf("output missing %q:\n%s", want, out)
 			}
 		}
+		lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+		if len(lines) != 2 || lines[1] != "next_cursor=next" {
+			t.Fatalf("output lines = %q, want one entry line then next_cursor=next", lines)
+		}
+		if strings.Contains(lines[0], "next_cursor") {
+			t.Fatalf("cursor was mixed into the entry line: %q", lines[0])
+		}
 		if strings.Contains(out, token) || strings.Contains(stderr.String(), token) {
 			t.Fatal("token was printed to the terminal")
 		}
+	}
+}
+
+func TestLedgerCommandOmitsAnEmptyCursor(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"entries": []map[string]any{{
+				"id": "intake:d-1", "kind": "intake_resolved",
+				"occurred_at": "2026-04-01T12:00:00Z", "recorded_at": "2026-04-01T12:00:01Z",
+				"why": "delivery accepted",
+			}},
+		})
+	}))
+	defer server.Close()
+	t.Setenv("TEST_LEDGER_TOKEN", "token")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"ledger", "--url", server.URL, "--token-env", "TEST_LEDGER_TOKEN", "--card", "card-a"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("ledger = %d; stderr %s", code, stderr.String())
+	}
+	out := stdout.String()
+	if strings.Contains(out, "next_cursor") {
+		t.Fatalf("output printed a cursor when the response had none:\n%s", out)
+	}
+	if lines := strings.Split(strings.TrimRight(out, "\n"), "\n"); len(lines) != 1 {
+		t.Fatalf("output lines = %q, want one entry line", lines)
 	}
 }
 

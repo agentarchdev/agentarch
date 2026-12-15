@@ -517,8 +517,9 @@ factoryctl ledger --pr owner/repo#42 --url http://127.0.0.1:8080
 ```
 
 Each entry prints as one line with timestamp, kind, actor, links, outcome, and
-why. The bearer token is never printed. `--limit` and `--cursor` page through
-larger views. The policy for who may read the ledger is the user bearer; there
+why. When the response has a next page, a final `next_cursor=<cursor>` line
+prints after the entry lines. The bearer token is never printed. `--limit` and
+`--cursor` page through larger views. The policy for who may read the ledger is the user bearer; there
 is no mutation endpoint, and the runtime database role has no `UPDATE` or
 `DELETE` privilege on `decisions`.
 
@@ -786,7 +787,7 @@ Preflight:
 - `make telemetry-install` (the umbrella; two Helm passes because Temporal's
   pre-upgrade hook reads the LiteLLM database Secret). It creates the three
   Secrets the stack mounts through `scripts/dev/bootstrap-secrets.sh`; the
-  first run needs `DEEPSEEK_API_KEY` (from the environment or
+  first run needs `OPENAI_COMPATIBLE_KEY` (from the environment or
   `dev/.env.local`), and later runs keep the existing Secrets.
 - Wait for LiteLLM, Tempo, the Collector, Temporal, agentgateway, and the
   bundled Postgres pod (`agentarch-postgresql-0`).

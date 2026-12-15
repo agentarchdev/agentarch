@@ -125,6 +125,9 @@ func runLedger(args []string, stdout, stderr io.Writer) int {
 	for _, entry := range list.Entries {
 		fmt.Fprintln(stdout, formatDecisionLine(entry))
 	}
+	if strings.TrimSpace(list.NextCursor) != "" {
+		fmt.Fprintln(stdout, "next_cursor="+list.NextCursor)
+	}
 	return 0
 }
 

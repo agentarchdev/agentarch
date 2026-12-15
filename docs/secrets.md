@@ -40,14 +40,16 @@ would.
 | Secret | Keys | Source |
 | --- | --- | --- |
 | `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, `databaseUrl`, `migrationDatabaseUrl`, and optional `claimsPrivateKey`, `githubWebhookSecret`, and `githubPullWebhookSecret` | The master key, internal token, dev bearer, and local Postgres URLs are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. LiteLLM mounts the master key from here. `databaseUrl` is the runtime-role Postgres URL (`agentarch_runtime`); `migrationDatabaseUrl` is the owner/admin URL used only by `cmd/migrate` and the chart's pre-install/pre-upgrade hook. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true`. `githubWebhookSecret` signs board deliveries and `githubPullWebhookSecret` signs pull-request rejection deliveries; both are absent in local development, where acceptance supplies them directly. The two webhook secrets are separate so one route can be rotated or disabled without the other. |
-| `agentarch-litellm-upstream` | `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_SALT_KEY` | The first run reads the provider key and base from the environment or `dev/.env.local`; the salt is generated. Never committed. |
+| `agentarch-litellm-upstream` | `OPENAI_COMPATIBLE_KEY`, `OPENAI_COMPATIBLE_URL`, `LITELLM_SALT_KEY` | The first run reads the upstream OpenAI-compatible key and URL from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
 | `agentarch-lessons` | `app_id`, `installation_id`, `private_key` | Platform-owned lesson publisher App. Absent in local development; the publisher then records a `failed` publish outcome naming the missing credential, and no draft PR is opened. Shared environments create it before P7 publishing. |
 
 The provider Secret is created only when missing, so re-running the install keeps
 the running deployment's credentials stable. The first run needs
-`DEEPSEEK_API_KEY`; copy `dev/.env.example` to `dev/.env.local` and fill it in.
-No script prints a secret value. Tempo needs no Secret: it stores traces on a
+`OPENAI_COMPATIBLE_KEY`; copy `dev/.env.example` to `dev/.env.local` and fill it in.
+A cluster whose Secret still carries the older DeepSeek-named keys must rename
+them to `OPENAI_COMPATIBLE_KEY` and `OPENAI_COMPATIBLE_URL` and restart LiteLLM
+so its pod reads the new variable names. No script prints a secret value. Tempo needs no Secret: it stores traces on a
 local volume and has no authentication in the local stack.
 
 The optional `claimsPrivateKey` is the exception to "generated once": when it
@@ -216,7 +218,7 @@ declares MCP servers:
 
 The pod template never contains the key value. `OPENAI_API_KEY` and
 `AGENTARCH_CLAIMS_JWT` are `secretKeyRef`s; there is no provider key
-(`DEEPSEEK_API_KEY`, `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`) in the pod spec.
+(`OPENAI_COMPATIBLE_KEY`, `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`) in the pod spec.
 Provider credentials are mounted only by LiteLLM in the control-plane
 namespace, not by the run pod.
 
@@ -260,7 +262,7 @@ in-cluster LiteLLM admin key; do not reuse it outside the dev cluster.
 
 ## Local LiteLLM proxy
 
-`dev/compose.yaml` runs LiteLLM with Postgres. It reads `dev/.env.local` through compose `env_file`; that file is git-ignored and must define `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`, `LITELLM_MASTER_KEY`, and `LITELLM_SALT_KEY` (see `dev/.env.example`). `LITELLM_MASTER_KEY` must match `control-plane.devSecrets.litellmMasterKey` in `deploy/values-local.yaml`.
+`dev/compose.yaml` runs LiteLLM with Postgres. It reads `dev/.env.local` through compose `env_file`; that file is git-ignored and must define `OPENAI_COMPATIBLE_KEY`, `OPENAI_COMPATIBLE_URL`, `LITELLM_MASTER_KEY`, and `LITELLM_SALT_KEY` (see `dev/.env.example`). `LITELLM_MASTER_KEY` must match `control-plane.devSecrets.litellmMasterKey` in `deploy/values-local.yaml`.
 
 The lifecycle check reads the same file, prints the alias and key shape, and never prints the key value:
 

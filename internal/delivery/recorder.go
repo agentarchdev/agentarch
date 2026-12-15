@@ -54,8 +54,33 @@ type CardTarget struct {
 	Item      string `json:"item,omitempty"`
 }
 
+// CommandFacts are the bounded facts about what a delivery asked the card to
+// do. A board move carries its source and target columns; an issue comment
+// carries the parsed /answer command, the comment and repository it came from,
+// and whether it parsed. A malformed or refused command still keeps its parse
+// facts here even though it records no answer.
+type CommandFacts struct {
+	// Kind is "move" for a board move, "answer" for an /answer comment, or
+	// "comment" for another issue comment.
+	Kind string `json:"kind,omitempty"`
+	// From and To are the source and target columns of a board move.
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
+	// Issue-comment command facts. The ids and reason are bounded.
+	QuestionID string `json:"question_id,omitempty"`
+	OptionID   string `json:"option_id,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	CommentID  string `json:"comment_id,omitempty"`
+	Repository string `json:"repository,omitempty"`
+	// Valid reports whether the command parsed; a malformed command is still
+	// recorded with Valid false and a bounded Problem.
+	Valid   bool   `json:"valid"`
+	Problem string `json:"problem,omitempty"`
+}
+
 // Intake is the durable record of one accepted delivery: what arrived, from
-// whom, which card it targeted, and how the sender was resolved.
+// whom, which card it targeted, how the sender was resolved, and what command
+// it carried.
 type Intake struct {
 	DeliveryID    string              `json:"delivery_id"`
 	Provider      string              `json:"provider,omitempty"`
@@ -64,6 +89,7 @@ type Intake struct {
 	Sender        Sender              `json:"sender,omitempty"`
 	Principal     principal.Principal `json:"principal,omitempty"`
 	Card          CardTarget          `json:"card,omitempty"`
+	Command       *CommandFacts       `json:"command,omitempty"`
 	PayloadDigest string              `json:"payload_digest,omitempty"`
 	ReceivedAt    time.Time           `json:"received_at"`
 	Outcome       string              `json:"outcome,omitempty"`

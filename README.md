@@ -239,7 +239,7 @@ and exercised by check 25 against the live cluster.
 - Docker with Compose for the optional `make dev-litellm` stack only.
 - Network access for the first Helm dependency resolution and for cluster
   image pulls. `make verify` itself does not touch a cluster.
-- For `make acceptance`: a reachable `kubectl` context, `DEEPSEEK_API_KEY` in
+- For `make acceptance`: a reachable `kubectl` context, `OPENAI_COMPATIBLE_KEY` in
   `dev/.env.local`, and free local ports. The script uses `:18080` for the host
   control plane and picks free ports for the LiteLLM, Temporal, Tempo, and
   bundled Postgres port-forwards. It runs the embedded migrations and grants
@@ -256,7 +256,7 @@ make dev-up
 cp dev/.env.example dev/.env.local
 ```
 
-Edit `dev/.env.local` and fill in `DEEPSEEK_API_KEY`, `DEEPSEEK_API_BASE`,
+Edit `dev/.env.local` and fill in `OPENAI_COMPATIBLE_KEY`, `OPENAI_COMPATIBLE_URL`,
 `LITELLM_MASTER_KEY`, and `LITELLM_SALT_KEY`. Do not commit that file.
 
 ```sh

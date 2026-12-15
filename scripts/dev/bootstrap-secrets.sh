@@ -5,15 +5,15 @@
 # documented install is enough to reproduce `make acceptance`.
 #
 #   agentarch-control-plane     dev bearer tokens and the LiteLLM master key
-#   agentarch-litellm-upstream  upstream DeepSeek key/base and the LiteLLM salt
+#   agentarch-litellm-upstream  upstream OpenAI-compatible key/URL and the LiteLLM salt
 #   agentarch-board-<workspace> the local workspace's board Secret and ConfigMap
 #
 # This script writes to the cluster: it creates the namespace when missing and
 # the Secrets above in it. Re-running is safe for a running deployment because
 # the writes differ per Secret: agentarch-control-plane is re-applied from the
 # fixed dev literals every run, and agentarch-litellm-upstream is created only
-# when missing. The first run needs DEEPSEEK_API_KEY (and optionally
-# DEEPSEEK_API_BASE) in the environment or in dev/.env.local.
+# when missing. The first run needs OPENAI_COMPATIBLE_KEY (and optionally
+# OPENAI_COMPATIBLE_URL) in the environment or in dev/.env.local.
 #
 # Usage:
 #   bash scripts/dev/bootstrap-secrets.sh
@@ -92,15 +92,15 @@ else
     . "$ROOT/dev/.env.local"
     set +a
   fi
-  if [ -z "${DEEPSEEK_API_KEY:-}" ]; then
-    echo "FAIL: agentarch-litellm-upstream does not exist and DEEPSEEK_API_KEY is empty." >&2
-    echo "      Copy dev/.env.example to dev/.env.local and fill in DEEPSEEK_API_KEY" >&2
-    echo "      (and DEEPSEEK_API_BASE), then rerun." >&2
+  if [ -z "${OPENAI_COMPATIBLE_KEY:-}" ]; then
+    echo "FAIL: agentarch-litellm-upstream does not exist and OPENAI_COMPATIBLE_KEY is empty." >&2
+    echo "      Copy dev/.env.example to dev/.env.local and fill in OPENAI_COMPATIBLE_KEY" >&2
+    echo "      (and OPENAI_COMPATIBLE_URL), then rerun." >&2
     exit 1
   fi
   kubectl -n "$NAMESPACE" create secret generic agentarch-litellm-upstream \
-    --from-literal=DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY" \
-    --from-literal=DEEPSEEK_API_BASE="${DEEPSEEK_API_BASE:-https://api.deepseek.com/v1}" \
+    --from-literal=OPENAI_COMPATIBLE_KEY="$OPENAI_COMPATIBLE_KEY" \
+    --from-literal=OPENAI_COMPATIBLE_URL="${OPENAI_COMPATIBLE_URL:-https://api.deepseek.com/v1}" \
     --from-literal=LITELLM_SALT_KEY="${LITELLM_SALT_KEY:-$(random_hex 32)}" >/dev/null
   echo "secret agentarch-litellm-upstream created (provider key from .env.local or the environment)"
 fi

@@ -299,9 +299,10 @@ gateway:
       memory: 256Mi
 
 # In-cluster LiteLLM is the acceptance path; dev/compose.yaml remains the fast
-# harness for key-lifecycle work. The upstream DeepSeek key and salt come from
-# the agentarch-litellm-upstream Secret, created imperatively from dev/.env.local;
-# they are never a value or a file in this repository.
+# harness for key-lifecycle work. The upstream OpenAI-compatible key and URL and
+# the LiteLLM salt come from the agentarch-litellm-upstream Secret, created
+# imperatively from dev/.env.local; they are never a value or a file in this
+# repository.
 litellm:
   enabled: false
   fullnameOverride: litellm
@@ -329,15 +330,15 @@ litellm:
           # (DeepSeek pricing page, 2026-11-18; off-peak is half). Pricing at
           # the peak rate keeps max_budget conservative.
           model: deepseek/deepseek-flash
-          api_base: os.environ/DEEPSEEK_API_BASE
-          api_key: os.environ/DEEPSEEK_API_KEY
+          api_base: os.environ/OPENAI_COMPATIBLE_URL
+          api_key: os.environ/OPENAI_COMPATIBLE_KEY
       - model_name: deepseek-chat
         litellm_params:
           # Kept as the legacy alias while the upstream still answers it.
           # deepseek/ carries LiteLLM's cost map, so spend and max_budget work.
           model: deepseek/deepseek-chat
-          api_base: os.environ/DEEPSEEK_API_BASE
-          api_key: os.environ/DEEPSEEK_API_KEY
+          api_base: os.environ/OPENAI_COMPATIBLE_URL
+          api_key: os.environ/OPENAI_COMPATIBLE_KEY
     general_settings:
       master_key: os.environ/PROXY_MASTER_KEY
     litellm_settings:
