@@ -51,7 +51,8 @@ func applyPrincipal(req *RecordDecisionRequest, p principal.Principal) {
 
 // intakeForEvent builds the delivery intake record written once per accepted
 // delivery. A missing payload digest is computed from the event so a manually
-// constructed test event still records a stable digest.
+// constructed test event still records a stable digest. Command facts are set
+// by the caller, which knows the delivery's replay gate.
 func intakeForEvent(in Input, event CardEvent, p principal.Principal, at time.Time) delivery.Intake {
 	if at.IsZero() {
 		at = event.OccurredAt
@@ -93,7 +94,6 @@ func intakeForEvent(in Input, event CardEvent, p principal.Principal, at time.Ti
 			Project:   in.Card.Project,
 			Item:      in.Card.Item,
 		},
-		Command:       commandFactsForEvent(event),
 		PayloadDigest: digest,
 		ReceivedAt:    at.UTC(),
 		Outcome:       "accepted",

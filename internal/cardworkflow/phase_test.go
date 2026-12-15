@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/sdk/workflow"
+
 	"github.com/agentarchdev/agentarch/internal/commentcmd"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
@@ -94,9 +96,9 @@ func TestIntakeRecordCarriesResolvedPrincipalAndRunRequestedBy(t *testing.T) {
 	}
 }
 
-// outcomeCommandFacts reads the command facts recorded on a delivery's
-// intake_resolved ledger entry, after the activity boundary's JSON round trip.
-func outcomeCommandFacts(t *testing.T, decisions *recordingDecisions, deliveryID string) delivery.CommandFacts {
+// intakeOutcome returns the recorded intake_resolved outcome for a delivery,
+// after the activity boundary's JSON round trip.
+func intakeOutcome(t *testing.T, decisions *recordingDecisions, deliveryID string) map[string]any {
 	t.Helper()
 	for _, entry := range decisions.entries {
 		if entry.Kind != "intake_resolved" || entry.SourceDeliveryID != deliveryID {
@@ -106,18 +108,26 @@ func outcomeCommandFacts(t *testing.T, decisions *recordingDecisions, deliveryID
 		if !ok {
 			t.Fatalf("intake_resolved outcome for %s = %T, want object", deliveryID, entry.Outcome)
 		}
-		raw, err := json.Marshal(outcome["command"])
-		if err != nil {
-			t.Fatalf("encode intake_resolved command for %s: %v", deliveryID, err)
-		}
-		var facts delivery.CommandFacts
-		if err := json.Unmarshal(raw, &facts); err != nil {
-			t.Fatalf("decode intake_resolved command for %s: %v", deliveryID, err)
-		}
-		return facts
+		return outcome
 	}
 	t.Fatalf("no intake_resolved decision for %s: %v", deliveryID, decisions.ids())
-	return delivery.CommandFacts{}
+	return nil
+}
+
+// outcomeCommandFacts reads the command facts recorded on a delivery's
+// intake_resolved ledger entry, after the activity boundary's JSON round trip.
+func outcomeCommandFacts(t *testing.T, decisions *recordingDecisions, deliveryID string) delivery.CommandFacts {
+	t.Helper()
+	outcome := intakeOutcome(t, decisions, deliveryID)
+	raw, err := json.Marshal(outcome["command"])
+	if err != nil {
+		t.Fatalf("encode intake_resolved command for %s: %v", deliveryID, err)
+	}
+	var facts delivery.CommandFacts
+	if err := json.Unmarshal(raw, &facts); err != nil {
+		t.Fatalf("decode intake_resolved command for %s: %v", deliveryID, err)
+	}
+	return facts
 }
 
 func TestIntakeRecordCarriesBoardMoveCommandFacts(t *testing.T) {
@@ -169,6 +179,48 @@ func TestIntakeRecordCarriesAcceptedAnswerCommandFacts(t *testing.T) {
 	}
 	if ids := strings.Join(decisions.ids(), " "); !strings.Contains(ids, "answer:") {
 		t.Fatalf("decisions = %v, want an answer_recorded entry", decisions.ids())
+	}
+}
+
+// A claim-patched card recorded before command facts keeps the delivery record
+// its history holds while a new delivery carries its facts. The gate is per
+// delivery: the old id answers DefaultVersion, so replaying an existing history
+// does not gain a command field it never recorded.
+func TestIntakeCommandFactsAreGatedPerDelivery(t *testing.T) {
+	previous := getVersion
+	getVersion = func(_ workflow.Context, changeID string, minSupported, maxSupported workflow.Version) workflow.Version {
+		if changeID == patchIntakeCommand+"d-old" {
+			return minSupported
+		}
+		return maxSupported
+	}
+	t.Cleanup(func() { getVersion = previous })
+
+	in := pendingQuestionInput()
+	recorder := &captureRecorder{}
+	decisions := &recordingDecisions{}
+	acts := &Activities{
+		Creator: &fakeCreator{}, Deliveries: recorder, Decisions: decisions,
+		Boards: boardFor(newCardBoard()),
+	}
+	old := commentEvent("d-old", "/answer q-1 a because the old path is safer")
+	fresh := commentEvent("d-new", "/answer q-1 b because the new path is safer")
+	_ = runQueryCard(t, in, []CardEvent{old, fresh}, acts)
+	if len(recorder.intakes) != 2 {
+		t.Fatalf("intakes = %+v, want two", recorder.intakes)
+	}
+	if recorder.intakes[0].Command != nil {
+		t.Fatalf("old delivery command facts = %+v, want none on the recorded branch", recorder.intakes[0].Command)
+	}
+	if _, ok := intakeOutcome(t, decisions, "d-old")["command"]; ok {
+		t.Fatal("old delivery outcome carries command facts, want the recorded outcome")
+	}
+	if recorder.intakes[1].Command == nil || recorder.intakes[1].Command.Kind != "answer" ||
+		recorder.intakes[1].Command.QuestionID != "q-1" || recorder.intakes[1].Command.OptionID != "b" {
+		t.Fatalf("new delivery command facts = %+v, want answer facts", recorder.intakes[1].Command)
+	}
+	if _, ok := intakeOutcome(t, decisions, "d-new")["command"]; !ok {
+		t.Fatal("new delivery outcome has no command facts, want them recorded")
 	}
 }
 
