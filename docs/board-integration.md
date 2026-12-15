@@ -380,7 +380,8 @@ this repository:
   move (HTTP 202; leader question comment authored by
   `agentarch-coding[bot]`), a signed `issue_comment` `/answer q-1 other ...`
   (HTTP 202; App-bot confirmation, answer recorded for `member-bolacha`, one
-  `answer_recorded`, card returned to `Todo`), and a second `/answer q-1
+  `answer_recorded`, card still in `Todo` — the trigger move placed it there
+  and the answer moved nothing), and a second `/answer q-1
   fast` (HTTP 202; App-bot refusal with state, ledger, and board unchanged).
   Scratch cleanup was verified.
 - **Board path.** For `projects_v2_item` and `issue_comment` deliveries, the
