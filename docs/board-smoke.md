@@ -25,8 +25,10 @@ where it started unless told otherwise.
 - Concurrency. GitHub's update carries no precondition, so two writers on one
   item are not exercised and cannot be detected by this adapter.
 - Rate limits, secondary limits, or backoff. The run makes about ten calls.
-- Webhooks, signature verification, or a card that starts a run. This slice is
-  outbound only.
+- Webhooks, signature verification, or a card that starts a run. This tool
+  exercises only the outbound handoff; the platform's signed inbound board and
+  pull-request webhooks are separate and described in
+  `docs/board-integration.md`.
 - Card creation, field creation, or a project the token cannot already see.
   The card must exist before the run.
 - Any tracker other than GitHub, or more than one project per workspace.

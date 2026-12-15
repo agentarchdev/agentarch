@@ -386,7 +386,14 @@ this repository:
   repository through the separate `agentarch-lessons` App, which has no
   ready, approve, merge, or label path. Dismissal retires an open draft by
   closing it with a withdrawal comment. The checked-in pull-delivery fixtures
-  are synthetic/redacted; no real signed pull delivery has been recorded. See
+  are synthetic/redacted GitHub-shaped payloads; on 2026-12-14 a live check
+  against a temporary host control plane verified GitHub-signed deliveries with
+  the real cluster secret — a `ping`, an `installation`, and an unlinked closed
+  draft `pull_request` — which were HMAC-verified and accepted. The coding App
+  is subscribed to both `pull_request` and `pull_request_review`, and its
+  webhook URL points at the stopped temporary tunnel. No live linked-run
+  rejection delivery or live `pull_request_review` delivery has been captured;
+  checks 16-17 use signed synthetic deliveries instead. See
   [run-api.md](run-api.md#durable-run-metadata-and-pull-request-ingress).
 
 The comment also carries the run's own output, so a reader sees what the agent
@@ -404,7 +411,7 @@ output is absent; the handoff never fails because of the artifact.
 | Outbound move and comment | Implemented on GitHub Projects v2; exercised against a stub |
 | Run output on the card | Implemented from the pod log, unit-tested; the live demo posts it to a real card |
 | Inbound board hook and card workflow | Implemented: signed delivery wakes a squad card workflow; exercised against `cmd/board-stub` in checks 12-15 |
-| Inbound pull hook and lesson loop | Implemented: rejection signal, lesson turn, draft lesson PR and dismissal retirement; checks 16-19 use stub GitHub and a local lesson gateway stub; no real signed pull delivery recorded |
+| Inbound pull hook and lesson loop | Implemented: rejection signal, lesson turn, draft lesson PR and dismissal retirement; checks 16-19 use stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; no live linked-run rejection or `pull_request_review` delivery captured |
 | Live GitHub semantics | Outbound proven with a static token on 2026-12-11; the App installation path is unverified |
 | Claim or lease on a card | Not built as a board or contract field; the card workflow id claims one live Temporal execution, but there is no expiry and another run can name the same card |
 | Card-body startup | Not built; neither webhook reads a card body to start work |
@@ -566,9 +573,13 @@ the following remain unbuilt:
   creates child cards when a squad opts into children, but does not create the
   parent card and does not write the run id onto a card as a field; the
   comment and run metadata are the link in this direction.
-- **No real signed pull delivery or App handoff observation.** The pull
-  fixtures are synthetic/redacted, and the outbound live smoke run used a
-  static token.
+- **No live linked-run rejection delivery or App handoff observation.** The
+  pull fixtures are synthetic/redacted; a live GitHub-signed `ping`,
+  `installation`, and unlinked closed draft `pull_request` were accepted through
+  a temporary tunnel on 2026-12-14, but no linked-run rejection or
+  `pull_request_review` delivery has been captured live, and the App webhook
+  URL points at the stopped temporary tunnel. The outbound live smoke run used
+  a static token, so no GitHub App board handoff has been observed.
 
 The per-workspace board Secret's `webhook_secret` field is still part of the
 App key shape but is not read by the shipped board hook; that hook authenticates
@@ -580,5 +591,8 @@ a read-back is the only confirmation). Q3 and Q4 are partially answered by a
 per-workspace App installation or static token, with no rotation path. Q6 is
 answered for GitHub's board hook (HMAC-SHA256 over the raw body, delivery-id
 deduplication, no automatic redelivery) while ordering and redelivery history
-remain open, and the pull route uses its own secret with synthetic fixtures
-only. Q5, Q7, and Q9 remain open, and the Jira and Linear paths are untouched.
+remain open; the pull route verifies its own secret and accepted live
+GitHub-signed ping, installation, and unlinked closed-PR deliveries on
+2026-12-14, while linked-run rejection and `pull_request_review` deliveries are
+covered by signed synthetic acceptance deliveries, not live captures. Q5, Q7,
+and Q9 remain open, and the Jira and Linear paths are untouched.

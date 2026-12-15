@@ -328,8 +328,13 @@ lesson publication and selection, and card-text/missing-role bounds (16-19).
 The board handoff, inbound board, and pull-request checks drive
 `cmd/board-stub`, not live GitHub; lesson turns in checks 16-17 use a local
 lesson gateway stub, while checks 18-19 drive leader turns through the
-in-cluster model gateway. No real signed pull delivery or GitHub App handoff
-has been recorded. The transcript is written to
+in-cluster model gateway. A live check on 2026-12-14 verified GitHub-signed
+pull-request deliveries (a ping, an installation, and an unlinked closed draft
+PR) with the real cluster secret against a temporary host control plane, and
+confirmed the coding App subscribes to both `pull_request` and
+`pull_request_review`; no live linked-run rejection or `pull_request_review`
+delivery has been captured, and no GitHub App board handoff has been recorded.
+The transcript is written to
 `ledger/evidence/acceptance-<timestamp>.md`; `KEEP_RESOURCES=1` keeps the run's
 Sandbox and Secret for debugging.
 
