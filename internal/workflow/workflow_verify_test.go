@@ -179,6 +179,33 @@ func TestVerifyRunFailureHandsOffFailure(t *testing.T) {
 	}
 }
 
+func TestVerifyRunFailureOnFailedPodStillNamesVerificationFailure(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunFailed)
+	seedTargetRun(t, env)
+	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+		"agentarch-run: verification-fail",
+		`agentarch-run: verification-findings {"issues":["test failed"]}`,
+		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
+		"agentarch-run: result verification failed at abcdef0123456789abcdef0123456789abcdef01",
+	}, "\n")}}
+	fake := withHandoff(env, nil)
+
+	view, err := env.executeInput(t, verifyInput(), nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if view.Run.Error == nil || !strings.Contains(*view.Run.Error, "verification failed") {
+		t.Fatalf("error = %v, want verification failed", view.Run.Error)
+	}
+	if len(fake.requests()) != 1 || fake.requests()[0].Status != "failed" {
+		t.Fatalf("handoff = %+v, want failed", fake.requests())
+	}
+}
+
 func TestVerifyRunMissingMarkersFails(t *testing.T) {
 	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
 	seedTargetRun(t, env)
@@ -273,6 +300,39 @@ func TestVerifyRunFailsWhenVerificationDecisionCannotBeRecorded(t *testing.T) {
 	}
 	if view.Run.Error == nil || !strings.Contains(*view.Run.Error, "verification decision could not be recorded") {
 		t.Fatalf("error = %v, want the decision failure named", view.Run.Error)
+	}
+	if decisions.calls == 0 {
+		t.Fatal("RecordVerification was never attempted")
+	}
+}
+
+// A failed verification whose ledger write also fails keeps both facts in the
+// run error instead of letting "verification failed" hide the missing record.
+func TestVerifyRunFailureKeepsVerificationDecisionError(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+	seedTargetRun(t, env)
+	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+		"agentarch-run: verification-fail",
+		`agentarch-run: verification-findings {"issues":["test failed"]}`,
+		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
+		"agentarch-run: result verification failed at abcdef0123456789abcdef0123456789abcdef01",
+	}, "\n")}}
+	decisions := &workflowDecisions{err: errors.New("ledger unavailable")}
+	env.activities.Decisions = decisions
+	withHandoff(env, nil)
+
+	view, err := env.executeInput(t, verifyInput(), nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if view.Run.Error == nil ||
+		!strings.Contains(*view.Run.Error, "verification decision could not be recorded") ||
+		!strings.Contains(*view.Run.Error, "verification failed") {
+		t.Fatalf("error = %v, want both the decision failure and verification failure", view.Run.Error)
 	}
 	if decisions.calls == 0 {
 		t.Fatal("RecordVerification was never attempted")

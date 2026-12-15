@@ -148,7 +148,7 @@ type MaterializeTaskResult struct {
 // (adoptionWait) before it reports the ambiguity, which is the residual window
 // in which a duplicate is possible.
 func (a *Activities) MaterializeTask(ctx context.Context, req MaterializeTaskRequest) (MaterializeTaskResult, error) {
-	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+	if err := a.verifyFence(ctx, req.Card.Key(), req.ClaimID, req.FencingToken); err != nil {
 		return MaterializeTaskResult{}, err
 	}
 	marker := ChildMarker(req.ClaimID, req.Attempt, req.Task.Key)
@@ -296,7 +296,7 @@ type AttachChildResult struct {
 // purpose: a link that fails must not throw away the item this activity just
 // learned, because a retry would then add the issue a second time.
 func (a *Activities) AttachChild(ctx context.Context, req AttachChildRequest) (AttachChildResult, error) {
-	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+	if err := a.verifyFence(ctx, req.Card.Key(), req.ClaimID, req.FencingToken); err != nil {
 		return AttachChildResult{}, err
 	}
 	if strings.TrimSpace(req.Issue.ID) == "" {
@@ -358,7 +358,7 @@ type LinkChildRequest struct {
 // LinkChild links a child issue under the parent issue. The adapter makes the
 // link idempotent: a child already under the parent is a read.
 func (a *Activities) LinkChild(ctx context.Context, req LinkChildRequest) (string, error) {
-	if err := a.verifyFence(ctx, req.Card, req.ClaimID, req.FencingToken); err != nil {
+	if err := a.verifyFence(ctx, req.Card.Key(), req.ClaimID, req.FencingToken); err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(req.Issue.ID) == "" {

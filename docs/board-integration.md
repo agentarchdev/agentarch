@@ -413,7 +413,7 @@ output is absent; the handoff never fails because of the artifact.
 | Inbound board hook and card workflow | Implemented: signed delivery wakes a squad card workflow; exercised against `cmd/board-stub` in checks 12-15; durable claim contention and stale-token fencing in check 20 |
 | Signed comment intake and question answers | Implemented: `/answer <question-id> <option> [reason]` records the answer, posts one confirmation, starts no pod, refuses a second distinct answer, and keeps gate moves separate; exercised against `cmd/board-stub` in check 23 |
 | Ledger and attribution | Implemented: card/run/pull ledger reads with cursor paging and `factoryctl ledger`; stable member or workspace/service actors from `members.yaml`; checks 21-22 |
-| Independent verification stage | Implemented in code, runtime image recipe, workflow, and fixture tests; the verify pod and board landing are not exercised in acceptance because no verify image digest is published or pinned in the repository catalogue |
+| Independent verification stage | Implemented: catalogue `verify` bundle pinned to the published runner digest; check 25 runs live pass/fail verify pods, proves read-only checkout, checks, model review, `verification_recorded`, and `on_success`/`on_failure` board landing |
 | Inbound pull hook and lesson loop | Implemented: rejection signal, lesson turn, draft lesson PR and dismissal retirement; checks 16-19 use stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; no live linked-run rejection or `pull_request_review` delivery captured |
 | Live GitHub semantics | Outbound proven with a static token on 2026-12-11; the App installation path is unverified; the `issue_comment` App subscription and payload shape remain a manual check |
 | Claim or lease on a card | Implemented in Postgres: a card claim has a holder, expiry, and fencing token; a second create for a live card returns `409 card_claimed`, and a stale holder cannot move or comment |
@@ -566,10 +566,10 @@ the following remain unbuilt:
   squad's configured stages, pull deliveries only record rejection signals,
   and signed comment deliveries only record command answers. Labels,
   properties, Jira and Linear are not adapted.
-- **No persistent compute or published verify image.** Card claims and fencing
-  are durable in Postgres, but `compute.mode: persistent` is refused, and the
-  repository catalogue has no verify bundle until the verify runtime image is
-  published and pinned by digest.
+- **Persistent compute is not built.** Card claims and fencing are durable in
+  Postgres, but `compute.mode: persistent` is refused; the repository
+  catalogue carries a digest-pinned verify bundle and check 25 exercises the
+  live verify pod.
 - **No card creation or id field from the outbound half.** The outbound half
   creates child cards when a squad opts into children, but does not create the
   parent card and does not write the run id onto a card as a field; the

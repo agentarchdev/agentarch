@@ -751,14 +751,18 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		view.Run.Error = errorPtr("verification decision could not be recorded: " + artifactErr.Error())
 	}
 
-	if in.Definition.Verify() && final == sandbox.RunSucceeded {
+	if in.Definition.Verify() {
 		switch {
-		case view.Run.Verification == nil:
+		case view.Run.Verification != nil && view.Run.Verification.Result != "pass":
+			// The verifier exits non-zero when verification fails, so the pod
+			// status alone would only say "exited unsuccessfully". The
+			// structured result names the cause for the run read and handoff.
+			// Append rather than replace so a ledger write failure stays visible.
+			final = sandbox.RunFailed
+			view.Run.Error = appendError(view.Run.Error, "verification failed")
+		case view.Run.Verification == nil && final == sandbox.RunSucceeded:
 			final = sandbox.RunFailed
 			view.Run.Error = errorPtr("verification result missing from the runner log")
-		case view.Run.Verification.Result != "pass":
-			final = sandbox.RunFailed
-			view.Run.Error = errorPtr("verification failed")
 		}
 	}
 

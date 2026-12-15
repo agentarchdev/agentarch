@@ -97,7 +97,7 @@ helm-template: helm-deps
 	@helm template agentarch deploy | grep -q 'name: MIGRATION_DATABASE_URL'
 	@helm template agentarch deploy | grep -q 'key: migrationDatabaseUrl'
 	@helm template agentarch deploy | grep -q 'helm.sh/hook": pre-install,pre-upgrade'
-	@helm template agentarch deploy | grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl:0.2.0'
+	@helm template agentarch deploy | grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0'
 
 # The run pod's egress boundary is a platform control, so it is checked against
 # the rendered chart rather than trusted to review. The policy and proxy are on

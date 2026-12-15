@@ -128,9 +128,9 @@ Upgrading an existing install or runtime image from the old name? The
   ledger. A verify stage binds an agent from a `kind: verify` bundle and starts
   from the latest implementing run with a linked pull request and non-empty
   head commit; a missing target posts a refusal and starts no pod. The
-  repository catalogue has no `verify` bundle yet: publish the verify image
-  with `runtime-image.yml` and pin its immutable digest before adding one; the
-  acceptance validates verify and compute trees through temporary fixtures.
+  repository catalogue pins the published verify runner by digest, and the
+  acceptance runs live passing and failing verify pods; compute trees are
+  validated through temporary fixtures.
 - One loader validates the tree in CI, in `make factory-validate`, and in the
   platform. It rejects unknown keys, unresolved references, a max policy
   without its default, and oversized instructions, naming the file and the
@@ -192,9 +192,8 @@ fencing), the question/answer loop, the decision ledger, workspace member
 attribution, and the lesson loop are built as described above. Labels or
 properties, Jira or Linear, card-body startup, more than one project per
 workspace, and a persistent compute implementation are not built. The verify
-stage code path, runtime image recipe, and fixtures are built, but no verify
-image is published and the repository catalogue carries no verify bundle until
-one is published and pinned by digest.
+stage code path, published runtime image, and catalogue digest pin are built
+and exercised by check 25 against the live cluster.
 
 ## Repository layout
 
@@ -374,11 +373,11 @@ reads with cursor paging and `factoryctl ledger` (21); principal attribution on
 runs, `runmeta`, and ledger entries, including unknown and non-user actors
 (22); the leader question park, `/answer issue_comment` confirmation, replay
 and refusal, ledger record, and gate survival (23); strict `compute`
-validation for ephemeral, persistent, and unknown fields (24); and verify
-bundle/stage validation through temporary fixtures (25). The pod-level verify
-run is not exercised because no published verify bundle digest exists; the
-fixture uses a clearly fake digest and validates configuration only.
-The board handoff, inbound board, and pull-request checks drive
+validation for ephemeral, persistent, and unknown fields (24); and live verify
+pods against passing and failing pinned commits plus real-bundle validation
+(25). The verify check uses the repository catalogue's digest-pinned runner,
+runs the catalogue checks and model review, and asserts verification routing
+and ledger recording. The board handoff, inbound board, and pull-request checks drive
 `cmd/board-stub`, not live GitHub; lesson turns in checks 16-17 use a local
 lesson gateway stub, while checks 18-19 drive leader turns through the
 in-cluster model gateway. A live check on 2026-12-14 verified GitHub-signed

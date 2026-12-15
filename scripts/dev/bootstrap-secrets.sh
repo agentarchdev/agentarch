@@ -136,7 +136,7 @@ echo "board Secret and ConfigMap $board_name ready (project $BOARD_PROJECT_NUMBE
 # ready (and never prints either connection URL).
 if kubectl -n "$NAMESPACE" get pod agentarch-postgresql-0 >/dev/null 2>&1; then
   kubectl -n "$NAMESPACE" exec -i agentarch-postgresql-0 -- \
-    psql -U litellm -d litellm -v ON_ERROR_STOP=1 >/dev/null <<SQL
+    sh -c 'PGPASSWORD="$POSTGRES_POSTGRES_PASSWORD" exec psql -U postgres -d postgres -v ON_ERROR_STOP=1' >/dev/null <<SQL
 DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agentarch_runtime') THEN

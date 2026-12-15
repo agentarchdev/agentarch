@@ -63,10 +63,13 @@
 #      gate park records no answer
 #  24. compute is strict: persistent and unknown fields fail naming the file
 #      and field; an ephemeral workspace pins and records compute: ephemeral
-#  25. verify configuration validates with a verify bundle, verify agent and
-#      stage, on_success/on_failure edges and a digest-pinned runtime image;
-#      invalid verify binding is refused. A real verify pod is skipped until a
-#      published verify image digest is pinned in factory/catalog.yaml.
+#  25. a live verify pod runs the catalogue's digest-pinned verify image against
+#      an exact target commit: it takes a read-only token, checks out the commit
+#      without pushing, runs the catalogue checks and an independent model
+#      review, records verification_recorded with both models/images and the
+#      commit, and routes pass to on_success and fail to on_failure; the
+#      catalogue verify bundle validates and a verify stage bound to a
+#      non-verify agent is refused.
 #
 # Checks 8-11 drive a host-side factory source directory that the control
 # plane's own sync loop reads, so the change reaches a run the way a merged
@@ -140,6 +143,16 @@ MODEL="deepseek-flash"
 CODING_AGENT="agent-coding-acceptance"
 CODING_ROLE="coder"
 CODING_STAGE_COLUMN="Coding"
+# Check 25's implement/verify pair. The implementer is the existing stub-shell
+# agent on its own stage so the check can emit the target pull-request and
+# head-commit markers without starting a real coding pod against GitHub.
+VERIFY_AGENT="agent-verifier-acceptance"
+VERIFY_ROLE="verifier"
+VERIFY_IMPLEMENT_COLUMN="Implement"
+VERIFY_COLUMN="Verify"
+VERIFY_PASS_COMMIT="${VERIFY_PASS_COMMIT:-a8f6148faa3ce5b4dffe99d1151c58223c1022ed}"
+VERIFY_FAIL_COMMIT="${VERIFY_FAIL_COMMIT:-7277e2298e84c90b75c5881d6deb062ce22abf75}"
+SANDBOX_TEMPLATE_BACKUP=""
 # The lesson gateway stub check 17 holds a turn on and check 19 proves unused.
 LESSON_STUB_PID=""
 LESSON_STUB_PORT=""
@@ -256,6 +269,10 @@ BOARD_REJECTION_ITEM="PVTI_rejection_${ACCEPT_STAMP}"
 BOARD_CLAIM_ITEM="PVTI_claim_${ACCEPT_STAMP}"
 BOARD_STALE_ITEM="PVTI_stale_${ACCEPT_STAMP}"
 BOARD_QUESTION_ITEM="PVTI_question_${ACCEPT_STAMP}"
+# Check 25 drives a passing and a failing verification on separate cards. Each
+# card has its own implementer target, so the stub directory is keyed per item.
+BOARD_VERIFY_PASS_ITEM="PVTI_verify_pass_${ACCEPT_STAMP}"
+BOARD_VERIFY_FAIL_ITEM="PVTI_verify_fail_${ACCEPT_STAMP}"
 # The approver the generated squad names on its human stage. The gate accepts
 # this login, refuses every other login, and refuses a bot that is not named.
 BOARD_APPROVER="octocat"
@@ -291,14 +308,29 @@ EXTRA_FACTORY_WORKSPACES="ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-
 ACCEPT_FACTORY_WORKSPACES="ws-acceptance,ws-teamconfig,ws-unconfigured,ws-nosecret,ws-nokey,ws-badcolumn"
 FACTORYCTL_BIN=""
 
+# psql_pod runs psql inside the bundled Postgres pod with the container's own
+# credentials. The chart requires password authentication, so using the pod's
+# POSTGRES_PASSWORD avoids putting any credential on the command line.
+psql_pod() {
+  kubectl -n control-plane exec -i "$POSTGRES_POD" -- \
+    sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -q -U "$POSTGRES_USER" -d "$POSTGRES_DATABASE" -v ON_ERROR_STOP=1 "$@"' sh "$@"
+}
+
+# psql_admin_pod runs psql as the bundled Postgres superuser so role creation
+# works even though the application role has only CREATEDB. The chart does not
+# start a superuser connection with the litellm credentials.
+psql_admin_pod() {
+  kubectl -n control-plane exec -i "$POSTGRES_POD" -- \
+    sh -c 'PGPASSWORD="$POSTGRES_POSTGRES_PASSWORD" exec psql -q -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"' sh "$@"
+}
+
 # cleanup_acceptance_db deletes only the claim, mapping, run, and ledger rows
 # this workspace's cards created. The workspace id is fixed and every card key
 # starts with card-ws-acceptance-, so other cards on a shared cluster are never
 # touched. Errors are ignored: a run that failed before Postgres was reachable
 # has nothing to clean up.
 cleanup_acceptance_db() {
-  kubectl -n control-plane exec -i "$POSTGRES_POD" -- \
-    psql -U litellm -d litellm -v ON_ERROR_STOP=1 >/dev/null 2>&1 <<SQL || true
+  psql_pod >/dev/null 2>&1 <<SQL || true
 BEGIN;
 DELETE FROM claim_pull_requests WHERE card_key LIKE 'card-$WORKSPACE_ID-%';
 DELETE FROM claim_runs WHERE card_key LIKE 'card-$WORKSPACE_ID-%';
@@ -365,6 +397,12 @@ cleanup() {
   fi
   if [ -n "${LEADER_AGENT_BACKUP:-}" ] && [ -f "$LEADER_AGENT_BACKUP" ]; then
     cp "$LEADER_AGENT_BACKUP" "$ACCEPT_TMP/factory/$WORKSPACE_ID/agents/$LEAD_AGENT.yaml" 2>/dev/null || true
+  fi
+  # Check 25 temporarily patches the shared SandboxTemplate command so its
+  # shell implementer emits the target markers. Always put the original
+  # command back, even when the check failed partway.
+  if [ -n "${SANDBOX_TEMPLATE_BACKUP:-}" ]; then
+    restore_sandbox_template || true
   fi
   if [ "${KEEP_RESOURCES:-0}" != "1" ] && [ -n "${POSTGRES_PORT:-}" ]; then
     cleanup_acceptance_db
@@ -718,6 +756,9 @@ members:
   # Check 18 starts a coding run from this member to prove lesson selection.
   - role: $CODING_ROLE
     agent: $CODING_AGENT
+  # Check 25 runs this verifier through the catalogue's verify bundle.
+  - role: $VERIFY_ROLE
+    agent: $VERIFY_AGENT
 stages:
   # Check 13 moves the card here, and the leader stage turns it into a plan.
   # Nothing else delivers into this column, so every other check's card goes
@@ -737,6 +778,20 @@ stages:
     action: agent
     role: $CODING_ROLE
     priority: 25
+  # Check 25's implementer and verifier pair. The implementer is a shell stage
+  # whose lane lands on Verify; the verifier uses the real catalogue bundle and
+  # routes pass to Review, fail to Blocked.
+  - column: $VERIFY_IMPLEMENT_COLUMN
+    action: agent
+    role: writer
+    priority: 22
+    on_success: $VERIFY_COLUMN
+  - column: $VERIFY_COLUMN
+    action: verify
+    role: $VERIFY_ROLE
+    priority: 23
+    on_success: $BOARD_SUCCESS_COLUMN
+    on_failure: $BOARD_FAILURE_COLUMN
   # Check 15's failure stage. Its agent's model is not served by the gateway, so
   # its run ends failed at once, and its own on_failure is what sends the card
   # back: that edge is the failure column pinned on the run at create. The two
@@ -790,6 +845,18 @@ runtime: coding
 model: $MODEL
 instructions: |
   Make the smallest change that satisfies the card.
+EOF
+  fi
+  # Check 25's verifier. Its runtime resolves the repository catalogue's
+  # published verify bundle; no fixture bundle or digest is inserted.
+  if [ ! -f "$root/ws-acceptance/agents/$VERIFY_AGENT.yaml" ]; then
+    cat >"$root/ws-acceptance/agents/$VERIFY_AGENT.yaml" <<EOF
+agent: $VERIFY_AGENT
+runtime: verify
+model: deepseek-chat
+instructions: |
+  Review the target commit independently. Run the checks, report what they
+  prove, and do not modify the checkout.
 EOF
   fi
   # A run's model comes from its agent, so a card-started run cannot carry the
@@ -961,7 +1028,7 @@ cancel_and_await() {
 # stdout; callers keep it in variables and never write it to the transcript.
 localize_db_url() {
   local port="$1"
-  python3 - "$port" <<'PY'
+  python3 -c '
 import sys
 port = sys.argv[1]
 url = sys.stdin.read()
@@ -974,7 +1041,7 @@ host = "127.0.0.1:" + port
 if at:
     host = userinfo + "@" + host
 print(scheme + "://" + host + "/" + path)
-PY
+' "$port"
 }
 
 # ensure_postgres_runtime_role makes the runtime role and its password match
@@ -994,8 +1061,7 @@ password = urllib.parse.unquote(parts.password)
 escaped = password.replace("\x27", "\x27\x27")
 print("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = \x27agentarch_runtime\x27) THEN CREATE ROLE agentarch_runtime LOGIN; END IF; END $$;")
 print("ALTER ROLE agentarch_runtime LOGIN PASSWORD \x27" + escaped + "\x27;")
-' | kubectl -n control-plane exec -i "$POSTGRES_POD" -- \
-    psql -U litellm -d litellm -v ON_ERROR_STOP=1 >"$log" 2>&1; then
+' | psql_admin_pod >"$log" 2>&1; then
     fail "could not ensure the agentarch_runtime Postgres role"
     return 1
   fi
@@ -3039,6 +3105,8 @@ stub_move() {
     "Review") option="OPT_review" ;;
     "Blocked") option="OPT_blocked" ;;
     "Coding") option="OPT_coding" ;;
+    "Implement") option="OPT_implement" ;;
+    "Verify") option="OPT_verify" ;;
     *) fail "stub_move: the stub has no option for column $column"; return 1 ;;
   esac
   curl -sS --max-time 5 -X POST "$BOARD_STUB_URL/graphql" \
@@ -5038,8 +5106,7 @@ check_claim_and_fence() {
     fail "stale-fence run never created its Sandbox"
     return 1
   fi
-  stale_token=$(kubectl -n control-plane exec "$POSTGRES_POD" -- \
-    psql -U litellm -d litellm -v ON_ERROR_STOP=1 -tAc \
+  stale_token=$(psql_pod -tAc \
     "UPDATE card_claims SET fencing_token = fencing_token + 5 WHERE card_key = '$stale_card_key' RETURNING fencing_token;" 2>/dev/null | tr -d '[:space:]')
   if [[ ! "$stale_token" =~ ^[0-9]+$ ]]; then
     fail "could not bump the card claim fencing token for $stale_card_key"
@@ -5057,7 +5124,8 @@ check_claim_and_fence() {
   assert_contains "$run_error" "board_move_unconfirmed:" "stale-fence run error"
   assert_contains "$run_error" "card claim" "stale-fence run error names the claim"
   assert_contains "$run_error" "stale" "stale-fence run error names the stale token"
-  assert_contains "$run_error" "token $stale_token" "stale-fence run error names the stale token value"
+  assert_contains "$run_error" "token $((stale_token - 5))" "stale-fence run error names the stale token value"
+  assert_contains "$run_error" "want $stale_token" "stale-fence run error names the current token"
   assert_eq "$(board_field '.column')" Todo "stale-fence card column"
   assert_eq "$(board_field '.moves')" 0 "stale-fence board writes"
   assert_eq "$(board_field '.comments | length')" 0 "stale-fence board comments"
@@ -5542,54 +5610,385 @@ EOF
   note "unknown compute field error: $(printf '%s' "$out" | head -n 1)"
 }
 
-# check_verify_configuration proves the verify catalogue bundle, agent, stage,
-# destination edges, and runtime image pin validate through the shared loader.
-# It does not start a verify pod: no published verify image digest exists yet,
-# so factory/catalog.yaml deliberately carries no verify bundle. The exact
-# publish/pin step is in docs/team-config.md and the completion report.
+# catalog_bundle_values prints the shipped image digest for the shell
+# implementer and the verify runner, then the verify bundle's checks as JSON.
+# The live check reads these instead of a fixture block so the acceptance
+# proves what the repository catalogue actually pins.
+catalog_bundle_values() {
+  python3 - "$ACCEPT_ROOT/factory/catalog.yaml" <<'PY'
+import json
+import sys
+import yaml
+
+catalog = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+bundles = catalog["bundles"]
+for name in ("stub-shell", "verify"):
+    print(bundles[name]["image"])
+print(json.dumps(bundles["verify"]["checks"], separators=(",", ":")))
+PY
+}
+
+# sandbox_template_backup saves the live SandboxTemplate once before check 25
+# changes its shell command. The backup stays until restore puts the exact
+# original command array back.
+sandbox_template_backup() {
+  if [ -n "${SANDBOX_TEMPLATE_BACKUP:-}" ] && [ -f "$SANDBOX_TEMPLATE_BACKUP" ]; then
+    return 0
+  fi
+  SANDBOX_TEMPLATE_BACKUP="$ACCEPT_TMP/sandbox-template-backup.json"
+  kubectl -n control-plane get sandboxtemplate agent-run -o json >"$SANDBOX_TEMPLATE_BACKUP"
+}
+
+# patch_sandbox_template_command replaces the template's shell command with
+# one that only prints the markers check 25 needs for a synthetic implementer
+# target. Shell runs keep the template command, so this is how the check makes
+# a real card stage record a pull-request and head-commit without a coding pod
+# pushing to GitHub.
+patch_sandbox_template_command() {
+  local script="$1" patch
+  sandbox_template_backup || return 1
+  python3 - "$script" >"$ACCEPT_TMP/sandbox-template-patch.json" <<'PY'
+import json
+import sys
+
+script = sys.argv[1]
+print(json.dumps([{
+    "op": "replace",
+    "path": "/spec/podTemplate/spec/containers/0/command",
+    "value": ["sh", "-c", script],
+}]))
+PY
+  patch=$(cat "$ACCEPT_TMP/sandbox-template-patch.json")
+  kubectl -n control-plane patch sandboxtemplate agent-run --type=json -p "$patch" >/dev/null
+}
+
+# restore_sandbox_template puts the exact original command array back. It is
+# safe to call from cleanup and from the check itself.
+restore_sandbox_template() {
+  local backup="${SANDBOX_TEMPLATE_BACKUP:-}" patch
+  [ -n "$backup" ] && [ -f "$backup" ] || return 0
+  python3 - "$backup" >"$ACCEPT_TMP/sandbox-template-restore.json" <<'PY'
+import json
+import sys
+
+obj = json.load(open(sys.argv[1], encoding="utf-8"))
+container = obj["spec"]["podTemplate"]["spec"]["containers"][0]
+patch = [{
+    "op": "replace" if "command" in container else "remove",
+    "path": "/spec/podTemplate/spec/containers/0/command",
+}]
+if "command" in container:
+    patch[0]["value"] = container["command"]
+print(json.dumps(patch))
+PY
+  patch=$(cat "$ACCEPT_TMP/sandbox-template-restore.json")
+  if kubectl -n control-plane patch sandboxtemplate agent-run --type=json -p "$patch" >/dev/null; then
+    SANDBOX_TEMPLATE_BACKUP=""
+    return 0
+  fi
+  return 1
+}
+
+# wait_pod_log_marker polls a run pod's log until it contains one marker and
+# saves the full log to out. It never prints the log; callers extract only the
+# non-secret markers they assert.
+wait_pod_log_marker() {
+  local pod="$1" marker="$2" out="$3" timeout="${4:-300}"
+  local deadline=$(( $(date +%s) + timeout )) logs=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    logs=$(kubectl -n control-plane logs "$pod" -c agent 2>/dev/null || true)
+    if printf '%s\n' "$logs" | grep -Fq -- "$marker" &&
+      printf '%s\n' "$logs" | grep -Fq -- "agentarch-run: result "; then
+      printf '%s\n' "$logs" >"$out"
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# wait_pod_json waits until a run's pod exists and writes its JSON to out.
+wait_pod_json() {
+  local pod="$1" out="$2" deadline=$(( $(date +%s) + 60 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if kubectl -n control-plane get pod "$pod" -o json >"$out" 2>/dev/null &&
+      jq -e '.metadata.name' "$out" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# run_verify_scenario drives one card through Implement -> Verify against the
+# live verify pod, then asserts the board landing, run read, pod markers, token
+# scope, and verification ledger entry. Arguments: label item commit result
+# destination status.
+run_verify_scenario() {
+  local label="$1" item="$2" commit="$3" want_result="$4" want_column="$5" want_status="$6"
+  local pr_number pr_url
+  if [ "$label" = fail ]; then
+    pr_number=78
+  else
+    pr_number=77
+  fi
+  pr_url="https://github.com/agentarchdev/agentarch/pull/$pr_number"
+  local card_key code impl_run verify_run impl_status verify_pod image
+  local log="$ACCEPT_TMP/verify-$label.log" findings_file="$ACCEPT_TMP/verify-$label-findings.json"
+  local findings_line env_target_run env_target_commit env_target_pr env_commands
+  local script comment mint_check
+  card_key=$(card_workflow_id "$item")
+
+  retire_card "$item"
+  start_card_stub "$item" "verify-$label" || return 1
+
+  # Replace the template command only for this implementer run. The command
+  # prints the same markers a coding wrapper prints, so the platform records a
+  # complete implementing target without touching GitHub or the real board.
+  script="set -eu
+echo 'agentarch-run: result acceptance check 25 synthetic implementer target'
+echo 'agentarch-run: pull-request $pr_url'
+echo 'agentarch-run: base-commit $commit'
+echo 'agentarch-run: head-commit $commit'
+sleep 5"
+  if ! patch_sandbox_template_command "$script"; then
+    fail "$label verify: could not patch SandboxTemplate for the synthetic implementer"
+    return 1
+  fi
+
+  code=$(deliver_move "$item" "Todo" "$VERIFY_IMPLEMENT_COLUMN" "acceptance" "User" "verify-$label-impl")
+  assert_eq "$code" 202 "$label verify: implementer delivery HTTP"
+  stub_move "$VERIFY_IMPLEMENT_COLUMN"
+  if ! wait_card_state "$item" ".runs[\"$VERIFY_IMPLEMENT_COLUMN\"] // empty" 90; then
+    restore_sandbox_template || true
+    fail "$label verify: implementer stage started no run"
+    return 1
+  fi
+  impl_run=$(printf '%s' "$CARD_STATE" | jq -r --arg c "$VERIFY_IMPLEMENT_COLUMN" '.runs[$c]')
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $impl_run"
+  if ! await_run "$impl_run"; then
+    restore_sandbox_template || true
+    return 1
+  fi
+  impl_status=$LAST_STATUS
+  if ! restore_sandbox_template; then
+    fail "$label verify: could not restore SandboxTemplate after the implementer run"
+    return 1
+  fi
+  assert_eq "$impl_status" succeeded "$label verify: implementer run status"
+  assert_eq "$(jq -r '.pull_request.url // empty' "$LAST_BODY")" "$pr_url" "$label verify: implementer run PR URL"
+  assert_eq "$(jq -r '.pull_request.head_commit // empty' "$LAST_BODY")" "$commit" "$label verify: implementer run head commit"
+  assert_eq "$(jq -r '.pull_request.number // empty' "$LAST_BODY")" "$pr_number" "$label verify: implementer run PR number"
+  assert_eq "$(jq -r '.target_run_id // empty' "$LAST_BODY")" "" "$label verify: implementer run has no target"
+  assert_eq "$(board_state | jq -r '.github.token_mints | length')" 0 \
+    "$label verify: shell implementer minted no GitHub token"
+  if ! await_card "$VERIFY_COLUMN" 1; then
+    fail "$label verify: implementer handoff did not land on $VERIFY_COLUMN with one comment"
+    return 1
+  fi
+  pass "$label verify: implementer run $impl_run recorded target commit $commit and handed off to $VERIFY_COLUMN"
+
+  # Deliver into the configured Verify stage from Verify itself. The card is
+  # already there after the implementer handoff, and Verify is not a human
+  # stage, so this starts the verifier without touching the Review gate.
+  code=$(deliver_move "$item" "$VERIFY_COLUMN" "$VERIFY_COLUMN" "acceptance" "User" "verify-$label-start")
+  assert_eq "$code" 202 "$label verify: verify stage delivery HTTP"
+  if ! wait_card_state "$item" ".runs[\"$VERIFY_COLUMN\"] // empty" 90; then
+    fail "$label verify: verify stage started no run"
+    return 1
+  fi
+  verify_run=$(printf '%s' "$CARD_STATE" | jq -r --arg c "$VERIFY_COLUMN" '.runs[$c]')
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $verify_run"
+  verify_pod="run-$verify_run"
+
+  # Capture the live pod spec while it runs: the image must be the digest
+  # pinned in the catalogue, and the target/check environment must carry the
+  # exact commit and catalogue check list.
+  if ! wait_pod_json "$verify_pod" "$ACCEPT_TMP/verify-$label-pod.json"; then
+    fail "$label verify: pod $verify_pod never appeared"
+    return 1
+  fi
+  image=$(jq -r '.spec.containers[0].image // empty' "$ACCEPT_TMP/verify-$label-pod.json")
+  assert_eq "$image" "$VERIFIER_IMAGE" "$label verify: pod image is the catalogue digest pin"
+  env_target_run=$(jq -r '[.spec.containers[0].env[] | select(.name == "AGENTARCH_TARGET_RUN_ID") | .value][0] // empty' "$ACCEPT_TMP/verify-$label-pod.json")
+  env_target_commit=$(jq -r '[.spec.containers[0].env[] | select(.name == "AGENTARCH_TARGET_COMMIT") | .value][0] // empty' "$ACCEPT_TMP/verify-$label-pod.json")
+  env_target_pr=$(jq -r '[.spec.containers[0].env[] | select(.name == "AGENTARCH_TARGET_PR_URL") | .value][0] // empty' "$ACCEPT_TMP/verify-$label-pod.json")
+  env_commands=$(jq -r '[.spec.containers[0].env[] | select(.name == "AGENTARCH_VERIFY_COMMANDS") | .value][0] // empty' "$ACCEPT_TMP/verify-$label-pod.json")
+  assert_eq "$env_target_run" "$impl_run" "$label verify: pod target run env"
+  assert_eq "$env_target_commit" "$commit" "$label verify: pod target commit env"
+  assert_eq "$env_target_pr" "$pr_url" "$label verify: pod target PR env"
+  assert_contains "$env_commands" "go test ./runtimes/verify/entrypoint" "$label verify: pod commands include go test"
+  assert_contains "$env_commands" "bash -n scripts/acceptance/run-slice.sh" "$label verify: pod commands include bash -n"
+  pass "$label verify: live pod runs catalogue verify image $VERIFIER_IMAGE"
+
+  if ! wait_pod_log_marker "$verify_pod" "agentarch-run: verification-$want_result" "$log" 300; then
+    fail "$label verify: pod log never printed verification-$want_result"
+    return 1
+  fi
+  if ! await_run "$verify_run"; then
+    return 1
+  fi
+  assert_eq "$LAST_STATUS" "$want_status" "$label verify: verify run status"
+
+  if [ "$want_result" = pass ]; then
+    assert_eq "$(jq -r '.error // empty' "$LAST_BODY")" "" "$label verify: passing verify run has no error"
+  else
+    assert_contains "$(jq -r '.error // empty' "$LAST_BODY")" "verification failed" "$label verify: failing verify run names verification failed"
+  fi
+  assert_eq "$(jq -r '.target_run_id // empty' "$LAST_BODY")" "$impl_run" "$label verify: run target_run_id"
+  assert_eq "$(jq -r '.target_commit // empty' "$LAST_BODY")" "$commit" "$label verify: run target_commit"
+  assert_eq "$(jq -r '.target_pull_request.url // empty' "$LAST_BODY")" "$pr_url" "$label verify: run target pull request"
+  assert_eq "$(jq -r '.pull_request // empty' "$LAST_BODY")" "" "$label verify: verify run opened no pull request"
+  assert_eq "$(jq -r '.verification.result // empty' "$LAST_BODY")" "$want_result" "$label verify: run verification result"
+
+  # The runner's markers prove the exact checked commit, the catalogue checks,
+  # and an independent model review. A verify pod never prints a pull-request
+  # marker, and its checkout is read-only.
+  assert_contains "$(cat "$log")" "agentarch-run: head-commit $commit" "$label verify: pod checked exact commit"
+  if grep -q '^agentarch-run: pull-request ' "$log"; then
+    fail "$label verify: verify pod printed a pull-request marker"
+    return 1
+  else
+    pass "$label verify: verify pod printed no pull-request marker"
+  fi
+  findings_line=$(grep '^agentarch-run: verification-findings ' "$log" | tail -n 1 | sed 's/^agentarch-run: verification-findings //')
+  if ! printf '%s' "$findings_line" | jq -e . >"$findings_file" 2>/dev/null; then
+    fail "$label verify: pod log findings are not valid JSON"
+    detail "$(printf '%s' "$findings_line" | head -c 300)"
+    return 1
+  fi
+  assert_eq "$(jq -r '.checks | length' "$findings_file")" 2 "$label verify: two catalogue checks reported"
+  assert_contains "$(jq -r '[.checks[].command] | join("\n")' "$findings_file")" \
+    "go test ./runtimes/verify/entrypoint" "$label verify: findings name go test check"
+  assert_contains "$(jq -r '[.checks[].command] | join("\n")' "$findings_file")" \
+    "bash -n scripts/acceptance/run-slice.sh" "$label verify: findings name bash check"
+  if [ -z "$(jq -r '.review // empty' "$findings_file")" ]; then
+    fail "$label verify: model review text is empty"
+    return 1
+  else
+    pass "$label verify: verifier model review returned findings text"
+  fi
+  if [ "$want_result" = pass ]; then
+    assert_eq "$(jq -r '[.checks[] | select(.passed == false)] | length' "$findings_file")" 0 \
+      "$label verify: all checks passed"
+    assert_eq "$(jq -r '.issues | length // 0' "$findings_file")" 0 "$label verify: no verification issues"
+  else
+    if [ "$(jq -r '[.checks[] | select(.passed == false)] | length' "$findings_file")" -ge 1 ]; then
+      pass "$label verify: failing check reported"
+    else
+      fail "$label verify: failing commit produced no failed check"
+    fi
+    if [ "$(jq -r '.issues | length // 0' "$findings_file")" -ge 1 ]; then
+      pass "$label verify: verification issues reported"
+    else
+      fail "$label verify: failing verification reported no issues"
+    fi
+  fi
+
+  # The handoff moves along the stage edges: pass -> Review, fail -> Blocked,
+  # and posts one verify comment naming the verifier identity and exact target.
+  if ! await_card "$want_column" 2; then
+    fail "$label verify: card never reached $want_column with two comments"
+    detail "column=$(board_field '.column') comments=$(board_field '.comments | length')"
+    return 1
+  fi
+  comment=$(board_last_comment)
+  assert_contains "$comment" "- Verification: **$want_result**" "$label verify: handoff comment result"
+  assert_contains "$comment" "$VERIFY_AGENT / deepseek-chat" "$label verify: handoff comment verifier identity"
+  assert_contains "$comment" "$commit" "$label verify: handoff comment target commit"
+  assert_contains "$comment" "$impl_run" "$label verify: handoff comment target run"
+  pass "$label verify: pass/fail handoff landed on $want_column through the stage edge"
+
+  # The verify run minted exactly one read-only repository token. No write
+  # token was minted for the shell implementer, and no REST write reached the
+  # board stub.
+  mint_check=$(board_state | jq -e '
+    (.github.token_mints | length) == 1 and
+    .github.token_mints[0].repositories == ["agentarch"] and
+    .github.token_mints[0].permissions == {"checks":"read","contents":"read","metadata":"read"} and
+    (.github.forbidden | length) == 0 and
+    (.github.pulls | length) == 0 and
+    ([.github.requests[] | select(.method != "GET" and ((.path // "") | startswith("/app/installations/") | not))] | length) == 0
+  ' >/dev/null 2>&1 && echo yes || echo no)
+  assert_eq "$mint_check" yes "$label verify: only a read-only token was minted and no stub GitHub write occurred"
+
+  # The durable ledger entry names both identities, models, images, exact
+  # commit, pull request, result, and bounded findings.
+  code=$(curl -sS -G -o "$ACCEPT_TMP/verify-$label-decisions.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$card_key" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "$label verify: decisions HTTP"
+  local decision
+  decision=$(jq -c --arg r "$verify_run" \
+    '[.entries[] | select(.kind == "verification_recorded" and .run_id == $r)][0]' \
+    "$ACCEPT_TMP/verify-$label-decisions.json")
+  if [ "$decision" = "null" ] || [ -z "$decision" ]; then
+    fail "$label verify: no verification_recorded ledger entry"
+    return 1
+  fi
+  printf '%s' "$decision" >"$ACCEPT_TMP/verify-$label-decision.json"
+  assert_eq "$(jq -r '.card_key' "$ACCEPT_TMP/verify-$label-decision.json")" "$card_key" "$label verify: ledger card key"
+  assert_eq "$(jq -r '.card_item' "$ACCEPT_TMP/verify-$label-decision.json")" "$item" "$label verify: ledger card item"
+  assert_eq "$(jq -r '.source_run_id' "$ACCEPT_TMP/verify-$label-decision.json")" "$impl_run" "$label verify: ledger target run"
+  assert_eq "$(jq -r '.outcome.target_run_id' "$ACCEPT_TMP/verify-$label-decision.json")" "$impl_run" "$label verify: ledger outcome target_run_id"
+  assert_eq "$(jq -r '.outcome.verify_run_id' "$ACCEPT_TMP/verify-$label-decision.json")" "$verify_run" "$label verify: ledger outcome verify_run_id"
+  assert_eq "$(jq -r '.outcome.target_commit' "$ACCEPT_TMP/verify-$label-decision.json")" "$commit" "$label verify: ledger target commit"
+  assert_eq "$(jq -r '.outcome.head_commit' "$ACCEPT_TMP/verify-$label-decision.json")" "$commit" "$label verify: ledger head commit"
+  assert_eq "$(jq -r '.outcome.implementer_model' "$ACCEPT_TMP/verify-$label-decision.json")" "$MODEL" "$label verify: ledger implementer model"
+  assert_eq "$(jq -r '.outcome.implementer_image' "$ACCEPT_TMP/verify-$label-decision.json")" "$IMPLEMENTER_IMAGE" "$label verify: ledger implementer image"
+  assert_eq "$(jq -r '.outcome.verifier_agent' "$ACCEPT_TMP/verify-$label-decision.json")" "$VERIFY_AGENT" "$label verify: ledger verifier agent"
+  assert_eq "$(jq -r '.outcome.verifier_model' "$ACCEPT_TMP/verify-$label-decision.json")" "deepseek-chat" "$label verify: ledger verifier model"
+  assert_eq "$(jq -r '.outcome.verifier_image' "$ACCEPT_TMP/verify-$label-decision.json")" "$VERIFIER_IMAGE" "$label verify: ledger verifier image"
+  assert_eq "$(jq -r '.outcome.result' "$ACCEPT_TMP/verify-$label-decision.json")" "$want_result" "$label verify: ledger result"
+  assert_eq "$(jq -r '.pull_request_url' "$ACCEPT_TMP/verify-$label-decision.json")" "$pr_url" "$label verify: ledger pull request URL"
+  assert_eq "$(jq -r '.pull_request_number' "$ACCEPT_TMP/verify-$label-decision.json")" "$pr_number" "$label verify: ledger pull request number"
+  assert_eq "$(jq -r '.outcome.findings.checks | length' "$ACCEPT_TMP/verify-$label-decision.json")" 2 "$label verify: ledger findings checks"
+  if [ -z "$(jq -r '.outcome.findings.review // empty' "$ACCEPT_TMP/verify-$label-decision.json")" ]; then
+    fail "$label verify: ledger findings review is empty"
+    return 1
+  else
+    pass "$label verify: ledger findings carry the model review"
+  fi
+  pass "$label verify: verification_recorded ledger entry names implementer/verifier models, images, commit, and result $want_result"
+
+  retire_card "$item"
+}
+
+# check_verify_configuration proves the real catalogue verify bundle end to end
+# with live verify pods: a passing commit checks out, runs the catalogue checks,
+# gets a model review, routes to on_success, and records verification_recorded;
+# a failing commit routes to on_failure. It also proves the shared loader
+# refuses a verify stage bound to a non-verify agent.
 check_verify_configuration() {
-  section "Check 25 — verify configuration fixture validation (cluster verify pod skipped: no published digest)"
+  section "Check 25 — live verify pod checks out the pinned commit, runs checks and model review, records verification, and routes pass/fail"
   local root="$ACCEPT_TMP/verify-fixture" bad="$ACCEPT_TMP/verify-fixture-bad"
-  local digest="ghcr.io/agentarchdev/agentarch/verify-runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   local code out
+  IMPLEMENTER_IMAGE=""
+  VERIFIER_IMAGE=""
+  VERIFY_CHECKS_JSON=""
+  {
+    IFS= read -r IMPLEMENTER_IMAGE
+    IFS= read -r VERIFIER_IMAGE
+    IFS= read -r VERIFY_CHECKS_JSON
+  } < <(catalog_bundle_values)
+  if [ -z "$IMPLEMENTER_IMAGE" ] || [ -z "$VERIFIER_IMAGE" ] || [ -z "$VERIFY_CHECKS_JSON" ]; then
+    fail "could not read the stub-shell and verify bundles from factory/catalog.yaml"
+    return 1
+  fi
+  note "catalogue verify image: $VERIFIER_IMAGE"
+  note "catalogue verify checks: $VERIFY_CHECKS_JSON"
+
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
+  ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
+
+  run_verify_scenario pass "$BOARD_VERIFY_PASS_ITEM" "$VERIFY_PASS_COMMIT" pass "$BOARD_SUCCESS_COLUMN" succeeded || return 1
+  run_verify_scenario fail "$BOARD_VERIFY_FAIL_ITEM" "$VERIFY_FAIL_COMMIT" fail "$BOARD_FAILURE_COLUMN" failed || return 1
+
+  # Fixture validation: the repository catalogue's real verify bundle loads,
+  # and the loader rejects a verify stage bound to a non-verify agent.
   rm -rf "$root" "$bad"
   cp -R "$ACCEPT_ROOT/factory" "$root"
-  python3 - "$root/catalog.yaml" "$digest" <<'PY'
-import sys
-path, image = sys.argv[1:3]
-with open(path, encoding="utf-8") as handle:
-    text = handle.read()
-block = f"""  verify:
-    kind: verify
-    image: {image}
-    default_model: deepseek-chat
-    models:
-      - deepseek-flash
-      - deepseek-chat
-    skills:
-      - go-testing
-    checks:
-      - go test ./...
-    max_execution_seconds: 900
-    resources:
-      requests:
-        cpu: 250m
-        memory: 512Mi
-      limits:
-        cpu: "1"
-        memory: 1Gi
-        ephemeral-storage: 2Gi
-"""
-marker = "\nmodels:"
-if marker not in text:
-    raise SystemExit("catalog.yaml has no models section")
-index = text.index(marker)
-with open(path, "w", encoding="utf-8") as handle:
-    handle.write(text[:index] + "\n" + block + text[index:])
-PY
-  cat >"$root/ws-acceptance/runtime.yaml" <<EOF
-images:
-  verify: $digest
+  cat >"$root/ws-acceptance/runtime.yaml" <<'EOF'
 compute:
   mode: ephemeral
 EOF
@@ -5629,9 +6028,9 @@ EOF
   code=0
   out=$("$FACTORYCTL_BIN" validate --source "$root" --allowed-registries ghcr.io 2>&1) || code=$?
   if [ "$code" -eq 0 ]; then
-    pass "verify fixture validates with a verify bundle, agent, stage, edges, and digest pin"
+    pass "verify fixture validates against the shipped verify bundle, agent, stage, edges, and digest pin"
   else
-    fail "verify fixture did not validate"
+    fail "verify fixture did not validate against the shipped bundle"
     detail "$(printf '%s' "$out" | head -c 500)"
     return 1
   fi
@@ -5659,10 +6058,8 @@ PY
   assert_contains "$out" "squad.yaml" "verify binding error file"
   assert_contains "$out" "not a verify bundle" "verify binding error reason"
   note "verify binding error: $(printf '%s' "$out" | head -n 1)"
-  note "cluster verify pod run skipped: no digest-pinned verify image is published in factory/catalog.yaml; this fixture uses a clearly fake test digest and never starts a pod"
 }
 
-preflight || finish
 preflight || finish
 if ! check_create; then
   finish

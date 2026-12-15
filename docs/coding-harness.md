@@ -78,7 +78,7 @@ visibility, pull the pinned digest from a machine with no prior login to prove
 the run pod's path:
 
 ```sh
-docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:bcd95b8e2b9a59bfbec9dac23a344e5b27d57de86cf148b722319cc4d461ddfe
+docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:73653a485c260abde2c60e6fc3079a0d42da1544d1d101250bb638b02c331403
 ```
 
 If that answers `unauthorized`, the run pod cannot pull it either.

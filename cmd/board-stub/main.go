@@ -92,6 +92,10 @@ var options = []option{
 	// run carries a stage and role without changing the shell stages checks
 	// 12-15 depend on. No other delivery in the script uses it.
 	{ID: "OPT_coding", Name: "Coding"},
+	// Check 25 drives an implement/verify pair on the same stub card without
+	// changing the shell or coding stages checks 12-19 depend on.
+	{ID: "OPT_implement", Name: "Implement"},
+	{ID: "OPT_verify", Name: "Verify"},
 }
 
 // newState starts the stub with one card. The item id is a parameter so the
@@ -583,7 +587,10 @@ func handleCreateIssue(logger *slog.Logger, st *state, w http.ResponseWriter, ra
 	st.nextIssueNumber++
 	number := st.nextIssueNumber
 	child := &childIssue{
-		ID:     fmt.Sprintf("I_child_%d", number),
+		// The durable card_issues mapping keys on the issue node id, and the
+		// stub restarts per card with its own counter. Include the card item so
+		// two cards' first children cannot share a node id.
+		ID:     fmt.Sprintf("I_child_%s_%d", strings.TrimPrefix(st.item, "PVTI_"), number),
 		Number: number,
 		Title:  vars.Input.Title,
 		Body:   vars.Input.Body,

@@ -17,7 +17,7 @@ migration Job, which overrides the command.
 ghcr.io/agentarchdev/agentarch/factoryctl
 ```
 
-- `:0.1.0`, `:0.1.1`, `:0.2.0`, ...: one tag per `v*` release tag.
+- `:0.1.0`, `:0.1.1`, `:0.2.0`, `:0.3.0`, ...: one tag per `v*` release tag.
 - `:latest`: the newest release.
 - `linux/amd64` and `linux/arm64`.
 
@@ -25,7 +25,7 @@ Each release records the manifest digest in its GitHub release notes. Resolve
 it yourself with:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/agentarchdev/agentarch/factoryctl:0.2.0
+docker buildx imagetools inspect ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0
 ```
 
 The digest line it prints is what a configuration repository should pin; see
@@ -39,7 +39,7 @@ From the root of the configuration repository (the directory holding
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl:0.2.0 \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0 \
   validate --source /config
 ```
 
@@ -80,7 +80,7 @@ whose runtime images come from `ghcr.io` and `docker.io`:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl:0.2.0 \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0 \
   validate --source /config \
     --policy-max-timeout-seconds 7200 \
     --policy-max-budget-usd 10 \
@@ -103,7 +103,7 @@ Kubernetes client. It is useful to see a tree's snapshot versions in review:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl:0.2.0 \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0 \
   sync --dry-run --source /config --workspaces agentarch
 ```
 
@@ -120,7 +120,7 @@ against exactly the loader that will publish the tree:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:138204537fcb0d4c50af8f4ed1482581aff4610e36e3f2b5771d1327846a448f \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd \
   validate --source /config
 ```
 
@@ -142,7 +142,7 @@ jobs:
     with:
       source-path: .
       # Pin the release the platform publishes with.
-      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:138204537fcb0d4c50af8f4ed1482581aff4610e36e3f2b5771d1327846a448f
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd
 ```
 
 Inputs map to the flags above: `policy-max-timeout-seconds`,
@@ -161,7 +161,7 @@ anonymously. Package visibility is a setting on the package, not a property of
 the source repository, so check it if a pull asks for credentials:
 
 ```sh
-docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.2.0
+docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0
 ```
 
 On a machine without a prior `docker login`, that command succeeds only when
@@ -176,7 +176,7 @@ the package is public. If it fails with `unauthorized` or `denied`:
 
    ```sh
    echo "$TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
-   docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.2.0
+   docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0
    ```
 
    In GitHub Actions, `docker/login-action` with that token does the same; the
@@ -187,8 +187,8 @@ the package is public. If it fails with `unauthorized` or `denied`:
 
    ```sh
    docker buildx imagetools create \
-     --tag registry.example.com/agentarch/factoryctl:0.2.0 \
-     ghcr.io/agentarchdev/agentarch/factoryctl:0.2.0
+     --tag registry.example.com/agentarch/factoryctl:0.3.0 \
+     ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0
    ```
 
 4. **Build it from the platform checkout.** The image is two stages and needs

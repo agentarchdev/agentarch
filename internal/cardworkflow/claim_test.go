@@ -32,6 +32,7 @@ type scriptedClaims struct {
 	prLinks     int
 	releaseKeys []string
 	requesters  []cardclaim.Requester
+	verifyReqs  []cardclaim.VerifyRequest
 }
 
 func (f *scriptedClaims) note(s string) {
@@ -92,6 +93,7 @@ func (f *scriptedClaims) Verify(_ context.Context, req cardclaim.VerifyRequest) 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.verifies++
+	f.verifyReqs = append(f.verifyReqs, req)
 	f.note("verify")
 	if req.FencingToken <= 0 {
 		return cardclaim.Claim{}, cardclaim.ErrInvalid
@@ -312,6 +314,34 @@ func TestStaleTokenRefusesBoardWriteAndRunCreate(t *testing.T) {
 	}
 }
 
+func TestChildStartRunVerifiesParentClaim(t *testing.T) {
+	claims := &scriptedClaims{}
+	creator := &fakeCreator{}
+	acts := &Activities{Creator: creator, Claims: claims}
+	parent := CardRef{Workspace: "ws", Project: "7", Item: "PVTI_parent"}
+	child := CardRef{Workspace: "ws", Project: "7", Item: "PVTI_child"}
+	if _, err := acts.StartRun(context.Background(), StartRunRequest{
+		Card: child, Stage: "Todo", Role: "writer", Agent: "coder",
+		ClaimID: parent.Key(), CardKey: parent.Key(), FencingToken: 7,
+		Parent: parent.Key(), TaskKey: "impl",
+	}); err != nil {
+		t.Fatalf("StartRun for a child card under the parent claim: %v", err)
+	}
+	if len(claims.verifyReqs) != 1 {
+		t.Fatalf("verify calls = %d, want 1", len(claims.verifyReqs))
+	}
+	req := claims.verifyReqs[0]
+	if req.CardKey != parent.Key() || req.ClaimID != parent.Key() {
+		t.Fatalf("verify request = %+v, want the parent card key and claim id", req)
+	}
+	if req.Holder == nil || req.Holder.Kind != "card" || req.Holder.ID != parent.Key() {
+		t.Fatalf("verify holder = %+v, want the parent card holder", req.Holder)
+	}
+	if creator.count() != 1 {
+		t.Fatalf("run creates = %d, want 1", creator.count())
+	}
+}
+
 func TestLinkIssueRecordedOnFirstClaimFromContentNode(t *testing.T) {
 	claims := &scriptedClaims{}
 	acts := &Activities{
@@ -332,12 +362,12 @@ func TestDecisionActivityRefusesStaleToken(t *testing.T) {
 	claims := &scriptedClaims{stale: true}
 	decisions := &recordingDecisions{}
 	acts := &Activities{Claims: claims, Decisions: decisions}
-	err := acts.RecordDecision(context.Background(), RecordDecisionRequest{
+	err := acts.RecordCardDecision(context.Background(), RecordDecisionRequest{
 		ID: "x", Kind: "gate_refused", Card: CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"},
 		CardKey: "card-ws-7-PVTI_1", FencingToken: 7,
 	})
 	if err == nil {
-		t.Fatal("RecordDecision with stale token succeeded")
+		t.Fatal("RecordCardDecision with stale token succeeded")
 	}
 	if len(decisions.entries) != 0 {
 		t.Fatalf("decisions written = %d, want none", len(decisions.entries))
@@ -490,12 +520,12 @@ func TestClaimFencedWithNonZeroSentinelWhenLeaseMissing(t *testing.T) {
 	}
 	decisions := &recordingDecisions{}
 	acts := &Activities{Claims: &scriptedClaims{}, Decisions: decisions}
-	err := acts.RecordDecision(context.Background(), RecordDecisionRequest{
+	err := acts.RecordCardDecision(context.Background(), RecordDecisionRequest{
 		ID: "gate_refused:test", Kind: "gate_refused", Card: in.Card,
 		CardKey: in.Card.Key(), FencingToken: token,
 	})
 	if err == nil || !strings.Contains(err.Error(), "ClaimStale") {
-		t.Fatalf("RecordDecision with sentinel token error = %v, want ClaimStale", err)
+		t.Fatalf("RecordCardDecision with sentinel token error = %v, want ClaimStale", err)
 	}
 	if len(decisions.entries) != 0 {
 		t.Fatalf("decisions written = %d, want none without a lease", len(decisions.entries))
