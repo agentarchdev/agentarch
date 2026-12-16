@@ -44,43 +44,55 @@ Use `deploy/` (or the published OCI chart) for every install.
    control-plane image (`ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`,
    tag `0.2.0`, built from `dda4e17`); keep that digest unless you build or
    mirror your own image.
-3. Install or upgrade in one pass. **Chart `0.2.1` has not been published
-   yet.** The published `0.2.0` chart predates the migration-hook fix and is
-   not safe for fresh production installs. Until `0.2.1` is published from
-   merged `main`, install from the chart checkout:
+3. Install or upgrade in one pass. Prefer the immutable OCI chart digest:
 
 ```sh
-helm upgrade --install agentarch deploy \
+helm upgrade --install agentarch \
+  oci://ghcr.io/agentarchdev/charts/agentarch@sha256:e3b9912b113eac20bfa4f663fe39a6d3f2dd579b97d35eb9530674d8d5bcadc9 \
   --namespace agentarch --create-namespace \
   -f values-production.yaml
 ```
 
-After `0.2.1` publication, use its immutable OCI digest recorded in
-[Published artifacts](#published-artifacts) (do not use the `0.2.0` chart for
-a fresh install). The same checkout command works for a local chart after
-editing the example. No Makefile targets, host-run processes, tunnel or
-out-of-band Gateway API steps are needed for a production install. `NOTES.txt`
-prints the resulting endpoints and the Secret key names needed for enabled
-features, never their values.
+The same chart version `0.2.1` can be selected by tag, though a digest does
+not change if a tag is ever overwritten:
+
+```sh
+helm upgrade --install agentarch \
+  oci://ghcr.io/agentarchdev/charts/agentarch \
+  --version 0.2.1 \
+  --namespace agentarch --create-namespace \
+  -f values-production.yaml
+```
+
+For a chart checkout, replace the OCI reference with `deploy`:
+
+```sh
+helm upgrade --install agentarch deploy \
+  --namespace agentarch --create-namespace \
+  -f deploy/values-production.example.yaml
+```
+
+The same command works for a local chart after editing the example. No
+Makefile targets, host-run processes, tunnel or out-of-band Gateway API steps
+are needed for a production install. `NOTES.txt` prints the resulting endpoints
+and the Secret key names needed for enabled features, never their values.
 
 ### Published artifacts
 
 | Artifact | Published reference | Source |
 | --- | --- | --- |
-| Chart OCI `agentarch` 0.2.0 (published, superseded; not safe for fresh installs) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154` (tag `0.2.0`) | `publish-chart.yml` run [49830093857](https://github.com/agentarchdev/agentarch/actions/runs/49830093857) on `dda4e17`; predates the migration-hook fix |
-| Chart OCI `agentarch` 0.2.1 (pending publication) | Digest and tag will be recorded after `publish-chart.yml` runs from merged `main` | `deploy/Chart.yaml` version `0.2.1` |
+| Chart OCI `agentarch` 0.2.1 | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:e3b9912b113eac20bfa4f663fe39a6d3f2dd579b97d35eb9530674d8d5bcadc9` (tag `0.2.1`) | `publish-chart.yml` run [49851792201](https://github.com/agentarchdev/agentarch/actions/runs/49851792201) on `38e99ef`; includes the migration-hook fix |
 | Control-plane image 0.2.0 | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c` (tag `0.2.0`) | `control-plane-image.yml` run [49830086757](https://github.com/agentarchdev/agentarch/actions/runs/49830086757) on `dda4e17`; verified `linux/amd64` + `linux/arm64`, user `nonroot:nonroot`, entrypoint `/control-plane` |
 
 The published control-plane image is public and pulls anonymously from GHCR;
-`helm pull oci://ghcr.io/agentarchdev/charts/agentarch --version 0.2.0` also
-succeeds anonymously, but that chart predates the migration-hook fix and must
-not be used for fresh installs. The image digest is pinned in
-`values-production.example.yaml`. The chart `0.2.1` source will be published
-from merged `main` and this table updated with its digest before installation
-by digest is recommended. The example snapshot was taken at the `0.2.0`
-publication time; use the pinned example from the repository at the release
-commit (or set `control-plane.image.digest` explicitly in your own values
-file).
+`helm pull oci://ghcr.io/agentarchdev/charts/agentarch --version 0.2.1` also
+succeeds anonymously. The chart is installed by digest above; the image digest
+is pinned in `values-production.example.yaml`. The chart `0.2.1` package was
+published from the merged `main` commit `38e99ef`; the control-plane image was
+built from the merged `main` commit `dda4e17`. The chart package's bundled
+example snapshot is from publication time; use the pinned example from the
+repository at the release commit (or set `control-plane.image.digest`
+explicitly in your own values file).
 
 ## Secret contract
 
@@ -546,7 +558,7 @@ Platform-owned images are digest-pinned in `values.yaml` /
 | Image | Reference / source |
 | --- | --- |
 | control-plane | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c` (v0.2.0, built by `control-plane-image.yml` from `dda4e17`, run `49830086757`) |
-| chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154` (0.2.0, built by `publish-chart.yml` from `dda4e17`, run `49830093857`; superseded and not safe for fresh installs, `0.2.1` publication pending) |
+| chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:e3b9912b113eac20bfa4f663fe39a6d3f2dd579b97d35eb9530674d8d5bcadc9` (0.2.1, built by `publish-chart.yml` from `38e99ef`, run `49851792201`) |
 | factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7` (v0.3.1, built by `publish-factoryctl.yml` from `df13140`; `/migrate` embeds migrations 0001–0004) |
 | egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d` — built by `egress-proxy-image.yml` |
 | git-sync | `registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0` |
@@ -620,11 +632,9 @@ prefer digests for production.
 - The control-plane image (`0.2.0`, multi-arch `linux/amd64`/`linux/arm64`,
   `nonroot`, entrypoint `/control-plane`) is published by
   `.github/workflows/control-plane-image.yml` and pinned by digest in
-  `values-production.example.yaml`; the `agentarch` chart `0.2.0` is published
-  as an OCI artifact by `.github/workflows/publish-chart.yml` but predates the
-  migration-hook fix and must not be used for fresh installs. Chart `0.2.1`
-  source is in this tree and awaits publication from merged `main`. What
-  remains instance-specific: the pre-created Secret
+  `values-production.example.yaml`; the `agentarch` chart `0.2.1` is published
+  as an OCI artifact by `.github/workflows/publish-chart.yml` and can be
+  installed by digest. What remains instance-specific: the pre-created Secret
   contents, external PostgreSQL/Temporal/LiteLLM/gateway/OTLP endpoints and
   credentials, OIDC issuer/audience, run egress CIDRs/hostnames, private-registry
   mirror and pull secrets, TLS certificate/Secret, factory Git repository and

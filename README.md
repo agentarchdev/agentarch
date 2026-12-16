@@ -217,28 +217,28 @@ Upgrading an existing install or runtime image from the old name? The
 - The control-plane API and worker are parent-chart workloads. The
   `control-plane-image.yml` workflow builds and publishes the multi-arch
   control-plane image on `control-plane-v*` tags or manual dispatch. Release
-  `0.2.0` is published from main `dda4e17`: the control-plane image digest is
+  `0.2.0` of the control-plane image is published from main `dda4e17`: the
+  image digest is
   `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`
-  (workflow run `49830086757`), pinned in `deploy/values-production.example.yaml`,
-  and the chart is published as
-  `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154`
-  (version `0.2.0`, workflow run `49830093857`). That published `0.2.0` chart
-  predates the migration-hook fix and is not safe for fresh production
-  installs. `deploy/Chart.yaml` is bumped to `0.2.1`; its OCI digest and
-  published-chart install command will be recorded in
-  [deploy/README.md](deploy/README.md#published-artifacts) after it is published
-  from merged `main`. Until then, install from the chart checkout:
+  (workflow run `49830086757`), pinned in `deploy/values-production.example.yaml`.
+  The chart is published as
+  `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:e3b9912b113eac20bfa4f663fe39a6d3f2dd579b97d35eb9530674d8d5bcadc9`
+  (version `0.2.1`, `publish-chart.yml` workflow run `49851792201` on main
+  `38e99ef`, including the migration-hook fix). Install the chart by digest:
 
   ```sh
-  helm upgrade --install agentarch deploy \
+  helm upgrade --install agentarch \
+    oci://ghcr.io/agentarchdev/charts/agentarch@sha256:e3b9912b113eac20bfa4f663fe39a6d3f2dd579b97d35eb9530674d8d5bcadc9 \
     --namespace agentarch --create-namespace \
     -f values-production.yaml
   ```
 
   See [deploy/README.md](deploy/README.md#published-artifacts) for what is
-  pinned and what remains instance-specific. The local profile disables the
-  control-plane workload (`control-plane.enabled=false`) and runs the control
-  plane as a host process.
+  pinned and what remains instance-specific. The chart package's bundled
+  example snapshot is from publication time; use the pinned example from the
+  repository at the release commit (or set `control-plane.image.digest`
+  explicitly). The local profile disables the control-plane workload
+  (`control-plane.enabled=false`) and runs the control plane as a host process.
 - `cmd/meta-agent` is a liveness and version stub. The meta-agent
   self-improvement loop described in the root design documents is design, not
   implementation; the shipped lesson loop is separate and described above.

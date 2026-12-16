@@ -2,18 +2,16 @@
 # AgentArch production-core values example
 # ==============================================================================
 # Copy this file to values-production.yaml, replace every example endpoint,
-# Secret name, host and CIDR with your environment's values.
+# Secret name, host and CIDR with your environment's values, then install the
+# published chart by its immutable OCI digest (or --version 0.2.1):
 #
-# The published OCI chart 0.2.0 predates the migration-hook fix and is not safe
-# for fresh production installs. Chart 0.2.1 is in this tree and awaits
-# publication from merged main; until its OCI digest is recorded in
-# deploy/README.md, install from the chart checkout:
-#
-#   helm upgrade --install agentarch deploy \
+#   helm upgrade --install agentarch \
+#     oci://ghcr.io/agentarchdev/charts/agentarch@sha256:e3b9912b113eac20bfa4f663fe39a6d3f2dd579b97d35eb9530674d8d5bcadc9 \
 #     --namespace agentarch --create-namespace \
 #     -f values-production.yaml
 #
-# After 0.2.1 is published, install by its immutable OCI digest instead.
+# The chart package's bundled example snapshot is from publication time; use
+# this pinned example from the repository at the release commit.
 #
 # The control-plane image below is digest-pinned to the published multi-arch
 # release built from main dda4e17. Keep the digest unless you build or mirror

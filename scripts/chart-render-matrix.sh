@@ -64,6 +64,19 @@ helm lint deploy -f "$prod" >/dev/null
 helm lint deploy -f "$local" >/dev/null
 pass "helm lint production example and local profile"
 
+# The published chart version/digest and the documented install pins must stay
+# in sync with the release artifacts.
+python3 - <<'PY'
+import pathlib, yaml
+chart = yaml.safe_load(pathlib.Path("deploy/Chart.yaml").read_text())
+assert chart["version"] == "0.2.1", f"deploy/Chart.yaml version is {chart['version']!r}, want '0.2.1'"
+digest = "sha256:e3b9912b113eac20bfa4f663fe39a6d3f2dd579b97d35eb9530674d8d5bcadc9"
+for path in ("README.md", "deploy/README.md", "deploy/values-production.example.yaml"):
+    text = pathlib.Path(path).read_text()
+    assert digest in text, f"{path} does not pin the published chart 0.2.1 digest {digest}"
+PY
+pass "published chart 0.2.1 version and digest pins"
+
 if helm template agentarch deploy >"$tmp/default.yaml" 2>"$tmp/default.err"; then
   fail "bare production defaults rendered without required production values"
 fi
