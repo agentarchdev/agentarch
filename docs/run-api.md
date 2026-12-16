@@ -114,9 +114,10 @@ terminal or already running, and `422` for a malformed body. The workflow
 ignores the signal when the workspace has no gate.
 
 When the caller authenticated with OIDC/JWT, the approval signal carries the
-verified principal: the run records `approved_by` from the identity's login
-(falling back to its stable subject) and the decision ledger appends an
-`approval_recorded` entry with the approver's actor fields. The dev bearer
+verified principal: the run records `approved_by` from the identity's stable
+subject (`sub`) and the decision ledger appends an `approval_recorded` entry
+with the approver's actor fields. Provider-asserted login, email, and display
+claims do not override the stable subject for `approved_by`. The dev bearer
 token has no subject, so in the dev profile any holder can approve and the run
 records no approver. This is separate from a card gate, which reads the account
 from the board's delivery and records it (see "Card attempt and approval").
@@ -146,7 +147,13 @@ The same read carries the run's ownership and execution facts:
   `resolution: non_user_actor`), or an OIDC-authenticated API caller
   (`kind: user`, the stable `sub` as `id`, the display/login `login`,
   `actor_type: user`, `resolution: oidc`, and the optional `email` and
-  `display_name` claims).
+  `display_name` claims). `login` trusts the provider's `preferred_username`
+  claim when present; otherwise it uses the `email` claim only when
+  `email_verified` is `true`, and otherwise the stable `sub`. An unverified
+  email is retained in `email` but never becomes `login`, ledger `actor_login`,
+  or `approved_by`. The stable `sub` in `id` / ledger `actor_id` is the
+  authoritative audit identity; operators must trust their provider's
+  ownership of `preferred_username` and display claims.
 - `parent`, `stage`, `role`, `claim_id` and `attempt` identify the card and
   position a card-started run serves; they are empty on a direct API create.
 - `compute` is the resolved `runtime.yaml` compute mode pinned at create. It is
@@ -169,14 +176,16 @@ card's life it sits:
 - `attempt` is the card attempt the run serves. The first round of work is 1 and
   every accepted rework adds one, so two runs of the same stage are told apart by
   their attempt rather than by their start time.
-- `approved_by` is the login the board reported for the move that took the card
-  out of a human gate, when a gate unlocked the run. It is the board's answer,
-  not a verified platform identity, and a gate whose `approvers` list is empty
-  records whoever the provider called a `User`. A run no gate unlocked omits it,
-  and so does a run created directly through the API.
+- `approved_by` on a card-started run is the login the board reported for the
+  move that took the card out of a human gate, when a gate unlocked the run. It
+  is the board's answer, not a verified platform identity, and a gate whose
+  `approvers` list is empty records whoever the provider called a `User`. A
+  card run no gate unlocked omits it.
 
 Both fields come from the card's own delivery and are never accepted on the
-create body. A run created directly through the API has neither.
+create body. A run created directly through the API has no card attempt; an
+OIDC-authenticated API approval records the stable subject in `approved_by`
+(see "Approval"), and a direct run that crossed no approval has neither.
 
 ## Card claims, questions, and verification
 
@@ -1152,13 +1161,19 @@ bearer JWTs: it fetches the provider's JWKS from `OIDC_JWKS_URL` or discovers
 it at `<OIDC_ISSUER>/.well-known/openid-configuration`, validates the
 signature (RS256/384/512, PS256/384/512, ES256/384/512, EdDSA), `exp`, `nbf`,
 issuer, audience, and non-empty `sub`, caches keys, and refreshes on an unknown
-`kid` with a bounded minimum refresh interval. Verified identity maps to
-`requested_by`, API approval `approved_by`, and ledger actor fields; a token
-that is missing, malformed, expired, not yet valid, has the wrong issuer,
-audience, or signature, or names an unknown key answers `401`. Tokens are
-never logged. A client-supplied identity field on a create or approval body is
-an unknown field and is rejected (`422`), so it cannot override the verified
-subject.
+`kid` with a bounded minimum refresh interval. Discovery/JWKS fetches serve
+cached keys while a refresh is in flight, coalesce concurrent unknown-key
+refreshes, and follow only a few same-origin redirects. The issuer is compared
+exactly against the configured value; discovery must report that exact issuer.
+In production `OIDC_ISSUER`, `OIDC_JWKS_URL`, and the discovered `jwks_uri`
+must use `https`. Verified identity maps to `requested_by`, API approval
+`approved_by`, and ledger actor fields; the stable `sub` is the authoritative
+id/actor_id and API approval `approved_by`, and an unverified `email` claim is
+never used for `login`, `actor_login`, or `approved_by`. A token that is
+missing, malformed, expired, not yet valid, has the wrong issuer, audience, or
+signature, or names an unknown key answers `401`. Tokens are never logged. A
+client-supplied identity field on a create or approval body is an unknown field
+and is rejected (`422`), so it cannot override the verified subject.
 
 The control plane reads:
 
@@ -1206,9 +1221,9 @@ The control plane reads:
 | `MIGRATION_DATABASE_URL` | empty | Owner/admin Postgres URL used by `cmd/migrate` and the Helm migrate hook, read from Secret key `migrationDatabaseUrl`. The control plane itself does not run migrations. |
 | `DATABASE_RUNTIME_ROLE` | `agentarch_runtime` | Runtime role the migrator grants `SELECT`/`INSERT` on `decisions` and claim-table privileges. Chart key `control-plane.database.runtimeRole`. |
 | `AUTH_MODE` | `dev` outside production | User authentication mode: `dev` or `oidc`. Optional outside production; `AGENTARCH_ENV=production` requires `oidc` and fails startup when missing or `dev`. |
-| `OIDC_ISSUER` | empty | OIDC issuer URL, required when `AUTH_MODE=oidc`. The token's `iss` must match it and discovery must report the same issuer. |
-| `OIDC_AUDIENCE` | empty | OIDC audience, required when `AUTH_MODE=oidc`. The token's `aud` must include it. |
-| `OIDC_JWKS_URL` | empty | Optional explicit JWKS URL. Empty discovers `jwks_uri` from `<OIDC_ISSUER>/.well-known/openid-configuration`. |
+| `OIDC_ISSUER` | empty | OIDC issuer URL, required when `AUTH_MODE=oidc`. The token's `iss` must match it exactly and discovery must report the same exact issuer. Must use `https` in production. Validation errors never echo the value. |
+| `OIDC_AUDIENCE` | empty | OIDC audience, required when `AUTH_MODE=oidc`. The token's `aud` must include it. Validation errors never echo the value. |
+| `OIDC_JWKS_URL` | empty | Optional explicit JWKS URL. Empty discovers `jwks_uri` from `<OIDC_ISSUER>/.well-known/openid-configuration`. Must use `https` in production; validation errors never echo the value. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | empty | Dev-only bearer for user-facing routes, read from Secret key `devAuthToken`. Empty rejects every user-facing request. Refused in production and when `AUTH_MODE=oidc`. |
 | `INTERNAL_SERVICE_TOKEN` | empty | Bearer for the internal revoke route, read from Secret key `internalToken`. |
 

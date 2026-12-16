@@ -749,8 +749,20 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			return view, nil
 		}
 		if outcome.Decided {
-			if outcome.Decision == runs.ApprovalApprove && outcome.ApprovedBy != "" {
-				view.Run.ApprovedBy = outcome.ApprovedBy
+			if outcome.Decision == runs.ApprovalApprove {
+				// The stable subject is the authoritative approver identity.
+				// Fall back to a supplied login only for principals with no
+				// stable id, such as older signals.
+				approvedBy := outcome.ApprovedBy
+				if !outcome.Approver.IsZero() {
+					approvedBy = outcome.Approver.ID
+					if approvedBy == "" {
+						approvedBy = outcome.Approver.Login
+					}
+				}
+				if approvedBy != "" {
+					view.Run.ApprovedBy = approvedBy
+				}
 			}
 			recordApprovalDecision(ctx, in, outcome)
 		}
@@ -1274,9 +1286,10 @@ func (s *Starter) ApproveAs(
 	}
 	approvedBy := ""
 	if !approver.IsZero() {
-		approvedBy = approver.Login
+		// Prefer the stable subject over provider-asserted display claims.
+		approvedBy = approver.ID
 		if approvedBy == "" {
-			approvedBy = approver.ID
+			approvedBy = approver.Login
 		}
 	}
 	err := s.client.SignalWorkflow(ctx, runID, "", runs.ApprovalSignalName, ApprovalSignal{

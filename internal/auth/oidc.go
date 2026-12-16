@@ -47,20 +47,27 @@ const (
 	maxDisplayRunes    = 128
 	maxEmailRunes      = 254
 	minRSABits         = 2048
+	maxOIDCRedirects   = 3
 )
 
 // OIDCConfig configures an OIDC/JWT verifier.
 type OIDCConfig struct {
-	// Issuer is the exact OIDC issuer URL; tokens must carry it as iss.
+	// Issuer is the OIDC issuer URL. It is normalized once here (surrounding
+	// whitespace and trailing slashes removed), then compared byte-for-byte
+	// with the token iss and the discovery document issuer.
 	Issuer string
 	// Audience is the audience every token must include.
 	Audience string
 	// JWKSURL is an optional explicit JWKS endpoint. When empty the verifier
 	// discovers jwks_uri from <Issuer>/.well-known/openid-configuration.
 	JWKSURL string
+	// RequireHTTPS requires https for the issuer, explicit JWKS URL, and
+	// discovered jwks_uri. Production configuration sets it.
+	RequireHTTPS bool
 
 	// HTTPClient fetches discovery and JWKS documents. Nil uses a client with
-	// a 10 second timeout.
+	// a 10 second timeout. Redirects are restricted to the original origin
+	// and a small number of hops regardless of the supplied client.
 	HTTPClient *http.Client
 	// Now returns the current time. Nil uses time.Now.
 	Now func() time.Time
@@ -77,9 +84,11 @@ type OIDCConfig struct {
 }
 
 // OIDCVerifier verifies bearer JWTs issued by an OIDC provider. It validates
-// the signature against the provider's JWKS, then expiry, nbf, issuer,
+// the signature against the provider's JWKS, then expiry, nbf, exact issuer,
 // audience, and a stable subject, and maps the identity to a platform
-// principal. It never logs or includes the token in an error.
+// principal. Provider I/O runs outside the cache lock, redirects are limited
+// to the original origin, and the issuer/JWKS can require HTTPS. It never logs
+// or includes the token in an error.
 type OIDCVerifier struct {
 	issuer          string
 	audience        string
@@ -89,6 +98,7 @@ type OIDCVerifier struct {
 	cacheTTL        time.Duration
 	refreshInterval time.Duration
 	clockSkew       time.Duration
+	requireHTTPS    bool
 
 	mu                sync.Mutex
 	discoveredJWKSURI string
@@ -96,6 +106,9 @@ type OIDCVerifier struct {
 	keys              []jwkKey
 	keysAt            time.Time
 	lastRefresh       time.Time
+	refreshing        bool
+	refreshDone       chan struct{}
+	lastRefreshErr    error
 }
 
 var (
@@ -114,7 +127,7 @@ type IdentityVerifier interface {
 // not contact the provider; discovery and JWKS are fetched lazily on the first
 // request and refreshed when the cache expires or an unknown key id arrives.
 func NewOIDC(cfg OIDCConfig) (*OIDCVerifier, error) {
-	issuer, err := normalizeIssuerURL(cfg.Issuer)
+	issuer, err := normalizeIssuerURL(cfg.Issuer, cfg.RequireHTTPS)
 	if err != nil {
 		return nil, fmt.Errorf("auth: invalid OIDC issuer: %w", err)
 	}
@@ -127,13 +140,26 @@ func NewOIDC(cfg OIDCConfig) (*OIDCVerifier, error) {
 	}
 	jwksURL := strings.TrimSpace(cfg.JWKSURL)
 	if jwksURL != "" {
-		if err := validateHTTPURL(jwksURL); err != nil {
+		if err := validateHTTPURL(jwksURL, cfg.RequireHTTPS); err != nil {
 			return nil, fmt.Errorf("auth: invalid OIDC JWKS URL: %w", err)
 		}
 	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
+	} else {
+		cloned := *client
+		client = &cloned
+	}
+	priorCheckRedirect := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := checkProviderRedirect(req, via, maxOIDCRedirects); err != nil {
+			return err
+		}
+		if priorCheckRedirect != nil {
+			return priorCheckRedirect(req, via)
+		}
+		return nil
 	}
 	now := cfg.Now
 	if now == nil {
@@ -163,6 +189,7 @@ func NewOIDC(cfg OIDCConfig) (*OIDCVerifier, error) {
 		cacheTTL:        cacheTTL,
 		refreshInterval: refreshInterval,
 		clockSkew:       skew,
+		requireHTTPS:    cfg.RequireHTTPS,
 	}, nil
 }
 
@@ -284,7 +311,7 @@ func (v *OIDCVerifier) principalFromClaims(payload []byte) (principal.Principal,
 	}
 
 	iss, ok := claims["iss"].(string)
-	if !ok || normalizeIssuerString(iss) != v.issuer {
+	if !ok || iss != v.issuer {
 		return principal.Principal{}, unauthorized("issuer mismatch")
 	}
 	if !audienceMatches(claims["aud"], v.audience) {
@@ -313,7 +340,15 @@ func (v *OIDCVerifier) principalFromClaims(payload []byte) (principal.Principal,
 		return principal.Principal{}, unauthorized("missing or invalid subject")
 	}
 
+	// Attribution trust boundary: sub is the stable identity and is always
+	// the authoritative id/actor_id. preferred_username, name, and email are
+	// provider-asserted display claims. An email becomes login only when the
+	// provider explicitly marks it verified; an unverified email is retained
+	// in email but never becomes login, actor_login, or approved_by.
+	// preferred_username is used as login when present, so operators must
+	// trust how their provider assigns that claim.
 	email := cleanClaimString(claims["email"], maxEmailRunes)
+	emailVerified, _ := claims["email_verified"].(bool)
 	preferred := cleanClaimString(claims["preferred_username"], maxLoginRunes)
 	display := cleanClaimString(claims["name"], maxDisplayRunes)
 	if display == "" {
@@ -325,11 +360,8 @@ func (v *OIDCVerifier) principalFromClaims(payload []byte) (principal.Principal,
 		}
 	}
 	login := preferred
-	if login == "" {
+	if login == "" && emailVerified && email != "" {
 		login = email
-	}
-	if login == "" {
-		login = display
 	}
 	if login == "" {
 		login = sub
@@ -342,37 +374,97 @@ func (v *OIDCVerifier) principalFromClaims(payload []byte) (principal.Principal,
 
 func (v *OIDCVerifier) keysFor(ctx context.Context, forceRefresh bool) ([]jwkKey, error) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	now := v.now()
 	if !forceRefresh && len(v.keys) > 0 && now.Sub(v.keysAt) < v.cacheTTL {
-		return v.keys, nil
+		keys := v.keys
+		v.mu.Unlock()
+		return keys, nil
 	}
-	if !v.lastRefresh.IsZero() && now.Sub(v.lastRefresh) < v.refreshInterval {
+	if v.refreshing {
+		// One request owns provider I/O. Other requests that can verify with
+		// cached keys use them immediately, including an expired cache on the
+		// non-forced path, rather than waiting behind the network fetch.
+		// Requests that need the refreshed keys wait for that single fetch.
+		if !forceRefresh && len(v.keys) > 0 {
+			keys := v.keys
+			v.mu.Unlock()
+			return keys, nil
+		}
+		done := v.refreshDone
+		v.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		v.mu.Lock()
+		defer v.mu.Unlock()
 		if len(v.keys) > 0 {
 			return v.keys, nil
 		}
+		if v.lastRefreshErr != nil {
+			return nil, v.lastRefreshErr
+		}
+		return nil, errors.New("auth: JWKS refresh failed")
+	}
+	if !v.lastRefresh.IsZero() && now.Sub(v.lastRefresh) < v.refreshInterval {
+		if len(v.keys) > 0 {
+			keys := v.keys
+			v.mu.Unlock()
+			return keys, nil
+		}
+		v.mu.Unlock()
 		return nil, errors.New("auth: JWKS refresh rate limited")
 	}
-	v.lastRefresh = now
 
 	uri := v.explicitJWKSURL
+	needDiscovery := false
 	if uri == "" {
 		if v.discoveredJWKSURI == "" || now.Sub(v.discoveryAt) >= v.cacheTTL {
-			discovered, err := v.discover(ctx)
-			if err != nil {
-				return nil, err
-			}
-			v.discoveredJWKSURI = discovered
-			v.discoveryAt = now
+			needDiscovery = true
+		} else {
+			uri = v.discoveredJWKSURI
 		}
-		uri = v.discoveredJWKSURI
 	}
-	keys, err := v.fetchKeys(ctx, uri)
+	v.lastRefresh = now
+	v.refreshing = true
+	v.lastRefreshErr = nil
+	done := make(chan struct{})
+	v.refreshDone = done
+	v.mu.Unlock()
+
+	var discovered string
+	var keys []jwkKey
+	var err error
+	if needDiscovery {
+		discovered, err = v.discover(ctx)
+		if err == nil {
+			uri = discovered
+		}
+	}
+	if err == nil {
+		keys, err = v.fetchKeys(ctx, uri)
+	}
+
+	v.mu.Lock()
+	if err == nil {
+		finished := v.now()
+		if needDiscovery {
+			v.discoveredJWKSURI = discovered
+			v.discoveryAt = finished
+		}
+		v.keys = keys
+		v.keysAt = finished
+		v.lastRefreshErr = nil
+	} else {
+		v.lastRefreshErr = err
+	}
+	v.refreshing = false
+	close(done)
+	v.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	v.keys = keys
-	v.keysAt = now
 	return keys, nil
 }
 
@@ -389,11 +481,11 @@ func (v *OIDCVerifier) discover(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(body, &document); err != nil {
 		return "", fmt.Errorf("auth: decode OIDC discovery: %w", err)
 	}
-	if normalizeIssuerString(document.Issuer) != v.issuer {
+	if document.Issuer != v.issuer {
 		return "", errors.New("auth: OIDC discovery issuer does not match configured issuer")
 	}
 	jwksURI := strings.TrimSpace(document.JWKSURI)
-	if err := validateHTTPURL(jwksURI); err != nil {
+	if err := validateHTTPURL(jwksURI, v.requireHTTPS); err != nil {
 		return "", fmt.Errorf("auth: invalid OIDC discovery jwks_uri: %w", err)
 	}
 	return jwksURI, nil
@@ -743,33 +835,61 @@ func unauthorized(reason string) error {
 	return fmt.Errorf("%w: %s", ErrUnauthorized, reason)
 }
 
-func normalizeIssuerURL(raw string) (string, error) {
+func normalizeIssuerURL(raw string, requireHTTPS bool) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", errors.New("issuer is required")
 	}
-	if err := validateHTTPURL(raw); err != nil {
+	if err := validateHTTPURL(raw, requireHTTPS); err != nil {
 		return "", err
 	}
 	parsed, _ := url.Parse(raw)
 	if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
 		return "", errors.New("issuer must not contain credentials, query, or fragment")
 	}
-	return normalizeIssuerString(raw), nil
+	return strings.TrimRight(raw, "/"), nil
 }
 
-func normalizeIssuerString(raw string) string {
-	return strings.TrimRight(strings.TrimSpace(raw), "/")
-}
-
-func validateHTTPURL(raw string) error {
+func validateHTTPURL(raw string, requireHTTPS bool) error {
 	if raw == "" {
 		return errors.New("URL is required")
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
-		(parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return fmt.Errorf("must be an absolute http or https URL")
+	if err != nil || parsed.Host == "" {
+		return errors.New("must be an absolute http or https URL")
+	}
+	if parsed.User != nil {
+		return errors.New("must not contain credentials")
+	}
+	switch parsed.Scheme {
+	case "https":
+	case "http":
+		if requireHTTPS {
+			return errors.New("must use https")
+		}
+	default:
+		return errors.New("must be an absolute http or https URL")
+	}
+	return nil
+}
+
+// checkProviderRedirect limits discovery and JWKS fetches to a small number
+// of same-origin redirects, so a redirect cannot downgrade HTTPS or send the
+// fetch to another host.
+func checkProviderRedirect(req *http.Request, via []*http.Request, maxRedirects int) error {
+	if len(via) > maxRedirects {
+		return errors.New("auth: too many provider redirects")
+	}
+	if len(via) == 0 || via[0].URL == nil || req == nil || req.URL == nil {
+		return errors.New("auth: invalid provider redirect")
+	}
+	origin := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, origin.Scheme) ||
+		!strings.EqualFold(req.URL.Host, origin.Host) {
+		return errors.New("auth: cross-origin provider redirect refused")
+	}
+	if req.URL.User != nil {
+		return errors.New("auth: provider redirect must not contain credentials")
 	}
 	return nil
 }

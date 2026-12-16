@@ -97,6 +97,9 @@ type testOIDCProvider struct {
 	jwksStatus      int
 	discoveryCalls  int
 	jwksCalls       int
+	jwksBlockCall   int
+	jwksBlocked     chan struct{}
+	jwksRelease     chan struct{}
 }
 
 func newTestOIDCProvider(t *testing.T) *testOIDCProvider {
@@ -128,9 +131,17 @@ func newTestOIDCProvider(t *testing.T) *testOIDCProvider {
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		p.jwksCalls++
+		call := p.jwksCalls
 		status := p.jwksStatus
 		keys := append([]testSigningKey(nil), p.keys...)
+		block := p.jwksBlockCall == call
+		blocked := p.jwksBlocked
+		release := p.jwksRelease
 		p.mu.Unlock()
+		if block && blocked != nil && release != nil {
+			close(blocked)
+			<-release
+		}
 		if status != 0 {
 			w.WriteHeader(status)
 			return
@@ -365,6 +376,9 @@ func TestOIDCVerifierRejectsInvalidTokens(t *testing.T) {
 		{name: "wrong issuer", header: "Bearer " + key.sign(t, key.kid, key.alg, claimsWith(func(c map[string]any) {
 			c["iss"] = "https://issuer.example.test"
 		}))},
+		{name: "issuer trailing slash", header: "Bearer " + key.sign(t, key.kid, key.alg, claimsWith(func(c map[string]any) {
+			c["iss"] = provider.server.URL + "/"
+		}))},
 		{name: "wrong audience", header: "Bearer " + key.sign(t, key.kid, key.alg, claimsWith(func(c map[string]any) {
 			c["aud"] = "someone-else"
 		}))},
@@ -492,21 +506,361 @@ func TestOIDCVerifierRefreshesExpiredCache(t *testing.T) {
 	}
 }
 
-func TestOIDCVerifierRejectsDiscoveryIssuerMismatch(t *testing.T) {
+func TestOIDCVerifierServesCachedKeysDuringStalledRefresh(t *testing.T) {
+	provider := newTestOIDCProvider(t)
+	clock := fixedClock()
+	first := newRSAKey(t, "key-1")
+	second := newRSAKey(t, "key-2")
+	provider.setKeys(first)
+	cfg := provider.config(clock)
+	cfg.RefreshInterval = 10 * time.Second
+	verifier, err := NewOIDC(cfg)
+	if err != nil {
+		t.Fatalf("NewOIDC() unexpected error: %v", err)
+	}
+	token1 := first.sign(t, first.kid, first.alg, baseClaims(provider.server.URL, clock.Now()))
+	if _, err := verifier.VerifyIdentity(bearerRequest(token1)); err != nil {
+		t.Fatalf("verify first key: %v", err)
+	}
+
+	provider.setKeys(first, second)
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFetch := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFetch()
+	provider.mu.Lock()
+	provider.jwksBlockCall = 2
+	provider.jwksBlocked = blocked
+	provider.jwksRelease = release
+	provider.mu.Unlock()
+
+	clock.Advance(cfg.RefreshInterval + time.Second)
+	token2 := second.sign(t, second.kid, second.alg, baseClaims(provider.server.URL, clock.Now()))
+
+	const workers = 4
+	start := make(chan struct{})
+	results := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			<-start
+			_, verifyErr := verifier.VerifyIdentity(bearerRequest(token2))
+			results <- verifyErr
+		}()
+	}
+	close(start)
+	select {
+	case <-blocked:
+	case <-time.After(2 * time.Second):
+		releaseFetch()
+		t.Fatal("unknown-kid refresh did not reach the JWKS endpoint")
+	}
+
+	cachedDone := make(chan error, 1)
+	go func() {
+		_, verifyErr := verifier.VerifyIdentity(bearerRequest(token1))
+		cachedDone <- verifyErr
+	}()
+	select {
+	case err := <-cachedDone:
+		if err != nil {
+			releaseFetch()
+			t.Fatalf("cached-key verification error: %v", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		releaseFetch()
+		t.Fatal("cached-key verification blocked behind a stalled JWKS refresh")
+	}
+
+	releaseFetch()
+	for i := 0; i < workers; i++ {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatalf("unknown-kid verification error after refresh: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("unknown-kid verification did not finish after refresh")
+		}
+	}
+	discovery, jwks := provider.counts()
+	if discovery != 1 || jwks != 2 {
+		t.Fatalf("provider calls discovery=%d jwks=%d, want one discovery and one coalesced refresh (total 2 jwks)", discovery, jwks)
+	}
+}
+
+func TestOIDCVerifierEmailLoginRequiresVerifiedEmail(t *testing.T) {
 	provider := newTestOIDCProvider(t)
 	clock := fixedClock()
 	key := newRSAKey(t, "key-1")
 	provider.setKeys(key)
-	provider.mu.Lock()
-	provider.issuerOverride = "https://other-issuer.example.test"
-	provider.mu.Unlock()
 	verifier, err := NewOIDC(provider.config(clock))
 	if err != nil {
 		t.Fatalf("NewOIDC() unexpected error: %v", err)
 	}
-	token := key.sign(t, key.kid, key.alg, baseClaims(provider.server.URL, clock.Now()))
-	if _, err := verifier.VerifyIdentity(bearerRequest(token)); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("VerifyIdentity() with mismatched discovery issuer = %v, want ErrUnauthorized", err)
+	tests := []struct {
+		name        string
+		verified    any
+		hasVerified bool
+		wantLogin   string
+	}{
+		{name: "verified email", verified: true, hasVerified: true, wantLogin: "alice@example.test"},
+		{name: "unverified email", verified: false, hasVerified: true, wantLogin: "subject-123"},
+		{name: "missing email_verified", hasVerified: false, wantLogin: "subject-123"},
+		{name: "non-boolean email_verified", verified: "true", hasVerified: true, wantLogin: "subject-123"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			claims := baseClaims(provider.server.URL, clock.Now())
+			delete(claims, "preferred_username")
+			if tt.hasVerified {
+				claims["email_verified"] = tt.verified
+			}
+			token := key.sign(t, key.kid, key.alg, claims)
+			p, err := verifier.VerifyIdentity(bearerRequest(token))
+			if err != nil {
+				t.Fatalf("VerifyIdentity() unexpected error: %v", err)
+			}
+			if p.ID != "subject-123" || p.Login != tt.wantLogin {
+				t.Fatalf("principal id/login = %q/%q, want subject-123/%q", p.ID, p.Login, tt.wantLogin)
+			}
+			if p.Email != "alice@example.test" {
+				t.Fatalf("principal email = %q, want the email claim retained", p.Email)
+			}
+			if p.DisplayName != "Alice Example" {
+				t.Fatalf("principal display = %q, want Alice Example", p.DisplayName)
+			}
+		})
+	}
+}
+
+func TestOIDCVerifierRequireHTTPS(t *testing.T) {
+	clock := fixedClock()
+	key := newRSAKey(t, "key-1")
+	for name, cfg := range map[string]OIDCConfig{
+		"http issuer": {Issuer: "http://idp.example.test", Audience: "agentarch-api", RequireHTTPS: true},
+		"http jwks":   {Issuer: "https://idp.example.test", Audience: "agentarch-api", JWKSURL: "http://idp.example.test/jwks", RequireHTTPS: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := NewOIDC(cfg); err == nil {
+				t.Fatal("NewOIDC() accepted a plain-HTTP endpoint with RequireHTTPS")
+			}
+		})
+	}
+
+	t.Run("discovery rejects http jwks_uri", func(t *testing.T) {
+		var server *httptest.Server
+		server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":   server.URL,
+				"jwks_uri": "http://idp.example.test/jwks",
+			})
+		}))
+		defer server.Close()
+		verifier, err := NewOIDC(OIDCConfig{
+			Issuer: server.URL, Audience: "agentarch-api",
+			HTTPClient: server.Client(), Now: clock.Now, RequireHTTPS: true,
+		})
+		if err != nil {
+			t.Fatalf("NewOIDC() unexpected error: %v", err)
+		}
+		token := key.sign(t, key.kid, key.alg, baseClaims(server.URL, clock.Now()))
+		if _, err := verifier.VerifyIdentity(bearerRequest(token)); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("VerifyIdentity() = %v, want ErrUnauthorized for http discovery jwks_uri", err)
+		}
+	})
+}
+
+func TestOIDCVerifierAllowsSameOriginHTTPSDiscovery(t *testing.T) {
+	clock := fixedClock()
+	key := newRSAKey(t, "key-1")
+	var server *httptest.Server
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":   server.URL,
+				"jwks_uri": server.URL + "/jwks",
+			})
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]any{key.jwk()}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	verifier, err := NewOIDC(OIDCConfig{
+		Issuer: server.URL, Audience: "agentarch-api",
+		HTTPClient: server.Client(), Now: clock.Now, RequireHTTPS: true,
+	})
+	if err != nil {
+		t.Fatalf("NewOIDC() unexpected error: %v", err)
+	}
+	token := key.sign(t, key.kid, key.alg, baseClaims(server.URL, clock.Now()))
+	if _, err := verifier.VerifyIdentity(bearerRequest(token)); err != nil {
+		t.Fatalf("VerifyIdentity() unexpected error: %v", err)
+	}
+}
+
+func TestOIDCVerifierRestrictsProviderRedirects(t *testing.T) {
+	clock := fixedClock()
+	key := newRSAKey(t, "key-1")
+
+	t.Run("cross-origin discovery redirect refused", func(t *testing.T) {
+		var mu sync.Mutex
+		hits := 0
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits++
+			mu.Unlock()
+			http.NotFound(w, r)
+		}))
+		defer other.Close()
+		provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+r.URL.Path, http.StatusFound)
+		}))
+		defer provider.Close()
+		verifier, err := NewOIDC(OIDCConfig{
+			Issuer: provider.URL, Audience: "agentarch-api",
+			HTTPClient: provider.Client(), Now: clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewOIDC() unexpected error: %v", err)
+		}
+		token := key.sign(t, key.kid, key.alg, baseClaims(provider.URL, clock.Now()))
+		if _, err := verifier.VerifyIdentity(bearerRequest(token)); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("VerifyIdentity() = %v, want ErrUnauthorized for cross-origin redirect", err)
+		}
+		mu.Lock()
+		got := hits
+		mu.Unlock()
+		if got != 0 {
+			t.Fatalf("cross-origin redirect target received %d requests, want 0", got)
+		}
+	})
+
+	t.Run("cross-origin JWKS redirect refused", func(t *testing.T) {
+		var mu sync.Mutex
+		hits := 0
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]any{key.jwk()}})
+		}))
+		defer other.Close()
+		provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+"/jwks", http.StatusFound)
+		}))
+		defer provider.Close()
+		verifier, err := NewOIDC(OIDCConfig{
+			Issuer: provider.URL, Audience: "agentarch-api",
+			JWKSURL: provider.URL + "/jwks", HTTPClient: provider.Client(), Now: clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewOIDC() unexpected error: %v", err)
+		}
+		token := key.sign(t, key.kid, key.alg, baseClaims(provider.URL, clock.Now()))
+		if _, err := verifier.VerifyIdentity(bearerRequest(token)); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("VerifyIdentity() = %v, want ErrUnauthorized for cross-origin redirect", err)
+		}
+		mu.Lock()
+		got := hits
+		mu.Unlock()
+		if got != 0 {
+			t.Fatalf("cross-origin redirect target received %d requests, want 0", got)
+		}
+	})
+
+	t.Run("same-origin redirects are bounded", func(t *testing.T) {
+		var mu sync.Mutex
+		hits := 0
+		provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits++
+			mu.Unlock()
+			http.Redirect(w, r, r.URL.Path, http.StatusFound)
+		}))
+		defer provider.Close()
+		verifier, err := NewOIDC(OIDCConfig{
+			Issuer: provider.URL, Audience: "agentarch-api",
+			HTTPClient: provider.Client(), Now: clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewOIDC() unexpected error: %v", err)
+		}
+		token := key.sign(t, key.kid, key.alg, baseClaims(provider.URL, clock.Now()))
+		if _, err := verifier.VerifyIdentity(bearerRequest(token)); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("VerifyIdentity() = %v, want ErrUnauthorized for redirect loop", err)
+		}
+		mu.Lock()
+		got := hits
+		mu.Unlock()
+		if got != maxOIDCRedirects+1 {
+			t.Fatalf("redirect loop requests = %d, want %d", got, maxOIDCRedirects+1)
+		}
+	})
+
+	t.Run("same-origin redirect allowed", func(t *testing.T) {
+		var server *httptest.Server
+		server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/.well-known/openid-configuration":
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"issuer":   server.URL,
+					"jwks_uri": server.URL + "/jwks-redirect",
+				})
+			case "/jwks-redirect":
+				http.Redirect(w, r, "/jwks", http.StatusFound)
+			case "/jwks":
+				_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]any{key.jwk()}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		verifier, err := NewOIDC(OIDCConfig{
+			Issuer: server.URL, Audience: "agentarch-api",
+			HTTPClient: server.Client(), Now: clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewOIDC() unexpected error: %v", err)
+		}
+		token := key.sign(t, key.kid, key.alg, baseClaims(server.URL, clock.Now()))
+		if _, err := verifier.VerifyIdentity(bearerRequest(token)); err != nil {
+			t.Fatalf("VerifyIdentity() unexpected error: %v", err)
+		}
+	})
+}
+
+func TestOIDCVerifierRejectsDiscoveryIssuerMismatch(t *testing.T) {
+	for name, override := range map[string]string{
+		"different issuer":   "https://other-issuer.example.test",
+		"trailing slash":     "",
+		"surrounding spaces": " ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := newTestOIDCProvider(t)
+			clock := fixedClock()
+			key := newRSAKey(t, "key-1")
+			provider.setKeys(key)
+			if override == "" {
+				override = provider.server.URL + "/"
+			} else if override == " " {
+				override = " " + provider.server.URL
+			}
+			provider.mu.Lock()
+			provider.issuerOverride = override
+			provider.mu.Unlock()
+			verifier, err := NewOIDC(provider.config(clock))
+			if err != nil {
+				t.Fatalf("NewOIDC() unexpected error: %v", err)
+			}
+			token := key.sign(t, key.kid, key.alg, baseClaims(provider.server.URL, clock.Now()))
+			if _, err := verifier.VerifyIdentity(bearerRequest(token)); !errors.Is(err, ErrUnauthorized) {
+				t.Fatalf("VerifyIdentity() with mismatched discovery issuer = %v, want ErrUnauthorized", err)
+			}
+		})
 	}
 }
 
@@ -520,6 +874,7 @@ func TestNewOIDCRejectsInvalidConfig(t *testing.T) {
 		{name: "issuer with query", cfg: OIDCConfig{Issuer: "https://idp.test?x=1", Audience: "a"}},
 		{name: "missing audience", cfg: OIDCConfig{Issuer: "https://idp.test"}},
 		{name: "invalid jwks url", cfg: OIDCConfig{Issuer: "https://idp.test", Audience: "a", JWKSURL: "ftp://idp.test/jwks"}},
+		{name: "jwks url with credentials", cfg: OIDCConfig{Issuer: "https://idp.test", Audience: "a", JWKSURL: "https://user:pass@idp.test/jwks"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

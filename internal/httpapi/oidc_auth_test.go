@@ -168,6 +168,33 @@ func TestOIDCAuthenticatedCreateRejectsClientIdentityFields(t *testing.T) {
 	}
 }
 
+func TestOIDCAuthenticatedCreateIgnoresUnverifiedEmailForLogin(t *testing.T) {
+	issuer := newOIDCTestIssuer(t)
+	h := newHarnessWithDeps(t, func(d *httpapi.Deps) {
+		d.UserAuth = issuer.verifier(t)
+	})
+	claims := issuer.claims()
+	delete(claims, "preferred_username")
+	claims["email_verified"] = false
+	token := issuer.sign(t, issuer.kid, issuer.key, claims)
+
+	rec := h.do(t, "POST", "/v1/runs", token, validBody, "idem-oidc-unverified-email")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body %s", rec.Code, rec.Body.String())
+	}
+	created := decode(t, rec)
+	requested, ok := created["requested_by"].(map[string]any)
+	if !ok {
+		t.Fatalf("requested_by = %v, want an object", created["requested_by"])
+	}
+	if requested["id"] != "subject-42" || requested["login"] != "subject-42" {
+		t.Fatalf("requested_by id/login = %v/%v, want stable subject subject-42", requested["id"], requested["login"])
+	}
+	if requested["email"] != "alice@example.test" {
+		t.Fatalf("requested_by email = %v, want the email claim retained", requested["email"])
+	}
+}
+
 func TestOIDCAuthenticatedApprovalCarriesApprover(t *testing.T) {
 	issuer := newOIDCTestIssuer(t)
 	h := newHarnessWithDeps(t, func(d *httpapi.Deps) {
@@ -190,6 +217,34 @@ func TestOIDCAuthenticatedApprovalCarriesApprover(t *testing.T) {
 	}
 	if strings.Contains(h.logs.String(), token) {
 		t.Fatal("logs contain the bearer token")
+	}
+}
+
+func TestOIDCAuthenticatedApprovalIgnoresUnverifiedEmailForIdentity(t *testing.T) {
+	issuer := newOIDCTestIssuer(t)
+	h := newHarnessWithDeps(t, func(d *httpapi.Deps) {
+		d.UserAuth = issuer.verifier(t)
+	})
+	h.seed(t, testRunID, runs.StatusWaitingForApproval)
+	claims := issuer.claims()
+	delete(claims, "preferred_username")
+	// Missing email_verified is unverified too.
+	token := issuer.sign(t, issuer.kid, issuer.key, claims)
+
+	rec := h.do(t, "POST", "/v1/runs/"+testRunID+"/approval", token, `{"decision":"approve","reason":"looks good"}`, "")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202; body %s", rec.Code, rec.Body.String())
+	}
+	calls := h.workflow.approvalCalls()
+	if len(calls) != 1 {
+		t.Fatalf("approval signals = %d, want 1", len(calls))
+	}
+	approver := calls[0].Approver
+	if approver.ID != "subject-42" || approver.Login != "subject-42" {
+		t.Fatalf("approval approver id/login = %q/%q, want stable subject subject-42", approver.ID, approver.Login)
+	}
+	if approver.Email != "alice@example.test" {
+		t.Fatalf("approval approver email = %q, want the email claim retained", approver.Email)
 	}
 }
 

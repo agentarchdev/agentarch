@@ -532,9 +532,10 @@ func run(logger *slog.Logger) error {
 	switch authConfig.Mode {
 	case config.AuthModeOIDC:
 		userAuth, err = auth.NewOIDC(auth.OIDCConfig{
-			Issuer:   authConfig.OIDC.Issuer,
-			Audience: authConfig.OIDC.Audience,
-			JWKSURL:  authConfig.OIDC.JWKSURL,
+			Issuer:       authConfig.OIDC.Issuer,
+			Audience:     authConfig.OIDC.Audience,
+			JWKSURL:      authConfig.OIDC.JWKSURL,
+			RequireHTTPS: environment == config.EnvProduction,
 		})
 		if err != nil {
 			return err

@@ -80,7 +80,8 @@ func TestRunWorkflowApprovalApprove(t *testing.T) {
 }
 
 // A verified approver carried by the approval signal is recorded on the run
-// and in the decision ledger actor fields.
+// by stable subject and in the decision ledger actor fields. A mismatched
+// display login in the signal cannot override the subject.
 func TestRunWorkflowApprovalRecordsVerifiedApprover(t *testing.T) {
 	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
 	withHandoff(env, nil)
@@ -103,8 +104,8 @@ func TestRunWorkflowApprovalRecordsVerifiedApprover(t *testing.T) {
 	if view.Run.Status != runs.StatusSucceeded {
 		t.Fatalf("status = %q, want succeeded", view.Run.Status)
 	}
-	if view.Run.ApprovedBy != "alice" {
-		t.Fatalf("approved_by = %q, want alice", view.Run.ApprovedBy)
+	if view.Run.ApprovedBy != "subject-42" {
+		t.Fatalf("approved_by = %q, want stable subject subject-42", view.Run.ApprovedBy)
 	}
 	var approval *ledger.Entry
 	for i := range decisions.entries {

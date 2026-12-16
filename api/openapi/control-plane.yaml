@@ -135,9 +135,10 @@ paths:
         is the only writer of run state: approve lets it create the agent
         Sandbox, reject ends the run canceled. A run whose workspace policy has
         no approval gate ignores the signal. When the caller authenticated with
-        OIDC/JWT, the run records `approved_by` from the verified identity and
-        the decision ledger carries the approver's actor fields. The dev bearer
-        token has no subject, so the dev profile records no approver.
+        OIDC/JWT, the run records `approved_by` from the verified identity's
+        stable subject (`sub`) and the decision ledger carries the approver's
+        actor fields. The dev bearer token has no subject, so the dev profile
+        records no approver.
       tags:
         - runs
       parameters:
@@ -451,8 +452,9 @@ components:
           description: |
             The account that approved this run. A card-started run records the
             login the board reported for the move that took the card through a
-            human gate; a public create approval records the login (falling
-            back to the stable subject) of the OIDC-authenticated caller. The
+            human gate; a public create approval records the stable subject
+            (`sub`) of the OIDC-authenticated caller. Provider-asserted login,
+            email, and display claims do not override the stable subject. The
             dev bearer token has no subject, so it records no approver. Omitted
             for a run that crossed no approval.
         requested_by:
@@ -464,7 +466,11 @@ components:
             caller. An OIDC principal carries `kind: user`, the stable `sub`
             as `id`, the display/login `login`, `actor_type: user`,
             `resolution: oidc`, and the optional `email` and `display_name`
-            claims. Omitted on runs created before principals were recorded.
+            claims. OIDC `login` uses `preferred_username` when present,
+            otherwise `email` only when `email_verified` is true, otherwise the
+            stable `sub`; an unverified email is never used for `login` or
+            `approved_by`. Omitted on runs created before principals were
+            recorded.
           properties:
             kind:
               type: string

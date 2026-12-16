@@ -88,8 +88,9 @@ func System(name string) Principal {
 }
 
 // Authenticated returns the principal for a verified OIDC/JWT caller. The
-// stable subject is the id; login, email and display name are display and
-// audit claims from the provider.
+// stable subject is the authoritative id/actor_id; login, email and display
+// name are provider-asserted claims. Callers must not use an unverified email
+// as login, and approval attribution uses the stable subject when present.
 func Authenticated(subject, login, email, displayName string) Principal {
 	subject = strings.TrimSpace(subject)
 	login = strings.TrimSpace(login)

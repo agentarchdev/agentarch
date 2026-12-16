@@ -192,9 +192,9 @@ are named `agentarch-board-<workspace_id>` in the platform namespace. The
 | `MIGRATION_DATABASE_URL` | Secret key `migrationDatabaseUrl` | Owner/admin Postgres URL used by `cmd/migrate` and the Helm pre-install/pre-upgrade hook, never by the serving control-plane process. |
 | `DATABASE_RUNTIME_ROLE` | ConfigMap/flag, default `agentarch_runtime` | Runtime role the migrator grants privileges to; chart key `control-plane.database.runtimeRole`. |
 | `AUTH_MODE` | ConfigMap/values, default `dev` outside production | `dev` or `oidc`. `AGENTARCH_ENV=production` requires `oidc`, refuses `dev`, and fails startup when missing. |
-| `OIDC_ISSUER` | ConfigMap/values | OIDC issuer URL, required for `AUTH_MODE=oidc`. Discovery is read from `<issuer>/.well-known/openid-configuration` unless `OIDC_JWKS_URL` is set. |
-| `OIDC_AUDIENCE` | ConfigMap/values | Expected token audience, required for `AUTH_MODE=oidc`. |
-| `OIDC_JWKS_URL` | ConfigMap/values, optional | Explicit JWKS endpoint; empty uses OIDC discovery from the issuer. |
+| `OIDC_ISSUER` | ConfigMap/values | OIDC issuer URL, required for `AUTH_MODE=oidc`. Token `iss` and discovery `issuer` must match it exactly. Discovery is read from `<issuer>/.well-known/openid-configuration` unless `OIDC_JWKS_URL` is set. Must be `https` in production; validation errors never echo the value. |
+| `OIDC_AUDIENCE` | ConfigMap/values | Expected token audience, required for `AUTH_MODE=oidc`. Validation errors never echo the value. |
+| `OIDC_JWKS_URL` | ConfigMap/values, optional | Explicit JWKS endpoint; empty uses OIDC discovery from the issuer. Must be `https` in production, as must a discovered `jwks_uri`; validation errors never echo the value. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Refused when `AGENTARCH_ENV=production` or `AUTH_MODE=oidc`; production profiles omit this key and use OIDC. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
 | `GITHUB_WEBHOOK_SECRET` | Secret key `githubWebhookSecret`, optional | HMAC-SHA256 secret for the unified App route `POST /v1/hooks/github`. The route verifies it once, then dispatches `projects_v2_item` and `issue_comment` to board intake, `pull_request` and `pull_request_review` to pull intake (a human changes-requested review also signals bounded PR feedback auto-fix), and `check_run` to bounded PR feedback ingress. Absent, the route answers 503 and accepts no delivery. |
@@ -218,7 +218,10 @@ The local/dev chart does not set `AGENTARCH_ENV`, `AUTH_MODE`,
 `AGENTARCH_ENV=production` and `AUTH_MODE=oidc` with `OIDC_ISSUER`,
 `OIDC_AUDIENCE`, and optionally `OIDC_JWKS_URL`, and omits
 `CONTROL_PLANE_DEV_AUTH_TOKEN`; startup fails closed if OIDC settings are
-missing or a dev token is present. Secret keys are referenced with
+missing, use plain `http`, or a dev token is present. The verifier compares the
+issuer exactly, follows only same-origin redirects, and never uses an
+unverified `email` claim for `login` or approval attribution. Secret keys are
+referenced with
 `optional: true` in the dev profile, so a deployment without them starts and
 answers 401 instead of crash-looping. The chart never inlines these values as
 `env` literals.
