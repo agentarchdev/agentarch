@@ -1,6 +1,10 @@
-{{- if and (index .Values "control-plane").enabled (ne (toString (.Values.database.migrate.enabled | default true)) "false") }}
 {{- $db := .Values.database | default dict }}
 {{- $migrate := $db.migrate | default dict }}
+{{- $migrateEnabled := true }}
+{{- if hasKey $migrate "enabled" }}
+{{- $migrateEnabled = $migrate.enabled }}
+{{- end }}
+{{- if and (index .Values "control-plane").enabled $migrateEnabled }}
 {{- $hookMode := $migrate.hookMode | default "helm" }}
 apiVersion: batch/v1
 kind: Job

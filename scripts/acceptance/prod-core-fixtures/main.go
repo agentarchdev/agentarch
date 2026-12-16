@@ -6,8 +6,9 @@
 //   - serve: one process providing an OIDC issuer over TLS (discovery + JWKS),
 //     a LiteLLM-compatible management API (/key/generate, /key/info,
 //     /key/delete, /spend/logs), an OpenAI-compatible model gateway
-//     (/v1/chat/completions, /v1/models), an OTLP/HTTP receiver (/v1/traces
-//     and /v1/metrics), and /admin/stats for assertions. It holds key state in
+//     (/v1/chat/completions, /v1/models), an OTLP/HTTP receiver (/v1/traces,
+//     /v1/metrics and /v1/logs) that counts requests and payload bytes without
+//     parsing spans, and /admin/stats for assertions. It holds key state in
 //     memory so minted keys work at the gateway and were revoked when deleted.
 //   - keygen: generates an ES256 signing key and its JWKS document.
 //   - mint: signs an OIDC ID token with the given key and claims for the
@@ -513,7 +514,7 @@ func runServe(args []string) error {
 		writeJSON(w, 200, state.stats())
 	})
 
-	// OTLP/HTTP receiver.
+	// OTLP/HTTP receiver: counts requests and bytes; spans are not parsed.
 	otlpMux := http.NewServeMux()
 	otlpMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"status": "ok"})

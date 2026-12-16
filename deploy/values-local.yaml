@@ -14,7 +14,10 @@
 environment: development
 # Empty in the dev profile so the chart can render devSecrets when the
 # control-plane workload is enabled; the local acceptance disables it and uses
-# scripts/dev/bootstrap-secrets.sh instead.
+# scripts/dev/bootstrap-secrets.sh instead. The chart-managed devSecrets Secret
+# has no database URLs, so validation requires existingSecret (the
+# bootstrap-created Secret) when control-plane.enabled=true and the migration
+# Job is enabled.
 existingSecret: ""
 
 devSecrets:

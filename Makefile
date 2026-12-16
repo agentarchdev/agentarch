@@ -92,7 +92,10 @@ helm-lint: helm-deps
 helm-template: helm-deps
 	@set -e; prod=$$(mktemp); local=$$(mktemp); trap 'rm -f "$$prod" "$$local"' EXIT; \
 	helm template agentarch deploy -n agentarch -f deploy/values-production.example.yaml > "$$prod"; \
-	helm template agentarch deploy -n control-plane -f deploy/values-local.yaml --set control-plane.enabled=true > "$$local"; \
+	helm template agentarch deploy -n control-plane -f deploy/values-local.yaml \
+		--set control-plane.enabled=true \
+		--set existingSecret=agentarch-control-plane \
+		--set-json 'devSecrets=null' > "$$local"; \
 	helm template agentarch deploy \
 		-f deploy/values-production.example.yaml \
 		--set control-plane.factory.git.repositories.acceptance=agentarchdev/agentarch \
@@ -108,6 +111,8 @@ helm-template: helm-deps
 	grep -q 'AGENTARCH_CLAIMS_PRIVATE_KEY_FILE' "$$prod"; \
 	! grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$prod"; \
 	grep -q 'helm.sh/hook": pre-install,pre-upgrade' "$$prod"; \
+	grep -q 'serviceAccountName: default' "$$prod"; \
+	grep -q 'automountServiceAccountToken: false' "$$prod"; \
 	grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7' "$$prod"; \
 	grep -q 'readinessProbe' "$$prod"; \
 	grep -q 'path: /readyz' "$$prod"; \
@@ -115,6 +120,8 @@ helm-template: helm-deps
 	grep -q 'GITHUB_BOARD_LOGINS: "agentarch-board"' "$$local"; \
 	grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$local"; \
 	grep -q 'image: "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"' "$$local"; \
+	grep -q 'serviceAccountName: default' "$$local"; \
+	grep -q 'automountServiceAccountToken: false' "$$local"; \
 	grep -q 'name: agentarch-otel-collector' "$$local"; \
 	grep -q 'kind: SandboxTemplate' "$$local"
 
@@ -134,6 +141,8 @@ chart-render-matrix: helm-deps
 egress-policy: helm-deps
 	helm template agentarch deploy -n control-plane -f deploy/values-local.yaml \
 		--set control-plane.enabled=true \
+		--set existingSecret=agentarch-control-plane \
+		--set-json 'devSecrets=null' \
 		| python3 scripts/check_egress_policy.py
 
 check-egress-live:

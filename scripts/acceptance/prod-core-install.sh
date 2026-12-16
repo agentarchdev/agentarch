@@ -13,7 +13,8 @@
 #   - a LiteLLM-compatible management API and an OpenAI-compatible model
 #     gateway sharing virtual-key state, so minted keys reach run pods and
 #     revoked keys stop working;
-#   - an OTLP/HTTP receiver that records exported spans.
+#   - an OTLP/HTTP receiver that counts received requests and payload bytes
+#     (it does not parse spans).
 #
 # It proves single-pass `helm upgrade --install`, helm test and NOTES behavior,
 # OIDC rejection/attribution/approval, run lifecycle, control-plane rollout
@@ -921,7 +922,8 @@ note "run1 transitions: $transitions1"
 
 stats="$(curl -sS "$FIX_URL/admin/stats" || echo '{}')"
 assert_ne "$(printf '%s' "$stats" | jq -r '.chat_ok // 0')" 0 "fixture gateway served the run pod completion"
-assert_ne "$(printf '%s' "$stats" | jq -r '.otlp_requests // 0')" 0 "fixture OTLP receiver accepted the run span"
+assert_ne "$(printf '%s' "$stats" | jq -r '.otlp_requests // 0')" 0 "fixture OTLP receiver received OTLP/HTTP requests (requests/bytes counted; spans not parsed)"
+assert_ne "$(printf '%s' "$stats" | jq -r '.otlp_bytes // 0')" 0 "fixture OTLP receiver received non-empty OTLP/HTTP payloads"
 assert_eq "$(printf '%s' "$stats" | jq -r --arg a "run-$run1" '.keys[$a].status // empty')" deleted "terminal run key revoked at LiteLLM management API"
 code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat "$TMP/keys/run1.key")" "$FIX_URL/v1/models" || true)"
 assert_eq "$code" 401 "revoked run key rejected by the model gateway"
@@ -1137,33 +1139,47 @@ assert_contains "$(cat "$TMP/manifest.yaml")" 'SSL_CERT_DIR' "CA trust sets SSL_
 
 section "Cleanup and verification"
 CLEANING_FAILURE=0
+cleanup_fail() {
+  fail "$1"
+  CLEANING_FAILURE=$((CLEANING_FAILURE + 1))
+}
 stop_pid "$CP_PF_PID"; CP_PF_PID=""
 stop_pid "$FIX_PF_PID"; FIX_PF_PID=""
 if helm -n "$NS" status "$RELEASE" >/dev/null 2>&1; then
   if helm uninstall "$RELEASE" -n "$NS" --wait --timeout 120s >/dev/null 2>&1; then
     pass "release $RELEASE uninstalled"
   else
-    fail "helm uninstall $RELEASE failed"; CLEANING_FAILURE=1
+    cleanup_fail "helm uninstall $RELEASE failed"
   fi
 else
-  fail "release $RELEASE not found before cleanup"; CLEANING_FAILURE=1
+  cleanup_fail "release $RELEASE not found before cleanup"
 fi
 if kubectl delete namespace "$NS" "$FIX_NS" --ignore-not-found --wait=true --timeout=120s >/dev/null 2>&1; then
   pass "release and fixture namespaces deleted"
 else
-  fail "namespace deletion returned an error"; CLEANING_FAILURE=1
+  cleanup_fail "namespace deletion returned an error"
 fi
-psql_admin_pod >/dev/null 2>&1 <<SQL || CLEANING_FAILURE=1
+if psql_admin_pod >/dev/null 2>&1 <<SQL
 DROP DATABASE IF EXISTS ${DB_NAME} WITH (FORCE);
 DROP ROLE IF EXISTS ${DB_ROLE};
 SQL
+then
+  pass "disposable database $DB_NAME and role $DB_ROLE cleanup statements executed"
+else
+  cleanup_fail "disposable database/role cleanup command failed"
+fi
 temporal_delete_out="$(temporal_admin delete "$TEMPORAL_NS")"
 if printf '%s' "$temporal_delete_out" | grep -qi 'has been deleted\|not found\|does not exist'; then
   pass "external Temporal namespace $TEMPORAL_NS deleted"
 else
-  note "Temporal namespace delete output: $(printf '%s' "$temporal_delete_out" | tail -2 | tr '\n' ' ')"
+  cleanup_fail "external Temporal namespace $TEMPORAL_NS delete failed: $(printf '%s' "$temporal_delete_out" | tail -2 | tr '\n' ' ')"
 fi
 docker rmi -f "$FIXTURE_IMAGE" >/dev/null 2>&1 || true
+if docker image inspect "$FIXTURE_IMAGE" >/dev/null 2>&1; then
+  cleanup_fail "fixture image $FIXTURE_IMAGE still exists after cleanup"
+else
+  pass "fixture image $FIXTURE_IMAGE removed"
+fi
 
 ns_left="$(kubectl get namespace "$NS" "$FIX_NS" --ignore-not-found -o name 2>/dev/null | grep -c . || true)"
 assert_eq "$ns_left" 0 "no acceptance or fixture namespace remains"
@@ -1179,8 +1195,7 @@ temporal_ns_gone="$(temporal_admin describe "$TEMPORAL_NS" 2>&1 || true)"
 if printf '%s' "$temporal_ns_gone" | grep -qi 'not found\|does not exist\|NotFound'; then
   pass "external Temporal namespace is absent after cleanup"
 else
-  note "Temporal namespace describe after delete: $(printf '%s' "$temporal_ns_gone" | tail -1)"
-  pass "external Temporal namespace delete was issued and verified by the deletion response"
+  cleanup_fail "external Temporal namespace $TEMPORAL_NS still present or describe failed: $(printf '%s' "$temporal_ns_gone" | tail -2 | tr '\n' ' ')"
 fi
 if [ -n "$CP_PF_PID" ] || [ -n "$FIX_PF_PID" ]; then
   fail "port-forward process still recorded"
@@ -1196,6 +1211,9 @@ collector_pods="$(kubectl -n control-plane get pods \
   -l app.kubernetes.io/name=opentelemetry-collector,component=standalone-collector \
   --field-selector=status.phase=Running -o name 2>/dev/null | grep -c . || true)"
 assert_ne "$collector_pods" 0 "shared control-plane observability collector remains running"
+if [ "$CLEANING_FAILURE" -ne 0 ]; then
+  fail "cleanup verification recorded $CLEANING_FAILURE failure(s)"
+fi
 CLEANED=1
 
 record ""
