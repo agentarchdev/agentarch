@@ -198,34 +198,38 @@ func (a *Activities) RecordPRFeedbackStop(ctx context.Context, req PRFeedbackSto
 	// of another follow-up on the same head, while a retry of this activity
 	// derives the same marker and stays deduped.
 	marker := prmarker.RunStopped(key, req.RunID)
-	body := prStopComment(req.Feedback.Repository, req.Feedback.PullRequestNumber, reason, detail)
+	body := prStopComment(req.Feedback, reason, detail)
 	if err := a.PRStops.CommentCard(ctx, req.Workspace, req.Project, req.Item, body+"\n\n<!-- "+marker+" -->", marker); err != nil {
 		return err
 	}
 	return a.PRStops.CommentPR(ctx, req.Workspace, req.Feedback.Repository, req.Feedback.PullRequestNumber, body, marker)
 }
 
-func prStopComment(repository string, number int, reason, detail string) string {
-	subject := fmt.Sprintf("Pull-request auto-fix stopped for %s#%d", repository, number)
+func prStopComment(feedback runs.PRFeedback, reason, detail string) string {
+	subject := fmt.Sprintf("Pull-request auto-fix stopped for %s#%d", feedback.Repository, feedback.PullRequestNumber)
+	context := fmt.Sprintf(
+		"source: %s; head: %s; disposition: stopped %s",
+		feedback.SourceLabel(), strings.TrimSpace(feedback.HeadSHA), reason,
+	)
 	var outcome string
 	switch reason {
 	case "no_change":
-		outcome = "the follow-up run made no changes, so the existing branch and pull request were left unchanged"
+		outcome = "The follow-up run made no changes, so the existing branch and pull request were left unchanged"
 	case "canceled":
-		outcome = "the follow-up run was canceled before it completed, so the existing branch and pull request were left unchanged"
+		outcome = "The follow-up run was canceled before it completed, so the existing branch and pull request were left unchanged"
 	case "budget_exhausted":
-		outcome = "the follow-up run exhausted its budget before it completed, so the existing branch and pull request were left unchanged"
+		outcome = "The follow-up run exhausted its budget before it completed, so the existing branch and pull request were left unchanged"
 	case "timed_out":
-		outcome = "the follow-up run timed out before it completed, so the existing branch and pull request were left unchanged"
+		outcome = "The follow-up run timed out before it completed, so the existing branch and pull request were left unchanged"
 	case "workflow_error":
-		outcome = "the follow-up run ended with a workflow error, so the existing branch and pull request were left unchanged"
+		outcome = "The follow-up run ended with a workflow error, so the existing branch and pull request were left unchanged"
 	default:
-		outcome = "the follow-up run failed before it completed, so the existing branch and pull request were left unchanged"
+		outcome = "The follow-up run failed before it completed, so the existing branch and pull request were left unchanged"
 	}
 	if detail != "" {
-		return fmt.Sprintf("%s: %s (run detail: %s).", subject, outcome, detail)
+		return fmt.Sprintf("%s: %s. %s (run detail: %s).", subject, context, outcome, detail)
 	}
-	return fmt.Sprintf("%s: %s.", subject, outcome)
+	return fmt.Sprintf("%s: %s. %s.", subject, context, outcome)
 }
 
 // DecisionStore is the ledger seam the run workflow uses.

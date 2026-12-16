@@ -4043,6 +4043,29 @@ wait_feedback_marker() {
   return 1
 }
 
+# assert_feedback_comment checks the single card and PR comment bodies carrying
+# one decision marker name the feedback source, full head commit, and
+# disposition.
+assert_feedback_comment() {
+  local number="$1" marker="$2" source="$3" head="$4" disposition="$5" label="$6"
+  local state card_body pr_body
+  state=$(board_state)
+  card_body=$(printf '%s' "$state" | jq -r --arg m "<!-- $marker -->" \
+    '[.comments[]? | select(contains($m))][0] // empty')
+  pr_body=$(printf '%s' "$state" | jq -r --arg n "$number" --arg m "<!-- $marker -->" \
+    '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m)) | .body][0] // empty')
+  if [ -z "$card_body" ] || [ -z "$pr_body" ]; then
+    fail "$label posted no card or PR comment body"
+    return 1
+  fi
+  assert_contains "$card_body" "source: $source" "$label card comment source"
+  assert_contains "$pr_body" "source: $source" "$label PR comment source"
+  assert_contains "$card_body" "head: $head" "$label card comment head"
+  assert_contains "$pr_body" "head: $head" "$label PR comment head"
+  assert_contains "$card_body" "disposition: $disposition" "$label card comment disposition"
+  assert_contains "$pr_body" "disposition: $disposition" "$label PR comment disposition"
+}
+
 # feedback_runmeta prints one run's durable metadata record, or nothing when
 # the ConfigMap is absent.
 feedback_runmeta() {
@@ -7176,6 +7199,25 @@ EOF
     assert_eq "$(board_state | jq -r --arg m "<!-- $marker -->" '[.comments[]? | select(contains($m))] | length')" 1 "card marker $marker"
     assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- $marker -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "PR marker $marker"
   done
+
+  # Representative comment bodies name the feedback source, full trigger head
+  # commit, and disposition on both the card and the pull request.
+  assert_feedback_comment "$pr_number" "pr-fix:$key_start1" \
+    "failed check verify (failure)" "$head_start1" "started" "first check_run start" || return 1
+  assert_feedback_comment "$pr_number" "pr-fix-skip:$key_busy:$token_busy" \
+    "failed check ci/build (failure)" "$head_busy" "skipped coding_busy" "busy skip" || return 1
+  assert_feedback_comment "$pr_number" "pr-fix-stop:$key_stale:$token_stale" \
+    "failed check verify (failure)" "$head_stale" "skipped stale_head" "stale stop" || return 1
+  assert_feedback_comment "$pr_number" "pr-fix:$key_start2" \
+    "changes-requested review by alice" "$head_start2" "started" "review start" || return 1
+  assert_feedback_comment "$pr_number" "pr-fix-stop:$key_start1:run:$token_followup1" \
+    "failed check verify (failure)" "$head_start1" "stopped canceled" "canceled check_run follow-up stop" || return 1
+  assert_feedback_comment "$pr_number" "pr-fix-stop:$key_start2:run:$token_followup2" \
+    "changes-requested review by alice" "$head_start2" "stopped canceled" "canceled review follow-up stop" || return 1
+  assert_feedback_comment "$pr_number" "pr-fix-stop:$key_start3:run:$token_followup3" \
+    "failed check verify (timed_out)" "$head_start3" "stopped no_change" "third follow-up no-change stop" || return 1
+  assert_feedback_comment "$pr_number" "pr-fix-stop:$key_cap:$token_cap" \
+    "failed check verify (failure)" "$head_cap" "skipped cap" "cap skip" || return 1
 
   retire_card "$item"
 }

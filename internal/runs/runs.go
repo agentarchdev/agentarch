@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
@@ -174,6 +176,9 @@ const (
 	FeedbackSourceReviewChangesReq = "review_changes_requested"
 	MaxPRFeedbackRunes             = 4000
 	MaxPRFeedbackFieldRunes        = 300
+	// MaxPRFeedbackSourceLabelRunes bounds the single-line source label used
+	// in user-visible auto-fix comments.
+	MaxPRFeedbackSourceLabelRunes = 160
 	// RunBranchPrefix is the namespace of every server-generated run branch.
 	// A follow-up may name only a branch in this namespace.
 	RunBranchPrefix = "agentarch/run-"
@@ -230,6 +235,104 @@ type PRFeedback struct {
 	Actor             string `json:"actor,omitempty"`
 	ActorType         string `json:"actor_type,omitempty"`
 	Text              string `json:"text,omitempty"`
+}
+
+// SourceLabel returns a bounded single-line description of the feedback source
+// for user-visible card and pull-request comments. Check names, conclusions
+// and reviewer logins are untrusted text, so control and format characters
+// are removed, whitespace collapses to single spaces, Markdown/HTML
+// metacharacters and marker-token colons are escaped, and the result is
+// bounded.
+func (f PRFeedback) SourceLabel() string {
+	switch strings.TrimSpace(f.Source) {
+	case FeedbackSourceReviewChangesReq:
+		if reviewer := compactFeedbackField(f.Reviewer, 80); reviewer != "" {
+			return boundFeedbackLabel("changes-requested review by "+reviewer, MaxPRFeedbackSourceLabelRunes)
+		}
+		return "changes-requested review"
+	case FeedbackSourceCheckRun:
+		name := compactFeedbackField(f.CheckName, 100)
+		conclusion := compactFeedbackField(f.CheckConclusion, 40)
+		switch {
+		case name != "" && conclusion != "":
+			return boundFeedbackLabel("failed check "+name+" ("+conclusion+")", MaxPRFeedbackSourceLabelRunes)
+		case name != "":
+			return boundFeedbackLabel("failed check "+name, MaxPRFeedbackSourceLabelRunes)
+		case conclusion != "":
+			return boundFeedbackLabel("failed check ("+conclusion+")", MaxPRFeedbackSourceLabelRunes)
+		default:
+			return "failed check_run"
+		}
+	default:
+		if source := compactFeedbackField(f.Source, 80); source != "" {
+			return boundFeedbackLabel(source, MaxPRFeedbackSourceLabelRunes)
+		}
+		return "pull-request feedback"
+	}
+}
+
+// compactFeedbackField sanitizes one untrusted label component. Control and
+// Unicode format characters become spaces, whitespace collapses, the plain
+// text is bounded before escaping, and HTML metacharacters become entities so
+// no raw tag or HTML comment can form. Colon also becomes an entity because
+// comment dedupe matches marker tokens (for example "pr-fix:...") as raw
+// substrings, so an untrusted name must not be able to embed a marker token.
+// Escaping happens after plain truncation, and boundFeedbackLabel never splits
+// an entity produced here.
+func compactFeedbackField(value string, limit int) string {
+	value = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, value)
+	plain := boundFeedbackLabel(strings.Join(strings.Fields(value), " "), limit)
+	return strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		":", "&#58;",
+	).Replace(plain)
+}
+
+// boundFeedbackLabel truncates value to at most limit runes and appends an
+// ellipsis when needed. It treats the HTML entities produced by
+// compactFeedbackField as indivisible tokens, so truncation cannot leave a
+// broken entity or a partial tag.
+func boundFeedbackLabel(value string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(value) <= limit {
+		return value
+	}
+	if limit == 1 {
+		return "…"
+	}
+	var out strings.Builder
+	used := 0
+	for len(value) > 0 {
+		token, size := nextFeedbackLabelToken(value)
+		runes := utf8.RuneCountInString(token)
+		if used+runes > limit-1 {
+			break
+		}
+		out.WriteString(token)
+		used += runes
+		value = value[size:]
+	}
+	out.WriteString("…")
+	return out.String()
+}
+
+func nextFeedbackLabelToken(value string) (string, int) {
+	for _, entity := range []string{"&amp;", "&lt;", "&gt;", "&#58;"} {
+		if strings.HasPrefix(value, entity) {
+			return entity, len(entity)
+		}
+	}
+	_, size := utf8.DecodeRuneInString(value)
+	return value[:size], size
 }
 
 // Run is one agent run.
