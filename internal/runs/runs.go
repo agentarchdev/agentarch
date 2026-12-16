@@ -479,6 +479,53 @@ type Store interface {
 	ReleaseIdempotency(ctx context.Context, id, idempotencyKey string) error
 }
 
+// Lease is a held cross-replica create lock. Release deletes the lease when
+// this owner still holds it; releasing more than once is safe. Validate
+// reports ErrLeaseLost when the owner can no longer prove it holds the lease,
+// so callers must not persist or start work after a failed validation.
+// FencingToken identifies this owner to the store's transactional checks; it
+// is never a virtual key and must not be logged.
+type Lease interface {
+	Release()
+	Validate(ctx context.Context) error
+	FencingToken() string
+}
+
+// Locker is an optional Store capability for stores shared by several
+// control-plane replicas. LockCreate serializes run creation for one
+// Idempotency-Key, and LockWorkspaceCoding serializes coding-run creation for
+// one workspace, from the replay check through workflow start and any failed
+// start cleanup. A crash releases the lease when it expires.
+type Locker interface {
+	LockCreate(ctx context.Context, idempotencyKey string) (Lease, error)
+	LockWorkspaceCoding(ctx context.Context, workspaceID string) (Lease, error)
+}
+
+type workspaceLeaseContextKey struct{}
+
+// WithWorkspaceLease attaches a held coding-workspace lease to ctx. A store
+// that supports fencing revalidates the lease token in the same transaction
+// that persists a coding run, so a stale owner cannot write after another
+// replica has taken the workspace lease over.
+func WithWorkspaceLease(ctx context.Context, lease Lease) context.Context {
+	if lease == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, workspaceLeaseContextKey{}, lease)
+}
+
+func workspaceLeaseFromContext(ctx context.Context) Lease {
+	lease, _ := ctx.Value(workspaceLeaseContextKey{}).(Lease)
+	return lease
+}
+
+// CodingRunLister is an optional Store capability that returns only the
+// stored coding runs for one workspace, so the one-active-coding-run guard
+// does not scan every run in a shared store.
+type CodingRunLister interface {
+	CodingRuns(ctx context.Context, workspaceID string) ([]Run, error)
+}
+
 // Projection supplies the status the client reads. The Temporal-backed
 // implementation in temporal.go is the one the control plane serves.
 type Projection interface {
@@ -588,11 +635,14 @@ var (
 	// ErrIdempotencyConflict reports an Idempotency-Key reused with a
 	// different request body.
 	ErrIdempotencyConflict = errors.New("runs: idempotency key reused with a different request")
+	// ErrLeaseLost reports that a cross-replica create lease is no longer
+	// held by this owner.
+	ErrLeaseLost = errors.New("runs: create lease lost")
 )
 
-// MemoryStore is the single-process Store for the slice. The control plane is
-// pinned to one replica; a restart forgets the records and their keys, which
-// is a documented limit until Phase 7 moves the store behind a database.
+// MemoryStore is the single-process Store for unit tests and in-process
+// callers. A restart forgets the records and their keys; the control plane
+// uses PostgresStore for durable shared state.
 type MemoryStore struct {
 	mu          sync.Mutex
 	runs        map[string]*record

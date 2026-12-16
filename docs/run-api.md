@@ -1,8 +1,8 @@
 # Run API
 
 The run API is one vertical slice from `POST /v1/runs` to a terminal run. The
-normal path ends with the virtual key gone; the one exception, a control-plane
-restart that loses the in-memory key record, is stated under
+normal path ends with the virtual key gone; the remaining crash window between
+minting a key and persisting its record is stated under
 [Retention, scale, and durability](#retention-scale-and-durability). The
 contract is `api/openapi/control-plane.yaml`; this document records how the
 implementation behaves where the contract leaves a choice to the platform.
@@ -11,7 +11,9 @@ implementation behaves where the contract leaves a choice to the platform.
 
 The run workflow is the only writer of `Run.status`. The HTTP handler creates
 the record and starts the workflow; it never writes a transition. A read
-projects the workflow's `run` query, so `GET` needs no database.
+normally projects the workflow's `run` query, and uses the durable Postgres
+store as the bounded pre-query fallback before the workflow's query handler is
+ready. Revoke also reads the store, so reads can require the database.
 
 | Status | Meaning |
 | --- | --- |
@@ -283,7 +285,8 @@ will finish. If the inline revoke fails, the record stays for a later
 reconciler rather than disappearing with the key.
 
 The key is never put in workflow input, activity arguments, or history. The
-activities read it from the run store by run id in the control-plane process.
+activities read it from the durable Postgres run store by run id, so API
+replicas and separately scaled workers share the record.
 `RevokeKey` calls the same idempotent delete as
 `POST /v1/internal/runs/{run_id}/revoke`, on a disconnected context after
 cancellation, with no attempt limit for transient failures. A missing key
@@ -1128,30 +1131,64 @@ These are the slice's real limits, not placeholders:
 - **A read does not retry a backend outage.** `GET /v1/runs/{id}` answers 5xx
   while Temporal is unavailable; only the short not-ready query window is
   retried, not a frontend membership gap or a history outage.
-- **`control-plane.replicaCount` is 1.** The run store (records, virtual keys,
-  and idempotency outcomes) is in memory, and the workflow worker runs in the
-  same process (`WORKFLOW_WORKER=true`). More than one replica would split
-  those maps and break both idempotent replay and revocation.
-- **A restart before a run reaches terminal loses the key record.** The
-  workflow survives in Temporal, and `GET` keeps projecting it while the
-  workflow exists because the query carries the run fields. The in-memory
-  store does not survive: the virtual key and the idempotency outcome are gone.
-  If the restart lands before `CreateRun`, the activity cannot read the key,
-  fails non-retryably, and the run ends `failed` with the key never handed to a
-  pod; the key stays live in LiteLLM until its TTL expires. If the pod already
-  started, the watch continues, but the terminal `ClassifyBudget`/`RevokeKey`
-  cannot read the key, the revoke activity fails non-retryably, and the key
-  stays live until its TTL. `GET` answers 404 only once the workflow itself is
-  gone (terminal plus retention, or terminated), not because the restart
-  removed the projection. This is the one case where "the key is always
-  revoked" does not hold. The mitigation is a durable store shared by the
-  handler and the worker (a later phase), or a reconciler that deletes `run-*`
-  keys with no live Temporal execution. The slice deliberately has neither.
-
-After a restart, `GET` still reports a run because Temporal holds it, while
-`POST /v1/internal/runs/{id}/revoke` answers 404 `run not found` for the same
-id: the endpoint can no longer find the key record, not the run. The key itself
-stays live in LiteLLM until its TTL expires.
+- **The run store is durable Postgres.** Run records (`runs`), virtual-key
+  associations (`run_keys`), idempotency outcomes (`run_idempotency`), and
+  cross-replica create leases (`run_create_locks`) live in the `DATABASE_URL`
+  database, added by migration `0004_runs_store.sql`. A control-plane restart
+  keeps the key record and idempotency outcome, and API replicas and a separate
+  worker (`WORKFLOW_WORKER`) share them. `GET /v1/runs/{id}` still projects
+  Temporal, so the workflow remains the status source; the store answers the
+  short pre-query fallback and supplies keys to `RevokeKey` and the internal
+  revoke route.
+- **Creates serialize across replicas.** A create holds a database lease for
+  its `Idempotency-Key` from the replay check through workflow start and any
+  failed-start cleanup. An identical request waits and replays the same run and
+  key without minting a second key; a different body returns 409. Before
+  minting, `Create` commits a pending reservation in `run_idempotency` with a
+  30s lease renewed every 10s. A concurrent create waits for the owner to
+  finish; after a crash the reservation is taken over once the lease expires.
+  An expired pending reservation can be reclaimed by any new request, including
+  one with a different request body; a live pending reservation or a completed
+  outcome still returns 409 for a different body. A mint failure, empty key,
+  persistence failure, or a lost workspace lease releases the reservation;
+  `Discard` and `ReleaseIdempotency` persist across restarts. When a key was
+  minted before a failed persistence or lost lease, the control plane attempts
+  to revoke it and logs a delete failure. Coding creates also hold a
+  per-workspace database lease around the active-run check through workflow
+  start, carry its fence token into the persistence transaction, and revalidate
+  it immediately before starting the workflow, so a replica that lost the lease
+  fails and cleans up instead of storing or starting a second coding run.
+  Lease renewal failures are logged by the control plane; see
+  [Retention, scale, and durability](#retention-scale-and-durability) for the
+  remaining pause-after-validation edge.
+- **A crash between mint and persistence can orphan one key.** If the process
+  dies after LiteLLM mints a key but before `runs`/`run_keys` commit, the
+  pending reservation is recoverable and a retry stores exactly one run, but
+  the already-minted key's value was never persisted. That key stays live in
+  LiteLLM until its TTL expires; there is no alias reconciler. A failure or
+  lost lease during persistence also revokes the minted key when the process is
+  still alive and the delete succeeds. A crash after the run and key commit but
+  before `Workflow.Start` leaves a stored pending run with no workflow; a
+  replay returns the stored creation without starting it, so operator cleanup
+  or a fresh create is required.
+- **A narrow lease pause edge remains around start.** A process paused after
+  the pre-start lease validation returns and before Temporal accepts
+  `Workflow.Start` can still race with another replica taking over the
+  workspace lease and starting a second coding run. The lease fences
+  persistence and is revalidated immediately before `Start`, but the external
+  Temporal start call is not part of the database transaction.
+- **Run rows are not pruned automatically.** `runs`, `run_keys`, and
+  `run_idempotency` grow with every create and retain idle/stale records
+  (including a revoked key's stored value in `run_keys`) until an operator
+  adds a retention job. Expired lease rows are reclaimed by the next caller or
+  deleted on release. Protect database access and backups accordingly.
+- **Connection pool and shutdown.** Each control-plane process opens at most
+  10 Postgres connections (`MinConns=1`, `MaxConns=10`, `MaxConnLifetime=1h`);
+  replicas and separate workers multiply that, so size Postgres
+  `max_connections` for the process count. Graceful shutdown drains HTTP for
+  up to 10s, stops the Temporal worker, then closes the pool; do not stop
+  Postgres before the control plane exits. `cmd/migrate` must run with the
+  owner role before a new replica starts; the serving process never migrates.
 
 ## Configuration
 
@@ -1217,9 +1254,9 @@ The control plane reads:
 | `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` | empty | Path to the same PEM key, for a mounted Secret volume. |
 | `AGENTARCH_CLAIMS_ISSUER` | `agentarch-control-plane` | `iss` claim on every run token. |
 | `AGENTARCH_CLAIMS_AUDIENCE` | `agentarch-agent` | `aud` claim on every run token. |
-| `DATABASE_URL` | required | Runtime-role Postgres URL for claims, claim runs, card issues, pull-request links, and the decision ledger, read from Secret key `databaseUrl`. Missing or unreachable fails startup fast. |
+| `DATABASE_URL` | required | Runtime-role Postgres URL for the durable run store (runs, keys, idempotency, create leases), claims, claim runs, card issues, pull-request links, and the decision ledger, read from Secret key `databaseUrl`. Missing or unreachable fails startup fast. |
 | `MIGRATION_DATABASE_URL` | empty | Owner/admin Postgres URL used by `cmd/migrate` and the Helm migrate hook, read from Secret key `migrationDatabaseUrl`. The control plane itself does not run migrations. |
-| `DATABASE_RUNTIME_ROLE` | `agentarch_runtime` | Runtime role the migrator grants `SELECT`/`INSERT` on `decisions` and claim-table privileges. Chart key `control-plane.database.runtimeRole`. |
+| `DATABASE_RUNTIME_ROLE` | `agentarch_runtime` | Runtime role the migrator grants `SELECT`/`INSERT` on `decisions`, claim-table privileges, and `SELECT`/`INSERT`/`UPDATE`/`DELETE` on the run-store tables. Chart key `control-plane.database.runtimeRole`. |
 | `AUTH_MODE` | `dev` outside production | User authentication mode: `dev` or `oidc`. Optional outside production; `AGENTARCH_ENV=production` requires `oidc` and fails startup when missing or `dev`. |
 | `OIDC_ISSUER` | empty | OIDC issuer URL, required when `AUTH_MODE=oidc`. The token's `iss` must match it exactly and discovery must report the same exact issuer. Must use `https` in production. Validation errors never echo the value. |
 | `OIDC_AUDIENCE` | empty | OIDC audience, required when `AUTH_MODE=oidc`. The token's `aud` must include it. Validation errors never echo the value. |

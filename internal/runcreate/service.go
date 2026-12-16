@@ -68,15 +68,22 @@ type DecisionStore interface {
 }
 
 // Service owns run creation. It is safe for concurrent use: creates that share
-// an Idempotency-Key serialize on that key, then replay.
+// an Idempotency-Key serialize on that key, then replay. Coding creates also
+// serialize in one workspace so the one-active-coding-run guard holds across
+// concurrent API replicas sharing a durable store.
 type Service struct {
-	deps  Deps
-	locks *keyLocks
+	deps           Deps
+	locks          *keyLocks
+	workspaceLocks *keyLocks
 }
 
 // New returns a service. A nil Logger discards failures the client cannot see.
 func New(d Deps) *Service {
-	return &Service{deps: d, locks: newKeyLocks()}
+	return &Service{
+		deps:           d,
+		locks:          newKeyLocks(),
+		workspaceLocks: newKeyLocks(),
+	}
 }
 
 // Request is everything a caller knows before any rule runs. Pointers
@@ -281,6 +288,22 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	// removed or renamed by its team.
 	unlock := s.locks.lock(idempotencyKey)
 	defer unlock()
+	if locker, ok := s.deps.Store.(runs.Locker); ok {
+		lease, err := locker.LockCreate(ctx, idempotencyKey)
+		if err != nil {
+			s.logError("acquire create lock failed", err)
+			return Result{}, &Failure{
+				Status:  500,
+				Problem: "could not create the run",
+				Outcome: "error",
+				Err:     err,
+				// The lock failure happened before the store could say whether
+				// this key already holds a run, which is not an absence.
+				Unknown: true,
+			}
+		}
+		defer lease.Release()
+	}
 
 	creation, found, err := s.deps.Store.Replay(ctx, idempotencyKey, requestHash)
 	if err != nil {
@@ -445,7 +468,29 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	// One coding run per workspace. Two runs on one repository race on
 	// branches and pull requests, double the spend, and both need review.
 	// There is no queue, so a second create is refused with the active run.
+	// Serialize coding creates in this workspace from this check through
+	// workflow start (and any failed-start cleanup), so a second replica
+	// cannot pass the check while the first is still creating or starting.
+	// The lease token also fences persistence and start: a replica that lost
+	// the workspace lease must neither store nor start its coding run.
+	var workspaceLease runs.Lease
 	if resolved.kind == factory.KindCoding {
+		unlockWorkspace := s.workspaceLocks.lock(req.WorkspaceID)
+		defer unlockWorkspace()
+		if locker, ok := s.deps.Store.(runs.Locker); ok {
+			lease, err := locker.LockWorkspaceCoding(ctx, req.WorkspaceID)
+			if err != nil {
+				s.logErrorArgs("acquire coding workspace lock failed", err, "workspace_id", req.WorkspaceID)
+				return Result{}, &Failure{
+					Status:  500,
+					Problem: "could not check for an active coding run",
+					Outcome: "error",
+					Err:     err,
+				}
+			}
+			workspaceLease = lease
+			defer lease.Release()
+		}
 		activeID, activeErr := s.activeCodingRun(ctx, req.WorkspaceID)
 		if activeErr != nil {
 			s.logErrorArgs("read active coding run failed", activeErr, "workspace_id", req.WorkspaceID)
@@ -673,8 +718,13 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		)
 	}
 
+	createCtx := ctx
+	if workspaceLease != nil {
+		createCtx = runs.WithWorkspaceLease(ctx, workspaceLease)
+	}
+	var mintedKey string
 	creation, err = s.deps.Store.Create(
-		ctx,
+		createCtx,
 		run,
 		idempotencyKey,
 		requestHash,
@@ -689,6 +739,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			if err != nil {
 				return "", err
 			}
+			mintedKey = generated.Key
 			return generated.Key, nil
 		},
 	)
@@ -704,6 +755,11 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		}
 	}
 	if err != nil {
+		if mintedKey != "" && !creation.Stored {
+			if deleteErr := s.deps.Keys.Delete(context.WithoutCancel(ctx), mintedKey); deleteErr != nil {
+				s.logErrorArgs("revoke key after failed run persistence failed", deleteErr, "run_id", run.ID)
+			}
+		}
 		s.logErrorArgs("create run failed", err, "run_id", run.ID)
 		releaseDirectClaim(context.WithoutCancel(ctx))
 		return Result{}, &Failure{
@@ -852,6 +908,28 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		namespace := s.deps.SandboxNamespace
 		if namespace == "" {
 			namespace = defaultSandboxNamespace
+		}
+		// The workspace lease can expire while metadata is written or the
+		// process is paused. Verify and renew it immediately before the
+		// workflow starts; a replica that lost it cleans up its stored record
+		// and key instead of starting a second active coding run.
+		if workspaceLease != nil {
+			if err := workspaceLease.Validate(ctx); err != nil {
+				kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+				s.endFailedClaimRun(ctx, creation.Run.ID)
+				releaseDirectClaim(context.WithoutCancel(ctx))
+				s.logErrorArgs("verify coding workspace lease before start failed",
+					err, "run_id", creation.Run.ID, "workspace_id", req.WorkspaceID)
+				return Result{}, &Failure{
+					Status:   500,
+					Problem:  "could not start the run workflow",
+					Outcome:  "start_failed",
+					Err:      err,
+					RunID:    creation.Run.ID,
+					Recorded: true,
+					Kept:     kept,
+				}
+			}
 		}
 		if err := s.deps.Workflow.Start(ctx, runs.StartRequest{
 			Run:             creation.Run,
@@ -1177,10 +1255,18 @@ func (s *Service) logErrorArgs(message string, err error, args ...any) {
 // activeCodingRun returns the id of a coding run in workspace that has not
 // reached a terminal state. The store holds the record written at create; the
 // projection holds the workflow's current status. A run the projection no
-// longer knows is treated as gone, so a control-plane restart does not wedge
-// the workspace forever.
+// longer knows is treated as gone, so an expired workflow history does not
+// wedge the workspace forever.
 func (s *Service) activeCodingRun(ctx context.Context, workspace string) (string, error) {
-	all, err := s.deps.Store.All(ctx)
+	var (
+		all []runs.Run
+		err error
+	)
+	if lister, ok := s.deps.Store.(runs.CodingRunLister); ok {
+		all, err = lister.CodingRuns(ctx, workspace)
+	} else {
+		all, err = s.deps.Store.All(ctx)
+	}
 	if err != nil {
 		return "", err
 	}

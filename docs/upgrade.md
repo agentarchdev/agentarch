@@ -141,6 +141,104 @@ another run's logs until they age out of the 72h retention. There is no
 backfill; new runs pivot correctly as soon as this chart and the observability
 release are installed.
 
+## Durable Postgres run and key store
+
+The control plane no longer keeps run records, virtual keys, or idempotency
+outcomes in process memory. Migration `0004_runs_store.sql` adds four tables
+in the same `DATABASE_URL` database as the claim and decision stores:
+
+| Table | Holds |
+| --- | --- |
+| `runs` | The full run record as JSON plus workspace, kind, status, and timestamps for lookup. Read queries select `payload` only. |
+| `run_keys` | The virtual key minted for a run id. `ON DELETE CASCADE` from `runs`; only `Store.Key`/`Create`/`Replay` select it. |
+| `run_idempotency` | One row per `Idempotency-Key`: `pending` reservation with owner token and lease, or `complete` outcome pointing at a stored run. |
+| `run_create_locks` | Short-lived database leases serializing creates per `Idempotency-Key` and coding creates per workspace across replicas. |
+
+Existing migrations and data are untouched. Run `cmd/migrate --runtime-role
+<role>` (or the chart migrate hook) before rolling the new control-plane
+image. `GrantRuntime` now grants the runtime role `SELECT, INSERT, UPDATE,
+DELETE` on the four run-store tables; claim-table grants and the append-only
+`decisions` grants are unchanged. The serving control plane never runs
+migrations itself.
+
+### Schema and behavior notes
+
+- **Restart and replica safety.** A restart keeps the key record and
+  idempotency outcome, so `RevokeKey`, `POST /v1/internal/runs/{id}/revoke`,
+  and idempotent create replay work after restart and from a different API
+  replica or a separately scaled `WORKFLOW_WORKER` process. Both API and
+  worker processes need `DATABASE_URL` and the migrated runtime-role grants.
+- **Cross-replica serialization.** Creates acquire database leases in
+  `run_create_locks` for the `Idempotency-Key` from replay through workflow
+  start/cleanup, and for the workspace around coding-run active checks. A
+  second identical create waits and replays the same run and key; a different
+  request body returns 409. A crashed lease is taken over after its 30s lease
+  expiry (heartbeat every 10s). Coding creates carry the workspace lease token
+  into the persistence transaction, which locks and checks the lease row, and
+  revalidate it again immediately before `Workflow.Start`. A stale owner
+  therefore fails cleanly, revokes any key it minted, and does not store or
+  start a duplicate coding run; if its stored record must be cleaned up after
+  the pre-start check, the failed-start cleanup path discards it. Heartbeat
+  failures and lost leases are reported through the store's `OnLeaseError`
+  callback, which the control plane logs as `run store lease renewal failed`;
+  the heartbeat also stops renewing once its row is expired or owned by
+  another token.
+- **Pending reservations.** Before calling the key minter, `Create` commits a
+  `pending` row in `run_idempotency` with a 30s lease renewed every 10s. A
+  concurrent create waits for the owner to complete; after a crash the pending
+  row is reclaimed once the lease expires. An expired pending reservation can
+  be reclaimed by any new request, including one with a different request
+  body; a live pending reservation or a completed outcome still returns 409 for
+  a different body. Mint failure, empty key, persistence failure, or a lost
+  workspace lease releases the reservation immediately so a retry works, and
+  the control plane revokes a key minted before failed persistence when it can.
+  `Discard` removes the run, its key, and a matching idempotency row;
+  `ReleaseIdempotency` removes only the idempotency row and keeps the run and
+  key discoverable. Both persist across restarts.
+- **Connection pool and shutdown.** `DATABASE_URL` uses a per-process pool of
+  `MaxConns=10`, `MinConns=1`, `MaxConnLifetime=1h` (10s startup ping). Each
+  API replica, worker replica, and migrate job opens its own connections; size
+  Postgres `max_connections` for the process count. On SIGTERM the process
+  drains HTTP for up to 10s, stops the Temporal worker, then closes the pool;
+  do not stop Postgres before the control plane exits.
+- **Migration test database.** Run the SQL tests with `TEST_DATABASE_URL`
+  pointing at a disposable database:
+  `TEST_DATABASE_URL=postgres://... go test ./internal/runs ./internal/runcreate ./internal/postgres ./internal/cardclaim ./internal/ledger`.
+  Without it the SQL tests skip and the in-memory unit tests still run.
+
+### Remaining limits
+
+- **Crash between mint and persistence can orphan one key.** If the process
+  dies after LiteLLM mints a key but before `runs`/`run_keys` commit, the
+  pending reservation is recoverable and a retry persists exactly one run, but
+  the minted key value was never recorded. That key stays live in LiteLLM until
+  its TTL expires; there is no alias reconciler.
+- **Crash after persistence before `Workflow.Start`.** A stored pending run
+  with no Temporal execution remains. A replay returns the stored creation and
+  does not start the workflow (existing replay semantics); operator cleanup or
+  a fresh create is needed.
+- **No automatic run-row retention.** `runs`, `run_keys`, and
+  `run_idempotency` are not pruned by the control plane; a revoked key's stored
+  value remains in `run_keys` until an operator adds a retention job. Expired
+  lease rows are reclaimed or deleted on release.
+- **Key material at rest.** Virtual keys are stored in `run_keys` plaintext
+  inside Postgres; protect database access, backups, and replicas. Keys never
+  appear in run read responses, workflow input/history, or control-plane logs.
+- **Lease clock and pause edge.** Lease expiry uses database `now()`. If an
+  owner pauses past its lease and another replica takes over, the stale owner
+  is rejected by the idempotency reservation owner-token check or the
+  workspace-lease fence in the persistence transaction, and its pre-start
+  lease validation also fails; it revokes any minted key it can and does not
+  persist or start a duplicate. The remaining race is a pause after the
+  pre-start validation returns and before Temporal accepts `Workflow.Start`:
+  the lease cannot atomically fence the external start call, so that narrow
+  window can still start a second run if another replica takes over and sees
+  no workflow for the stored pending record. A key minted just before any
+  stale-owner failure is deleted on a best-effort basis; if that delete fails,
+  it stays live in LiteLLM until its TTL. A process crash between mint and
+  persistence still leaves an orphan key until TTL because no request remains
+  to revoke it.
+
 ## Checking a migrated install
 
 `make verify` is cluster-free and covers the loader, the variable names the

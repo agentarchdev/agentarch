@@ -2,15 +2,16 @@ package runcreate
 
 import "sync"
 
-// keyLocks serializes creates that carry the same Idempotency-Key. Without
+// keyLocks serializes work for one key inside this process: either a create
+// that carries an Idempotency-Key, or a coding create in one workspace. Without
 // it, a request can replay the idempotency outcome while the first attempt is
 // still inside Workflow.Start and answer 201 for a run whose workflow was
-// never started.
+// never started, or two coding creates in one workspace can both pass the
+// active-run check.
 //
-// The control plane runs one replica with an in-memory store, so an
-// in-process lock is the whole idempotency serialization. A multi-replica
-// deployment would need this lock in the durable store (or a distributed
-// lock); the in-memory store already limits the control plane to one replica.
+// With the in-memory store this process-local lock is the whole serialization.
+// A shared Postgres store also implements runs.Locker, whose database lease
+// serializes the same work across control-plane replicas.
 type keyLocks struct {
 	mu      sync.Mutex
 	entries map[string]*keyLock
