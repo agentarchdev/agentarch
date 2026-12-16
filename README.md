@@ -104,9 +104,10 @@ Upgrading an existing install or runtime image from the old name? The
   commits on top, pushes fast-forward only, reuses the open PR, and frames its
   markers with a fresh nonce. The App must subscribe to `check_run` with
   `Checks: read` and `Issues: write` is needed for the marked PR comments;
-  platform comments never retrigger. The pinned coding-harness image still
-  predates follow-up mode and must be published and digest-pinned before
-  relying on it. See
+  platform comments never retrigger. The coding-harness image pinned in
+  `factory/catalog.yaml` is the `0.4.0` multi-arch digest built from commit
+  `8310640` by `runtime-image.yml` workflow_dispatch run `49703428772`, which
+  includes follow-up mode and nonce-framed markers. See
   [docs/run-api.md](docs/run-api.md#pull-request-feedback-auto-fix) and
   [docs/coding-harness.md](docs/coding-harness.md).
 - Card and workflow ledger reads are served by
@@ -478,9 +479,9 @@ an App-signed unlinked `COMMENTED` `pull_request_review.submitted` accepted
 and ignored as `review_state` (no rejection, lesson, runmeta, or decisions
 row); scratch cleanup was verified. The full 25-check acceptance then in the
 suite also passed (843 PASS, 0 FAIL); check 26 was added later in the
-pull-request feedback branch and requires the `check_run` App subscription,
-`Issues: write` for marked PR comments, and a newly published coding-harness
-image with its catalogue digest pin. The true remaining limit is that no live
+pull-request feedback branch and requires the `check_run` App subscription and
+`Issues: write` for marked PR comments; the coding-harness image is pinned to
+the `0.4.0` digest built from `8310640` via run `49703428772`. The true remaining limit is that no live
 linked-run rejection, lesson publication turn, or PR-feedback auto-fix has
 been captured; check 16 uses signed synthetic deliveries, including one on the
 unified App route, and check 26 uses signed synthetic `check_run` and review

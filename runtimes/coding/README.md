@@ -164,10 +164,11 @@ untrusted text, and the wrapper keeps every guard it applies to a first run.
 No-change follow-ups report `agentarch-run: stopped no_change`; the platform
 records the stop and comments on the card and pull request.
 
-The behaviour lives in the image's wrapper source, so a deployment using the
-published digest predating this change keeps the first-run wrapper until a new
-coding-harness image is published and the digest on `factory/catalog.yaml`'s
-coding `image:` line is replaced and validated.
+The behaviour lives in the image's wrapper source. The `0.4.0` coding-harness
+image pinned in `factory/catalog.yaml` was built from commit `8310640` by
+`runtime-image.yml` workflow_dispatch run `49703428772` and contains this
+wrapper behavior; a deployment still pinned to an older digest keeps the
+first-run wrapper.
 
 ## Limits
 

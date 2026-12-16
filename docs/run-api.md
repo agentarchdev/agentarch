@@ -864,10 +864,11 @@ links from their linked run (`original_run_id = run_id`,
 `branch = 'agentarch/run-' || run_id`) so pre-upgrade links keep resolving; the
 link writer fills them from the original run and preserves them as a same-card
 follow-up updates the linked run and head. Cross-card links, stale tokens, changed branch or
-original run, and same-run head conflicts are refused. Because the wrapper
-source changed, follow-up behavior and marker framing require publishing a new
-coding-harness image and replacing the digest on `factory/catalog.yaml`'s
-coding `image:` line; a deployment still pinned to the older image keeps the
+original run, and same-run head conflicts are refused. The catalogue pins the
+published `0.4.0` coding-harness image, the multi-arch digest built from commit
+`8310640` by the `runtime-image.yml` `workflow_dispatch` run `49703428772`,
+which contains the follow-up branch, bounded feedback, stop marker, and
+nonce-framed markers; a deployment still pinned to an older image keeps the
 first-run wrapper behavior and will not honor the follow-up branch, framed
 markers, or stop marker.
 

@@ -480,10 +480,9 @@ this repository:
   untrusted `AGENTARCH_FEEDBACK`, keeps its guards and token, commits on top,
   fast-forward pushes, and reuses the open PR; its marker block is framed with
   a fresh nonce so harness output cannot forge a result, pull-request, or stop
-  marker. The pinned `runtime-v0.3.0` coding-harness image predates this
-  wrapper and marker frame; publishing a new image and replacing the digest on
-  `factory/catalog.yaml`'s coding `image:` line is required before the deployed
-  wrapper honors follow-up mode.
+  marker. The pinned `0.4.0` coding-harness image is the multi-arch digest
+  built from commit `8310640` by `runtime-image.yml` workflow_dispatch run
+  `49703428772`; it contains this wrapper and marker frame.
 - **Run output on the card.** The handoff comment also carries the run's own
   output, so a reader sees what the agent produced without opening the
   platform: a collapsed `<details>` block with the final answer from the run
@@ -504,7 +503,7 @@ this repository:
 | Ledger and attribution | Implemented: card/run/pull ledger reads with cursor paging and `factoryctl ledger`; stable member or workspace/service actors from `members.yaml`; checks 21-22 |
 | Independent verification stage | Implemented: catalogue `verify` bundle pinned to the published runner digest; check 25 runs live pass/fail verify pods, proves read-only checkout, checks, model review, `verification_recorded`, and `on_success`/`on_failure` board landing |
 | Inbound pull hook and lesson loop | Implemented: unified App route dispatches `pull_request` and `pull_request_review` to the pull handler, and the dedicated `/v1/hooks/github/pull` route keeps its own secret; check 16 also posts a signed pull delivery to the unified route; rejection signal, lesson turn, draft lesson PR and dismissal retirement exercised in checks 16-19 against stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; live App-signed `pull_request.opened` and unlinked `COMMENTED` `pull_request_review.submitted` accepted and ignored as `review_state` on 2026-12-15; no live linked-run rejection or lesson publication turn captured |
-| Pull-request feedback auto-fix | Implemented: unified route dispatches `check_run` (bot sender accepted, exact self-App/board-login exclusion, same-repo head; empty PR arrays routed for card-activity bounded PR-by-head lookup) and human changes-requested review feedback to a non-column card event; card requires a card-owned pull-request link whose branch and original run match (migration 0003 backfills pre-existing links), preserves stage/gate/approvals/attempt, caps at three follow-ups per card, leaves transient skips retryable while terminal skips/started consume the head, settles follow-up outcomes, and stops closed/merged/stale/unavailable/capped/busy/refused/no-change/failed/canceled/timed-out/budget-exhausted/workflow-error with delivery- or run-scoped marked card and PR comments; follow-up run uses the same branch/PR with `AGENTARCH_BRANCH` and bounded untrusted `AGENTARCH_FEEDBACK`; check 26 drives it against `cmd/board-stub` with signed deliveries, including empty-array fallback and repeated/terminal marker paths; no live PR-feedback delivery or follow-up run captured, and the pinned coding-harness image needs a new publish and digest update |
+| Pull-request feedback auto-fix | Implemented: unified route dispatches `check_run` (bot sender accepted, exact self-App/board-login exclusion, same-repo head; empty PR arrays routed for card-activity bounded PR-by-head lookup) and human changes-requested review feedback to a non-column card event; card requires a card-owned pull-request link whose branch and original run match (migration 0003 backfills pre-existing links), preserves stage/gate/approvals/attempt, caps at three follow-ups per card, leaves transient skips retryable while terminal skips/started consume the head, settles follow-up outcomes, and stops closed/merged/stale/unavailable/capped/busy/refused/no-change/failed/canceled/timed-out/budget-exhausted/workflow-error with delivery- or run-scoped marked card and PR comments; follow-up run uses the same branch/PR with `AGENTARCH_BRANCH` and bounded untrusted `AGENTARCH_FEEDBACK`; check 26 drives it against `cmd/board-stub` with signed deliveries, including empty-array fallback and repeated/terminal marker paths; no live PR-feedback delivery or follow-up run captured; coding-harness image pinned to the `0.4.0` digest built from `8310640` via run `49703428772` |
 | Live GitHub semantics | Outbound proven with a static token on 2026-12-11 and with App fields in `agentarch-board-agentarch-live` in the 2026-12-15 credential pilot and live App-path capture. Real `projects_v2_item` and `issue_comment` payload shapes were captured on 2026-12-15 through a temporary organization webhook; the `agentarch-coding` App then delivered signed `projects_v2_item`, `issue_comment`, `pull_request`, and unlinked `COMMENTED` `pull_request_review` events through the stable `https://hooks.agentarch.dev/v1/hooks/github` edge, with App-authored board comments and verified scratch cleanup. The helper edge is manual-start and stopped when not running; GitHub does not retry while it is stopped |
 | Claim or lease on a card | Implemented in Postgres: a card claim has a holder, expiry, and fencing token; a second create for a live card returns `409 card_claimed`, and a stale holder cannot move or comment |
 | Card-body startup | Not built; board and pull-request webhooks never read a card body to start work. The comment route reads only the delivery's comment payload and does not mutate GitHub |
@@ -637,9 +636,9 @@ until a create-time board check exists.
   with the same delivery id is acknowledged without side effects. Follow-ups
   never mark a PR ready, approve, merge, or dismiss a review, and the App must
   subscribe to `check_run` and hold `Issues: write` for the marked PR comments.
-  The wrapper changes, marker nonce frame, and catalogue pin need a new
-  published coding-harness image and digest update before the deployed pod
-  honors the follow-up branch, no-change stop, and framed markers.
+  The wrapper changes, marker nonce frame, and catalogue pin are in the
+  published `0.4.0` coding-harness image (built from `8310640` via run
+  `49703428772`).
 - **A reused connection to GitHub can fail once.** The adapter uses Go's
   default transport, which keeps an idle connection for 90 seconds while
   GitHub's edge closes its own earlier, so a mutation can find the socket
