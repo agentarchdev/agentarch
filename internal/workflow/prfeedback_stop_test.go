@@ -40,6 +40,19 @@ func (c *captureStops) CommentPR(_ context.Context, _, _ string, _ int, body, ma
 	return nil
 }
 
+func assertStopCommentContext(t *testing.T, body, source, head, disposition, label string) {
+	t.Helper()
+	for _, want := range []string{
+		"source: " + source,
+		"head: " + head,
+		"disposition: " + disposition,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("%s body = %q, want %q", label, body, want)
+		}
+	}
+}
+
 func TestRecordPRFeedbackStopRecordsLedgerAndMarkedComments(t *testing.T) {
 	decisions := &captureDecisions{}
 	stops := &captureStops{}
@@ -81,6 +94,10 @@ func TestRecordPRFeedbackStopRecordsLedgerAndMarkedComments(t *testing.T) {
 	if !strings.Contains(stops.cardBodies[0], stops.markers[0]) {
 		t.Fatalf("card body lacks marker: %q marker %q", stops.cardBodies[0], stops.markers[0])
 	}
+	assertStopCommentContext(t, stops.cardBodies[0], "failed check verify (failure)",
+		strings.Repeat("a", 40), "stopped no_change", "card")
+	assertStopCommentContext(t, stops.prBodies[0], "failed check verify (failure)",
+		strings.Repeat("a", 40), "stopped no_change", "PR")
 }
 
 func TestPRFollowUpStopReasonClassifiesTerminalOutcomes(t *testing.T) {
@@ -182,6 +199,10 @@ func TestRecordPRFeedbackStopCarriesReasonDetailAndAppFacts(t *testing.T) {
 	if !strings.Contains(stops.prBodies[0], "canceled before it completed") {
 		t.Fatalf("PR body = %q, want canceled wording", stops.prBodies[0])
 	}
+	assertStopCommentContext(t, stops.cardBodies[0], "failed check verify (failure)",
+		strings.Repeat("a", 40), "stopped canceled", "card")
+	assertStopCommentContext(t, stops.prBodies[0], "failed check verify (failure)",
+		strings.Repeat("a", 40), "stopped canceled", "PR")
 }
 
 // dedupeStops models the real card and PR commenters: a marker already
@@ -261,5 +282,64 @@ func TestRecordPRFeedbackStopPostsAfterEarlierSkipStartAndDedupesRetry(t *testin
 	}
 	if len(stops.cardMarkers) != 3 || len(stops.prMarkers) != 3 {
 		t.Fatalf("retry comments card=%d pr=%d, want deduped", len(stops.cardMarkers), len(stops.prMarkers))
+	}
+}
+
+func TestRecordPRFeedbackStopCommentNamesFeedbackSourceAcrossReasons(t *testing.T) {
+	reasons := []string{"no_change", "canceled", "budget_exhausted", "timed_out", "workflow_error", "failed"}
+	sources := []struct {
+		name       string
+		feedback   runs.PRFeedback
+		wantSource string
+	}{
+		{
+			name: "check_run",
+			feedback: runs.PRFeedback{
+				Source: runs.FeedbackSourceCheckRun, Repository: "o/r", PullRequestNumber: 7,
+				HeadSHA: strings.Repeat("a", 40), CheckName: "verify", CheckConclusion: "failure",
+			},
+			wantSource: "failed check verify (failure)",
+		},
+		{
+			name: "review",
+			feedback: runs.PRFeedback{
+				Source: runs.FeedbackSourceReviewChangesReq, Repository: "o/r", PullRequestNumber: 7,
+				HeadSHA: strings.Repeat("b", 40), ReviewID: 9, ReviewState: "CHANGES_REQUESTED", Reviewer: "alice",
+			},
+			wantSource: "changes-requested review by alice",
+		},
+	}
+	for _, source := range sources {
+		for _, reason := range reasons {
+			t.Run(source.name+"/"+reason, func(t *testing.T) {
+				decisions := &captureDecisions{}
+				stops := &captureStops{}
+				acts := &Activities{Decisions: decisions, PRStops: stops}
+				err := acts.RecordPRFeedbackStop(context.Background(), PRFeedbackStopRequest{
+					RunID: "run-followup", CardKey: "card-key", ClaimID: "card-key",
+					Workspace: "ws", Project: "7", Item: "PVTI_1", Reason: reason,
+					Feedback: source.feedback,
+					RequestedBy: principal.Principal{
+						Kind: principal.KindMember, ID: "alice", Login: "alice", ActorType: "User",
+					},
+					OccurredAt: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+				})
+				if err != nil {
+					t.Fatalf("RecordPRFeedbackStop: %v", err)
+				}
+				if len(decisions.entries) != 1 || len(stops.cardBodies) != 1 || len(stops.prBodies) != 1 {
+					t.Fatalf("entries=%d card=%d pr=%d, want one each",
+						len(decisions.entries), len(stops.cardBodies), len(stops.prBodies))
+				}
+				assertStopCommentContext(t, stops.cardBodies[0], source.wantSource,
+					source.feedback.HeadSHA, "stopped "+reason, "card")
+				assertStopCommentContext(t, stops.prBodies[0], source.wantSource,
+					source.feedback.HeadSHA, "stopped "+reason, "PR")
+				marker := prmarker.RunStopped(prmarker.Key("o/r", 7, source.feedback.HeadSHA), "run-followup")
+				if !strings.Contains(stops.cardBodies[0], "<!-- "+marker+" -->") {
+					t.Fatalf("card body lacks marker %q: %q", marker, stops.cardBodies[0])
+				}
+			})
+		}
 	}
 }

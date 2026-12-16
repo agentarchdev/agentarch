@@ -452,7 +452,8 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 		return err
 	}
 
-	stop := func(kind, reason, why, body string) error {
+	stop := func(kind, reason, why, detail string) error {
+		body := prFeedbackComment(repo, number, feedback, kind, reason, detail)
 		ledgerKind := "pr_fix_skipped"
 		idSuffix := "skipped"
 		// A transient skip is delivery-scoped under its own prefix so repeated
@@ -509,25 +510,25 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 	if resolved.HeadRef != "" && !strings.EqualFold(resolved.HeadRef, branch) {
 		return stop("skipped", "refused",
 			"linked pull request head branch changed",
-			fmt.Sprintf("Pull-request auto-fix skipped for %s#%d: feedback targets branch `%s`, but the pull request head is now `%s`. No follow-up run was started.", repo, number, branch, resolved.HeadRef))
+			fmt.Sprintf("Feedback targets branch `%s`, but the pull request head is now `%s`. No follow-up run was started.", branch, resolved.HeadRef))
 	}
 	switch resolved.Status {
 	case PRStatusClosed:
 		return stop("skipped", "closed",
 			"pull request is closed",
-			fmt.Sprintf("Pull-request auto-fix skipped for %s#%d: the pull request is closed. No follow-up run was started.", repo, number))
+			"The pull request is closed. No follow-up run was started.")
 	case PRStatusMerged:
 		return stop("skipped", "merged",
 			"pull request is merged",
-			fmt.Sprintf("Pull-request auto-fix skipped for %s#%d: the pull request is merged. No follow-up run was started.", repo, number))
+			"The pull request is merged. No follow-up run was started.")
 	case PRStatusStale:
 		return stop("skipped", "stale_head",
 			"feedback targets an older head commit",
-			fmt.Sprintf("Pull-request auto-fix skipped for %s#%d: feedback targets %s, but the pull request head is now %s. No follow-up run was started.", repo, number, head, resolved.HeadSHA))
+			fmt.Sprintf("Feedback targets %s, but the pull request head is now %s. No follow-up run was started.", head, resolved.HeadSHA))
 	case PRStatusUnavailable:
 		return stop("skipped", "refused",
 			"pull request state could not be resolved",
-			fmt.Sprintf("Pull-request auto-fix skipped for %s#%d: the pull request state could not be resolved. No follow-up run was started.", repo, number))
+			"The pull request state could not be resolved. No follow-up run was started.")
 	case PRStatusOpen:
 	default:
 		return nil
@@ -535,7 +536,7 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 	if state.PRFixCount >= MaxPRFixes {
 		return stop("skipped", "cap",
 			"card pull-request auto-fix cap reached",
-			fmt.Sprintf("Pull-request auto-fix skipped for %s#%d: this card reached the cap of %d automatic follow-ups. No follow-up run was started.", repo, number, MaxPRFixes))
+			fmt.Sprintf("This card reached the cap of %d automatic follow-ups. No follow-up run was started.", MaxPRFixes))
 	}
 
 	role, agent := resolved.Role, resolved.Agent
@@ -552,7 +553,7 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 	if agent == "" {
 		return stop("skipped", "refused",
 			"no implementer agent is configured for a follow-up",
-			fmt.Sprintf("Pull-request auto-fix skipped for %s#%d: no implementer agent is configured for the follow-up. No follow-up run was started.", repo, number))
+			"No implementer agent is configured for the follow-up. No follow-up run was started.")
 	}
 
 	n := state.PRFixCount + 1
@@ -584,14 +585,16 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 	if started.State != StartCreated || started.RunID == "" {
 		reason := "refused"
 		why := "the follow-up run was refused"
+		commentWhy := "The follow-up run was refused"
 		if started.Outcome == "coding_busy" {
 			reason = "coding_busy"
 			why = "the workspace already has an active coding run"
+			commentWhy = "The workspace already has an active coding run"
 		} else if started.State == StartAmbiguous {
 			why = "the follow-up start could not be answered"
+			commentWhy = "The follow-up start could not be answered"
 		}
-		body := fmt.Sprintf("Pull-request auto-fix skipped for %s#%d: %s. No follow-up run is queued.", repo, number, why)
-		return stop("skipped", reason, why, body)
+		return stop("skipped", reason, why, commentWhy+". No follow-up run is queued.")
 	}
 
 	state.PRFixCount++
@@ -621,10 +624,8 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 		return err
 	}
 	marker := prmarker.Started(key)
-	body := fmt.Sprintf(
-		"Pull-request auto-fix started for %s#%d at %s. Follow-up run `%s` is updating the existing branch `%s`; this card's column, gate and attempt are unchanged.",
-		repo, number, shortSHA(head), started.RunID, branch,
-	)
+	body := prFeedbackComment(repo, number, feedback, "started", "",
+		fmt.Sprintf("Follow-up run `%s` is updating the existing branch `%s`; this card's column, gate and attempt are unchanged.", started.RunID, branch))
 	if err := commentCard(ctx, state, in.Card, marker, body); err != nil {
 		return err
 	}
@@ -642,6 +643,26 @@ func commentPR(ctx workflow.Context, state *CardState, in Input, req PRCommentRe
 	})
 	var ignored any
 	return workflow.ExecuteActivity(actx, (*Activities).CommentPRFeedback, req).Get(actx, &ignored)
+}
+
+// prFeedbackComment builds one bounded plain-prose body shared by the card and
+// pull-request comments for an auto-fix decision. It always names the feedback
+// source, full trigger head commit, and disposition.
+func prFeedbackComment(repo string, number int, feedback *runs.PRFeedback, action, reason, detail string) string {
+	source := feedback.SourceLabel()
+	head := strings.TrimSpace(feedback.HeadSHA)
+	disposition := strings.TrimSpace(action)
+	if reason = strings.TrimSpace(reason); reason != "" {
+		disposition += " " + reason
+	}
+	body := fmt.Sprintf(
+		"Pull-request auto-fix %s for %s#%d: source: %s; head: %s; disposition: %s.",
+		action, repo, number, source, head, disposition,
+	)
+	if detail = strings.TrimSpace(detail); detail != "" {
+		body += " " + detail
+	}
+	return body
 }
 
 func prFeedbackOutcome(feedback *runs.PRFeedback, p principal.Principal) map[string]any {
@@ -708,14 +729,6 @@ func prFixOutcome(feedback *runs.PRFeedback, p principal.Principal, reason, runI
 		outcome["run_id"] = runID
 	}
 	return outcome
-}
-
-func shortSHA(sha string) string {
-	sha = strings.TrimSpace(sha)
-	if len(sha) > 12 {
-		return sha[:12]
-	}
-	return sha
 }
 
 // PRFixCapRemaining reports how many automatic follow-ups a card may still

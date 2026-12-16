@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -251,5 +252,72 @@ func TestMemoryStoreDiscardAllowsFreshRetry(t *testing.T) {
 	}
 	if mintCalls != 2 {
 		t.Fatalf("mint calls = %d, want 2", mintCalls)
+	}
+}
+
+func TestPRFeedbackSourceLabelCollapsesWhitespaceAndBounds(t *testing.T) {
+	cases := []struct {
+		name     string
+		feedback PRFeedback
+		want     string
+	}{
+		{
+			name: "check run",
+			feedback: PRFeedback{
+				Source:          FeedbackSourceCheckRun,
+				CheckName:       " verify\x00\nunit ",
+				CheckConclusion: " failure\n ",
+			},
+			want: "failed check verify unit (failure)",
+		},
+		{
+			name:     "check run fallback",
+			feedback: PRFeedback{Source: FeedbackSourceCheckRun, CheckName: " \n\t "},
+			want:     "failed check_run",
+		},
+		{
+			name: "review",
+			feedback: PRFeedback{
+				Source:   FeedbackSourceReviewChangesReq,
+				Reviewer: " alice\nreviewer ",
+			},
+			want: "changes-requested review by alice reviewer",
+		},
+		{
+			name:     "review fallback",
+			feedback: PRFeedback{Source: FeedbackSourceReviewChangesReq},
+			want:     "changes-requested review",
+		},
+		{
+			name:     "unknown fallback",
+			feedback: PRFeedback{},
+			want:     "pull-request feedback",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.feedback.SourceLabel()
+			if got != tc.want {
+				t.Fatalf("SourceLabel() = %q, want %q", got, tc.want)
+			}
+			if strings.ContainsAny(got, "\r\n\t") {
+				t.Fatalf("SourceLabel() = %q, want one line without control whitespace", got)
+			}
+		})
+	}
+
+	long := PRFeedback{
+		Source:          FeedbackSourceCheckRun,
+		CheckName:       strings.Repeat("a\n", 200),
+		CheckConclusion: "failure",
+	}.SourceLabel()
+	if len([]rune(long)) > MaxPRFeedbackSourceLabelRunes {
+		t.Fatalf("long SourceLabel() length = %d, want <= %d: %q", len([]rune(long)), MaxPRFeedbackSourceLabelRunes, long)
+	}
+	if !strings.Contains(long, "…") {
+		t.Fatalf("long SourceLabel() = %q, want truncation marker", long)
+	}
+	if strings.ContainsAny(long, "\r\n\t") {
+		t.Fatalf("long SourceLabel() = %q, want one line", long)
 	}
 }

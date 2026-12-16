@@ -144,6 +144,7 @@ func (f *fakeCreator) count() int {
 type fakeBoard struct {
 	mu             sync.Mutex
 	comments       []string
+	bodies         []string
 	seen           map[string]bool
 	dedupeComments bool
 	resolved       []string
@@ -190,6 +191,7 @@ func (f *fakeBoard) Comment(_ context.Context, _ board.ItemRef, body, marker str
 		f.seen[marker] = true
 	}
 	f.comments = append(f.comments, marker)
+	f.bodies = append(f.bodies, body)
 	if !strings.Contains(body, marker) {
 		return fmt.Errorf("%w: comment marker %q was not found after posting", board.ErrUnconfirmed, marker)
 	}

@@ -117,6 +117,36 @@ func prFeedbackFixture() *runs.PRFeedback {
 	}
 }
 
+const (
+	checkFeedbackSource = "failed check verify (failure)"
+	checkFeedbackHead   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)
+
+func assertPRFeedbackCommentBody(t *testing.T, body, source, head, disposition, label string) {
+	t.Helper()
+	for _, want := range []string{
+		"source: " + source,
+		"head: " + head,
+		"disposition: " + disposition,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("%s body = %q, want %q", label, body, want)
+		}
+	}
+}
+
+func assertPRFeedbackCommentPair(
+	t *testing.T, board *fakeBoard, prComments *fakePRCommenter,
+	index int, source, head, disposition, label string,
+) {
+	t.Helper()
+	if index >= len(board.bodies) || index >= len(prComments.bodies) {
+		t.Fatalf("%s comments card=%d PR=%d, want index %d", label, len(board.bodies), len(prComments.bodies), index)
+	}
+	assertPRFeedbackCommentBody(t, board.bodies[index], source, head, disposition, label+" card comment")
+	assertPRFeedbackCommentBody(t, prComments.bodies[index], source, head, disposition, label+" PR comment")
+}
+
 func feedbackState(in Input) *CardState {
 	return &CardState{
 		Card:            in.Card,
@@ -181,6 +211,8 @@ func TestPRFeedbackStartsOneFollowUpWithoutChangingCardWorkflowFields(t *testing
 	if !strings.Contains(prComments.bodies[0], "auto-fix started") {
 		t.Fatalf("PR comment body = %q", prComments.bodies[0])
 	}
+	assertPRFeedbackCommentPair(t, board, prComments, 0,
+		checkFeedbackSource, checkFeedbackHead, "started", "start")
 }
 
 func outcomeStopReason(e ledger.Entry) string {
@@ -209,6 +241,7 @@ func TestPRFeedbackStopsForClosedStaleUnavailableAndCap(t *testing.T) {
 		reason     string
 		ledgerKind string
 	}{
+		{name: "branch changed", reader: &fakePRReader{state: PRState{State: "open", HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HeadRef: "agentarch/run-other"}}, reason: "refused", ledgerKind: "pr_fix_skipped"},
 		{name: "closed", reader: &fakePRReader{state: PRState{State: "closed"}}, reason: "closed", ledgerKind: "pr_fix_skipped"},
 		{name: "merged", reader: &fakePRReader{state: PRState{State: "closed", Merged: true}}, reason: "merged", ledgerKind: "pr_fix_skipped"},
 		{name: "stale", reader: &fakePRReader{state: PRState{State: "open", HeadSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}, reason: "stale_head", ledgerKind: "pr_fix_skipped"},
@@ -243,6 +276,8 @@ func TestPRFeedbackStopsForClosedStaleUnavailableAndCap(t *testing.T) {
 			if board.count() != 1 || prComments.count() != 1 {
 				t.Fatalf("comments board=%d pr=%d, want one each for stop", board.count(), prComments.count())
 			}
+			assertPRFeedbackCommentPair(t, board, prComments, 0,
+				checkFeedbackSource, checkFeedbackHead, "skipped "+tc.reason, tc.name)
 			found := false
 			for _, e := range decisions.entries {
 				if e.Kind == tc.ledgerKind {
@@ -295,6 +330,8 @@ func TestPRFeedbackBusyRefusalIsNotQueued(t *testing.T) {
 	if !strings.Contains(prComments.bodies[0], "No follow-up run is queued") {
 		t.Fatalf("busy comment = %q", prComments.bodies[0])
 	}
+	assertPRFeedbackCommentPair(t, board, prComments, 0,
+		checkFeedbackSource, checkFeedbackHead, "skipped coding_busy", "busy skip")
 }
 
 type fakePRHeadResolver struct {
@@ -869,6 +906,121 @@ func TestPRFixTerminalOutcomeMirrorsTheRunStopReason(t *testing.T) {
 			}
 			if outcome != "stopped" || reason != tc.wantReason {
 				t.Fatalf("outcome=%q reason=%q, want stopped %q", outcome, reason, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestPRFeedbackReviewStartCommentNamesReviewerAndHead(t *testing.T) {
+	in := testInput()
+	in.State = feedbackState(in)
+	head := strings.Repeat("c", 40)
+	feedback := prFeedbackFixture()
+	feedback.Source = runs.FeedbackSourceReviewChangesReq
+	feedback.CheckName = ""
+	feedback.CheckConclusion = ""
+	feedback.CheckApp = ""
+	feedback.HeadSHA = head
+	feedback.ReviewID = 321
+	feedback.ReviewState = "CHANGES_REQUESTED"
+	feedback.Reviewer = "alice"
+	creator := &fakeCreator{}
+	board := &fakeBoard{}
+	decisions := &recordingDecisions{}
+	prComments := &fakePRCommenter{}
+	acts := &Activities{
+		Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Claims: &scriptedClaims{}, Decisions: decisions,
+		PRReader:   &fakePRReader{state: PRState{State: "open", HeadSHA: head, HeadRef: "agentarch/run-run-1"}},
+		PRComments: prComments,
+	}
+	runQueryCard(t, in, []CardEvent{prFeedbackEvent("d1", feedback)}, acts)
+	if creator.count() != 1 || board.count() != 1 || prComments.count() != 1 {
+		t.Fatalf("runs=%d card=%d PR=%d, want one each", creator.count(), board.count(), prComments.count())
+	}
+	assertPRFeedbackCommentPair(t, board, prComments, 0,
+		"changes-requested review by alice", head, "started", "review start")
+}
+
+func TestPRFeedbackSkipsWhenNoImplementerConfigured(t *testing.T) {
+	in := testInput()
+	in.State = feedbackState(in)
+	in.Squad.Members = nil
+	creator := &fakeCreator{}
+	board := &fakeBoard{}
+	decisions := &recordingDecisions{}
+	prComments := &fakePRCommenter{}
+	acts := &Activities{
+		Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Claims: &scriptedClaims{}, Decisions: decisions,
+		PRReader:   &fakePRReader{state: PRState{State: "open", HeadSHA: checkFeedbackHead, HeadRef: "agentarch/run-run-1"}},
+		PRComments: prComments,
+	}
+	state := runQueryCard(t, in, []CardEvent{prFeedbackEvent("d1", prFeedbackFixture())}, acts)
+	if creator.count() != 0 || state.PRFixCount != 0 {
+		t.Fatalf("runs=%d PRFixCount=%d, want no run", creator.count(), state.PRFixCount)
+	}
+	if len(state.PRFixes) != 1 || state.PRFixes[0].Reason != "refused" {
+		t.Fatalf("PRFixes = %+v, want one refused skip", state.PRFixes)
+	}
+	if board.count() != 1 || prComments.count() != 1 {
+		t.Fatalf("comments card=%d PR=%d, want one each", board.count(), prComments.count())
+	}
+	assertPRFeedbackCommentPair(t, board, prComments, 0,
+		checkFeedbackSource, checkFeedbackHead, "skipped refused", "no implementer")
+	if !strings.Contains(board.bodies[0], "No implementer agent is configured") ||
+		!strings.Contains(prComments.bodies[0], "No implementer agent is configured") {
+		t.Fatalf("no-implementer comments card=%q PR=%q, want missing-author detail", board.bodies[0], prComments.bodies[0])
+	}
+}
+
+func TestPRFeedbackStartRefusalsCommentContext(t *testing.T) {
+	cases := []struct {
+		name       string
+		failure    *runcreate.Failure
+		wantDetail string
+	}{
+		{
+			name:       "refused",
+			failure:    &runcreate.Failure{Status: 422, Problem: "policy rejected", Outcome: "policy_rejected", Refused: true},
+			wantDetail: "No follow-up run is queued",
+		},
+		{
+			name: "ambiguous",
+			failure: &runcreate.Failure{
+				Status: 504, Problem: "start timed out", Outcome: "start_timeout",
+				RunID: "run-maybe", Recorded: true, Kept: true, MayHaveStarted: true,
+			},
+			wantDetail: "could not be answered",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := testInput()
+			in.State = feedbackState(in)
+			creator := &fakeCreator{failure: tc.failure}
+			board := &fakeBoard{}
+			decisions := &recordingDecisions{}
+			prComments := &fakePRCommenter{}
+			acts := &Activities{
+				Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+				Claims: &scriptedClaims{}, Decisions: decisions,
+				PRReader:   &fakePRReader{state: PRState{State: "open", HeadSHA: checkFeedbackHead, HeadRef: "agentarch/run-run-1"}},
+				PRComments: prComments,
+			}
+			state := runQueryCard(t, in, []CardEvent{prFeedbackEvent("d1", prFeedbackFixture())}, acts)
+			if state.PRFixCount != 0 || len(state.PRFixes) != 1 ||
+				state.PRFixes[0].Outcome != "skipped" || state.PRFixes[0].Reason != "refused" {
+				t.Fatalf("state count=%d fixes=%+v, want one refused skip", state.PRFixCount, state.PRFixes)
+			}
+			if board.count() != 1 || prComments.count() != 1 {
+				t.Fatalf("comments card=%d PR=%d, want one each", board.count(), prComments.count())
+			}
+			assertPRFeedbackCommentPair(t, board, prComments, 0,
+				checkFeedbackSource, checkFeedbackHead, "skipped refused", tc.name)
+			if !strings.Contains(board.bodies[0], tc.wantDetail) ||
+				!strings.Contains(prComments.bodies[0], tc.wantDetail) {
+				t.Fatalf("%s comments card=%q PR=%q, want %q", tc.name, board.bodies[0], prComments.bodies[0], tc.wantDetail)
 			}
 		})
 	}

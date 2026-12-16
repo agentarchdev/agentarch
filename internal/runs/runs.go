@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
@@ -174,6 +175,9 @@ const (
 	FeedbackSourceReviewChangesReq = "review_changes_requested"
 	MaxPRFeedbackRunes             = 4000
 	MaxPRFeedbackFieldRunes        = 300
+	// MaxPRFeedbackSourceLabelRunes bounds the single-line source label used
+	// in user-visible auto-fix comments.
+	MaxPRFeedbackSourceLabelRunes = 160
 	// RunBranchPrefix is the namespace of every server-generated run branch.
 	// A follow-up may name only a branch in this namespace.
 	RunBranchPrefix = "agentarch/run-"
@@ -230,6 +234,62 @@ type PRFeedback struct {
 	Actor             string `json:"actor,omitempty"`
 	ActorType         string `json:"actor_type,omitempty"`
 	Text              string `json:"text,omitempty"`
+}
+
+// SourceLabel returns a bounded single-line description of the feedback source
+// for user-visible card and pull-request comments. Check names, conclusions
+// and reviewer logins are untrusted text, so whitespace and control characters
+// collapse to single spaces and each field is bounded.
+func (f PRFeedback) SourceLabel() string {
+	switch strings.TrimSpace(f.Source) {
+	case FeedbackSourceReviewChangesReq:
+		if reviewer := compactFeedbackField(f.Reviewer, 80); reviewer != "" {
+			return boundFeedbackLabel("changes-requested review by "+reviewer, MaxPRFeedbackSourceLabelRunes)
+		}
+		return "changes-requested review"
+	case FeedbackSourceCheckRun:
+		name := compactFeedbackField(f.CheckName, 100)
+		conclusion := compactFeedbackField(f.CheckConclusion, 40)
+		switch {
+		case name != "" && conclusion != "":
+			return boundFeedbackLabel("failed check "+name+" ("+conclusion+")", MaxPRFeedbackSourceLabelRunes)
+		case name != "":
+			return boundFeedbackLabel("failed check "+name, MaxPRFeedbackSourceLabelRunes)
+		case conclusion != "":
+			return boundFeedbackLabel("failed check ("+conclusion+")", MaxPRFeedbackSourceLabelRunes)
+		default:
+			return "failed check_run"
+		}
+	default:
+		if source := compactFeedbackField(f.Source, 80); source != "" {
+			return source
+		}
+		return "pull-request feedback"
+	}
+}
+
+func compactFeedbackField(value string, limit int) string {
+	value = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, value)
+	return boundFeedbackLabel(strings.Join(strings.Fields(value), " "), limit)
+}
+
+func boundFeedbackLabel(value string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	if limit == 1 {
+		return "…"
+	}
+	return string(runes[:limit-1]) + "…"
 }
 
 // Run is one agent run.
