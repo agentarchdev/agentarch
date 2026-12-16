@@ -173,12 +173,25 @@ migrations itself.
   start/cleanup, and for the workspace around coding-run active checks. A
   second identical create waits and replays the same run and key; a different
   request body returns 409. A crashed lease is taken over after its 30s lease
-  expiry (heartbeat every 10s).
+  expiry (heartbeat every 10s). Coding creates carry the workspace lease token
+  into the persistence transaction, which locks and checks the lease row, and
+  revalidate it again immediately before `Workflow.Start`. A stale owner
+  therefore fails cleanly, revokes any key it minted, and does not store or
+  start a duplicate coding run; if its stored record must be cleaned up after
+  the pre-start check, the failed-start cleanup path discards it. Heartbeat
+  failures and lost leases are reported through the store's `OnLeaseError`
+  callback, which the control plane logs as `run store lease renewal failed`;
+  the heartbeat also stops renewing once its row is expired or owned by
+  another token.
 - **Pending reservations.** Before calling the key minter, `Create` commits a
   `pending` row in `run_idempotency` with a 30s lease renewed every 10s. A
   concurrent create waits for the owner to complete; after a crash the pending
-  row is reclaimed once the lease expires. Mint failure, empty key, or
-  persistence failure releases the reservation immediately so a retry works.
+  row is reclaimed once the lease expires. An expired pending reservation can
+  be reclaimed by any new request, including one with a different request
+  body; a live pending reservation or a completed outcome still returns 409 for
+  a different body. Mint failure, empty key, persistence failure, or a lost
+  workspace lease releases the reservation immediately so a retry works, and
+  the control plane revokes a key minted before failed persistence when it can.
   `Discard` removes the run, its key, and a matching idempotency row;
   `ReleaseIdempotency` removes only the idempotency row and keeps the run and
   key discoverable. Both persist across restarts.
@@ -212,10 +225,19 @@ migrations itself.
   inside Postgres; protect database access, backups, and replicas. Keys never
   appear in run read responses, workflow input/history, or control-plane logs.
 - **Lease clock and pause edge.** Lease expiry uses database `now()`. If an
-  owner process pauses longer than a lease and another replica takes over, the
-  original owner's completion is rejected by the owner-token check, so no
-  duplicate run or stored key is created, though both attempts may have minted
-  a LiteLLM key (the loser's key is orphaned until TTL).
+  owner pauses past its lease and another replica takes over, the stale owner
+  is rejected by the idempotency reservation owner-token check or the
+  workspace-lease fence in the persistence transaction, and its pre-start
+  lease validation also fails; it revokes any minted key it can and does not
+  persist or start a duplicate. The remaining race is a pause after the
+  pre-start validation returns and before Temporal accepts `Workflow.Start`:
+  the lease cannot atomically fence the external start call, so that narrow
+  window can still start a second run if another replica takes over and sees
+  no workflow for the stored pending record. A key minted just before any
+  stale-owner failure is deleted on a best-effort basis; if that delete fails,
+  it stays live in LiteLLM until its TTL. A process crash between mint and
+  persistence still leaves an orphan key until TTL because no request remains
+  to revoke it.
 
 ## Checking a migrated install
 

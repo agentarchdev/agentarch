@@ -43,6 +43,11 @@ type PostgresStoreOptions struct {
 	// ReservationPollInterval is how often a new create waits for another
 	// store to finish a pending reservation.
 	ReservationPollInterval time.Duration
+	// OnLeaseError reports a background lease or reservation renewal failure,
+	// including a heartbeat that found the lease no longer owned. It is called
+	// from the heartbeat goroutine; nil discards the report. The lock key is a
+	// database identifier, never virtual-key material.
+	OnLeaseError func(lockKey string, err error)
 }
 
 func normalizePostgresStoreOptions(opts PostgresStoreOptions) PostgresStoreOptions {
@@ -81,6 +86,13 @@ func normalizePostgresStoreOptions(opts PostgresStoreOptions) PostgresStoreOptio
 type PostgresStore struct {
 	db   postgres.DB
 	opts PostgresStoreOptions
+}
+
+func (s *PostgresStore) reportLeaseError(lockKey string, err error) {
+	if err == nil || s.opts.OnLeaseError == nil {
+		return
+	}
+	s.opts.OnLeaseError(lockKey, err)
 }
 
 var (
@@ -201,7 +213,7 @@ func (s *PostgresStore) Create(
 			}
 			continue
 		}
-		return s.mintAndPersist(ctx, r, idempotencyKey, reserved.token, mint)
+		return s.mintAndPersist(ctx, r, idempotencyKey, reserved.token, workspaceLeaseFromContext(ctx), mint)
 	}
 }
 
@@ -257,11 +269,11 @@ func (s *PostgresStore) reserve(ctx context.Context, r Run, idempotencyKey, requ
 		case err != nil:
 			return fmt.Errorf("runs: read idempotency record: %w", err)
 		}
-		if existingHash != requestHash {
-			result.conflict = true
-			return nil
-		}
 		if state == "complete" {
+			if existingHash != requestHash {
+				result.conflict = true
+				return nil
+			}
 			storedRun, storedKey, found, err := loadCreationTx(ctx, tx, existingRun)
 			if err != nil {
 				return err
@@ -285,16 +297,23 @@ func (s *PostgresStore) reserve(ctx context.Context, r Run, idempotencyKey, requ
 			return nil
 		}
 		if !expired {
+			if existingHash != requestHash {
+				result.conflict = true
+				return nil
+			}
 			result.wait = true
 			return nil
 		}
+		// A pending reservation whose lease expired belongs to a crashed or
+		// stalled owner. Any new request can reclaim it, including one with a
+		// different request body; the old owner's persistence check rejects it.
 		if _, err := tx.Exec(ctx, `
 			UPDATE run_idempotency
-			SET run_id = $2, owner_token = $3,
-			    lease_expires_at = now() + make_interval(secs => $4::double precision),
+			SET request_hash = $2, run_id = $3, owner_token = $4,
+			    lease_expires_at = now() + make_interval(secs => $5::double precision),
 			    updated_at = now()
 			WHERE idempotency_key = $1 AND state = 'pending'`,
-			idempotencyKey, r.ID, token, s.opts.ReservationLeaseTTL.Seconds(),
+			idempotencyKey, requestHash, r.ID, token, s.opts.ReservationLeaseTTL.Seconds(),
 		); err != nil {
 			return fmt.Errorf("runs: take over pending reservation: %w", err)
 		}
@@ -314,6 +333,7 @@ func (s *PostgresStore) mintAndPersist(
 	ctx context.Context,
 	r Run,
 	idempotencyKey, token string,
+	workspaceLease Lease,
 	mint func(context.Context) (string, error),
 ) (Creation, error) {
 	stopHeartbeat := s.startReservationHeartbeat(idempotencyKey, token)
@@ -361,6 +381,9 @@ func (s *PostgresStore) mintAndPersist(
 		if state != "pending" || owner != token {
 			return errReservationLost
 		}
+		if err := validateWorkspaceLeaseTx(ctx, tx, r.WorkspaceID, workspaceLease); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO runs (run_id, workspace_id, kind, status, payload, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -396,6 +419,36 @@ func (s *PostgresStore) mintAndPersist(
 	return Creation{Run: r, Key: minted, Stored: true}, nil
 }
 
+// validateWorkspaceLeaseTx fences a coding-run persistence transaction on the
+// workspace lease row. It locks the row so a takeover cannot commit between
+// the check and the run insert, and it rejects an owner token or expiry that
+// no longer belongs to the lease carried by the request.
+func validateWorkspaceLeaseTx(ctx context.Context, tx pgx.Tx, workspaceID string, lease Lease) error {
+	if lease == nil {
+		return nil
+	}
+	var (
+		owner  string
+		active bool
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT owner_token, (expires_at > now())
+		FROM run_create_locks
+		WHERE lock_key = $1
+		FOR UPDATE`, "workspace-coding:"+workspaceID,
+	).Scan(&owner, &active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: workspace coding lease is no longer held", ErrLeaseLost)
+	}
+	if err != nil {
+		return fmt.Errorf("runs: validate workspace coding lease: %w", err)
+	}
+	if owner != lease.FencingToken() || !active {
+		return fmt.Errorf("%w: workspace coding lease belongs to another owner or expired", ErrLeaseLost)
+	}
+	return nil
+}
+
 func (s *PostgresStore) startReservationHeartbeat(idempotencyKey, token string) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -409,7 +462,7 @@ func (s *PostgresStore) startReservationHeartbeat(idempotencyKey, token string) 
 				return
 			case <-ticker.C:
 				ctx, cancel := context.WithTimeout(context.Background(), storeOperationTimeout)
-				_, _ = s.db.Exec(ctx, `
+				tag, err := s.db.Exec(ctx, `
 					UPDATE run_idempotency
 					SET lease_expires_at = now() + make_interval(secs => $3::double precision),
 					    updated_at = now()
@@ -417,6 +470,17 @@ func (s *PostgresStore) startReservationHeartbeat(idempotencyKey, token string) 
 					idempotencyKey, token, s.opts.ReservationLeaseTTL.Seconds(),
 				)
 				cancel()
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err != nil {
+					s.reportLeaseError("reservation:"+idempotencyKey, err)
+				} else if tag.RowsAffected() == 0 {
+					s.reportLeaseError("reservation:"+idempotencyKey, ErrLeaseLost)
+					return
+				}
 			}
 		}
 	}()
@@ -436,9 +500,10 @@ func (s *PostgresStore) releaseReservation(idempotencyKey, token string) {
 	)
 }
 
-// Replay implements Store. A pending reservation is not an outcome yet: an
-// identical hash reports no stored creation, and a different hash is a
-// conflict.
+// Replay implements Store. A live pending reservation is not an outcome yet:
+// an identical hash reports no stored creation, and a different hash is a
+// conflict. An expired pending reservation is abandoned and is removed for any
+// hash so a new request can claim the key.
 func (s *PostgresStore) Replay(ctx context.Context, idempotencyKey, requestHash string) (Creation, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return Creation{}, false, err
@@ -454,40 +519,60 @@ func (s *PostgresStore) Replay(ctx context.Context, idempotencyKey, requestHash 
 		); err != nil {
 			return fmt.Errorf("runs: lock idempotency key: %w", err)
 		}
-		var existingHash, existingRun, state string
+		var (
+			existingHash string
+			existingRun  string
+			state        string
+			expired      bool
+		)
 		err := tx.QueryRow(ctx, `
-			SELECT request_hash, run_id, state
+			SELECT request_hash, run_id, state,
+			       (lease_expires_at IS NULL OR lease_expires_at <= now())
 			FROM run_idempotency
 			WHERE idempotency_key = $1
 			FOR UPDATE`, idempotencyKey,
-		).Scan(&existingHash, &existingRun, &state)
+		).Scan(&existingHash, &existingRun, &state, &expired)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("runs: read idempotency record: %w", err)
 		}
-		if existingHash != requestHash {
-			return ErrIdempotencyConflict
-		}
-		if state != "complete" {
+		if state == "complete" {
+			if existingHash != requestHash {
+				return ErrIdempotencyConflict
+			}
+			storedRun, storedKey, ok, err := loadCreationTx(ctx, tx, existingRun)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				if _, err := tx.Exec(ctx,
+					`DELETE FROM run_idempotency WHERE idempotency_key = $1 AND run_id = $2`,
+					idempotencyKey, existingRun,
+				); err != nil {
+					return fmt.Errorf("runs: remove dangling idempotency record: %w", err)
+				}
+				return nil
+			}
+			creation = Creation{Run: storedRun, Key: storedKey, Replayed: true, Stored: true}
+			found = true
 			return nil
 		}
-		storedRun, storedKey, ok, err := loadCreationTx(ctx, tx, existingRun)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			if _, err := tx.Exec(ctx,
-				`DELETE FROM run_idempotency WHERE idempotency_key = $1 AND run_id = $2`,
-				idempotencyKey, existingRun,
-			); err != nil {
-				return fmt.Errorf("runs: remove dangling idempotency record: %w", err)
+		if !expired {
+			if existingHash != requestHash {
+				return ErrIdempotencyConflict
 			}
 			return nil
 		}
-		creation = Creation{Run: storedRun, Key: storedKey, Replayed: true, Stored: true}
-		found = true
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM run_idempotency
+			WHERE idempotency_key = $1 AND state = 'pending'
+			  AND (lease_expires_at IS NULL OR lease_expires_at <= now())`,
+			idempotencyKey,
+		); err != nil {
+			return fmt.Errorf("runs: remove expired pending reservation: %w", err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -641,19 +726,19 @@ func (s *PostgresStore) ReleaseIdempotency(ctx context.Context, id, idempotencyK
 }
 
 // LockCreate implements Locker.
-func (s *PostgresStore) LockCreate(ctx context.Context, idempotencyKey string) (func(), error) {
+func (s *PostgresStore) LockCreate(ctx context.Context, idempotencyKey string) (Lease, error) {
 	return s.acquireLease(ctx, "create:"+idempotencyKey)
 }
 
 // LockWorkspaceCoding implements Locker.
-func (s *PostgresStore) LockWorkspaceCoding(ctx context.Context, workspaceID string) (func(), error) {
+func (s *PostgresStore) LockWorkspaceCoding(ctx context.Context, workspaceID string) (Lease, error) {
 	return s.acquireLease(ctx, "workspace-coding:"+workspaceID)
 }
 
 // acquireLease takes a database lease in run_create_locks. The lease is
 // renewed in the background while held; release deletes it and renewals stop
 // once the process is gone, so another replica can take over after LeaseTTL.
-func (s *PostgresStore) acquireLease(ctx context.Context, lockKey string) (func(), error) {
+func (s *PostgresStore) acquireLease(ctx context.Context, lockKey string) (Lease, error) {
 	token, err := newOwnerToken()
 	if err != nil {
 		return nil, err
@@ -675,7 +760,15 @@ func (s *PostgresStore) acquireLease(ctx context.Context, lockKey string) (func(
 			lockKey, token, s.opts.LeaseTTL.Seconds(),
 		).Scan(&owner)
 		if err == nil && owner == token {
-			return s.startLeaseHeartbeat(lockKey, token), nil
+			lease := &postgresLease{
+				store:   s,
+				lockKey: lockKey,
+				token:   token,
+				stop:    make(chan struct{}),
+				done:    make(chan struct{}),
+			}
+			go lease.heartbeat()
+			return lease, nil
 		}
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("runs: acquire create lock: %w", err)
@@ -686,43 +779,121 @@ func (s *PostgresStore) acquireLease(ctx context.Context, lockKey string) (func(
 	}
 }
 
-func (s *PostgresStore) startLeaseHeartbeat(lockKey, token string) func() {
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(s.opts.LeaseRenewInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				ctx, cancel := context.WithTimeout(context.Background(), storeOperationTimeout)
-				_, _ = s.db.Exec(ctx, `
-					UPDATE run_create_locks
-					SET expires_at = now() + make_interval(secs => $3::double precision),
-					    updated_at = now()
-					WHERE lock_key = $1 AND owner_token = $2`,
-					lockKey, token, s.opts.LeaseTTL.Seconds(),
-				)
-				cancel()
-			}
+type postgresLease struct {
+	store   *PostgresStore
+	lockKey string
+	token   string
+	stop    chan struct{}
+	done    chan struct{}
+
+	releaseOnce sync.Once
+	mu          sync.Mutex
+	lost        bool
+	lastErr     error
+}
+
+func (l *postgresLease) FencingToken() string { return l.token }
+
+// Validate renews and verifies the lease in one statement. A row that is
+// missing, owned by another token, or already expired is ErrLeaseLost.
+func (l *postgresLease) Validate(ctx context.Context) error {
+	l.mu.Lock()
+	lost, lastErr := l.lost, l.lastErr
+	l.mu.Unlock()
+	if lost {
+		if lastErr != nil && !errors.Is(lastErr, ErrLeaseLost) {
+			return fmt.Errorf("%w: %v", ErrLeaseLost, lastErr)
 		}
-	}()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			close(stop)
-			<-done
-			ctx, cancel := context.WithTimeout(context.Background(), storeOperationTimeout)
-			defer cancel()
-			_, _ = s.db.Exec(ctx,
-				`DELETE FROM run_create_locks WHERE lock_key = $1 AND owner_token = $2`,
-				lockKey, token,
-			)
-		})
+		return ErrLeaseLost
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tag, err := l.store.db.Exec(ctx, `
+		UPDATE run_create_locks
+		SET expires_at = now() + make_interval(secs => $3::double precision),
+		    updated_at = now()
+		WHERE lock_key = $1 AND owner_token = $2 AND expires_at > now()`,
+		l.lockKey, l.token, l.store.opts.LeaseTTL.Seconds(),
+	)
+	if err != nil {
+		return fmt.Errorf("runs: validate creation lease: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+func (l *postgresLease) Release() {
+	l.releaseOnce.Do(func() {
+		close(l.stop)
+		<-l.done
+		l.mu.Lock()
+		l.lost = true
+		l.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), storeOperationTimeout)
+		defer cancel()
+		if _, err := l.store.db.Exec(ctx,
+			`DELETE FROM run_create_locks WHERE lock_key = $1 AND owner_token = $2`,
+			l.lockKey, l.token,
+		); err != nil {
+			l.store.reportLeaseError(l.lockKey, err)
+		}
+	})
+}
+
+func (l *postgresLease) heartbeat() {
+	defer close(l.done)
+	ticker := time.NewTicker(l.store.opts.LeaseRenewInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.stop:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), storeOperationTimeout)
+			tag, err := l.store.db.Exec(ctx, `
+				UPDATE run_create_locks
+				SET expires_at = now() + make_interval(secs => $3::double precision),
+				    updated_at = now()
+				WHERE lock_key = $1 AND owner_token = $2 AND expires_at > now()`,
+				l.lockKey, l.token, l.store.opts.LeaseTTL.Seconds(),
+			)
+			cancel()
+			if err != nil {
+				l.recordHeartbeatError(err)
+				continue
+			}
+			if tag.RowsAffected() == 0 {
+				if l.markLost() {
+					l.store.reportLeaseError(l.lockKey, ErrLeaseLost)
+				}
+				return
+			}
+			l.mu.Lock()
+			l.lastErr = nil
+			l.mu.Unlock()
+		}
+	}
+}
+
+func (l *postgresLease) recordHeartbeatError(err error) {
+	l.mu.Lock()
+	l.lastErr = err
+	l.mu.Unlock()
+	l.store.reportLeaseError(l.lockKey, err)
+}
+
+func (l *postgresLease) markLost() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lost {
+		return false
+	}
+	l.lost = true
+	l.lastErr = ErrLeaseLost
+	return true
 }
 
 func newOwnerToken() (string, error) {

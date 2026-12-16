@@ -289,7 +289,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	unlock := s.locks.lock(idempotencyKey)
 	defer unlock()
 	if locker, ok := s.deps.Store.(runs.Locker); ok {
-		release, err := locker.LockCreate(ctx, idempotencyKey)
+		lease, err := locker.LockCreate(ctx, idempotencyKey)
 		if err != nil {
 			s.logError("acquire create lock failed", err)
 			return Result{}, &Failure{
@@ -302,7 +302,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				Unknown: true,
 			}
 		}
-		defer release()
+		defer lease.Release()
 	}
 
 	creation, found, err := s.deps.Store.Replay(ctx, idempotencyKey, requestHash)
@@ -471,11 +471,14 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	// Serialize coding creates in this workspace from this check through
 	// workflow start (and any failed-start cleanup), so a second replica
 	// cannot pass the check while the first is still creating or starting.
+	// The lease token also fences persistence and start: a replica that lost
+	// the workspace lease must neither store nor start its coding run.
+	var workspaceLease runs.Lease
 	if resolved.kind == factory.KindCoding {
 		unlockWorkspace := s.workspaceLocks.lock(req.WorkspaceID)
 		defer unlockWorkspace()
 		if locker, ok := s.deps.Store.(runs.Locker); ok {
-			releaseWorkspace, err := locker.LockWorkspaceCoding(ctx, req.WorkspaceID)
+			lease, err := locker.LockWorkspaceCoding(ctx, req.WorkspaceID)
 			if err != nil {
 				s.logErrorArgs("acquire coding workspace lock failed", err, "workspace_id", req.WorkspaceID)
 				return Result{}, &Failure{
@@ -485,7 +488,8 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 					Err:     err,
 				}
 			}
-			defer releaseWorkspace()
+			workspaceLease = lease
+			defer lease.Release()
 		}
 		activeID, activeErr := s.activeCodingRun(ctx, req.WorkspaceID)
 		if activeErr != nil {
@@ -714,8 +718,13 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		)
 	}
 
+	createCtx := ctx
+	if workspaceLease != nil {
+		createCtx = runs.WithWorkspaceLease(ctx, workspaceLease)
+	}
+	var mintedKey string
 	creation, err = s.deps.Store.Create(
-		ctx,
+		createCtx,
 		run,
 		idempotencyKey,
 		requestHash,
@@ -730,6 +739,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			if err != nil {
 				return "", err
 			}
+			mintedKey = generated.Key
 			return generated.Key, nil
 		},
 	)
@@ -745,6 +755,11 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		}
 	}
 	if err != nil {
+		if mintedKey != "" && !creation.Stored {
+			if deleteErr := s.deps.Keys.Delete(context.WithoutCancel(ctx), mintedKey); deleteErr != nil {
+				s.logErrorArgs("revoke key after failed run persistence failed", deleteErr, "run_id", run.ID)
+			}
+		}
 		s.logErrorArgs("create run failed", err, "run_id", run.ID)
 		releaseDirectClaim(context.WithoutCancel(ctx))
 		return Result{}, &Failure{
@@ -893,6 +908,28 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		namespace := s.deps.SandboxNamespace
 		if namespace == "" {
 			namespace = defaultSandboxNamespace
+		}
+		// The workspace lease can expire while metadata is written or the
+		// process is paused. Verify and renew it immediately before the
+		// workflow starts; a replica that lost it cleans up its stored record
+		// and key instead of starting a second active coding run.
+		if workspaceLease != nil {
+			if err := workspaceLease.Validate(ctx); err != nil {
+				kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+				s.endFailedClaimRun(ctx, creation.Run.ID)
+				releaseDirectClaim(context.WithoutCancel(ctx))
+				s.logErrorArgs("verify coding workspace lease before start failed",
+					err, "run_id", creation.Run.ID, "workspace_id", req.WorkspaceID)
+				return Result{}, &Failure{
+					Status:   500,
+					Problem:  "could not start the run workflow",
+					Outcome:  "start_failed",
+					Err:      err,
+					RunID:    creation.Run.ID,
+					Recorded: true,
+					Kept:     kept,
+				}
+			}
 		}
 		if err := s.deps.Workflow.Start(ctx, runs.StartRequest{
 			Run:             creation.Run,

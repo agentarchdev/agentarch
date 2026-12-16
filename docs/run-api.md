@@ -11,7 +11,9 @@ implementation behaves where the contract leaves a choice to the platform.
 
 The run workflow is the only writer of `Run.status`. The HTTP handler creates
 the record and starts the workflow; it never writes a transition. A read
-projects the workflow's `run` query, so `GET` needs no database.
+normally projects the workflow's `run` query, and uses the durable Postgres
+store as the bounded pre-query fallback before the workflow's query handler is
+ready. Revoke also reads the store, so reads can require the database.
 
 | Status | Meaning |
 | --- | --- |
@@ -1145,18 +1147,36 @@ These are the slice's real limits, not placeholders:
   minting, `Create` commits a pending reservation in `run_idempotency` with a
   30s lease renewed every 10s. A concurrent create waits for the owner to
   finish; after a crash the reservation is taken over once the lease expires.
-  A mint failure, empty key, or persistence failure releases the reservation;
-  `Discard` and `ReleaseIdempotency` persist across restarts. Coding creates
-  also hold a per-workspace database lease around the active-run check through
-  workflow start, so two replicas cannot both pass the guard.
+  An expired pending reservation can be reclaimed by any new request, including
+  one with a different request body; a live pending reservation or a completed
+  outcome still returns 409 for a different body. A mint failure, empty key,
+  persistence failure, or a lost workspace lease releases the reservation;
+  `Discard` and `ReleaseIdempotency` persist across restarts. When a key was
+  minted before a failed persistence or lost lease, the control plane attempts
+  to revoke it and logs a delete failure. Coding creates also hold a
+  per-workspace database lease around the active-run check through workflow
+  start, carry its fence token into the persistence transaction, and revalidate
+  it immediately before starting the workflow, so a replica that lost the lease
+  fails and cleans up instead of storing or starting a second coding run.
+  Lease renewal failures are logged by the control plane; see
+  [Retention, scale, and durability](#retention-scale-and-durability) for the
+  remaining pause-after-validation edge.
 - **A crash between mint and persistence can orphan one key.** If the process
   dies after LiteLLM mints a key but before `runs`/`run_keys` commit, the
   pending reservation is recoverable and a retry stores exactly one run, but
   the already-minted key's value was never persisted. That key stays live in
-  LiteLLM until its TTL expires; there is no alias reconciler. A crash after
-  the run and key commit but before `Workflow.Start` leaves a stored pending
-  run with no workflow; a replay returns the stored creation without starting
-  it, so operator cleanup or a fresh create is required.
+  LiteLLM until its TTL expires; there is no alias reconciler. A failure or
+  lost lease during persistence also revokes the minted key when the process is
+  still alive and the delete succeeds. A crash after the run and key commit but
+  before `Workflow.Start` leaves a stored pending run with no workflow; a
+  replay returns the stored creation without starting it, so operator cleanup
+  or a fresh create is required.
+- **A narrow lease pause edge remains around start.** A process paused after
+  the pre-start lease validation returns and before Temporal accepts
+  `Workflow.Start` can still race with another replica taking over the
+  workspace lease and starting a second coding run. The lease fences
+  persistence and is revalidated immediately before `Start`, but the external
+  Temporal start call is not part of the database transaction.
 - **Run rows are not pruned automatically.** `runs`, `run_keys`, and
   `run_idempotency` grow with every create and retain idle/stale records
   (including a revoked key's stored value in `run_keys`) until an operator

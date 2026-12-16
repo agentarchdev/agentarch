@@ -652,7 +652,11 @@ func run(logger *slog.Logger) error {
 	// workers (including a separately scaled WORKFLOW_WORKER process), so a
 	// restart keeps the key record and idempotency outcome, and cross-replica
 	// creates serialize on database leases.
-	store := runs.NewPostgresStore(dbPool)
+	store := runs.NewPostgresStoreWithOptions(dbPool, runs.PostgresStoreOptions{
+		OnLeaseError: func(lockKey string, err error) {
+			logger.Error("run store lease renewal failed", "lock_key", lockKey, "error", err)
+		},
+	})
 	// The store holds the record written at create. It answers a GET whose
 	// workflow query is not ready yet, so a read immediately after POST sees
 	// the pending run instead of a 500.

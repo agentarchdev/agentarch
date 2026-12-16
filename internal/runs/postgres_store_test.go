@@ -187,13 +187,14 @@ func TestPostgresStorePendingReservationWaitAndRecovery(t *testing.T) {
 		if _, err := db.Pool.Exec(ctx, `
 			INSERT INTO run_idempotency
 				(idempotency_key, request_hash, run_id, state, owner_token, lease_expires_at)
-			VALUES ($1, $2, $3, 'pending', 'dead-owner', now() + make_interval(secs => 0.2))`,
+			VALUES ($1, $2, $3, 'pending', 'dead-owner', now() + interval '2 seconds')`,
 			"idem-pending", "hash-pending", "crashed-run",
 		); err != nil {
 			t.Fatalf("seed pending reservation: %v", err)
 		}
 
-		// Pending is not an outcome yet.
+		// Pending is not an outcome yet. A live reservation still rejects a
+		// different request hash.
 		if _, found, err := store.Replay(ctx, "idem-pending", "hash-pending"); err != nil || found {
 			t.Fatalf("Replay(pending) = found:%v err:%v, want no outcome", found, err)
 		}
@@ -206,6 +207,16 @@ func TestPostgresStorePendingReservationWaitAndRecovery(t *testing.T) {
 				return "", nil
 			}); !errors.Is(err, ErrIdempotencyConflict) {
 			t.Fatalf("Create(pending, other hash) error = %v, want ErrIdempotencyConflict", err)
+		}
+
+		// Shorten the lease so the waiter observes the unexpired hold and then
+		// takes over deterministically.
+		if _, err := db.Pool.Exec(ctx, `
+			UPDATE run_idempotency
+			SET lease_expires_at = now() + interval '250 milliseconds'
+			WHERE idempotency_key = 'idem-pending'`,
+		); err != nil {
+			t.Fatalf("shorten pending lease: %v", err)
 		}
 
 		type result struct {
@@ -278,6 +289,79 @@ func TestPostgresStorePendingReservationWaitAndRecovery(t *testing.T) {
 		}
 		if created.Replayed || created.Run.ID != "run-expired-new" || created.Key != "sk-expired-new" {
 			t.Fatalf("Create() = %+v, want fresh run", created)
+		}
+	})
+
+	t.Run("reclaims an expired pending reservation with a different request hash", func(t *testing.T) {
+		db := pgtest.New(t)
+		db.Migrate(t)
+		ctx := context.Background()
+		store := NewPostgresStore(db.Pool)
+
+		// Replay removes an expired abandoned reservation regardless of hash,
+		// so a follow-up Create with a new body can proceed.
+		if _, err := db.Pool.Exec(ctx, `
+			INSERT INTO run_idempotency
+				(idempotency_key, request_hash, run_id, state, owner_token, lease_expires_at)
+			VALUES ($1, $2, $3, 'pending', 'dead-owner', now() - interval '1 hour')`,
+			"idem-expired-replay", "hash-old", "crashed-old",
+		); err != nil {
+			t.Fatalf("seed expired pending reservation: %v", err)
+		}
+		if _, found, err := store.Replay(ctx, "idem-expired-replay", "hash-new"); err != nil || found {
+			t.Fatalf("Replay(expired pending, different hash) = found:%v err:%v, want no outcome", found, err)
+		}
+		var count int
+		if err := db.Pool.QueryRow(ctx,
+			`SELECT count(*) FROM run_idempotency WHERE idempotency_key = $1`, "idem-expired-replay",
+		).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("expired pending row after Replay = %d, %v, want removed", count, err)
+		}
+		created, err := store.Create(ctx, contractRun("run-expired-replay-new", "ws"), "idem-expired-replay", "hash-new",
+			func(context.Context) (string, error) { return "sk-expired-replay-new", nil })
+		if err != nil {
+			t.Fatalf("Create() after Replay cleanup error: %v", err)
+		}
+		if created.Replayed || created.Run.ID != "run-expired-replay-new" || created.Key != "sk-expired-replay-new" {
+			t.Fatalf("Create() after Replay cleanup = %+v, want fresh run", created)
+		}
+
+		// Create itself takes over an expired pending reservation for a
+		// different hash and replaces its stored request hash.
+		if _, err := db.Pool.Exec(ctx, `
+			INSERT INTO run_idempotency
+				(idempotency_key, request_hash, run_id, state, owner_token, lease_expires_at)
+			VALUES ($1, $2, $3, 'pending', 'dead-owner', now() - interval '1 hour')`,
+			"idem-expired-create", "hash-old", "crashed-old",
+		); err != nil {
+			t.Fatalf("seed expired pending reservation: %v", err)
+		}
+		created, err = store.Create(ctx, contractRun("run-expired-create-new", "ws"), "idem-expired-create", "hash-new",
+			func(context.Context) (string, error) { return "sk-expired-create-new", nil })
+		if err != nil {
+			t.Fatalf("Create(expired pending, different hash) error: %v", err)
+		}
+		if created.Replayed || created.Run.ID != "run-expired-create-new" || created.Key != "sk-expired-create-new" {
+			t.Fatalf("Create(expired pending, different hash) = %+v, want fresh run", created)
+		}
+		var hash, runID, state string
+		if err := db.Pool.QueryRow(ctx, `
+			SELECT request_hash, run_id, state FROM run_idempotency WHERE idempotency_key = $1`,
+			"idem-expired-create",
+		).Scan(&hash, &runID, &state); err != nil {
+			t.Fatalf("read reclaimed idempotency row: %v", err)
+		}
+		if hash != "hash-new" || runID != "run-expired-create-new" || state != "complete" {
+			t.Fatalf("reclaimed idempotency row = hash=%q run=%q state=%q, want new complete outcome", hash, runID, state)
+		}
+		if _, found, err := store.Replay(ctx, "idem-expired-create", "hash-new"); err != nil || !found {
+			t.Fatalf("Replay(new hash) after reclaim = found:%v err:%v, want outcome", found, err)
+		}
+		if _, _, err := store.Replay(ctx, "idem-expired-create", "hash-old"); !errors.Is(err, ErrIdempotencyConflict) {
+			t.Fatalf("Replay(old hash) after reclaim error = %v, want ErrIdempotencyConflict", err)
+		}
+		if _, err := store.Get(ctx, "crashed-old"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get(crashed-old) error = %v, want ErrNotFound", err)
 		}
 	})
 }
@@ -491,7 +575,7 @@ func TestPostgresStoreCreationLeasesSerializeAndExpire(t *testing.T) {
 		LeasePollInterval:  10 * time.Millisecond,
 	})
 
-	releaseA, err := storeA.LockCreate(ctx, "idem-lease")
+	leaseA, err := storeA.LockCreate(ctx, "idem-lease")
 	if err != nil {
 		t.Fatalf("LockCreate(A) error: %v", err)
 	}
@@ -503,15 +587,18 @@ func TestPostgresStoreCreationLeasesSerializeAndExpire(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("LockCreate(B) while A holds lease error = %v, want deadline exceeded", err)
 	}
+	if err := leaseA.Validate(ctx); err != nil {
+		t.Fatalf("Validate(A) while held error: %v", err)
+	}
 
-	releaseA()
+	leaseA.Release()
 	acquireCtx, cancelAcquire := context.WithTimeout(ctx, 2*time.Second)
-	releaseB, err := storeB.LockCreate(acquireCtx, "idem-lease")
+	leaseB, err := storeB.LockCreate(acquireCtx, "idem-lease")
 	cancelAcquire()
 	if err != nil {
 		t.Fatalf("LockCreate(B) after release error: %v", err)
 	}
-	releaseB()
+	leaseB.Release()
 
 	// An expired lease left by a crashed process is taken over.
 	if _, err := db.Pool.Exec(ctx, `
@@ -521,12 +608,15 @@ func TestPostgresStoreCreationLeasesSerializeAndExpire(t *testing.T) {
 		t.Fatalf("seed expired lease: %v", err)
 	}
 	takeoverCtx, cancelTakeover := context.WithTimeout(ctx, 2*time.Second)
-	releaseCrashed, err := storeA.LockCreate(takeoverCtx, "crashed-key")
+	leaseCrashed, err := storeA.LockCreate(takeoverCtx, "crashed-key")
 	cancelTakeover()
 	if err != nil {
 		t.Fatalf("LockCreate() over expired lease error: %v", err)
 	}
-	releaseCrashed()
+	if err := leaseCrashed.Validate(ctx); err != nil {
+		t.Fatalf("Validate(crashed takeover) error: %v", err)
+	}
+	leaseCrashed.Release()
 	var locks int
 	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM run_create_locks`).Scan(&locks); err != nil {
 		t.Fatal(err)
@@ -536,11 +626,93 @@ func TestPostgresStoreCreationLeasesSerializeAndExpire(t *testing.T) {
 	}
 
 	// The coding workspace lock uses the same lease mechanism.
-	releaseWorkspace, err := storeA.LockWorkspaceCoding(ctx, "ws-lock")
+	leaseWorkspace, err := storeA.LockWorkspaceCoding(ctx, "ws-lock")
 	if err != nil {
 		t.Fatalf("LockWorkspaceCoding() error: %v", err)
 	}
-	releaseWorkspace()
+	leaseWorkspace.Release()
+}
+
+func TestPostgresStoreLeaseHeartbeatFailureIsObservableAndFencesWrites(t *testing.T) {
+	db := pgtest.New(t)
+	db.Migrate(t)
+	ctx := context.Background()
+
+	heartbeatErr := make(chan error, 4)
+	storeA := NewPostgresStoreWithOptions(db.Pool, PostgresStoreOptions{
+		LeaseTTL:           500 * time.Millisecond,
+		LeaseRenewInterval: 30 * time.Millisecond,
+		LeasePollInterval:  10 * time.Millisecond,
+		OnLeaseError: func(lockKey string, err error) {
+			if lockKey == "workspace-coding:ws-heartbeat" {
+				select {
+				case heartbeatErr <- err:
+				default:
+				}
+			}
+		},
+	})
+	storeB := NewPostgresStoreWithOptions(openStorePool(t, db.Schema), PostgresStoreOptions{
+		LeaseTTL:           500 * time.Millisecond,
+		LeaseRenewInterval: 30 * time.Millisecond,
+		LeasePollInterval:  10 * time.Millisecond,
+	})
+
+	leaseA, err := storeA.LockWorkspaceCoding(ctx, "ws-heartbeat")
+	if err != nil {
+		t.Fatalf("LockWorkspaceCoding(A) error: %v", err)
+	}
+	defer leaseA.Release()
+
+	// Simulate A losing its lease row to another owner; its heartbeat must
+	// report the lost ownership and Validate must reject it.
+	if _, err := db.Pool.Exec(ctx, `
+		UPDATE run_create_locks
+		SET owner_token = 'other-owner', expires_at = now() - interval '1 second'
+		WHERE lock_key = 'workspace-coding:ws-heartbeat'`,
+	); err != nil {
+		t.Fatalf("steal workspace lease: %v", err)
+	}
+	select {
+	case err := <-heartbeatErr:
+		if !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("heartbeat error = %v, want ErrLeaseLost", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat did not report lost lease")
+	}
+	if err := leaseA.Validate(ctx); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Validate(stale lease) error = %v, want ErrLeaseLost", err)
+	}
+
+	// A stale lease token must not persist a coding run or remove the new
+	// owner's lease row.
+	staleCtx := WithWorkspaceLease(ctx, leaseA)
+	_, err = storeA.Create(staleCtx, contractRun("run-stale", "ws-heartbeat"), "idem-stale", "hash-stale",
+		func(context.Context) (string, error) { return "sk-stale-secret", nil })
+	if !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Create(stale workspace lease) error = %v, want ErrLeaseLost", err)
+	}
+	all, err := storeA.All(ctx)
+	if err != nil || len(all) != 0 {
+		t.Fatalf("All() after stale create = %+v, %v, want none", all, err)
+	}
+	if _, found, err := storeA.Replay(ctx, "idem-stale", "hash-stale"); err != nil || found {
+		t.Fatalf("Replay(stale create) = found:%v err:%v, want none", found, err)
+	}
+	var owner string
+	if err := db.Pool.QueryRow(ctx, `
+		SELECT owner_token FROM run_create_locks WHERE lock_key = 'workspace-coding:ws-heartbeat'`,
+	).Scan(&owner); err != nil || owner != "other-owner" {
+		t.Fatalf("workspace lease after stale release = %q, %v, want other-owner", owner, err)
+	}
+
+	// The current owner still acquires and validates the workspace lease.
+	leaseB, err := storeB.LockWorkspaceCoding(ctx, "ws-heartbeat")
+	if err != nil {
+		t.Fatalf("LockWorkspaceCoding(B) error: %v", err)
+	}
+	leaseB.Release()
 }
 
 func TestPostgresStoreRuntimeRoleGrants(t *testing.T) {
@@ -592,16 +764,16 @@ func TestPostgresStoreRuntimeRoleGrants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runtime Create(second) error: %v", err)
 	}
-	releaseKeyLock, err := store.LockCreate(ctx, "idem-runtime-lock")
+	keyLease, err := store.LockCreate(ctx, "idem-runtime-lock")
 	if err != nil {
 		t.Fatalf("runtime LockCreate() error: %v", err)
 	}
-	releaseKeyLock()
-	releaseWorkspaceLock, err := store.LockWorkspaceCoding(ctx, "ws-runtime")
+	keyLease.Release()
+	workspaceLock, err := store.LockWorkspaceCoding(ctx, "ws-runtime")
 	if err != nil {
 		t.Fatalf("runtime LockWorkspaceCoding() error: %v", err)
 	}
-	releaseWorkspaceLock()
+	workspaceLock.Release()
 	if err := store.Discard(ctx, second.Run.ID, "idem-runtime"); err != nil {
 		t.Fatalf("runtime Discard() error: %v", err)
 	}
