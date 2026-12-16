@@ -1,0 +1,12 @@
+name: scratch-checkrun-fail
+on:
+  pull_request:
+jobs:
+  fail:
+    name: scratch-checkrun-fail
+    runs-on: ubuntu-latest
+    steps:
+      - name: intentional scratch failure
+        run: |
+          echo "scratch check_run live capture failure"
+          exit 1
