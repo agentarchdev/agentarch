@@ -329,8 +329,10 @@ with `resolution: non_user_actor`. A missing sender is `missing_actor`, and a
 direct API create is `api_request`.
 
 The shipped catalogue includes a platform-owned `bundles.verify` entry pinned
-by digest to the published `runtime-v0.3.0` verify runner:
-`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:684b28eb914c9556dce160b7d572d534b8e3539e983dc1bffb4da9b782a49a4b`.
+by digest to the published `0.5.0` verify runner:
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:8205f0710636f740531c1a86f14ca27026c5db8deec9a57866f323ac5275e7b1`
+(built from commit `d6c88af` by the `runtime-image.yml` `workflow_dispatch`
+run `49934126910`).
 It carries `kind: verify`, allowed models, a non-empty `checks` list of command
 lines, positive `max_execution_seconds`, and resources requests/limits
 including `limits.ephemeral-storage`. `checks` is required for a `kind: verify`

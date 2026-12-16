@@ -899,12 +899,12 @@ links from their linked run (`original_run_id = run_id`,
 link writer fills them from the original run and preserves them as a same-card
 follow-up updates the linked run and head. Cross-card links, stale tokens, changed branch or
 original run, and same-run head conflicts are refused. The catalogue pins the
-published `0.4.0` coding-harness image, the multi-arch digest built from commit
-`8310640` by the `runtime-image.yml` `workflow_dispatch` run `49703428772`,
-which contains the follow-up branch, bounded feedback, stop marker, and
-nonce-framed markers; a deployment still pinned to an older image keeps the
-first-run wrapper behavior and will not honor the follow-up branch, framed
-markers, or stop marker.
+published `0.5.0` coding-harness image, the multi-arch digest built from commit
+`d6c88af` by the `runtime-image.yml` `workflow_dispatch` run `49934126910`,
+which contains the follow-up branch, bounded feedback, stop marker,
+nonce-framed markers, and the writable per-run Go module cache with its proxy
+fallback; a deployment still pinned to an older image keeps the older wrapper
+and cache behavior.
 
 ## Runner
 
@@ -1049,8 +1049,11 @@ workspace pointers and asserts that a valid but unlisted folder (`ws-unlisted`)
 never gets one. That assertion is not one of the twenty-six checks.
 
 **Verify image publish and pin.** `factory/catalog.yaml` pins the published
-`runtime-v0.3.0` verify runner by digest:
-`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:684b28eb914c9556dce160b7d572d534b8e3539e983dc1bffb4da9b782a49a4b`.
+`0.5.0` verify runner by digest:
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:8205f0710636f740531c1a86f14ca27026c5db8deec9a57866f323ac5275e7b1`.
+It was built from commit `d6c88af` by the `runtime-image.yml`
+`workflow_dispatch` run `49934126910`, and adds real parent/merge/root diff
+context in the review prompt plus writable per-run Go caches under `$HOME`.
 The catalogue bundle carries `kind: verify`, `default_model`, allowed models,
 skills, the required `checks` command list, `max_execution_seconds`, and
 resources requests and limits including `limits.ephemeral-storage`. Check 25

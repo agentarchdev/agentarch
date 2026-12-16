@@ -107,23 +107,24 @@ visibility, pull the pinned digest from a machine with no prior login to prove
 the run pod's path:
 
 ```sh
-docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:4f27cafa3efad9ef06a1f9ca1954741b8898a50ee594b342595cbb55272502ea
+docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:105805ffc263909ebfe752889ecfefb0177f1037fa56aecbddbf16523948d333
 ```
 
 If that answers `unauthorized`, the run pod cannot pull it either.
 
-The repository catalogue pins the `0.4.0` coding-harness digest above, built
-from commit `8310640` by the `runtime-image.yml` `workflow_dispatch` run
-`49703428772`. That published image contains `AGENTARCH_BRANCH`,
-`AGENTARCH_FEEDBACK`, the `no_change` stop marker, and the wrapper's marker
-nonce frame. To publish a later coding-harness runtime image, trigger the
+The repository catalogue pins the `0.5.0` coding-harness digest above, built
+from commit `d6c88af` by the `runtime-image.yml` `workflow_dispatch` run
+`49934126910`. That published image contains `AGENTARCH_BRANCH`,
+`AGENTARCH_FEEDBACK`, the `no_change` stop marker, the wrapper's marker nonce
+frame, and the writable per-run Go module cache with its proxy fallback. To
+publish a later coding-harness runtime image, trigger the
 `runtime-image.yml` `coding-harness` job on a `runtime-v*` tag (or via workflow
 dispatch), replace the digest on the coding bundle's `image:` line in
 `factory/catalog.yaml` with the new multi-arch digest, verify the manifest, and
 run `go run ./cmd/factoryctl validate --source factory` (and `make factory-sync`
-for the local profile). A deployment still pinned to an older image keeps the
-first-run wrapper behavior and will not honor the follow-up branch, framed
-markers, or stop marker.
+for the local profile). A deployment still pinned to an image older than
+`0.4.0` keeps the first-run wrapper behavior and will not honor the follow-up
+branch, framed markers, or stop marker.
 
 
 ## The GitHub App
@@ -308,7 +309,7 @@ What that does **not** prove:
 - **Follow-up mode is tested, not live.** The wrapper's branch validation,
   bounded feedback, same-branch fast-forward push, PR reuse, `no_change` stop,
   and marker nonce frame are covered by Go tests and included in the pinned
-  `0.4.0` image built from `8310640`; acceptance check 26 drives the platform
+  `0.5.0` image built from `d6c88af`; acceptance check 26 drives the platform
   path against `cmd/board-stub`. No live run has exercised follow-up mode.
 - The run token has `contents: write`, so it can technically target `main`.
   The controls are the repository ruleset, the wrapper's

@@ -21,13 +21,15 @@ bundles:
     # The coding harness. Its image prints the result, pull-request, and
     # head-commit markers and runs its own gate; the pod carries the resource
     # profile and the execution cap a checkout needs. Digest-pinned from the
-    # 0.4.0 multi-arch publish, built from commit 8310640 by the
-    # runtime-image.yml workflow_dispatch run 49703428772, which adds
+    # 0.5.0 multi-arch publish, built from commit d6c88af by the
+    # runtime-image.yml workflow_dispatch run 49934126910. It carries
     # pull-request follow-up mode (AGENTARCH_BRANCH, AGENTARCH_FEEDBACK,
-    # no_change stop) and the nonce frame around the wrapper markers; a tag
-    # would make the snapshot's digest lie about what runs.
+    # no_change stop), the nonce frame around the wrapper markers, and a
+    # writable per-run Go module cache seeded from /opt/agentarch/gomodcache
+    # with the proxy-compatible fallback; a tag would make the snapshot's
+    # digest lie about what runs.
     kind: coding
-    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:4f27cafa3efad9ef06a1f9ca1954741b8898a50ee594b342595cbb55272502ea
+    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:105805ffc263909ebfe752889ecfefb0177f1037fa56aecbddbf16523948d333
     default_model: deepseek-flash
     models:
       - deepseek-flash
@@ -47,11 +49,14 @@ bundles:
     # The independent verifier. It fetches the exact target commit read-only,
     # runs the platform-owned checks in this list, asks the verifier model for
     # a review, and emits pass/fail findings markers. Digest-pinned from the
-    # runtime-v0.3.0 publish; a tag would make the snapshot's digest lie about
-    # what runs. The verify image intentionally carries no Helm and has no
-    # module cache, so the checks below stay toolchain-light.
+    # 0.5.0 multi-arch publish, built from commit d6c88af by the
+    # runtime-image.yml workflow_dispatch run 49934126910, which adds real
+    # parent/merge/root diff context in the review prompt and writable
+    # per-run Go caches under $HOME; a tag would make the snapshot's digest
+    # lie about what runs. The verify image intentionally carries no Helm or
+    # baked module cache, so the checks below stay toolchain-light.
     kind: verify
-    image: ghcr.io/agentarchdev/agentarch/verify-runner@sha256:684b28eb914c9556dce160b7d572d534b8e3539e983dc1bffb4da9b782a49a4b
+    image: ghcr.io/agentarchdev/agentarch/verify-runner@sha256:8205f0710636f740531c1a86f14ca27026c5db8deec9a57866f323ac5275e7b1
     default_model: deepseek-flash
     models:
       - deepseek-flash
