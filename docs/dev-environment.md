@@ -169,10 +169,10 @@ database URLs, builds `cmd/control-plane` and `cmd/factoryctl`, and starts the
 control plane on `:18080` with the run worker. It writes a temporary factory
 source tree (the repository's `factory/` plus workspaces for the board-failure
 and configuration checks), starts the control plane's sync loop against it,
-creates a run, and checks the twenty-five results in order: the run slice,
+creates a run, and checks the twenty-six results in order: the run slice,
 team-owned configuration, card control (claims and fencing, ledger reads,
-attribution, questions and answers), verification and compute validation, and
-lesson-loop boundaries. On exit it deletes only test DB rows under
+attribution, questions and answers), verification and compute validation,
+lesson-loop boundaries, and bounded pull-request feedback auto-fix. On exit it deletes only test DB rows under
 `card-ws-acceptance-` unless `KEEP_RESOURCES=1`. The
 generated transcript is `ledger/evidence/acceptance-<timestamp>.md`; it records
 observed values, not only PASS. The host process is stopped, the run's Sandbox

@@ -31,6 +31,7 @@ func carryInput(in Input, state CardState) Input {
 	// card is gated from this execution on.
 	carried.GatePatch = 1
 	carried.ClaimPatch = 1
+	carried.PRFeedbackPatch = 1
 	next := in
 	next.State = &carried
 	return next

@@ -3,6 +3,7 @@ package cardworkflow
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.temporal.io/sdk/temporal"
@@ -663,8 +664,12 @@ func childStage(task leaderturn.Task, cardStage string, in Input) string {
 }
 
 // childrenLive reports whether the card still has work that a timer can
-// advance: a child holding capacity, or a task waiting for capacity or budget.
+// advance: a child holding capacity, a task waiting for capacity or budget, or
+// a pull-request follow-up run still in flight.
 func childrenLive(state CardState) bool {
+	if prFixesLive(state) {
+		return true
+	}
 	if state.Plan == nil {
 		return false
 	}
@@ -674,6 +679,66 @@ func childrenLive(state CardState) bool {
 		}
 	}
 	return false
+}
+
+func prFixesLive(state CardState) bool {
+	for _, fix := range state.PRFixes {
+		if fix.Outcome == "started" && fix.RunID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// settlePRFixes updates each started pull-request follow-up record when its
+// run reaches a terminal status. The run workflow writes the pr_fix_stopped
+// ledger entry and comments; the card record mirrors the same terminal
+// disposition so a reader of the card does not see "started" forever.
+func settlePRFixes(ctx workflow.Context, state *CardState) {
+	if state == nil {
+		return
+	}
+	for i := range state.PRFixes {
+		fix := &state.PRFixes[i]
+		if fix.Outcome != "started" || fix.RunID == "" {
+			continue
+		}
+		status, err := childRunStatus(ctx, fix.RunID, state.ClaimID, "pr-fix")
+		if err != nil {
+			workflow.GetLogger(ctx).Warn("read pull-request follow-up status", "error", err, "run_id", fix.RunID)
+			continue
+		}
+		if !status.Found || !status.Terminal {
+			continue
+		}
+		fix.Outcome, fix.Reason = prFixTerminalOutcome(status)
+	}
+}
+
+func prFixTerminalOutcome(status ChildStatusResult) (string, string) {
+	switch strings.ToLower(strings.TrimSpace(status.Status)) {
+	case "succeeded":
+		if status.HasPullRequest {
+			return "succeeded", ""
+		}
+		if strings.TrimSpace(status.Error) != "" {
+			return "stopped", "failed"
+		}
+		return "stopped", "no_change"
+	case "canceled":
+		return "stopped", "canceled"
+	case "budget_exhausted":
+		return "stopped", "budget_exhausted"
+	case "failed":
+		lower := strings.ToLower(status.Error)
+		if strings.Contains(lower, "timed out") || strings.Contains(lower, "timeout") ||
+			strings.Contains(lower, "deadline exceeded") {
+			return "stopped", "timed_out"
+		}
+		return "stopped", "failed"
+	default:
+		return "stopped", "failed"
+	}
 }
 
 // childRunStatus asks the run projection for one child's status.

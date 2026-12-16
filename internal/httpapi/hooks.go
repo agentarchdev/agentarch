@@ -60,7 +60,9 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 	}
 	switch eventName {
 	case webhook.EventPullRequest, webhook.EventPullRequestReview:
-		h.handlePullDelivery(w, r, body, eventName)
+		h.handlePullDelivery(w, r, body, eventName, true)
+	case webhook.EventCheckRun:
+		h.handleCheckRunDelivery(w, r, body)
 	case webhook.EventProjectsV2Item, webhook.EventIssueComment:
 		h.handleBoardDelivery(w, r, body, eventName)
 	default:

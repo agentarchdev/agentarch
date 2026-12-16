@@ -28,6 +28,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/credscan"
 	"github.com/agentarchdev/agentarch/internal/principal"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // Object naming and labels. The name is derived from the run id, so the only
@@ -109,7 +110,11 @@ type Record struct {
 	BriefDigest       string              `json:"brief_digest,omitempty"`
 	TurnReason        string              `json:"turn_reason,omitempty"`
 	RequestedBy       principal.Principal `json:"requested_by,omitzero"`
-	CreatedAt         time.Time           `json:"created_at"`
+	// Branch and PRUpdate identify a bounded follow-up run for PR feedback.
+	// They are non-secret provenance and keep the follow-up joinable.
+	Branch    string    `json:"branch,omitempty"`
+	PRUpdate  bool      `json:"pr_update,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Card returns the record's card reference.
@@ -148,10 +153,14 @@ func (r Record) Validate() error {
 		{"compute", r.Compute, 64},
 		{"target_run_id", r.TargetRunID, 128},
 		{"target_commit", r.TargetCommit, 128},
+		{"branch", r.Branch, 256},
 	} {
 		if err := checkText(field.name, field.value, field.max); err != nil {
 			return err
 		}
+	}
+	if strings.TrimSpace(r.Branch) != "" && !runs.ValidRunBranch(r.Branch) {
+		return errors.New("runmeta: branch must be an agentarch/run-* branch")
 	}
 	if r.Attempt < 0 {
 		return errors.New("runmeta: attempt must not be negative")

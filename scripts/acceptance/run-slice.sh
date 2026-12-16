@@ -3,7 +3,7 @@
 # End-to-end acceptance for the run-api vertical slice. It brings the cluster
 # telemetry stack to the state `make telemetry-install` describes, starts a
 # host control plane on :18080 against in-cluster LiteLLM and Temporal, creates
-# a run, and checks the twenty-five results in order:
+# a run, and checks the twenty-six results in order:
 #
 #   1. create returns a key, a replay is stable, and reads hide it
 #   2. one Ready Sandbox, env from the run Secret, no provider key in the pod
@@ -71,6 +71,13 @@
 #      commit, and routes pass to on_success and fail to on_failure; the
 #      catalogue verify bundle validates and a verify stage bound to a
 #      non-verify agent is refused.
+#  26. a signed check_run and a signed changes-requested review on the unified
+#      route for a linked run trigger bounded follow-ups on the same branch and
+#      pull request, leaving the card's column, gate, approvals and attempt
+#      unchanged; duplicate, stale, bot, self-App, closed, merged, busy and
+#      capped feedback starts no second run and posts one marked card and PR
+#      comment; the ledger records pr_feedback_recorded, pr_fix_started and
+#      pr_fix_skipped with the check or review facts.
 #
 # Checks 8-11 drive a host-side factory source directory that the control
 # plane's own sync loop reads, so the change reaches a run the way a merged
@@ -274,6 +281,8 @@ BOARD_QUESTION_ITEM="PVTI_question_${ACCEPT_STAMP}"
 # card has its own implementer target, so the stub directory is keyed per item.
 BOARD_VERIFY_PASS_ITEM="PVTI_verify_pass_${ACCEPT_STAMP}"
 BOARD_VERIFY_FAIL_ITEM="PVTI_verify_fail_${ACCEPT_STAMP}"
+# Check 26 drives pull-request feedback auto-fix on a card of its own.
+BOARD_FEEDBACK_ITEM="PVTI_feedback_${ACCEPT_STAMP}"
 # The approver the generated squad names on its human stage. The gate accepts
 # this login, refuses every other login, and refuses a bot that is not named.
 BOARD_APPROVER="octocat"
@@ -449,7 +458,7 @@ finish() {
     fi
     exit 1
   fi
-  record "**RESULT: PASS** — all twenty-five checks passed."
+  record "**RESULT: PASS** — all twenty-six checks passed."
   record "Evidence: \`$ACCEPT_TRANSCRIPT\`"
   exit 0
 }
@@ -3816,7 +3825,7 @@ pull = {
     "merged": merged,
     "merged_at": merged_at,
     "user": {"login": opts.get("pr_user", "agentarchdev"), "type": "User"},
-    "head": {"ref": head_ref, "sha": head_sha},
+    "head": {"ref": head_ref, "sha": head_sha, "repo": {"full_name": opts.get("head_repo", repo)}},
     "base": {"ref": "main", "sha": "0" * 40, "repo": {"full_name": repo}},
 }
 payload = {
@@ -3840,6 +3849,188 @@ else:
     payload["number"] = pr_number
 with open(out, "w", encoding="utf-8") as handle:
     json.dump(payload, handle, separators=(",", ":"))
+PY
+}
+
+# make_check_run_payload writes one minimal completed check_run delivery for a
+# pull request linked to a server-generated agentarch/run-* branch. Options are
+# key=value pairs; the check_run and its pull_requests entry carry head_sha so
+# ingress accepts the event before the activity reads the live pull request.
+# pull_requests=empty omits the linked PR arrays and supplies check_suite
+# head_branch/head_sha, exercising the card activity's bounded PR-by-head lookup.
+make_check_run_payload() {
+  local out="$1"
+  shift
+  python3 - "$out" "$@" <<'PY'
+import json, sys
+out = sys.argv[1]
+opts = {}
+for arg in sys.argv[2:]:
+    key, value = arg.split("=", 1)
+    opts[key] = value
+repo = opts.get("repo", "agentarchdev/agentarch")
+pr_number = int(opts.get("pr_number", "1"))
+branch = opts.get("branch", "agentarch/run-run-default")
+head_sha = opts.get("head_sha", "a" * 40)
+conclusion = opts.get("conclusion", "failure")
+sender = opts.get("sender", "acceptance")
+sender_type = opts.get("sender_type", "User")
+app_slug = opts.get("app_slug", "external-ci")
+app_name = opts.get("app_name", app_slug)
+check_name = opts.get("check_name", "verify")
+text = opts.get("text", "The check failed.")
+pull_url = "https://github.com/%s/pull/%d" % (repo, pr_number)
+payload = {
+    "action": opts.get("action", "completed"),
+    "check_run": {
+        "id": int(opts.get("check_id", "26001")),
+        "name": check_name,
+        "status": "completed",
+        "conclusion": conclusion,
+        "head_sha": head_sha,
+        "started_at": "2026-12-15T10:00:00Z",
+        "completed_at": "2026-12-15T10:05:00Z",
+        "app": {"slug": app_slug, "name": app_name},
+        "output": {"title": check_name, "summary": text, "text": text},
+        "pull_requests": [{
+            "number": pr_number,
+            "html_url": pull_url,
+            "head": {"ref": branch, "sha": head_sha,
+                     "repo": {"full_name": repo}},
+            "base": {"ref": "main", "sha": "0" * 40,
+                     "repo": {"full_name": repo}},
+        }],
+    },
+    "repository": {"full_name": repo},
+    "sender": {"login": sender, "type": sender_type},
+}
+if opts.get("pull_requests") == "empty":
+    payload["check_run"]["pull_requests"] = []
+    payload["check_suite"] = {
+        "head_sha": head_sha,
+        "head_branch": branch,
+        "pull_requests": [],
+    }
+with open(out, "w", encoding="utf-8") as handle:
+    json.dump(payload, handle, separators=(",", ":"))
+PY
+}
+
+# seed_feedback_pr reseeds the stub's pull-request fixture for check 26 while
+# preserving the conversation comments this check's marked PR comments wrote.
+seed_feedback_pr() {
+  local out="$1" number="$2" branch="$3" head="$4" state="$5" merged="$6" comments_file="$7"
+  python3 - "$out" "$number" "$branch" "$head" "$state" "$merged" "$comments_file" <<'PY'
+import json, os, sys
+out, number, branch, head, state, merged, comments_file = sys.argv[1:8]
+number = int(number)
+merged = merged == "true"
+comments = []
+if comments_file and os.path.exists(comments_file):
+    with open(comments_file, encoding="utf-8") as handle:
+        comments = json.load(handle) or []
+repo = "agentarchdev/agentarch"
+pull = {
+    "number": number,
+    "title": "PR feedback auto-fix fixture %d" % number,
+    "body": "- Run: `agentarch/run-%s`" % branch[len("agentarch/run-"):] if branch.startswith("agentarch/run-") else "",
+    "state": state,
+    "merged": merged,
+    "merged_at": "2026-12-15T11:00:00Z" if merged else None,
+    "html_url": "https://github.com/%s/pull/%d" % (repo, number),
+    "user": {"login": "agentarchdev", "type": "Organization"},
+    "head": {"ref": branch, "sha": head, "repo": {"full_name": repo}},
+    "base": {"ref": "main", "sha": "0" * 40, "repo": {"full_name": repo}},
+    "reviews": [], "review_comments": [], "issue_comments": comments, "files": [],
+}
+with open(out, "w", encoding="utf-8") as handle:
+    json.dump({"pulls": [pull]}, handle, separators=(",", ":"))
+PY
+  seed_github_fixture "$out"
+}
+
+# seed_feedback_pull_link records the positive card-owned pull-request link
+# that PR feedback requires. The original acceptance coding run is canceled
+# before it opens a PR, so this seeds the same durable link a real successful
+# original (or follow-up) run writes: repository, number, card, original run,
+# server-generated branch and URL.
+seed_feedback_pull_link() {
+  local card_key="$1" run_id="$2" branch="$3" number="$4"
+  local repo="agentarchdev/agentarch"
+  local url="https://github.com/$repo/pull/$number"
+  psql_pod \
+    -v card_key="$card_key" -v run_id="$run_id" -v branch="$branch" \
+    -v number="$number" -v repo="$repo" -v url="$url" >/dev/null <<'SQL'
+INSERT INTO claim_pull_requests (
+    repo, number, card_key, run_id, url, head_commit, linked_at,
+    branch, original_run_id
+) VALUES (
+    :'repo', CAST(:'number' AS bigint), :'card_key', :'run_id', :'url',
+    NULL, now(), :'branch', :'run_id'
+)
+ON CONFLICT (repo, number) DO UPDATE SET
+    card_key = EXCLUDED.card_key,
+    run_id = EXCLUDED.run_id,
+    url = EXCLUDED.url,
+    branch = EXCLUDED.branch,
+    original_run_id = EXCLUDED.original_run_id,
+    linked_at = EXCLUDED.linked_at;
+SQL
+}
+
+# feedback_save_pr_comments copies the stub's current issue comments for one
+# pull request into a file check 26 reseeds from, because /_seed replaces the
+# pull fixture.
+feedback_save_pr_comments() {
+  local number="$1" out="$2"
+  board_state | jq -c --arg n "$number" '.github.pulls[$n].issue_comments // []' >"$out"
+}
+
+# wait_feedback_marker waits until both the card and the pull request carry the
+# marked comment for one decision. The marker is the HTML-comment form the
+# writers confirm by reading back.
+wait_feedback_marker() {
+  local number="$1" marker="$2" timeout="${3:-60}"
+  local deadline=$(( $(date +%s) + timeout )) card_count pr_count
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    card_count=$(board_state | jq -r --arg m "<!-- $marker -->" \
+      '[.comments[]? | select(contains($m))] | length' 2>/dev/null || echo 0)
+    pr_count=$(board_state | jq -r --arg n "$number" --arg m "<!-- $marker -->" \
+      '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length' 2>/dev/null || echo 0)
+    if [ "${card_count:-0}" -ge 1 ] && [ "${pr_count:-0}" -ge 1 ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# feedback_runmeta prints one run's durable metadata record, or nothing when
+# the ConfigMap is absent.
+feedback_runmeta() {
+  local run_id="$1" name
+  name=$(runmeta_configmap_name "$run_id")
+  kubectl -n control-plane get configmap "$name" -o jsonpath='{.data.record}' 2>/dev/null || true
+}
+
+# post_feedback_delivery signs and posts one unified-route App delivery, tracks
+# its delivery id for cleanup, and prints the HTTP status. A fifth argument
+# replays an exact existing delivery id.
+post_feedback_delivery() {
+  local payload="$1" event="$2" tag="$3" out="$4" delivery="${5:-delivery-$ACCEPT_STAMP-$tag}"
+  track_delivery_id "$delivery"
+  post_unified_pull_delivery "$payload" "$event" "$delivery" \
+    "$(sign_with_secret "$WEBHOOK_SECRET" "$payload")" "$out"
+}
+
+# feedback_delivery_token mirrors cardworkflow.prDeliveryToken: the first six
+# SHA-256 bytes (12 hex characters) of the delivery id scope deterministic
+# feedback ledger ids per delivery, so a transient skip retried by a later
+# delivery does not collide with the earlier attempt.
+feedback_delivery_token() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:12])
 PY
 }
 
@@ -4348,7 +4539,12 @@ PY
   lesson_gateway_reset
   lesson_gateway_scenario noop
   seed_github_fixture "$seed" || return 1
-  seed_runmeta "$run_pos" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
+  # The positive review and the unified-route review also reach the card's
+  # bounded auto-fix path when run metadata names a card. This check is about
+  # rejection/lesson recording, so those two run metadata records name no card
+  # and the auto-fix path stays out of its board assertions; check 26 drives
+  # the card-linked review case.
+  seed_runmeta "$run_pos" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" ""
   seed_runmeta "$run_commented" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
   seed_runmeta "$run_approved" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
   seed_runmeta "$run_stale" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
@@ -4356,7 +4552,7 @@ PY
   seed_runmeta "$run_merged" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
   seed_runmeta "$run_closed_comment" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
   seed_runmeta "$run_closed_reasonless" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
-  seed_runmeta "$run_unified" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" "$BOARD_REJECTION_ITEM"
+  seed_runmeta "$run_unified" "$WORKSPACE_ID" agentarchdev/agentarch "$CODING_AGENT" "$CODING_STAGE_COLUMN" "$CODING_ROLE" "$version" ""
 
   # Positive review: body plus inline comment, human reviewer.
   rid=$(review_rejection_id "$rev_pos")
@@ -6161,6 +6357,714 @@ PY
   note "verify binding error: $(printf '%s' "$out" | head -n 1)"
 }
 
+# check_pr_feedback proves bounded pull-request feedback auto-fix end to end:
+# a signed check_run and a signed changes-requested review on the unified route
+# start at most one follow-up on the linked branch and pull request without
+# changing the card's column, gate, approvals or attempt; duplicates, stale
+# heads, self-App checks, closed/merged pull requests, a busy coding slot and
+# the per-card cap start no run and post one marked card and PR comment; a bot
+# sender from an allowed external CI App is accepted and reaches the busy skip;
+# canceled follow-ups record canceled stops; a third follow-up that makes no
+# changes ends in a recorded no-change stop; the ledger records the facts with
+# delivery-scoped trigger/start/skip ids and deterministic per-PR/head stop ids;
+# and the run metadata and Sandbox environment carry only the linked card-owned
+# branch and bounded untrusted feedback.
+check_pr_feedback() {
+  section "Check 26 — signed check_run and changes-requested review trigger bounded PR follow-ups without changing card workflow fields"
+  ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
+  ensure_forward litellm control-plane litellm "$LITELLM_PORT:4000" || true
+  local item="$BOARD_FEEDBACK_ITEM" card_key code state payload seed_file comments_file
+  local orig_run branch pr_number holder_line holder_run followup1 followup2 followup3
+  local head_busy head_stale head_current head_closed head_merged head_start1 head_start2 head_start3 head_cap
+  local key_busy key_stale key_closed key_merged key_start1 key_start2 key_start3 key_cap
+  local token_busy token_busy2 token_stale token_closed token_merged token_cap
+  local token_followup1 token_followup2 token_followup3 token_start1
+  local did1 rev_id rid record feedback_env decisions entry entry2 reason marker count nochange_script
+
+  retire_card "$item"
+  start_card_stub "$item" feedback "Please fix the failing checks and review comments." || return 1
+
+  # Park at Review and approve into Coding so the card has a real column, gate,
+  # approval and attempt to preserve while feedback arrives.
+  stub_move "$BOARD_SUCCESS_COLUMN"
+  code=$(deliver_move "$item" "Todo" "$BOARD_SUCCESS_COLUMN" "acceptance" "User" feedback-park)
+  assert_eq "$code" 202 "PR feedback card park delivery HTTP"
+  if ! wait_card_state "$item" '.gate.column // empty' 60; then
+    fail "PR feedback card did not park at $BOARD_SUCCESS_COLUMN"
+    return 1
+  fi
+  code=$(deliver_move "$item" "$BOARD_SUCCESS_COLUMN" "$CODING_STAGE_COLUMN" "$BOARD_APPROVER" "User" feedback-approve)
+  assert_eq "$code" 202 "PR feedback card approval delivery HTTP"
+  if ! wait_card_state "$item" ".runs[\"$CODING_STAGE_COLUMN\"] // empty" 90; then
+    fail "PR feedback card approval started no coding run"
+    return 1
+  fi
+  state=$CARD_STATE
+  orig_run=$(printf '%s' "$state" | jq -r --arg c "$CODING_STAGE_COLUMN" '.runs[$c] // empty')
+  if [ -z "$orig_run" ]; then
+    fail "PR feedback card has no original run id"
+    return 1
+  fi
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $orig_run"
+  branch="agentarch/run-$orig_run"
+  pass "PR feedback card started original coding run $orig_run on $branch"
+  cancel_and_await "$orig_run" || true
+
+  # The original coding run's cancellation handoff may move the stub board;
+  # restore the card to Review and park it there for the feedback assertions.
+  stub_move "$BOARD_SUCCESS_COLUMN"
+  code=$(deliver_move "$item" "$CODING_STAGE_COLUMN" "$BOARD_SUCCESS_COLUMN" "acceptance" "User" feedback-repark)
+  assert_eq "$code" 202 "PR feedback card re-park delivery HTTP"
+  if ! wait_card_state "$item" 'select((.gate.column // "") == "Review") | .gate.column' 60; then
+    fail "PR feedback card did not park at Review after the original run"
+    return 1
+  fi
+  state=$CARD_STATE
+  assert_eq "$(printf '%s' "$state" | jq -r '.stage // ""')" "$BOARD_SUCCESS_COLUMN" "PR feedback card stage before feedback"
+  assert_eq "$(printf '%s' "$state" | jq -r '.attempt // 0')" 1 "PR feedback card attempt before feedback"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.attempt // 0')" 1 "PR feedback gate attempt before feedback"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.approvals[]?.by] | join(",")')" "$BOARD_APPROVER" "PR feedback approvals before feedback"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 1 "PR feedback card has one stage run before feedback"
+  assert_eq "$(printf '%s' "$state" | jq -r --arg c "$CODING_STAGE_COLUMN" '.runs[$c] // empty')" "$orig_run" "PR feedback original run preserved"
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "PR feedback board column before feedback"
+
+  pr_number=$(acceptance_number 26-feedback-pr)
+  card_key=$(card_workflow_id "$item")
+  seed_file="$ACCEPT_TMP/check26-pr-seed.json"
+  comments_file="$ACCEPT_TMP/check26-pr-comments.json"
+  printf '[]\n' >"$comments_file"
+  head_busy="1111111111111111111111111111111111111111"
+  # The stale delivery reuses head_busy after the holder is canceled so the
+  # terminal stale skip follows two transient skips on the same repo/PR/head.
+  head_stale="$head_busy"
+  head_current="3333333333333333333333333333333333333333"
+  head_closed="4444444444444444444444444444444444444444"
+  head_merged="5555555555555555555555555555555555555555"
+  head_start1="6666666666666666666666666666666666666666"
+  head_start2="7777777777777777777777777777777777777777"
+  head_start3="8888888888888888888888888888888888888888"
+  head_cap="9999999999999999999999999999999999999999"
+  key_busy="agentarchdev/agentarch#$pr_number#$head_busy"
+  key_stale="agentarchdev/agentarch#$pr_number#$head_stale"
+  key_closed="agentarchdev/agentarch#$pr_number#$head_closed"
+  key_merged="agentarchdev/agentarch#$pr_number#$head_merged"
+  key_start1="agentarchdev/agentarch#$pr_number#$head_start1"
+  key_start2="agentarchdev/agentarch#$pr_number#$head_start2"
+  key_start3="agentarchdev/agentarch#$pr_number#$head_start3"
+  key_cap="agentarchdev/agentarch#$pr_number#$head_cap"
+  token_busy=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-busy")
+  token_busy2=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-busy-2")
+  token_stale=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-stale")
+  token_closed=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-closed")
+  token_merged=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-merged")
+  token_cap=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-cap")
+  did1="delivery-$ACCEPT_STAMP-feedback-start1"
+  token_start1=$(feedback_delivery_token "$did1")
+
+  # A real successful original run writes this card-owned link when it opens
+  # the pull request. This check cancels the original run before it opens one,
+  # so seed the link the feedback path positively verifies before following up.
+  if ! seed_feedback_pull_link "$card_key" "$orig_run" "$branch" "$pr_number"; then
+    fail "PR feedback could not seed the card-owned pull request link"
+    return 1
+  fi
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_busy" open false "$comments_file" || return 1
+
+  # --- A self-App check run is accepted and ignored at ingress. ---
+  payload="$ACCEPT_TMP/check26-self.json"
+  make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
+    head_sha="$head_busy" conclusion=failure sender=acceptance sender_type=User \
+    app_slug=agentarch app_name=AgentArch check_name=verify text="A self-App check run must not trigger an update."
+  code=$(post_feedback_delivery "$payload" check_run feedback-self "$ACCEPT_TMP/hook-26-self.json")
+  assert_eq "$code" 202 "self-App check_run delivery HTTP"
+  sleep 2
+  state=$(card_state "$item")
+  assert_eq "$(printf '%s' "$state" | jq -r '.pr_fix_count // 0')" 0 "self-App feedback started no follow-up"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 0 "self-App feedback recorded no PR fix"
+
+  # --- Busy workspace: a direct coding run holds the coding slot. ---
+  # A direct coding run with no card fails immediately at the workflow's
+  # external_ref check, so it cannot hold the slot reliably. Require approval
+  # for ws-acceptance for this step: the run then waits in waiting_for_approval
+  # (non-terminal, coding kind) until it is canceled. The policy snapshot is
+  # restored before any follow-up is started.
+  local busy_factory="$ACCEPT_TMP/factory/$WORKSPACE_ID/factory.yaml"
+  local busy_backup="$ACCEPT_TMP/check26-factory.yaml"
+  local busy_old_version busy_holder_status busy_restored busy_current busy_deadline
+  busy_old_version=$(config_pointer_version "$WORKSPACE_ID")
+  cp "$busy_factory" "$busy_backup"
+  python3 - "$busy_factory" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+needle = "policy:\n"
+if needle not in text:
+    raise SystemExit("policy block is required in ws-acceptance/factory.yaml")
+text = text.replace(
+    needle,
+    "policy:\n  approval:\n    required: true\n    timeout_seconds: 3600\n",
+    1,
+)
+open(path, "w", encoding="utf-8").write(text)
+PY
+  if ! "$FACTORYCTL_BIN" validate --source "$ACCEPT_TMP/factory" >"$ACCEPT_TMP/check26-validate.log" 2>&1; then
+    fail "busy holder approval policy did not validate"
+    cp "$busy_backup" "$busy_factory"
+    return 1
+  fi
+  if ! wait_factory_version "$WORKSPACE_ID" "$busy_old_version" 60; then
+    fail "watcher did not publish the busy holder approval snapshot"
+    cp "$busy_backup" "$busy_factory"
+    return 1
+  fi
+  holder_line=$(create_team_run "$WORKSPACE_ID" "$CODING_AGENT")
+  if [ -z "$holder_line" ]; then
+    fail "busy check could not create a direct coding run"
+    cp "$busy_backup" "$busy_factory"
+    return 1
+  fi
+  holder_run=$(printf '%s' "$holder_line" | cut -f1)
+  if [ -z "$holder_run" ]; then
+    fail "busy check could not create a direct coding run"
+    cp "$busy_backup" "$busy_factory"
+    return 1
+  fi
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $holder_run"
+  busy_deadline=$(( $(date +%s) + 30 ))
+  busy_holder_status=""
+  while [ "$(date +%s)" -lt "$busy_deadline" ]; do
+    busy_holder_status=$(curl -sS "$API/v1/runs/$holder_run" -H "Authorization: Bearer $DEV_TOKEN" 2>/dev/null |
+      jq -r '.status // empty' 2>/dev/null || true)
+    if [ "$busy_holder_status" = "waiting_for_approval" ] || [ "$busy_holder_status" = "running" ]; then
+      break
+    fi
+    sleep 0.2
+  done
+  # Restore the clean snapshot immediately: the holder keeps its own approval
+  # window, while every later create sees the normal workspace policy.
+  cp "$busy_backup" "$busy_factory"
+  if ! "$FACTORYCTL_BIN" validate --source "$ACCEPT_TMP/factory" >"$ACCEPT_TMP/check26-restore-validate.log" 2>&1; then
+    fail "restored ws-acceptance factory did not validate"
+    cancel_and_await "$holder_run" || true
+    return 1
+  fi
+  busy_restored=0
+  busy_deadline=$(( $(date +%s) + 60 ))
+  while [ "$(date +%s)" -lt "$busy_deadline" ]; do
+    busy_current=$(config_pointer_version "$WORKSPACE_ID")
+    if [ -n "$busy_current" ] && [ "$busy_current" = "$busy_old_version" ]; then
+      busy_restored=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$busy_restored" != 1 ]; then
+    fail "watcher did not restore the clean ws-acceptance factory snapshot"
+    cancel_and_await "$holder_run" || true
+    return 1
+  fi
+  if [ "$busy_holder_status" != "waiting_for_approval" ] && [ "$busy_holder_status" != "running" ]; then
+    fail "direct coding holder run $holder_run is not active (status ${busy_holder_status:-unknown})"
+    cancel_and_await "$holder_run" || true
+    return 1
+  fi
+  pass "direct coding run $holder_run holds the workspace for the busy refusal"
+  payload="$ACCEPT_TMP/check26-busy.json"
+  # A bot sender from an allowed external CI App is accepted (GitHub Actions
+  # reports a bot sender on App-pushed PRs); it reaches the card and records
+  # the busy skip instead of being dropped at ingress.
+  make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
+    head_sha="$head_busy" conclusion=failure sender="dependabot[bot]" sender_type=Bot \
+    app_slug=external-ci check_name="ci/build" text="The build failed on the busy head."
+  code=$(post_feedback_delivery "$payload" check_run feedback-busy "$ACCEPT_TMP/hook-26-busy.json")
+  assert_eq "$code" 202 "busy check_run delivery HTTP"
+  if ! wait_card_state "$item" 'select(((.pr_fixes // [])[-1].reason // "") == "coding_busy") | (.pr_fix_count // 0)' 90; then
+    fail "busy check_run was not recorded as a coding_busy skip"
+    cancel_and_await "$holder_run" || true
+    return 1
+  fi
+  state=$CARD_STATE
+  assert_eq "$(printf '%s' "$state" | jq -r '.pr_fix_count // 0')" 0 "busy refusal did not consume the auto-fix cap"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].outcome // ""')" skipped "busy refusal outcome"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].reason // ""')" coding_busy "busy refusal reason"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-skip:$key_busy:$token_busy" 60; then
+    fail "busy refusal posted no marked card and PR skip comment"
+    cancel_and_await "$holder_run" || true
+    return 1
+  fi
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy -->" '[.comments[]? | select(contains($m))] | length')" 1 "busy refusal card comment marker"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix-skip:$key_busy:$token_busy -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "busy refusal PR comment marker"
+  # A second distinct delivery for the same transient busy head posts its own
+  # skip comment instead of being suppressed by the first skip's marker.
+  code=$(post_feedback_delivery "$payload" check_run feedback-busy-2 "$ACCEPT_TMP/hook-26-busy-2.json")
+  assert_eq "$code" 202 "second busy check_run delivery HTTP"
+  if ! wait_card_state "$item" 'select(((.pr_fixes // []) | length) == 2 and ((.pr_fixes // [])[-1].reason // "") == "coding_busy") | (.pr_fix_count // 0)' 90; then
+    fail "second busy check_run was not recorded as a coding_busy skip"
+    cancel_and_await "$holder_run" || true
+    return 1
+  fi
+  assert_eq "$(card_state "$item" | jq -r '.pr_fix_count // 0')" 0 "second busy refusal did not consume the auto-fix cap"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-skip:$key_busy:$token_busy2" 60; then
+    fail "second busy refusal posted no marked card and PR skip comment"
+    cancel_and_await "$holder_run" || true
+    return 1
+  fi
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy -->" '[.comments[]? | select(contains($m))] | length')" 1 "first busy skip card comment kept"
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy2 -->" '[.comments[]? | select(contains($m))] | length')" 1 "second busy skip card comment marker"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix-skip:$key_busy:$token_busy2 -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "second busy skip PR comment marker"
+  feedback_save_pr_comments "$pr_number" "$comments_file"
+  cancel_and_await "$holder_run" || true
+
+  # --- Stale head: the fixture moved on after the payload was accepted. ---
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_current" open false "$comments_file" || return 1
+  payload="$ACCEPT_TMP/check26-stale.json"
+  make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
+    head_sha="$head_stale" conclusion=failure sender=acceptance sender_type=User \
+    app_slug=external-ci check_name=verify text="This check targets an older pull request head."
+  code=$(post_feedback_delivery "$payload" check_run feedback-stale "$ACCEPT_TMP/hook-26-stale.json")
+  assert_eq "$code" 202 "stale check_run delivery HTTP"
+  if ! wait_card_state "$item" 'select(((.pr_fixes // [])[-1].reason // "") == "stale_head") | (.pr_fix_count // 0)' 60; then
+    fail "stale check_run was not recorded as a stale_head skip"
+    return 1
+  fi
+  assert_eq "$(card_state "$item" | jq -r '.pr_fix_count // 0')" 0 "stale check_run started no follow-up"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_stale:$token_stale" 60; then
+    fail "stale check_run posted no marked card and PR stop comment after earlier skips"
+    return 1
+  fi
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy -->" '[.comments[]? | select(contains($m))] | length')" 1 "stale stop kept the first transient skip comment"
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy2 -->" '[.comments[]? | select(contains($m))] | length')" 1 "stale stop kept the second transient skip comment"
+  feedback_save_pr_comments "$pr_number" "$comments_file"
+
+  # --- Closed and merged pull requests stop before any follow-up. ---
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_closed" closed false "$comments_file" || return 1
+  payload="$ACCEPT_TMP/check26-closed.json"
+  make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
+    head_sha="$head_closed" conclusion=failure sender=acceptance sender_type=User \
+    app_slug=external-ci check_name=verify text="The closed pull request failed a check."
+  code=$(post_feedback_delivery "$payload" check_run feedback-closed "$ACCEPT_TMP/hook-26-closed.json")
+  assert_eq "$code" 202 "closed PR check_run delivery HTTP"
+  if ! wait_card_state "$item" 'select(((.pr_fixes // [])[-1].reason // "") == "closed") | (.pr_fix_count // 0)' 60; then
+    fail "closed PR check_run was not recorded as a closed skip"
+    return 1
+  fi
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_closed:$token_closed" 60; then
+    fail "closed PR check_run posted no marked card and PR stop comment"
+    return 1
+  fi
+  feedback_save_pr_comments "$pr_number" "$comments_file"
+
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_merged" closed true "$comments_file" || return 1
+  payload="$ACCEPT_TMP/check26-merged.json"
+  make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
+    head_sha="$head_merged" conclusion=failure sender=acceptance sender_type=User \
+    app_slug=external-ci check_name=verify text="The merged pull request failed a check."
+  code=$(post_feedback_delivery "$payload" check_run feedback-merged "$ACCEPT_TMP/hook-26-merged.json")
+  assert_eq "$code" 202 "merged PR check_run delivery HTTP"
+  if ! wait_card_state "$item" 'select(((.pr_fixes // [])[-1].reason // "") == "merged") | (.pr_fix_count // 0)' 60; then
+    fail "merged PR check_run was not recorded as a merged skip"
+    return 1
+  fi
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_merged:$token_merged" 60; then
+    fail "merged PR check_run posted no marked card and PR stop comment"
+    return 1
+  fi
+  feedback_save_pr_comments "$pr_number" "$comments_file"
+
+  # --- First follow-up: a signed failing check_run on the unified route. ---
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start1" open false "$comments_file" || return 1
+  payload="$ACCEPT_TMP/check26-start1.json"
+  # Empty pull_requests arrays route pull number 0; the card activity resolves
+  # this open same-repository PR by the managed branch and head commit.
+  make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
+    head_sha="$head_start1" conclusion=failure sender=acceptance sender_type=User \
+    app_slug=external-ci check_name=verify pull_requests=empty \
+    text="Check verify failed; fix the assertion."
+  code=$(post_feedback_delivery "$payload" check_run feedback-start1 "$ACCEPT_TMP/hook-26-start1.json" "$did1")
+  assert_eq "$code" 202 "start check_run delivery HTTP"
+  if ! wait_card_state "$item" 'select((.pr_fix_count // 0) == 1 and (((.pr_fixes // [])[-1].outcome // "") == "started")) | .pr_fix_count' 120; then
+    fail "signed check_run did not start the first follow-up"
+    return 1
+  fi
+  state=$CARD_STATE
+  followup1=$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].run_id // empty')
+  if [ -z "$followup1" ]; then
+    fail "first follow-up has no run id"
+    return 1
+  fi
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $followup1"
+  token_followup1=$(feedback_delivery_token "$followup1")
+  pass "check_run started follow-up run $followup1"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].number // 0')" 1 "first follow-up number"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].source // ""')" check_run "first follow-up source"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].head_sha // ""')" "$head_start1" "first follow-up head"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].branch // ""')" "$branch" "first follow-up branch"
+  assert_eq "$(printf '%s' "$state" | jq -r '.stage // ""')" "$BOARD_SUCCESS_COLUMN" "feedback preserved stage"
+  assert_eq "$(printf '%s' "$state" | jq -r '.attempt // 0')" 1 "feedback preserved attempt"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column // ""')" "$BOARD_SUCCESS_COLUMN" "feedback preserved gate"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.attempt // 0')" 1 "feedback preserved gate attempt"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.approvals[]?.by] | join(",")')" "$BOARD_APPROVER" "feedback preserved approvals"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 1 "feedback did not add a stage run"
+  assert_eq "$(printf '%s' "$state" | jq -r --arg c "$CODING_STAGE_COLUMN" '.runs[$c] // empty')" "$orig_run" "feedback preserved the original stage run"
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "feedback preserved the board column"
+  if ! wait_feedback_marker "$pr_number" "pr-fix:$key_start1" 60; then
+    fail "first follow-up posted no marked card and PR update comment"
+    return 1
+  fi
+  record=$(feedback_runmeta "$followup1")
+  if [ -z "$record" ]; then
+    fail "first follow-up has no run metadata record"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$record" | jq -r '.branch // ""')" "$branch" "first follow-up runmeta branch"
+  assert_eq "$(printf '%s' "$record" | jq -r '.pr_update // false')" true "first follow-up runmeta pr_update"
+  assert_eq "$(printf '%s' "$record" | jq -r '.agent // ""')" "$CODING_AGENT" "first follow-up runmeta agent"
+  assert_eq "$(printf '%s' "$record" | jq -r '.role // ""')" "$CODING_ROLE" "first follow-up runmeta role"
+  assert_eq "$(printf '%s' "$record" | jq -r '.stage // ""')" "" "first follow-up runmeta stage"
+  assert_eq "$(printf '%s' "$record" | jq -r '.card_item // ""')" "$item" "first follow-up runmeta card item"
+  if ! wait_sandbox "run-$followup1" 60; then
+    fail "first follow-up created no Sandbox"
+    return 1
+  fi
+  assert_eq "$(sandbox_env_value "run-$followup1" AGENTARCH_BRANCH)" "$branch" "first follow-up Sandbox branch env"
+  feedback_env=$(sandbox_env_value "run-$followup1" AGENTARCH_FEEDBACK)
+  assert_contains "$feedback_env" "Source: check_run" "first follow-up feedback env source"
+  assert_contains "$feedback_env" "Head: $head_start1" "first follow-up feedback env head"
+  assert_contains "$feedback_env" "Check verify failed; fix the assertion." "first follow-up feedback env details"
+  code=$(curl -sS -o "$ACCEPT_TMP/check26-followup1.json" -w '%{http_code}' \
+    "$API/v1/runs/$followup1" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET first follow-up run HTTP"
+  assert_eq "$(jq -r '.stage // ""' "$ACCEPT_TMP/check26-followup1.json")" "" "first follow-up run stage is empty"
+  assert_eq "$(jq -r '.role // ""' "$ACCEPT_TMP/check26-followup1.json")" "$CODING_ROLE" "first follow-up run role"
+  assert_eq "$(jq -r '.attempt // 0' "$ACCEPT_TMP/check26-followup1.json")" 1 "first follow-up run attempt"
+  # Replaying the exact delivery adds no run, ledger entry or comment.
+  code=$(post_feedback_delivery "$payload" check_run feedback-start1 "$ACCEPT_TMP/hook-26-start1-replay.json" "$did1")
+  assert_eq "$code" 202 "replayed check_run delivery HTTP"
+  sleep 2
+  state=$(card_state "$item")
+  assert_eq "$(printf '%s' "$state" | jq -r '.pr_fix_count // 0')" 1 "replayed check_run started no second follow-up"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 6 "replayed check_run added no PR fix record"
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix:$key_start1 -->" '[.comments[]? | select(contains($m))] | length')" 1 "replayed check_run kept one card comment"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix:$key_start1 -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "replayed check_run kept one PR comment"
+  # A different delivery for the same repo, PR and head is deduped durably.
+  code=$(post_feedback_delivery "$payload" check_run feedback-start1-dup "$ACCEPT_TMP/hook-26-start1-dup.json")
+  assert_eq "$code" 202 "same-head check_run delivery HTTP"
+  sleep 2
+  state=$(card_state "$item")
+  assert_eq "$(printf '%s' "$state" | jq -r '.pr_fix_count // 0')" 1 "same-head check_run started no second follow-up"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 6 "same-head check_run added no PR fix record"
+  cancel_and_await "$followup1" || true
+  feedback_save_pr_comments "$pr_number" "$comments_file"
+
+  # --- Second follow-up: a signed changes-requested review on the unified route. ---
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start2" open false "$comments_file" || return 1
+  lesson_gateway_reset
+  lesson_gateway_scenario noop
+  rev_id=$(acceptance_number 26-feedback-review)
+  rid=$(review_rejection_id "$rev_id")
+  payload="$ACCEPT_TMP/check26-review.json"
+  make_pull_payload "$payload" review action=submitted review_id="$rev_id" \
+    review_state=CHANGES_REQUESTED \
+    review_body="Please keep the retry path documented and cover it with a test." \
+    commit_id="$head_start2" pr_number="$pr_number" head_ref="$branch" head_sha="$head_start2" \
+    reviewer=alice reviewer_type=User
+  code=$(post_feedback_delivery "$payload" pull_request_review feedback-review "$ACCEPT_TMP/hook-26-review.json")
+  assert_eq "$code" 202 "changes-requested review delivery HTTP"
+  if ! wait_rejection_status record "$rid" recorded 60; then
+    fail "changes-requested review wrote no rejection record"
+    return 1
+  fi
+  if ! wait_rejection_status outcome "$rid" noop 60; then
+    fail "changes-requested review did not reach a noop lesson outcome"
+    return 1
+  fi
+  if ! wait_card_state "$item" 'select((.pr_fix_count // 0) == 2 and (((.pr_fixes // [])[-1].outcome // "") == "started")) | .pr_fix_count' 120; then
+    fail "changes-requested review did not start the second follow-up"
+    return 1
+  fi
+  state=$CARD_STATE
+  followup2=$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].run_id // empty')
+  if [ -z "$followup2" ]; then
+    fail "second follow-up has no run id"
+    return 1
+  fi
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $followup2"
+  token_followup2=$(feedback_delivery_token "$followup2")
+  pass "changes-requested review started follow-up run $followup2"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].number // 0')" 2 "second follow-up number"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].source // ""')" review_changes_requested "second follow-up source"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].head_sha // ""')" "$head_start2" "second follow-up head"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].branch // ""')" "$branch" "second follow-up branch"
+  assert_eq "$(printf '%s' "$state" | jq -r '.stage // ""')" "$BOARD_SUCCESS_COLUMN" "review feedback preserved stage"
+  assert_eq "$(printf '%s' "$state" | jq -r '.attempt // 0')" 1 "review feedback preserved attempt"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column // ""')" "$BOARD_SUCCESS_COLUMN" "review feedback preserved gate"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.approvals[]?.by] | join(",")')" "$BOARD_APPROVER" "review feedback preserved approvals"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 1 "review feedback did not add a stage run"
+  if ! wait_feedback_marker "$pr_number" "pr-fix:$key_start2" 60; then
+    fail "second follow-up posted no marked card and PR update comment"
+    return 1
+  fi
+  record=$(feedback_runmeta "$followup2")
+  if [ -z "$record" ]; then
+    fail "second follow-up has no run metadata record"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$record" | jq -r '.branch // ""')" "$branch" "second follow-up runmeta branch"
+  assert_eq "$(printf '%s' "$record" | jq -r '.pr_update // false')" true "second follow-up runmeta pr_update"
+  assert_eq "$(printf '%s' "$record" | jq -r '.agent // ""')" "$CODING_AGENT" "second follow-up runmeta agent"
+  assert_eq "$(printf '%s' "$record" | jq -r '.role // ""')" "$CODING_ROLE" "second follow-up runmeta role"
+  assert_eq "$(printf '%s' "$record" | jq -r '.stage // ""')" "" "second follow-up runmeta stage"
+  assert_eq "$(printf '%s' "$record" | jq -r '.card_item // ""')" "$item" "second follow-up runmeta card item"
+  if ! wait_sandbox "run-$followup2" 60; then
+    fail "second follow-up created no Sandbox"
+    return 1
+  fi
+  assert_eq "$(sandbox_env_value "run-$followup2" AGENTARCH_BRANCH)" "$branch" "second follow-up Sandbox branch env"
+  feedback_env=$(sandbox_env_value "run-$followup2" AGENTARCH_FEEDBACK)
+  assert_contains "$feedback_env" "Source: review_changes_requested" "second follow-up feedback env source"
+  assert_contains "$feedback_env" "Review: CHANGES_REQUESTED by alice" "second follow-up feedback env review"
+  assert_contains "$feedback_env" "Please keep the retry path documented and cover it with a test." "second follow-up feedback env details"
+  code=$(curl -sS -o "$ACCEPT_TMP/check26-followup2.json" -w '%{http_code}' \
+    "$API/v1/runs/$followup2" -H "Authorization: Bearer $DEV_TOKEN" || true)
+  assert_eq "$code" 200 "GET second follow-up run HTTP"
+  assert_eq "$(jq -r '.stage // ""' "$ACCEPT_TMP/check26-followup2.json")" "" "second follow-up run stage is empty"
+  assert_eq "$(jq -r '.attempt // 0' "$ACCEPT_TMP/check26-followup2.json")" 1 "second follow-up run attempt"
+  cancel_and_await "$followup2" || true
+  feedback_save_pr_comments "$pr_number" "$comments_file"
+
+  # --- Third follow-up: no-change stop, then the durable cap of three. ---
+  # Replace the SandboxTemplate command for this one follow-up pod so it
+  # prints the wrapper's no-change markers without touching GitHub. The run
+  # still creates its Sandbox with the branch and feedback environment and
+  # reaches succeeded; the workflow's stop path records the ledger entry and
+  # the marked card and PR comments.
+  nochange_script="set -eu
+echo 'agentarch-run: markers-begin acceptance-26-nochange'
+echo 'agentarch-run: result acceptance check 26 synthetic no-change follow-up'
+echo 'agentarch-run: stopped no_change'
+echo 'agentarch-run: branch $branch'
+echo 'agentarch-run: base-commit $head_start3'
+echo 'agentarch-run: head-commit $head_start3'
+echo 'agentarch-run: markers-end acceptance-26-nochange'
+sleep 10"
+  if ! patch_sandbox_template_command "$nochange_script"; then
+    fail "third follow-up: could not patch SandboxTemplate for the synthetic no-change pod"
+    return 1
+  fi
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start3" open false "$comments_file" || {
+    restore_sandbox_template || true
+    return 1
+  }
+  payload="$ACCEPT_TMP/check26-start3.json"
+  make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
+    head_sha="$head_start3" conclusion=timed_out sender=acceptance sender_type=User \
+    app_slug=external-ci check_name=verify text="A second failing check exhausted its timeout."
+  code=$(post_feedback_delivery "$payload" check_run feedback-start3 "$ACCEPT_TMP/hook-26-start3.json")
+  assert_eq "$code" 202 "third follow-up check_run delivery HTTP"
+  if ! wait_card_state "$item" 'select((.pr_fix_count // 0) == 3 and (((.pr_fixes // [])[-1].outcome // "") == "started")) | .pr_fix_count' 120; then
+    restore_sandbox_template || true
+    fail "signed check_run did not start the third follow-up"
+    return 1
+  fi
+  state=$CARD_STATE
+  followup3=$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].run_id // empty')
+  if [ -z "$followup3" ]; then
+    restore_sandbox_template || true
+    fail "third follow-up has no run id"
+    return 1
+  fi
+  EXTRA_RUN_IDS="$EXTRA_RUN_IDS $followup3"
+  token_followup3=$(feedback_delivery_token "$followup3")
+  pass "check_run started third follow-up run $followup3"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].number // 0')" 3 "third follow-up number"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].source // ""')" check_run "third follow-up source"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].head_sha // ""')" "$head_start3" "third follow-up head"
+  if ! wait_feedback_marker "$pr_number" "pr-fix:$key_start3" 60; then
+    restore_sandbox_template || true
+    fail "third follow-up posted no marked card and PR update comment"
+    return 1
+  fi
+  record=$(feedback_runmeta "$followup3")
+  if [ -z "$record" ]; then
+    restore_sandbox_template || true
+    fail "third follow-up has no run metadata record"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$record" | jq -r '.branch // ""')" "$branch" "third follow-up runmeta branch"
+  assert_eq "$(printf '%s' "$record" | jq -r '.pr_update // false')" true "third follow-up runmeta pr_update"
+  if ! wait_sandbox "run-$followup3" 60; then
+    restore_sandbox_template || true
+    fail "third follow-up created no Sandbox"
+    return 1
+  fi
+  assert_eq "$(sandbox_env_value "run-$followup3" AGENTARCH_BRANCH)" "$branch" "third follow-up Sandbox branch env"
+  feedback_env=$(sandbox_env_value "run-$followup3" AGENTARCH_FEEDBACK)
+  assert_contains "$feedback_env" "A second failing check exhausted its timeout." "third follow-up feedback env details"
+  if ! await_run "$followup3"; then
+    restore_sandbox_template || true
+    return 1
+  fi
+  if ! restore_sandbox_template; then
+    fail "third follow-up: could not restore SandboxTemplate after the no-change pod"
+    return 1
+  fi
+  assert_eq "$LAST_STATUS" succeeded "third follow-up no-change run status"
+  assert_eq "$(jq -r '.pull_request // empty' "$LAST_BODY")" "" "third follow-up no-change opened no new pull request"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_start3:run:$token_followup3" 60; then
+    fail "third follow-up no-change stop posted no marked card and PR stop comment"
+    return 1
+  fi
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-stop:$key_start3:run:$token_followup3 -->" '[.comments[]? | select(contains($m))] | length')" 1 "third follow-up no-change card stop comment marker"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix-stop:$key_start3:run:$token_followup3 -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "third follow-up no-change PR stop comment marker"
+  feedback_save_pr_comments "$pr_number" "$comments_file"
+
+  # --- Capped card: a fourth head is skipped with one comment and no run. ---
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_cap" open false "$comments_file" || return 1
+  payload="$ACCEPT_TMP/check26-cap.json"
+  make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
+    head_sha="$head_cap" conclusion=failure sender=acceptance sender_type=User \
+    app_slug=external-ci check_name=verify text="A fourth head exceeds the per-card cap."
+  code=$(post_feedback_delivery "$payload" check_run feedback-cap "$ACCEPT_TMP/hook-26-cap.json")
+  assert_eq "$code" 202 "capped check_run delivery HTTP"
+  if ! wait_card_state "$item" 'select(((.pr_fixes // [])[-1].reason // "") == "cap") | (.pr_fix_count // 0)' 60; then
+    fail "capped check_run was not recorded as a cap skip"
+    return 1
+  fi
+  state=$CARD_STATE
+  assert_eq "$(printf '%s' "$state" | jq -r '.pr_fix_count // 0')" 3 "cap kept the started follow-up count at three"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].outcome // ""')" skipped "cap refusal outcome"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 9 "cap refusal added one PR fix record"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_cap:$token_cap" 60; then
+    fail "capped check_run posted no marked card and PR stop comment"
+    return 1
+  fi
+  feedback_save_pr_comments "$pr_number" "$comments_file"
+
+  # Final card state: every feedback update left the workflow fields alone and
+  # the cap started exactly three follow-ups on one linked branch/PR.
+  state=$(card_state "$item")
+  assert_eq "$(printf '%s' "$state" | jq -r '.stage // ""')" "$BOARD_SUCCESS_COLUMN" "final feedback stage"
+  assert_eq "$(printf '%s' "$state" | jq -r '.attempt // 0')" 1 "final feedback attempt"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.column // ""')" "$BOARD_SUCCESS_COLUMN" "final feedback gate"
+  assert_eq "$(printf '%s' "$state" | jq -r '.gate.attempt // 0')" 1 "final feedback gate attempt"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.approvals[]?.by] | join(",")')" "$BOARD_APPROVER" "final feedback approvals"
+  assert_eq "$(printf '%s' "$state" | jq -r '.runs | length')" 1 "final feedback stage runs"
+  assert_eq "$(printf '%s' "$state" | jq -r --arg c "$CODING_STAGE_COLUMN" '.runs[$c] // empty')" "$orig_run" "final feedback original run"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "started")] | length')" 0 "three follow-up runs settled off started"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "stopped")] | length')" 3 "three follow-up runs settled stopped"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "stopped" and (.reason // "") == "canceled")] | length')" 2 "two canceled follow-ups settled stopped"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "stopped" and (.reason // "") == "no_change")] | length')" 1 "no-change follow-up settled stopped"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "skipped")] | length')" 6 "six feedback updates skipped"
+  assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "final feedback board column"
+  assert_eq "$(board_state | jq -r '.github.forbidden | length')" 0 "PR feedback made no forbidden GitHub call"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" '.github.pulls[$n].issue_comments | length')" 12 "PR feedback posted one start, skip, or stop comment per decision"
+
+  # Ledger facts: recorded, started, skipped and stopped entries name the
+  # source, PR, head, branch and check/review facts with retry-idempotent ids.
+  code=$(curl -sS -G -o "$ACCEPT_TMP/check26-decisions.json" -w '%{http_code}' \
+    "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
+    --data-urlencode "card=$card_key" --data-urlencode "limit=200" || true)
+  assert_eq "$code" 200 "GET PR feedback card decisions HTTP"
+  decisions=$(cat "$ACCEPT_TMP/check26-decisions.json")
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_feedback_recorded")] | length')" 9 "PR feedback recorded entries"
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_started")] | length')" 3 "PR feedback started entries"
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_skipped")] | length')" 6 "PR feedback skipped entries"
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_stopped")] | length')" 3 "PR feedback stopped entries"
+  for reason in stale_head closed merged cap; do
+    count=$(printf '%s' "$decisions" | jq -r --arg reason "$reason" \
+      '[.entries[] | select(.kind == "pr_fix_skipped" and (.outcome.stop_reason // "") == $reason)] | length')
+    assert_eq "$count" 1 "PR feedback ledger stop_reason $reason"
+  done
+  count=$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_skipped" and (.outcome.stop_reason // "") == "coding_busy")] | length')
+  assert_eq "$count" 2 "PR feedback ledger stop_reason coding_busy"
+  for reason in canceled no_change; do
+    count=$(printf '%s' "$decisions" | jq -r --arg reason "$reason" \
+      '[.entries[] | select(.kind == "pr_fix_stopped" and (.outcome.stop_reason // "") == $reason)] | length')
+    if [ "$reason" = canceled ]; then
+      assert_eq "$count" 2 "PR feedback ledger stopped reason $reason"
+    else
+      assert_eq "$count" 1 "PR feedback ledger stopped reason $reason"
+    fi
+  done
+  assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-feedback:$key_start1:$token_start1" '[.entries[] | select(.id == $id)] | length')" 1 "feedback ledger id is delivery-scoped and deterministic"
+  assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_start1:started:$token_start1" '[.entries[] | select(.id == $id)] | length')" 1 "started ledger id is delivery-scoped and deterministic"
+  assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_busy:skipped:$token_busy" '[.entries[] | select(.id == $id)] | length')" 1 "skipped ledger id is delivery-scoped and deterministic"
+  assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_busy:skipped:$token_busy2" '[.entries[] | select(.id == $id)] | length')" 1 "second skipped ledger id is delivery-scoped and deterministic"
+  assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_start3:stopped" '[.entries[] | select(.id == $id)] | length')" 1 "stopped ledger id is deterministic per linked PR/head"
+
+  entry=$(printf '%s' "$decisions" | jq -c --arg r "$followup1" '[.entries[] | select(.kind == "pr_fix_started" and .run_id == $r)][0]')
+  if [ "$entry" = "null" ] || [ -z "$entry" ]; then
+    fail "first follow-up has no pr_fix_started ledger entry"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$entry" | jq -r '.pull_request_repo // ""')" agentarchdev/agentarch "first follow-up ledger repository"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.pull_request_number // 0')" "$pr_number" "first follow-up ledger PR number"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.source // ""')" check_run "first follow-up ledger source"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.head_sha // ""')" "$head_start1" "first follow-up ledger head"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.branch // ""')" "$branch" "first follow-up ledger branch"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.check.name // ""')" verify "first follow-up ledger check name"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.check.conclusion // ""')" failure "first follow-up ledger check conclusion"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.check.app // ""')" external-ci "first follow-up ledger check app"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.actor_kind // ""')" member "first follow-up ledger actor kind"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.actor_type // ""')" User "first follow-up ledger actor type"
+
+  entry2=$(printf '%s' "$decisions" | jq -c --arg r "$followup2" '[.entries[] | select(.kind == "pr_fix_started" and .run_id == $r)][0]')
+  if [ "$entry2" = "null" ] || [ -z "$entry2" ]; then
+    fail "second follow-up has no pr_fix_started ledger entry"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$entry2" | jq -r '.outcome.source // ""')" review_changes_requested "second follow-up ledger source"
+  assert_eq "$(printf '%s' "$entry2" | jq -r '.outcome.review.id // 0')" "$rev_id" "second follow-up ledger review id"
+  assert_eq "$(printf '%s' "$entry2" | jq -r '.outcome.review.state // ""')" CHANGES_REQUESTED "second follow-up ledger review state"
+  assert_eq "$(printf '%s' "$entry2" | jq -r '.outcome.review.reviewer // ""')" alice "second follow-up ledger reviewer"
+  assert_contains "$(printf '%s' "$entry2" | jq -r '.outcome.text // ""')" "Please keep the retry path documented" "second follow-up ledger review text"
+
+  entry=$(printf '%s' "$decisions" | jq -c --arg r "$followup3" '[.entries[] | select(.kind == "pr_fix_started" and .run_id == $r)][0]')
+  if [ "$entry" = "null" ] || [ -z "$entry" ]; then
+    fail "third follow-up has no pr_fix_started ledger entry"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.source // ""')" check_run "third follow-up ledger source"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.check.conclusion // ""')" timed_out "third follow-up ledger check conclusion"
+
+  entry=$(printf '%s' "$decisions" | jq -c --arg r "$followup3" '[.entries[] | select(.kind == "pr_fix_stopped" and .run_id == $r)][0]')
+  if [ "$entry" = "null" ] || [ -z "$entry" ]; then
+    fail "third follow-up has no pr_fix_stopped ledger entry"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.stop_reason // ""')" no_change "third follow-up ledger stop reason"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.source // ""')" check_run "third follow-up stop ledger source"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.head_sha // ""')" "$head_start3" "third follow-up stop ledger head"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.branch // ""')" "$branch" "third follow-up stop ledger branch"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.pull_request_number // 0')" "$pr_number" "third follow-up stop ledger PR number"
+
+  for r in "$followup1" "$followup2"; do
+    entry=$(printf '%s' "$decisions" | jq -c --arg r "$r" '[.entries[] | select(.kind == "pr_fix_stopped" and .run_id == $r)][0]')
+    if [ "$entry" = "null" ] || [ -z "$entry" ]; then
+      fail "canceled follow-up $r has no pr_fix_stopped ledger entry"
+      return 1
+    fi
+    assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.stop_reason // ""')" canceled "canceled follow-up ledger stop reason"
+    assert_eq "$(printf '%s' "$entry" | jq -r '.pull_request_number // 0')" "$pr_number" "canceled follow-up ledger PR number"
+  done
+
+  # One marked card comment and one marked PR comment for every update or stop.
+  assert_eq "$(board_state | jq -r '[.comments[]? | select(contains("<!-- pr-fix"))] | length')" 12 "card feedback comment markers"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains("<!-- pr-fix"))] | length')" 12 "PR feedback comment markers"
+  for marker in "pr-fix:$key_start1" "pr-fix:$key_start2" "pr-fix:$key_start3" \
+    "pr-fix-skip:$key_busy:$token_busy" "pr-fix-skip:$key_busy:$token_busy2" \
+    "pr-fix-stop:$key_busy:$token_stale" "pr-fix-stop:$key_closed:$token_closed" \
+    "pr-fix-stop:$key_merged:$token_merged" "pr-fix-stop:$key_cap:$token_cap" \
+    "pr-fix-stop:$key_start1:run:$token_followup1" \
+    "pr-fix-stop:$key_start2:run:$token_followup2" \
+    "pr-fix-stop:$key_start3:run:$token_followup3"; do
+    assert_eq "$(board_state | jq -r --arg m "<!-- $marker -->" '[.comments[]? | select(contains($m))] | length')" 1 "card marker $marker"
+    assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- $marker -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "PR marker $marker"
+  done
+
+  retire_card "$item"
+}
+
 preflight || finish
 if ! check_create; then
   finish
@@ -6189,4 +7093,5 @@ check_attribution || true
 check_questions || true
 check_compute_validation || true
 check_verify_configuration || true
+check_pr_feedback || true
 finish

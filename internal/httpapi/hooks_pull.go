@@ -16,6 +16,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
+	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
 
@@ -105,13 +106,14 @@ func (h *handlers) githubPullHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.handlePullDelivery(w, r, body, event)
+	h.handlePullDelivery(w, r, body, event, false)
 }
 
 // handlePullDelivery handles one verified pull event. The unified route calls
 // it after verifying the shared App secret once; the dedicated route calls it
-// after its own verification. The body is already read and verified here.
-func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, body []byte, event string) {
+// after its own verification with allowFollowUp false so its rejection/lesson
+// behavior stays unchanged. The body is already read and verified here.
+func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, body []byte, event string, allowFollowUp bool) {
 	deps := h.deps
 	deliveryID := strings.TrimSpace(r.Header.Get(webhook.DeliveryHeader))
 	if deliveryID == "" {
@@ -144,6 +146,11 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 	runID := webhook.RunIDFromPull(result.PullRequest)
 	if runID == "" {
 		h.logPRNotLinked(result, deliveryID, "no run id in branch or body")
+		writeAccepted(w)
+		return
+	}
+	if !webhook.SameRepositoryHead(result.Repository, result.PullRequest.Head.Repo.FullName) {
+		h.logPRNotLinked(result, deliveryID, "pull request head repository is not the base repository")
 		writeAccepted(w)
 		return
 	}
@@ -255,6 +262,34 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 			}
 			writeAccepted(w)
 			return
+		}
+		// The rejection/lesson workflow above keeps its behavior. On the
+		// unified App route only, a human changes-requested review on a PR
+		// linked to a card additionally asks the card for a bounded automatic
+		// follow-up. This is best-effort here: a missing card route or signal
+		// does not undo the recorded rejection.
+		if allowFollowUp {
+			feedback := &runs.PRFeedback{
+				Source:            runs.FeedbackSourceReviewChangesReq,
+				Repository:        result.Repository,
+				PullRequestNumber: result.PullRequest.Number,
+				Branch:            strings.TrimSpace(result.PullRequest.Head.Ref),
+				HeadSHA:           strings.TrimSpace(result.PullRequest.Head.SHA),
+				ReviewID:          result.Review.ID,
+				ReviewState:       strings.TrimSpace(result.Review.State),
+				Reviewer:          strings.TrimSpace(result.Review.User.Login),
+				OriginalRunID:     runID,
+				Actor:             result.Sender.Login,
+				ActorType:         result.Sender.Type,
+				Text:              boundPRFeedbackText(result.Review.Body),
+			}
+			if err := h.signalPRFeedback(
+				r.Context(), result.DeliveryID, meta, feedback, result.Sender,
+				result.Event, result.Action, result.DecisionTime(), false,
+			); err != nil && deps.Logger != nil {
+				deps.Logger.Warn("changes-requested auto-fix signal failed",
+					"delivery", deliveryID, "pull_request", result.PullRequest.Number, "error", err)
+			}
 		}
 	}
 

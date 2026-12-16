@@ -467,6 +467,46 @@ func TestMovingCardToGateKeepsClaimWhileStageRunLive(t *testing.T) {
 	}
 }
 
+// A pull-request follow-up is not recorded in state.Runs, but it still holds
+// the card's claim fence. A card parked at a gate must keep the lease while a
+// follow-up run is live so its link update and stop record find a live token.
+func TestFollowUpRunKeepsClaimWhileParkedAtGate(t *testing.T) {
+	in := gateInput()
+	state := newState(in)
+	state.Stage = "development"
+	state.Attempt = 1
+	state.PRFixes = []PRFixRecord{{
+		Number: 1, Key: "repo#7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Outcome: "started", RunID: "run-followup-live",
+	}}
+	state.Lease = &ClaimLease{
+		ClaimID: state.ClaimID, FencingToken: 7,
+		ExpiresAt: time.Now().UTC().Add(10 * time.Second),
+	}
+	in.State = &state
+	claims := &scriptedClaims{}
+	projection := &fakeRuns{}
+	projection.set("run-followup-live", runs.StatusRunning)
+	acts := &Activities{
+		Creator: &fakeCreator{}, Deliveries: &fakeRecorder{},
+		Boards: boardFor(newGateBoard()), Claims: claims, Runs: projection,
+	}
+	releasesAtQuery := -1
+	got := runQueryCardUntil(t, in, []CardEvent{
+		gateEvent("d1", "development", "review", "pm", "User"),
+	}, acts, 2*time.Second, 3*time.Second, func(env *testsuite.TestWorkflowEnvironment) {
+		env.RegisterDelayedCallback(func() {
+			releasesAtQuery = claims.releaseCount()
+		}, 2500*time.Millisecond)
+	})
+	if got.Gate == nil || got.Gate.Column != "review" {
+		t.Fatalf("gate = %+v, want the card parked at review", got.Gate)
+	}
+	if releasesAtQuery != 0 {
+		t.Fatalf("releases before cancellation = %d, want 0 while a follow-up run is live", releasesAtQuery)
+	}
+}
+
 // A card parked at a gate with a live child holds its lease until the child
 // ends. Parking is not proof that no work is left.
 func TestLiveChildKeepsClaimWhileParkedAtGate(t *testing.T) {
@@ -529,5 +569,62 @@ func TestClaimFencedWithNonZeroSentinelWhenLeaseMissing(t *testing.T) {
 	}
 	if len(decisions.entries) != 0 {
 		t.Fatalf("decisions written = %d, want none without a lease", len(decisions.entries))
+	}
+}
+
+// Once a follow-up run is terminal the card settles its pr_fixes record and
+// releases the lease it held for the fenced stop/link update.
+func TestFollowUpSettlementReleasesClaimAndRecordsOutcome(t *testing.T) {
+	cases := []struct {
+		name        string
+		status      runs.Status
+		pr          *runs.PullRequest
+		wantOutcome string
+		wantReason  string
+	}{
+		{name: "succeeded with pull request", status: runs.StatusSucceeded, pr: &runs.PullRequest{URL: "https://github.com/o/r/pull/7", Number: 7}, wantOutcome: "succeeded"},
+		{name: "succeeded no change", status: runs.StatusSucceeded, wantOutcome: "stopped", wantReason: "no_change"},
+		{name: "canceled", status: runs.StatusCanceled, wantOutcome: "stopped", wantReason: "canceled"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := gateInput()
+			state := newState(in)
+			state.ClaimPatch = 1
+			state.Stage = "development"
+			state.Attempt = 1
+			state.PRFixes = []PRFixRecord{{
+				Number: 1, Key: "repo#7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				Outcome: "started", RunID: "run-followup-terminal",
+			}}
+			state.Lease = &ClaimLease{
+				ClaimID: state.ClaimID, FencingToken: 7,
+				ExpiresAt: time.Now().UTC().Add(10 * time.Second),
+			}
+			in.State = &state
+			claims := &scriptedClaims{}
+			projection := &fakeRuns{}
+			projection.mu.Lock()
+			projection.statuses = map[string]runs.Run{
+				"run-followup-terminal": {ID: "run-followup-terminal", Status: tc.status, PullRequest: tc.pr},
+			}
+			projection.mu.Unlock()
+			acts := &Activities{
+				Creator: &fakeCreator{}, Deliveries: &fakeRecorder{},
+				Boards: boardFor(newGateBoard()), Claims: claims, Runs: projection,
+			}
+			got := runQueryCard(t, in, []CardEvent{
+				gateEvent("d1", "development", "review", "pm", "User"),
+			}, acts)
+			if len(got.PRFixes) != 1 || got.PRFixes[0].Outcome != tc.wantOutcome || got.PRFixes[0].Reason != tc.wantReason {
+				t.Fatalf("PRFixes = %+v, want outcome %q reason %q", got.PRFixes, tc.wantOutcome, tc.wantReason)
+			}
+			if claims.releaseCount() == 0 {
+				t.Fatal("claim lease was not released after the follow-up settled")
+			}
+			if got.Lease != nil {
+				t.Fatalf("state lease = %+v, want released", got.Lease)
+			}
+		})
 	}
 }

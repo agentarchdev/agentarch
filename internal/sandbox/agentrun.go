@@ -94,6 +94,12 @@ type RunRequest struct {
 	// Repository is the owner/name the wrapper clones. It is platform
 	// configuration, not a team value.
 	Repository string
+	// Branch, when set on a follow-up coding run, is the linked agentarch/run-*
+	// branch the wrapper checks out, commits on top of and fast-forwards.
+	Branch string
+	// Feedback is bounded pull-request feedback for a follow-up run. It is
+	// untrusted input rendered apart from the wrapper's rules.
+	Feedback string
 	// Verification target fields are injected only for a verify run. The
 	// runner checks this exact commit and never writes to the repository.
 	TargetRunID    string

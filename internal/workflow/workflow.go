@@ -142,6 +142,12 @@ type Input struct {
 	// refs the public run read and handoff carry.
 	Lessons    []lesson.Selected  `json:"lessons,omitempty"`
 	LessonRefs []lesson.LessonRef `json:"lesson_refs,omitempty"`
+	// Branch, PRUpdate and PRFeedback describe a follow-up run a card started
+	// for pull-request feedback. Branch is restricted to the linked run branch;
+	// PRFeedback is bounded untrusted input, never rules.
+	Branch     string           `json:"branch,omitempty"`
+	PRUpdate   bool             `json:"pr_update,omitempty"`
+	PRFeedback *runs.PRFeedback `json:"pr_feedback,omitempty"`
 }
 
 // InputFromRequest builds the workflow input from the control plane's start
@@ -195,6 +201,9 @@ func InputFromRequest(req runs.StartRequest) Input {
 		Attempt:           req.Run.Attempt,
 		Lessons:           append([]lesson.Selected(nil), lessons...),
 		LessonRefs:        append([]lesson.LessonRef(nil), refs...),
+		Branch:            firstNonEmpty(req.Branch, req.Run.Branch),
+		PRUpdate:          req.PRUpdate || req.Run.PRUpdate,
+		PRFeedback:        cloneInputPRFeedback(req.PRFeedback, req.Run.PRFeedback),
 	}
 }
 
@@ -255,6 +264,9 @@ func (in Input) run() runs.Run {
 		Parent:            in.Parent,
 		Attempt:           in.Attempt,
 		Lessons:           append([]lesson.LessonRef(nil), refs...),
+		Branch:            in.Branch,
+		PRUpdate:          in.PRUpdate,
+		PRFeedback:        cloneInputPRFeedback(in.PRFeedback, nil),
 	}
 }
 
@@ -264,6 +276,27 @@ func cloneRunPullRequest(pr *runs.PullRequest) *runs.PullRequest {
 	}
 	copied := *pr
 	return &copied
+}
+
+func cloneInputPRFeedback(primary, fallback *runs.PRFeedback) *runs.PRFeedback {
+	if primary != nil {
+		copied := *primary
+		return &copied
+	}
+	if fallback != nil {
+		copied := *fallback
+		return &copied
+	}
+	return nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // RunWorkflow is the run state machine. It returns its final view, so tests
@@ -294,13 +327,41 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		return view, fmt.Errorf("register run query: %w", err)
 	}
 
-	setStatus := func(status runs.Status) {
+	// A pull-request follow-up records its terminal stop before the terminal
+	// status becomes visible to the card's run query. Otherwise a card poll
+	// could see the terminal status, release its claim lease, and make the
+	// follow-up's fenced stop activity stale. The pending status is applied
+	// immediately after the stop activity finishes.
+	followUp := in.PRUpdate && in.PRFeedback != nil
+	pendingTerminal := false
+	var pendingStatus runs.Status
+	var pendingUpdatedAt time.Time
+	applyStatus := func(status runs.Status, at time.Time) {
 		if view.Run.Status == status {
 			return
 		}
 		view.Run.Status = status
-		view.Run.UpdatedAt = sdkworkflow.Now(ctx)
+		view.Run.UpdatedAt = at
 		view.StatusHistory = append(view.StatusHistory, status)
+	}
+	setStatus := func(status runs.Status) {
+		if followUp && status.Terminal() {
+			if !pendingTerminal || pendingStatus != status {
+				pendingStatus = status
+				pendingUpdatedAt = sdkworkflow.Now(ctx)
+				pendingTerminal = true
+			}
+			return
+		}
+		applyStatus(status, sdkworkflow.Now(ctx))
+	}
+	flushPendingTerminal := func() {
+		if !pendingTerminal {
+			return
+		}
+		status := pendingStatus
+		pendingTerminal = false
+		applyStatus(status, pendingUpdatedAt)
 	}
 
 	// readArtifact fills the trace id and any pull request from the pod log.
@@ -309,6 +370,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	// printed. artifactRead records a successful read so the deferred cleanup
 	// does not repeat it.
 	artifactRead := false
+	var runArtifact handoff.Artifact
 	readArtifact := func(readCtx sdkworkflow.Context) error {
 		artifactCtx := sdkworkflow.WithActivityOptions(readCtx, sdkworkflow.ActivityOptions{
 			StartToCloseTimeout: 30 * time.Second,
@@ -327,6 +389,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			return nil
 		}
 		artifactRead = true
+		runArtifact = artifact
 		view.Run.TraceID = artifact.TraceID
 		if artifact.Verification != nil {
 			view.Run.Verification = &runs.VerificationResult{
@@ -407,16 +470,33 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 						MaximumAttempts:    3,
 					},
 				})
+				branch := strings.TrimSpace(artifact.PullRequest.Branch)
+				if branch == "" {
+					branch = strings.TrimSpace(in.Branch)
+				}
+				originalRunID := ""
+				if in.PRFeedback != nil {
+					originalRunID = strings.TrimSpace(in.PRFeedback.OriginalRunID)
+				}
+				if originalRunID == "" && strings.HasPrefix(branch, runs.RunBranchPrefix) {
+					originalRunID = strings.TrimPrefix(branch, runs.RunBranchPrefix)
+				}
+				if originalRunID == "" {
+					originalRunID = in.RunID
+				}
 				var linked any
 				if linkErr := sdkworkflow.ExecuteActivity(linkCtx, (*Activities).LinkPullRequest, LinkPullRequestRequest{
-					RunID:        in.RunID,
-					CardKey:      in.CardKey,
-					ClaimID:      in.ClaimID,
-					FencingToken: in.FencingToken,
-					Repo:         repo,
-					Number:       int64(artifact.PullRequest.Number),
-					URL:          artifact.PullRequest.URL,
-					HeadCommit:   artifact.PullRequest.HeadCommit,
+					RunID:         in.RunID,
+					CardKey:       in.CardKey,
+					ClaimID:       in.ClaimID,
+					FencingToken:  in.FencingToken,
+					Repo:          repo,
+					Number:        int64(artifact.PullRequest.Number),
+					URL:           artifact.PullRequest.URL,
+					HeadCommit:    artifact.PullRequest.HeadCommit,
+					Branch:        branch,
+					OriginalRunID: originalRunID,
+					FollowUp:      in.PRUpdate,
 				}).Get(linkCtx, &linked); linkErr != nil {
 					sdkworkflow.GetLogger(ctx).Warn("link pull request", "error", linkErr)
 				}
@@ -429,6 +509,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	var canceled bool
 
 	defer func() {
+		returnedErr := err
 		if temporal.IsCanceledError(ctx.Err()) {
 			// A canceled workflow jumps here without reaching the normal
 			// artifact read. Read it with a disconnected context first so the
@@ -498,7 +579,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		// cannot be reached is a fact to record, not a reason to retry for the
 		// retention window. The disconnected context means a canceled run
 		// still lands its card.
-		if in.ExternalRef != nil {
+		if in.ExternalRef != nil && !in.PRUpdate {
 			handoffCtx, cancelHandoff := sdkworkflow.NewDisconnectedContext(ctx)
 			defer cancelHandoff()
 			handoffCtx = sdkworkflow.WithActivityOptions(handoffCtx, sdkworkflow.ActivityOptions{
@@ -524,6 +605,77 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 					"kept", outcome.Kept, "kept_at_human", outcome.KeptAtHuman, "found", outcome.Found)
 			}
 		}
+
+		// A follow-up ends in exactly one of two ways: a successful push and
+		// link, or a terminal stop. Every other terminal outcome records one
+		// deterministic pr_fix_stopped entry and one marked card and PR comment
+		// before the terminal status becomes visible to the card query.
+		workflowError := false
+		if followUp && !pendingTerminal && !view.Run.Status.Terminal() {
+			workflowError = true
+			pendingStatus = runs.StatusFailed
+			pendingUpdatedAt = sdkworkflow.Now(ctx)
+			pendingTerminal = true
+			if returnedErr != nil {
+				view.Run.Error = appendError(view.Run.Error, "workflow error: "+returnedErr.Error())
+			} else if view.Run.Error == nil {
+				view.Run.Error = errorPtr("workflow ended without a terminal status")
+			}
+		}
+		if followUp {
+			status := view.Run.Status
+			updatedAt := view.Run.UpdatedAt
+			if pendingTerminal {
+				status = pendingStatus
+				updatedAt = pendingUpdatedAt
+			}
+			stopReason, stopDetail := prFollowUpStopReason(status, view.Run, runArtifact, workflowError)
+			if stopReason == "failed" && (view.Run.Error == nil || strings.TrimSpace(*view.Run.Error) == "") && stopDetail != "" {
+				// A succeeded status without a pull request or a valid no-change
+				// stop is a failed follow-up. Publish that as the run error so
+				// the card's terminal outcome matches the stop ledger and comment.
+				view.Run.Error = errorPtr(stopDetail)
+			}
+			if stopReason != "" {
+				stopCtx, cancelStop := sdkworkflow.NewDisconnectedContext(ctx)
+				defer cancelStop()
+				stopCtx = sdkworkflow.WithActivityOptions(stopCtx, sdkworkflow.ActivityOptions{
+					StartToCloseTimeout: time.Minute,
+					RetryPolicy: &temporal.RetryPolicy{
+						InitialInterval:    time.Second,
+						BackoffCoefficient: 2,
+						MaximumInterval:    10 * time.Second,
+						MaximumAttempts:    3,
+					},
+				})
+				req := PRFeedbackStopRequest{
+					RunID:        in.RunID,
+					CardKey:      in.CardKey,
+					ClaimID:      in.ClaimID,
+					FencingToken: in.FencingToken,
+					Workspace:    in.WorkspaceID,
+					Feedback:     *in.PRFeedback,
+					RequestedBy:  in.RequestedBy,
+					OccurredAt:   updatedAt,
+					Reason:       stopReason,
+					Detail:       stopDetail,
+				}
+				if in.ExternalRef != nil {
+					req.Project, req.Item = in.ExternalRef.Board, in.ExternalRef.Item
+				}
+				var ignored any
+				if stopErr := sdkworkflow.ExecuteActivity(
+					stopCtx, (*Activities).RecordPRFeedbackStop, req,
+				).Get(stopCtx, &ignored); stopErr != nil {
+					view.Run.Error = appendError(view.Run.Error, "pr_feedback_stop_unrecorded: "+handoffReason(stopErr))
+				}
+			}
+		}
+
+		// The follow-up's stop is recorded under the live claim fence. Only
+		// now does the terminal status become visible, so a card poll cannot
+		// release the lease before the stop is written.
+		flushPendingTerminal()
 
 		// The run is terminal by now on every path, so this is the one place
 		// the terminal observation is recorded.
@@ -873,6 +1025,60 @@ func recordTerminal(ctx sdkworkflow.Context, in Input, view runs.View) {
 	if d := view.Run.UpdatedAt.Sub(in.CreatedAt); d > 0 {
 		handler.Timer(metrics.RunDurationName).Record(d)
 	}
+}
+
+// prFollowUpStopReason classifies a terminal follow-up run. A successful
+// follow-up that linked or pushed a pull request has no stop; every other
+// terminal outcome is one explicit stop disposition. A no-change stop is
+// accepted only for a succeeded run with no pull request and no new head
+// commit, so a harness-printed no-change marker cannot mask a push.
+func prFollowUpStopReason(
+	status runs.Status, run runs.Run, artifact handoff.Artifact, workflowError bool,
+) (string, string) {
+	detail := ""
+	if run.Error != nil {
+		detail = strings.TrimSpace(*run.Error)
+		if len([]rune(detail)) > 300 {
+			detail = string([]rune(detail)[:299]) + "…"
+		}
+	}
+	if workflowError {
+		return "workflow_error", detail
+	}
+	switch status {
+	case runs.StatusSucceeded:
+		if run.PullRequest != nil {
+			return "", ""
+		}
+		if artifact.Stopped != "no_change" {
+			return "failed", "the follow-up succeeded without a pull request or a no-change stop"
+		}
+		if artifact.BaseCommit != "" && artifact.HeadCommit != "" &&
+			!strings.EqualFold(strings.TrimSpace(artifact.BaseCommit), strings.TrimSpace(artifact.HeadCommit)) {
+			return "failed", "the follow-up reported no_change after a new head commit"
+		}
+		return "no_change", ""
+	case runs.StatusCanceled:
+		return "canceled", detail
+	case runs.StatusBudgetExhausted:
+		return "budget_exhausted", detail
+	case runs.StatusFailed:
+		if runErrorTimedOut(run.Error) {
+			return "timed_out", detail
+		}
+		return "failed", detail
+	default:
+		return "", ""
+	}
+}
+
+func runErrorTimedOut(message *string) bool {
+	if message == nil {
+		return false
+	}
+	lower := strings.ToLower(*message)
+	return strings.Contains(lower, "timed out") || strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "deadline exceeded")
 }
 
 // repoFromPullURL returns owner/repo from a GitHub pull request URL.

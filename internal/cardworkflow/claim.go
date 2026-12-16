@@ -519,7 +519,7 @@ func releaseClaim(ctx workflow.Context, state *CardState, in Input, disconnected
 // An unreadable run is treated as live: releasing on an unknown would hand a
 // live run's card to another holder.
 func stageRunsLive(ctx workflow.Context, state *CardState) bool {
-	if state == nil || len(state.Runs) == 0 {
+	if state == nil {
 		return false
 	}
 	ids := make([]string, 0, len(state.Runs))
@@ -530,6 +530,18 @@ func stageRunsLive(ctx workflow.Context, state *CardState) bool {
 		}
 		seen[id] = true
 		ids = append(ids, id)
+	}
+	// A pull-request follow-up is not a stage run, so it has no entry in
+	// state.Runs. It still holds the card's claim fence while it runs: its
+	// link update and no-change stop both verify the card token. Treat a live
+	// follow-up like a live stage run so a card parked at a gate keeps the
+	// lease until the follow-up ends.
+	for _, fix := range state.PRFixes {
+		if fix.Outcome != "started" || fix.RunID == "" || seen[fix.RunID] {
+			continue
+		}
+		seen[fix.RunID] = true
+		ids = append(ids, fix.RunID)
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
@@ -584,6 +596,9 @@ func cardAtRest(ctx workflow.Context, state CardState, in Input) bool {
 // releaseAtRest releases the lease when the card has nothing live to fence.
 // It reports whether a release ran.
 func releaseAtRest(ctx workflow.Context, state *CardState, in Input) (bool, error) {
+	if state != nil && prFixesLive(*state) {
+		settlePRFixes(ctx, state)
+	}
 	if state == nil || state.Lease == nil || !cardAtRest(ctx, *state, in) {
 		return false, nil
 	}

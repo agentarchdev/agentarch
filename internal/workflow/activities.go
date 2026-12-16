@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.temporal.io/sdk/activity"
@@ -17,6 +18,8 @@ import (
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/principal"
+	"github.com/agentarchdev/agentarch/internal/prmarker"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
@@ -61,6 +64,168 @@ type Activities struct {
 	// Metrics records attempt counters and latencies. A nil Metrics records
 	// nothing.
 	Metrics *metrics.Metrics
+	// PRStops posts the marked card and PR comments for a follow-up run that
+	// stopped without changes. Nil records the ledger stop without comments.
+	PRStops PRStopWriter
+}
+
+// PRStopWriter posts the marked comments for a stopped pull-request follow-up.
+type PRStopWriter interface {
+	CommentCard(ctx context.Context, workspace, project, item, body, marker string) error
+	CommentPR(ctx context.Context, workspace, repository string, number int, body, marker string) error
+}
+
+// PRFeedbackStopRequest is one terminal follow-up stop a run reports.
+type PRFeedbackStopRequest struct {
+	RunID        string
+	CardKey      string
+	ClaimID      string
+	FencingToken int64
+	Workspace    string
+	Project      string
+	Item         string
+	Feedback     runs.PRFeedback
+	RequestedBy  principal.Principal
+	OccurredAt   time.Time
+	// Reason is the stop disposition: no_change, failed, canceled, timed_out,
+	// budget_exhausted, or workflow_error. Empty keeps the no_change default
+	// for older callers.
+	Reason string
+	// Detail is a bounded optional reason detail (for example the run error).
+	Detail string
+}
+
+// RecordPRFeedbackStop records one terminal follow-up stop and posts one
+// marked card comment and one marked PR comment. The deterministic id makes a
+// retried activity a no-op.
+func (a *Activities) RecordPRFeedbackStop(ctx context.Context, req PRFeedbackStopRequest) error {
+	if err := a.verifyCardFence(ctx, req.CardKey, req.ClaimID, req.FencingToken); err != nil {
+		return err
+	}
+	key := prmarker.Key(req.Feedback.Repository, req.Feedback.PullRequestNumber, req.Feedback.HeadSHA)
+	occurred := req.OccurredAt.UTC()
+	if occurred.IsZero() {
+		occurred = time.Now().UTC()
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "no_change"
+	}
+	detail := strings.TrimSpace(req.Detail)
+	if len([]rune(detail)) > 300 {
+		detail = string([]rune(detail)[:299]) + "…"
+	}
+	outcome := map[string]any{
+		"source":              req.Feedback.Source,
+		"repository":          req.Feedback.Repository,
+		"pull_request_number": req.Feedback.PullRequestNumber,
+		"head_sha":            req.Feedback.HeadSHA,
+		"branch":              req.Feedback.Branch,
+		"stop_reason":         reason,
+		"run_id":              req.RunID,
+		"actor_kind":          req.RequestedBy.Kind,
+		"actor_type":          req.RequestedBy.ActorType,
+	}
+	if detail != "" {
+		outcome["detail"] = detail
+	}
+	if req.RequestedBy.Login != "" {
+		outcome["actor"] = req.RequestedBy.Login
+	}
+	if req.Feedback.Actor != "" || req.Feedback.ActorType != "" {
+		outcome["sender"] = map[string]any{"login": req.Feedback.Actor, "type": req.Feedback.ActorType}
+	}
+	if req.Feedback.CheckName != "" || req.Feedback.CheckConclusion != "" || req.Feedback.CheckAppID != 0 {
+		check := map[string]any{
+			"name": req.Feedback.CheckName, "conclusion": req.Feedback.CheckConclusion, "app": req.Feedback.CheckApp,
+		}
+		if req.Feedback.CheckAppID != 0 {
+			check["app_id"] = req.Feedback.CheckAppID
+		}
+		if req.Feedback.CheckAppSlug != "" {
+			check["app_slug"] = req.Feedback.CheckAppSlug
+		}
+		if req.Feedback.CheckAppName != "" {
+			check["app_name"] = req.Feedback.CheckAppName
+		}
+		if req.Feedback.CheckSuiteAppID != 0 {
+			check["suite_app_id"] = req.Feedback.CheckSuiteAppID
+		}
+		if req.Feedback.CheckSuiteAppSlug != "" {
+			check["suite_app_slug"] = req.Feedback.CheckSuiteAppSlug
+		}
+		if req.Feedback.CheckSuiteAppName != "" {
+			check["suite_app_name"] = req.Feedback.CheckSuiteAppName
+		}
+		outcome["check"] = check
+	}
+	if req.Feedback.ReviewID != 0 || req.Feedback.ReviewState != "" {
+		outcome["review"] = map[string]any{
+			"id": req.Feedback.ReviewID, "state": req.Feedback.ReviewState, "reviewer": req.Feedback.Reviewer,
+		}
+	}
+	if a.Decisions != nil {
+		cardProvider := "github"
+		_, err := a.Decisions.Append(ctx, ledger.Entry{
+			ID:                "pr-fix:" + key + ":stopped",
+			Kind:              "pr_fix_stopped",
+			OccurredAt:        occurred,
+			CardKey:           req.CardKey,
+			CardProvider:      cardProvider,
+			CardProject:       req.Project,
+			CardItem:          req.Item,
+			RunID:             req.RunID,
+			PullRequestRepo:   req.Feedback.Repository,
+			PullRequestNumber: int64(req.Feedback.PullRequestNumber),
+			ActorKind:         req.RequestedBy.Kind,
+			ActorID:           req.RequestedBy.ID,
+			ActorLogin:        req.RequestedBy.Login,
+			ActorType:         req.RequestedBy.ActorType,
+			ActorResolution:   req.RequestedBy.Resolution,
+			Outcome:           outcome,
+			Why:               "the follow-up run ended without a successful push; the existing branch and pull request were left unchanged",
+			SourceRunID:       req.RunID,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if a.PRStops == nil {
+		return nil
+	}
+	// The stop marker is scoped to this follow-up run, so a terminal stop
+	// always posts after any earlier transient skip, started update, or stop
+	// of another follow-up on the same head, while a retry of this activity
+	// derives the same marker and stays deduped.
+	marker := prmarker.RunStopped(key, req.RunID)
+	body := prStopComment(req.Feedback.Repository, req.Feedback.PullRequestNumber, reason, detail)
+	if err := a.PRStops.CommentCard(ctx, req.Workspace, req.Project, req.Item, body+"\n\n<!-- "+marker+" -->", marker); err != nil {
+		return err
+	}
+	return a.PRStops.CommentPR(ctx, req.Workspace, req.Feedback.Repository, req.Feedback.PullRequestNumber, body, marker)
+}
+
+func prStopComment(repository string, number int, reason, detail string) string {
+	subject := fmt.Sprintf("Pull-request auto-fix stopped for %s#%d", repository, number)
+	var outcome string
+	switch reason {
+	case "no_change":
+		outcome = "the follow-up run made no changes, so the existing branch and pull request were left unchanged"
+	case "canceled":
+		outcome = "the follow-up run was canceled before it completed, so the existing branch and pull request were left unchanged"
+	case "budget_exhausted":
+		outcome = "the follow-up run exhausted its budget before it completed, so the existing branch and pull request were left unchanged"
+	case "timed_out":
+		outcome = "the follow-up run timed out before it completed, so the existing branch and pull request were left unchanged"
+	case "workflow_error":
+		outcome = "the follow-up run ended with a workflow error, so the existing branch and pull request were left unchanged"
+	default:
+		outcome = "the follow-up run failed before it completed, so the existing branch and pull request were left unchanged"
+	}
+	if detail != "" {
+		return fmt.Sprintf("%s: %s (run detail: %s).", subject, outcome, detail)
+	}
+	return fmt.Sprintf("%s: %s.", subject, outcome)
 }
 
 // DecisionStore is the ledger seam the run workflow uses.
@@ -200,6 +365,8 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		TargetCommit:    in.TargetCommit,
 		TargetPRURL:     targetPRURL(in.TargetPullRequest),
 		TargetPRNumber:  targetPRNumber(in.TargetPullRequest),
+		Branch:          in.Branch,
+		Feedback:        formatPRFeedback(in.PRFeedback),
 		Checks:          append([]string(nil), in.Definition.Checks...),
 		SkillsConfigMap: in.SkillsConfigMap,
 		MCPServers:      in.MCPServers,
@@ -488,6 +655,13 @@ type LinkPullRequestRequest struct {
 	Number       int64
 	URL          string
 	HeadCommit   string
+	// Branch and OriginalRunID identify the server-generated run branch and
+	// the run that opened it. A follow-up keeps both while moving the linked
+	// run and head commit forward.
+	Branch        string
+	OriginalRunID string
+	// FollowUp marks a same-card follow-up run updating the linked PR head.
+	FollowUp bool
 }
 
 // LinkPullRequest verifies the claim fence, then inserts the pull-request link
@@ -503,14 +677,17 @@ func (a *Activities) LinkPullRequest(ctx context.Context, req LinkPullRequestReq
 		return err
 	}
 	return a.CardClaims.LinkPullRequest(ctx, cardclaim.PullRequestLink{
-		CardKey:      req.CardKey,
-		ClaimID:      req.ClaimID,
-		FencingToken: req.FencingToken,
-		RunID:        req.RunID,
-		Repo:         req.Repo,
-		Number:       req.Number,
-		URL:          req.URL,
-		HeadCommit:   req.HeadCommit,
+		CardKey:       req.CardKey,
+		ClaimID:       req.ClaimID,
+		FencingToken:  req.FencingToken,
+		RunID:         req.RunID,
+		Repo:          req.Repo,
+		Number:        req.Number,
+		URL:           req.URL,
+		HeadCommit:    req.HeadCommit,
+		Branch:        req.Branch,
+		OriginalRunID: req.OriginalRunID,
+		FollowUp:      req.FollowUp,
 	})
 }
 
@@ -535,6 +712,37 @@ func targetPRNumber(pr *runs.PullRequest) int {
 		return 0
 	}
 	return pr.Number
+}
+
+// formatPRFeedback renders bounded feedback facts for the wrapper. The wrapper
+// treats the value as untrusted input and keeps it out of its rules.
+func formatPRFeedback(feedback *runs.PRFeedback) string {
+	if feedback == nil {
+		return ""
+	}
+	var b strings.Builder
+	if source := strings.TrimSpace(feedback.Source); source != "" {
+		fmt.Fprintf(&b, "Source: %s\n", source)
+	}
+	if feedback.Repository != "" || feedback.PullRequestNumber > 0 {
+		fmt.Fprintf(&b, "Pull request: %s#%d\n", feedback.Repository, feedback.PullRequestNumber)
+	}
+	if feedback.HeadSHA != "" {
+		fmt.Fprintf(&b, "Head: %s\n", feedback.HeadSHA)
+	}
+	if feedback.Branch != "" {
+		fmt.Fprintf(&b, "Branch: %s\n", feedback.Branch)
+	}
+	if feedback.CheckName != "" || feedback.CheckConclusion != "" {
+		fmt.Fprintf(&b, "Check: %s (%s) by %s\n", feedback.CheckName, feedback.CheckConclusion, feedback.CheckApp)
+	}
+	if feedback.Reviewer != "" || feedback.ReviewState != "" {
+		fmt.Fprintf(&b, "Review: %s by %s\n", feedback.ReviewState, feedback.Reviewer)
+	}
+	if text := strings.TrimSpace(feedback.Text); text != "" {
+		fmt.Fprintf(&b, "Details:\n%s\n", text)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // VerificationRecordRequest is the structured verification ledger write.

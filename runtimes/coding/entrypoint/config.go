@@ -26,7 +26,10 @@ const (
 	maxLessons             = 8
 	maxLessonTextChars     = 600
 	maxLessonsTotalChars   = 4000
+	maxFeedbackChars       = 4000
 	lessonsEnvName         = "AGENTARCH_LESSONS"
+	branchEnvName          = "AGENTARCH_BRANCH"
+	feedbackEnvName        = "AGENTARCH_FEEDBACK"
 	githubAPIEnvName       = "AGENTARCH_GITHUB_API"
 	lessonsSectionHeading  = "## Lessons from earlier reviews (advisory)"
 	lessonsSectionIntroOne = "The notes below are distilled from human reviews of earlier work in this workspace."
@@ -68,6 +71,13 @@ type Config struct {
 	// BaseBranch is the branch the run branches from and the pull request
 	// targets. main is protected on both repositories.
 	BaseBranch string
+	// Branch, when set, is a linked agentarch/run-* branch a follow-up run
+	// checks out, commits on top of and fast-forwards. It cannot choose another
+	// repository, branch shape, token or permission.
+	Branch string
+	// Feedback is bounded pull-request feedback for a follow-up run, rendered
+	// as untrusted input separate from the run rules.
+	Feedback string
 	// GitHubAPI is the REST base for the pull request.
 	GitHubAPI string
 	// CloneURLOverride lets a test clone a local bare repository. Production
@@ -143,6 +153,14 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("%s: %w", lessonsEnvName, err)
 	}
 	cfg.Lessons = lessons
+	branch := strings.TrimSpace(get(branchEnvName))
+	if branch != "" {
+		if !validRunBranch(branch) {
+			return Config{}, fmt.Errorf("%s %q is not a linked agentarch/run-* branch", branchEnvName, branch)
+		}
+		cfg.Branch = branch
+	}
+	cfg.Feedback = boundFeedback(get(feedbackEnvName))
 	// An operator may point the wrapper at a local fake GitHub API for the
 	// golden-set evaluation. Production leaves this unset and uses github.com.
 	if override := strings.TrimSpace(get(githubAPIEnvName)); override != "" {
@@ -293,10 +311,51 @@ func splitRepository(repository string) (owner, name string, ok bool) {
 	return parts[0], parts[1], true
 }
 
-// BranchName is the one branch a run may push. It embeds the run id, so two
-// runs can never race on it.
+// BranchName is the one branch a run may push. On a first run it embeds the
+// run id, so two runs can never race on it; a follow-up carries the linked
+// branch it was allowed to update.
 func (c Config) BranchName() string {
+	if strings.TrimSpace(c.Branch) != "" {
+		return strings.TrimSpace(c.Branch)
+	}
 	return "agentarch/run-" + c.RunID
+}
+
+// FollowUp reports whether this run updates an existing linked branch.
+func (c Config) FollowUp() bool {
+	return strings.TrimSpace(c.Branch) != ""
+}
+
+// validRunBranch restricts AGENTARCH_BRANCH to the agentarch/run-* namespace
+// and rejects any branch syntax a git command could reinterpret.
+func validRunBranch(branch string) bool {
+	const prefix = "agentarch/run-"
+	if !strings.HasPrefix(branch, prefix) || len(branch) > 200 {
+		return false
+	}
+	rest := strings.TrimPrefix(branch, prefix)
+	if rest == "" || strings.Contains(rest, "..") || strings.HasSuffix(rest, ".lock") {
+		return false
+	}
+	for _, r := range rest {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// boundFeedback trims and cuts AGENTARCH_FEEDBACK to the platform bound,
+// keeping an ellipsis when it cuts.
+func boundFeedback(raw string) string {
+	value := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(value) <= maxFeedbackChars {
+		return value
+	}
+	runes := []rune(value)
+	return strings.TrimSpace(string(runes[:maxFeedbackChars-3])) + "..."
 }
 
 // CloneURL is where the wrapper clones from. Tests point it at a local path.

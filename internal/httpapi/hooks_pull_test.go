@@ -377,7 +377,7 @@ const minimalReviewTemplate = `{
     "body": "{{BODY}}",
     "merged": false,
     "merged_at": null,
-    "head": {"ref": "{{BRANCH}}", "sha": "{{HEAD}}"},
+    "head": {"ref": "{{BRANCH}}", "sha": "{{HEAD}}", "repo": {"full_name": "{{HEAD_REPO}}"}},
     "base": {"ref": "main", "sha": "base", "repo": {"full_name": "{{REPO}}"}}
   },
   "repository": {"full_name": "{{REPO}}"},
@@ -395,12 +395,16 @@ func minimalReview(overrides map[string]string) string {
 	for key, value := range overrides {
 		values[key] = value
 	}
+	if _, ok := overrides["HEAD_REPO"]; !ok {
+		values["HEAD_REPO"] = values["REPO"]
+	}
 	return strings.NewReplacer(
 		"{{STATE}}", values["STATE"],
 		"{{COMMIT}}", values["COMMIT"],
 		"{{HEAD}}", values["HEAD"],
 		"{{BRANCH}}", values["BRANCH"],
 		"{{REPO}}", values["REPO"],
+		"{{HEAD_REPO}}", values["HEAD_REPO"],
 		"{{REVIEW_LOGIN}}", values["REVIEW_LOGIN"],
 		"{{REVIEW_TYPE}}", values["REVIEW_TYPE"],
 		"{{SENDER_LOGIN}}", values["SENDER_LOGIN"],
@@ -417,7 +421,7 @@ const minimalClosedTemplate = `{
     "body": "",
     "merged": {{MERGED}},
     "merged_at": {{MERGED_AT}},
-    "head": {"ref": "agentarch/run-11111111-1111-4111-8111-111111111111", "sha": "{{HEAD}}"},
+    "head": {"ref": "agentarch/run-11111111-1111-4111-8111-111111111111", "sha": "{{HEAD}}", "repo": {"full_name": "{{REPO}}"}},
     "base": {"ref": "main", "sha": "base", "repo": {"full_name": "{{REPO}}"}}
   },
   "repository": {"full_name": "{{REPO}}"},

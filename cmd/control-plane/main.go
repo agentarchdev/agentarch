@@ -48,6 +48,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/postgres"
+	"github.com/agentarchdev/agentarch/internal/prcomment"
 	"github.com/agentarchdev/agentarch/internal/prread"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
@@ -298,6 +299,92 @@ func (c cardRunner) Read(ctx context.Context, req runworkflow.CardRequest) (runw
 		return runworkflow.Card{}, err
 	}
 	return runworkflow.Card{Title: card.Title, Body: card.Body, URL: card.URL}, nil
+}
+
+// prFeedbackReader adapts the read-only PR client to the card workflow's
+// pull-request feedback activity.
+type prFeedbackReader struct{ client *prread.Client }
+
+func (r prFeedbackReader) PullRequestState(
+	ctx context.Context, workspace, repository string, number int,
+) (cardworkflow.PRState, error) {
+	pr, err := r.client.PullRequest(ctx, workspace, repository, number)
+	if err != nil {
+		var apiErr *prread.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return cardworkflow.PRState{}, fmt.Errorf("%w: %v", cardworkflow.ErrPRNotFound, err)
+		}
+		return cardworkflow.PRState{}, err
+	}
+	return cardworkflow.PRState{
+		State:    pr.State,
+		Merged:   pr.Merged || pr.MergedAt != nil,
+		HeadSHA:  pr.Head.SHA,
+		HeadRef:  pr.Head.Ref,
+		HeadRepo: pr.Head.Repo.FullName,
+		BaseRepo: pr.Base.Repo.FullName,
+		URL:      pr.HTMLURL,
+	}, nil
+}
+
+// prHeadLookup adapts the read-only PR client to the card workflow's fallback
+// for check_run payloads whose pull_requests arrays are both empty.
+type prHeadLookup struct{ client *prread.Client }
+
+func (l prHeadLookup) PullRequestByHead(
+	ctx context.Context, workspace, repository, branch, headSHA string,
+) (cardworkflow.PRHead, bool, error) {
+	pr, found, err := l.client.PullRequestByHead(ctx, workspace, repository, branch, headSHA)
+	if err != nil || !found {
+		return cardworkflow.PRHead{}, false, err
+	}
+	return cardworkflow.PRHead{
+		Number:   pr.Number,
+		URL:      pr.HTMLURL,
+		State:    pr.State,
+		HeadRef:  pr.Head.Ref,
+		HeadSHA:  pr.Head.SHA,
+		HeadRepo: pr.Head.Repo.FullName,
+		BaseRepo: pr.Base.Repo.FullName,
+	}, true, nil
+}
+
+// prFeedbackComments adapts the bounded PR comment writer.
+type prFeedbackComments struct{ client *prcomment.Client }
+
+func (c prFeedbackComments) Comment(
+	ctx context.Context, workspace, repository string, number int, body, marker string,
+) error {
+	return c.client.Comment(ctx, workspace, repository, number, body, marker)
+}
+
+// prFeedbackStops posts the marked comments for a follow-up run that stopped
+// without changes, on the card and on the linked pull request.
+type prFeedbackStops struct {
+	boards cardworkflow.BoardFor
+	pr     *prcomment.Client
+}
+
+func (s prFeedbackStops) CommentCard(
+	ctx context.Context, workspace, project, item, body, marker string,
+) error {
+	if s.boards == nil {
+		return errors.New("pr feedback stop comments: board adapter is not configured")
+	}
+	adapter, err := s.boards(ctx, workspace)
+	if err != nil {
+		return err
+	}
+	return adapter.Comment(ctx, board.ItemRef{Board: project, Item: item}, body, marker)
+}
+
+func (s prFeedbackStops) CommentPR(
+	ctx context.Context, workspace, repository string, number int, body, marker string,
+) error {
+	if s.pr == nil {
+		return errors.New("pr feedback stop comments: pull request commenter is not configured")
+	}
+	return s.pr.Comment(ctx, workspace, repository, number, body, marker)
 }
 
 // buildGitTokens returns the coding runs' repository credential minter. It is
@@ -590,6 +677,17 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	lessonAPIURLForComments, err := config.BoardAPIURL()
+	if err != nil {
+		return err
+	}
+	if lessonAPIURLForComments == "" {
+		lessonAPIURLForComments = prread.DefaultBaseURL
+	}
+	prCommentClient := prcomment.NewWithEndpoint(lessonAPIURLForComments, prcomment.AppTokenSource{
+		Credentials: gitcred.K8s{Client: factoryClient, Namespace: namespace},
+		Tokens:      githubapp.New(lessonAPIURLForComments, nil),
+	}, nil)
 	cardActivities := &cardworkflow.Activities{
 		Creator:    creation,
 		Boards:     cardBoards,
@@ -598,7 +696,8 @@ func run(logger *slog.Logger) error {
 		Decisions:  decisions,
 		// A child run's status comes from the same projection a person reads,
 		// so the card settles a child on the status the API would show.
-		Runs: projection,
+		Runs:    projection,
+		RunMeta: runMeta,
 		Turns: &leaderturn.Turn{
 			Model:  leaderModel,
 			Keys:   keys,
@@ -627,6 +726,9 @@ func run(logger *slog.Logger) error {
 		Credentials: gitcred.K8s{Client: factoryClient, Namespace: namespace},
 		Tokens:      githubapp.New(lessonAPIURL, nil),
 	}, nil)
+	cardActivities.PRReader = prFeedbackReader{client: lessonPRRead}
+	cardActivities.PRHeads = prHeadLookup{client: lessonPRRead}
+	cardActivities.PRComments = prFeedbackComments{client: prCommentClient}
 	var lessonCards lessonturn.CardFor
 	if cardBoards != nil {
 		lessonCards = func(ctx context.Context, workspace string) (board.CardReader, error) {
@@ -717,6 +819,7 @@ func run(logger *slog.Logger) error {
 		Namespace:   namespace,
 		SpendSettle: time.Second,
 		Metrics:     metricSet,
+		PRStops:     prFeedbackStops{boards: cardBoards, pr: prCommentClient},
 	}
 
 	if runWorker {

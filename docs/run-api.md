@@ -558,16 +558,19 @@ ones by annotation.
 The lesson loop's inbound pull events are handled by one pull handler reached
 through two routes. `POST /v1/hooks/github` is the unified GitHub App route:
 it verifies `GITHUB_WEBHOOK_SECRET` (`githubWebhookSecret`) once, dispatches
-`projects_v2_item` and `issue_comment` to board intake and `pull_request` and
-`pull_request_review` to the pull handler, and answers 202 for any other
-verified event; when that secret is absent the route answers 503. The
-dedicated `POST /v1/hooks/github/pull` route remains configured with the
-optional `GITHUB_PULL_WEBHOOK_SECRET` (`githubPullWebhookSecret`), verifies
-its own secret, and answers 503 when that secret is absent. Either route caps
-a signed delivery at 1 MiB and verifies the signature with HMAC before
-decoding; a handled pull or board event without `X-GitHub-Delivery` answers
-400, while any other verified event is acknowledged with 202 without a
-delivery id. The pull handler accepts and ignores
+`projects_v2_item` and `issue_comment` to board intake, `pull_request` and
+`pull_request_review` to the pull handler, and `check_run` to the bounded
+pull-request feedback ingress, and answers 202 for any other verified event;
+when that secret is absent the route answers 503. The dedicated
+`POST /v1/hooks/github/pull` route remains configured with the optional
+`GITHUB_PULL_WEBHOOK_SECRET` (`githubPullWebhookSecret`), verifies its own
+secret, and answers 503 when that secret is absent. Either route caps a
+signed delivery at 1 MiB and verifies the signature with HMAC before decoding;
+a handled pull, board, or `check_run` event without `X-GitHub-Delivery`
+answers 400, while any other verified event is acknowledged with 202 without a
+delivery id. Only the unified route signals automatic follow-ups from a human
+`CHANGES_REQUESTED` review; the dedicated pull route keeps the rejection and
+lesson behavior alone. The pull handler accepts and ignores
 unrelated events, other pull actions, `COMMENTED`/`APPROVED` reviews,
 bot/organization authors, merged closes, and pull requests it cannot join. It
 also excludes configured
@@ -741,6 +744,136 @@ helper edge is manual-start and stopped when not running; GitHub does not
 retry while it is stopped, and App delivery history remains in GitHub. See
 `ledger/evidence/live-app-path-capture.md`.
 
+### Pull-request feedback auto-fix
+
+A verified `check_run` delivery on the unified route and a human
+`CHANGES_REQUESTED` review on that same route can start at most one bounded
+follow-up run on the linked coding run's existing branch and pull request.
+The App must subscribe to `check_run` (with `Checks: read`); the `check_run`
+handler only decodes and routes and makes no GitHub call. The card workflow
+activity resolves a payload whose `pull_requests` arrays are both empty by its
+managed branch and head commit, then resolves the pull request's current open
+state and head with the read-only `prread` client, never in the webhook
+request.
+
+The `check_run` ingress answers `202` for a delivery it accepts or ignores and
+`400` for a malformed payload. It acts only on a completed check run whose
+conclusion is failing (`failure`, `timed_out`, `cancelled`, `action_required`,
+or `startup_failure`), whose check and suite Apps are not the platform's own
+(`agentarch`, `agentarch-coding`, `agentarch-board`) or a configured board
+login, and whose payload names a same-repository pull request whose head
+matches the check head and whose head branch is `agentarch/run-<run id>`. A
+`check_run` sender may be a bot: GitHub Actions on an App-pushed PR reports a
+bot sender, so sender login/type are recorded rather than treated as a human
+gate. The run metadata must exist, name a card, and match the repository. When
+both `check_run.pull_requests` and `check_suite.pull_requests` are empty, the
+handler routes the feedback with pull request number `0` and the managed
+branch and head commit; the card workflow activity performs one bounded
+read-only lookup for the single open same-repository PR at that branch and
+head commit. A missing, closed, fork, or mismatched candidate, or a lookup
+error, is accepted and ignored without touching card state (the head remains
+retryable for a later delivery). Non-completed actions or status, passing or
+neutral conclusions, self or platform App checks, fork-head pulls, stale-head
+checks, pulls with no linked run branch, and unknown or mismatched runs are
+accepted and ignored; a missing delivery id answers `400` and a delivery
+already recorded in the durable delivery store answers `202` without side
+effects. No model or pod call happens in the request.
+
+On `pull_request_review`, a human `CHANGES_REQUESTED` review still records its
+rejection signal and drives the lesson workflow on both routes. Only the
+unified route additionally signals the linked card workflow with the same
+bounded feedback facts, best-effort, so the dedicated `/v1/hooks/github/pull`
+route keeps its rejection/lesson behavior unchanged. A review whose head
+repository differs from the base repository is ignored at the join.
+
+The card workflow handles `pr_feedback` before its column and gate logic, like
+`issue_comment`, and never changes `Stage`, `Gate`, `Approvals`, the human
+rework `Attempt`, or the stage-run map. Positive proof is required before any
+comment or run: the PR must have an existing `claim_pull_requests` link owned
+by this card whose branch and original run match the feedback branch and
+`agentarch/run-<id>`. An unlinked PR, a fork head repository, a foreign-card
+link, and a linked branch or original-run mismatch are ignored without
+touching the card or PR. Feedback is keyed by
+`<lower repository>#<pull number>#<lower head sha>` and tracked durably per
+card up to 64 seen keys, gated by `workflow.GetVersion` so replaying an older
+history keeps its recorded branch. Each eligible update may start at most one
+follow-up run, scoped by the card claim fence and the idempotency key
+`pr-update-<n>`. A follow-up does not consume `limits.max_attempts`: the
+separate durable per-card cap is three automatic follow-ups (`PRFixCount`, with
+the last 16 records kept as `pr_fixes`).
+
+A started follow-up and the terminal skips (`closed`, `merged`, `stale_head`,
+`cap`) durably consume the head key. Transient skips (`coding_busy`,
+unavailable PR state, refused start) record their ledger entry and marked
+comments but leave the head key unconsumed, so a later delivery for the same
+head can retry without colliding with the earlier attempt. A PR that
+is closed, merged, or has a moved head or head branch, an unavailable PR
+state, a card at its cap, a workspace whose coding slot is busy, a refused
+start, or an agent that is not a coding agent stops the update with one marked
+card comment and one marked PR comment; nothing is queued or polled. A
+follow-up run's terminal outcome is always recorded: a wrapper no-change
+result reports `agentarch-run: stopped no_change` and `pr_fix_stopped` with
+reason `no_change`; canceled, budget-exhausted, timed-out, failed, and
+workflow-error follow-ups record `pr_fix_stopped` with their own stop reason
+and one marked card and PR comment instead of leaving only `run_finished`. The
+card mirrors the same terminal disposition in `pr_fixes` (`succeeded` when a
+push linked its PR, otherwise `stopped` with the reason) and keeps the card
+claim lease until the stop is recorded.
+
+The ledger records deterministic, retry-idempotent entries:
+`pr_feedback_recorded` (`id pr-feedback:<key>:<delivery-token>`),
+`pr_fix_started` (`pr-fix:<key>:started:<delivery-token>`), and
+`pr_fix_skipped` (`pr-fix:<key>:skipped:<delivery-token>`) for update-driven
+decisions, where `<delivery-token>` is the first six SHA-256 bytes of the
+delivery id (`manual` when absent), plus `pr_fix_stopped`
+(`pr-fix:<key>:stopped`) for one terminal follow-up run, keyed by the linked
+pull request and head rather than the run id. Entries carry the
+source, repository, pull number, head, branch, actor, and check or review
+facts, plus `stop_reason` on a stop. Card and PR comments use distinct bounded
+markers so a later required comment is never suppressed by an earlier one,
+while a retry of the same delivery or stop stays deduped:
+`<!-- pr-fix:<key> -->` for a started update,
+`<!-- pr-fix-skip:<key>:<delivery-token> -->` for a transient skip,
+`<!-- pr-fix-stop:<key>:<delivery-token> -->` for a terminal card skip
+(`closed`, `merged`, `stale_head`, `cap`), and
+`<!-- pr-fix-stop:<key>:run:<run-token> -->` for a terminal follow-up run stop,
+where `<run-token>` is the same 12-character SHA-256 scope token of the run
+id; the stop comment marker is therefore run-scoped even though the stop
+ledger id is per linked pull request and head. Markers stay within 240 runes (a long key is replaced by its SHA-256
+digest). Repeated transient skips for different deliveries each post their own
+comment; a terminal skip and the terminal stop of a started follow-up always
+post after earlier skips or starts. The PR comment writer uses a token narrowed
+to one repository with `issues: write`, `pull_requests: read`, and
+`metadata: read`, reads markers back, refuses redirects, and never marks
+ready, approves, merges, or dismisses a review. Platform-authored comments are
+not human senders, so they never retrigger the loop.
+
+A follow-up run records the linked branch and bounded feedback only in internal
+run fields and run metadata (`branch`, `pr_update`); the public run read keeps
+`stage` empty, preserves the `role` and `attempt`, and does not expose the
+feedback text. The coding wrapper receives `AGENTARCH_BRANCH` only for a
+validated `agentarch/run-*` branch and bounded `AGENTARCH_FEEDBACK` (at most
+4,000 runes) rendered as a separate untrusted task-file section. It checks out
+the linked branch head, keeps the workflow/diff guards and token permissions,
+commits on top without rewriting history, fast-forward pushes the same branch,
+and reuses the open pull request instead of creating one. Feedback cannot select
+a repository, branch, token, or permission. The wrapper frames its result,
+pull-request, branch, commit, and stop markers with a fresh random nonce
+generated after the harness exits; the parser reads only the last complete
+frame when a frame exists. Migration `0003_pr_link_identity.sql` adds
+`branch` and `original_run_id` to `claim_pull_requests` and backfills existing
+links from their linked run (`original_run_id = run_id`,
+`branch = 'agentarch/run-' || run_id`) so pre-upgrade links keep resolving; the
+link writer fills them from the original run and preserves them as a same-card
+follow-up updates the linked run and head. Cross-card links, stale tokens, changed branch or
+original run, and same-run head conflicts are refused. The catalogue pins the
+published `0.4.0` coding-harness image, the multi-arch digest built from commit
+`8310640` by the `runtime-image.yml` `workflow_dispatch` run `49703428772`,
+which contains the follow-up branch, bounded feedback, stop marker, and
+nonce-framed markers; a deployment still pinned to an older image keeps the
+first-run wrapper behavior and will not honor the follow-up branch, framed
+markers, or stop marker.
+
 ## Runner
 
 `deploy/templates/sandboxtemplate.yaml` renders a shell runner, not a general
@@ -848,7 +981,7 @@ Preflight:
   (`compute.mode: ephemeral`) plus the squad, agents, and board mapping the card
   checks drive. The repository fixture stays unchanged.
 
-The twenty-five checks, in order:
+The twenty-six checks, in order:
 
 | # | Result | What the script records |
 | --- | --- | --- |
@@ -877,10 +1010,11 @@ The twenty-five checks, in order:
 | 23 | A leader ask parks a card, a signed `/answer` resumes it once, and a gate move stays separate | question comment lists `fast`/`safe`/`other`; signed `issue_comment` records `other` + reason + member-alice, posts confirmation naming the member, clears `WaitingQuestion`, reaches a second `noop` leader turn with no run or approval; ledger has one `question_asked` and one `answer_recorded`; replay adds no comment/answer; a second distinct answer is refused as already answered; a later gate park keeps the answer and records no approval |
 | 24 | `compute` is strict and ephemeral is pinned | `factoryctl validate` accepts `compute.mode: ephemeral`; `persistent` fails naming `ws-acceptance/runtime.yaml`, `compute.mode`, the slice limit and supported mode; unknown `compute.backend` fails naming the file/field as not found; earlier checks prove the mode reaches the run and runmeta |
 | 25 | A live verify pod checks out the pinned target commit, runs the catalogue checks and an independent model review, records `verification_recorded`, and routes pass/fail | pass and fail cards each get a synthetic implementing target (a shell implementer stage prints the PR/head-commit markers without touching GitHub), then a verify run starts from the repository catalogue's digest-pinned verify image; the pod checks out the exact commit, runs `go test ./runtimes/verify/entrypoint` and `bash -n scripts/acceptance/run-slice.sh`, calls the verifier model, prints no pull-request marker, mints only a read-only token, and records `verification_recorded` naming implementer/verifier models, images, commit, PR, result and findings; pass lands on `Review`, fail lands on `Blocked`; the real verify bundle validates and a verify stage bound to a non-verify agent fails naming `squad.yaml` and `not a verify bundle` |
+| 26 | Signed `check_run` and changes-requested review on the unified route start bounded follow-ups on one linked branch/PR without changing card workflow fields | a card parked at `Review` and approved into coding starts one original coding run, and the check seeds the card-owned `claim_pull_requests` link (branch and original run) that feedback positively verifies; a self-App check run is accepted and ignored; a bot-sender check from an allowed external CI App is accepted, and two distinct deliveries for that busy head each record `coding_busy` and post their own delivery-scoped marked skip comment; stale/closed/merged heads record terminal skips; three heads start three follow-ups on the same branch and PR (the first arrives with empty `pull_requests` arrays and the card activity resolves the linked PR by managed branch/head; the second comes from a signed review that also records the rejection and noop lesson), and a fourth hits the `cap`; a synthetic framed wrapper no-change result on the third follow-up and cancellation of the first two settle each `pr_fixes` record and post `pr_fix_stopped` entries with `no_change`/`canceled` reasons and run-scoped marked card and PR comments; the card's column, gate, approvals, attempt, and stage-run map are unchanged, duplicate/replayed deliveries add no run, ledger entry, or comment, and run metadata plus Sandbox env carry the linked branch and bounded untrusted feedback; the ledger records 9 `pr_feedback_recorded`, 3 `pr_fix_started`, 6 `pr_fix_skipped`, and 3 `pr_fix_stopped` entries with delivery-scoped deterministic trigger/start/skip ids, per-linked-PR/head deterministic stop ledger ids, source/check/review facts, and 12 marked card/PR comments |
 
 The preflight, before the numbered checks, also waits for the six listed
 workspace pointers and asserts that a valid but unlisted folder (`ws-unlisted`)
-never gets one. That assertion is not one of the twenty-five checks.
+never gets one. That assertion is not one of the twenty-six checks.
 
 **Verify image publish and pin.** `factory/catalog.yaml` pins the published
 `runtime-v0.3.0` verify runner by digest:
@@ -901,8 +1035,9 @@ verify}` with `on_success`/`on_failure`.
 
 Check 7 runs the handoff against `cmd/board-stub`, a host process built from
 this tree that answers the same GraphQL shapes the adapter sends to GitHub. It
-also serves the deterministic GitHub REST surface checks 16-17 need (install
-tokens, pull reviews/comments/files, and the configuration repository). It
+also serves the deterministic GitHub REST surface checks 16-17 and 26 need
+(install tokens, pull reviews/comments/files, issue-comment read/post on pulls,
+and the configuration repository). It
 exercises the platform's path, not GitHub's semantics; no live GitHub project
 is involved. Checks 16-17 drive lesson turns through the local lesson gateway
 stub instead of a real model; checks 18-19 drive leader turns through the

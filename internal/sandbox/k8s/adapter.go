@@ -62,6 +62,8 @@ const (
 	envTargetPRURL    = "AGENTARCH_TARGET_PR_URL"
 	envTargetPRNumber = "AGENTARCH_TARGET_PR_NUMBER"
 	envVerifyChecks   = "AGENTARCH_VERIFY_COMMANDS"
+	envBranch         = "AGENTARCH_BRANCH"
+	envFeedback       = "AGENTARCH_FEEDBACK"
 	// envHome points $HOME at a writable emptyDir. The root filesystem is
 	// read-only, so a harness that writes under the home directory needs one.
 	envHome = "HOME"
@@ -155,6 +157,8 @@ var (
 		envTargetPRURL:      true,
 		envTargetPRNumber:   true,
 		envVerifyChecks:     true,
+		envBranch:           true,
+		envFeedback:         true,
 		envHTTPProxy:        true,
 		envHTTPSProxy:       true,
 		envNoProxy:          true,
@@ -663,6 +667,12 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 			if payload, err := json.Marshal(req.Lessons); err == nil {
 				env = append(env, map[string]any{"name": envLessons, "value": string(payload)})
 			}
+		}
+		if req.Kind == "coding" && req.Branch != "" {
+			env = append(env, map[string]any{"name": envBranch, "value": req.Branch})
+		}
+		if req.Kind == "coding" && req.Feedback != "" {
+			env = append(env, map[string]any{"name": envFeedback, "value": req.Feedback})
 		}
 		if req.Kind == "verify" {
 			env = append(env,

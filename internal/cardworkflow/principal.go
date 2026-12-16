@@ -70,9 +70,12 @@ func intakeForEvent(in Input, event CardEvent, p principal.Principal, at time.Ti
 	}
 	eventName := event.Event
 	if eventName == "" {
-		if event.Kind == EventIssueComment {
+		switch event.Kind {
+		case EventIssueComment:
 			eventName = "issue_comment"
-		} else {
+		case EventPRFeedback:
+			eventName = "pr_feedback"
+		default:
 			eventName = "projects_v2_item"
 		}
 	}
@@ -129,6 +132,18 @@ func commandFactsForEvent(event CardEvent) *delivery.CommandFacts {
 		facts.Reason = cutFact(command.Reason, commentcmd.MaxReasonChars)
 		facts.Valid = command.Valid
 		facts.Problem = cutFact(command.Problem, maxProblemFactChars)
+		return facts
+	}
+	if event.Kind == EventPRFeedback && event.PRFeedback != nil {
+		fb := event.PRFeedback
+		facts := &delivery.CommandFacts{
+			Kind:       "pr_feedback",
+			Repository: cutFact(fb.Repository, maxCommentFactChars),
+			Problem:    cutFact(fb.CheckConclusion, maxProblemFactChars),
+		}
+		if fb.Source != "" {
+			facts.Reason = cutFact(fb.Source, maxProblemFactChars)
+		}
 		return facts
 	}
 	return &delivery.CommandFacts{

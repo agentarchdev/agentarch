@@ -443,29 +443,80 @@ func (s *SQLStore) LinkPullRequest(ctx context.Context, req PullRequestLink) err
 			return err
 		}
 
-		var existingCard, existingRun, existingURL string
+		var existingCard, existingRun, existingURL, existingBranch, existingOriginal string
 		var existingHead *string
 		err = tx.QueryRow(ctx, `
-			SELECT card_key, run_id, url, head_commit
+			SELECT card_key, run_id, url, head_commit, branch, original_run_id
 			FROM claim_pull_requests
 			WHERE repo = $1 AND number = $2
 			FOR UPDATE`,
 			req.Repo, req.Number,
-		).Scan(&existingCard, &existingRun, &existingURL, &existingHead)
+		).Scan(&existingCard, &existingRun, &existingURL, &existingHead, &existingBranch, &existingOriginal)
 		if err == nil {
-			if existingCard != claim.CardKey || existingRun != req.RunID {
+			if existingCard != claim.CardKey {
 				return fmt.Errorf("%w: pull request %s#%d is linked to another claim", ErrConflict, req.Repo, req.Number)
 			}
+			branch := strings.TrimSpace(existingBranch)
+			if branch != "" && strings.TrimSpace(req.Branch) != "" && branch != strings.TrimSpace(req.Branch) {
+				return fmt.Errorf("%w: pull request %s#%d branch changed from %s to %s", ErrConflict, req.Repo, req.Number, branch, req.Branch)
+			}
+			if branch == "" {
+				branch = strings.TrimSpace(req.Branch)
+			}
+			original := strings.TrimSpace(existingOriginal)
+			if original != "" && strings.TrimSpace(req.OriginalRunID) != "" && original != strings.TrimSpace(req.OriginalRunID) {
+				return fmt.Errorf("%w: pull request %s#%d original run changed from %s to %s", ErrConflict, req.Repo, req.Number, original, req.OriginalRunID)
+			}
+			if original == "" {
+				original = strings.TrimSpace(req.OriginalRunID)
+				if original == "" {
+					original = req.RunID
+				}
+			}
 			head := deref(existingHead)
+			if existingRun != req.RunID {
+				if !req.FollowUp {
+					return fmt.Errorf("%w: pull request %s#%d is linked to another run", ErrConflict, req.Repo, req.Number)
+				}
+				// A same-card follow-up run moves the link and its head forward.
+				if req.HeadCommit != "" {
+					if _, err := tx.Exec(ctx, `
+						UPDATE claim_pull_requests
+						SET run_id = $3, head_commit = $4, url = $5, linked_at = $6,
+						    branch = $7, original_run_id = $8
+						WHERE repo = $1 AND number = $2`,
+						req.Repo, req.Number, req.RunID, req.HeadCommit, req.URL, now, branch, original,
+					); err != nil {
+						return fmt.Errorf("update pull request link for follow-up: %w", err)
+					}
+				} else {
+					if _, err := tx.Exec(ctx, `
+						UPDATE claim_pull_requests
+						SET run_id = $3, url = $4, linked_at = $5,
+						    branch = $6, original_run_id = $7
+						WHERE repo = $1 AND number = $2`,
+						req.Repo, req.Number, req.RunID, req.URL, now, branch, original,
+					); err != nil {
+						return fmt.Errorf("update pull request run for follow-up: %w", err)
+					}
+				}
+				return nil
+			}
 			if head != "" && req.HeadCommit != "" && head != req.HeadCommit {
 				return fmt.Errorf("%w: pull request head changed from %s to %s", ErrConflict, head, req.HeadCommit)
 			}
-			if head == "" && req.HeadCommit != "" {
+			headCommit := head
+			if headCommit == "" && req.HeadCommit != "" {
+				headCommit = req.HeadCommit
+			}
+			if branch != existingBranch || original != existingOriginal || headCommit != head {
 				if _, err := tx.Exec(ctx, `
-					UPDATE claim_pull_requests SET head_commit = $3
-					WHERE repo = $1 AND number = $2`, req.Repo, req.Number, req.HeadCommit,
+					UPDATE claim_pull_requests
+					SET head_commit = $3, branch = $4, original_run_id = $5
+					WHERE repo = $1 AND number = $2`,
+					req.Repo, req.Number, nullString(headCommit), branch, original,
 				); err != nil {
-					return fmt.Errorf("update pull request head: %w", err)
+					return fmt.Errorf("update pull request identity: %w", err)
 				}
 			}
 			return nil
@@ -473,17 +524,43 @@ func (s *SQLStore) LinkPullRequest(ctx context.Context, req PullRequestLink) err
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("read pull request link: %w", err)
 		}
+		original := strings.TrimSpace(req.OriginalRunID)
+		if original == "" {
+			original = req.RunID
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO claim_pull_requests (
-				repo, number, card_key, run_id, url, head_commit, linked_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+				repo, number, card_key, run_id, url, head_commit, linked_at, branch, original_run_id
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 			req.Repo, req.Number, claim.CardKey, req.RunID, req.URL,
-			nullString(req.HeadCommit), now,
+			nullString(req.HeadCommit), now, strings.TrimSpace(req.Branch), original,
 		); err != nil {
 			return fmt.Errorf("insert pull request link: %w", err)
 		}
 		return nil
 	})
+}
+
+// LookupPullRequest reads the card claim a pull request is linked to.
+func (s *SQLStore) LookupPullRequest(ctx context.Context, repo string, number int64) (PullRequestRecord, bool, error) {
+	if repo == "" || number <= 0 {
+		return PullRequestRecord{}, false, fmt.Errorf("%w: repo and number are required", ErrInvalid)
+	}
+	var out PullRequestRecord
+	var head *string
+	err := s.db.QueryRow(ctx, `
+		SELECT card_key, run_id, repo, number, url, head_commit, branch, original_run_id
+		FROM claim_pull_requests
+		WHERE repo = $1 AND number = $2`, repo, number,
+	).Scan(&out.CardKey, &out.RunID, &out.Repo, &out.Number, &out.URL, &head, &out.Branch, &out.OriginalRunID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PullRequestRecord{}, false, nil
+	}
+	if err != nil {
+		return PullRequestRecord{}, false, fmt.Errorf("lookup pull request link: %w", err)
+	}
+	out.HeadCommit = deref(head)
+	return out, true, nil
 }
 
 // LiveRuns counts runs linked to the card that have not ended.

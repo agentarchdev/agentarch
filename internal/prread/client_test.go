@@ -461,3 +461,64 @@ func TestClientReadsPullRequestWideReviewComments(t *testing.T) {
 		t.Fatalf("PullRequestReviewComments() = %+v", comments)
 	}
 }
+
+func TestPullRequestByHeadSelectsTheOpenSameRepositoryHead(t *testing.T) {
+	var gotPath, gotState, gotHead string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotState = r.URL.Query().Get("state")
+		gotHead = r.URL.Query().Get("head")
+		_, _ = io.WriteString(w, `[
+			{"number":1,"state":"closed","head":{"ref":"agentarch/run-run-1","sha":"abc","repo":{"full_name":"o/r"}},"base":{"repo":{"full_name":"o/r"}}},
+			{"number":2,"state":"open","head":{"ref":"agentarch/run-run-1","sha":"abc","repo":{"full_name":"fork/r"}},"base":{"repo":{"full_name":"o/r"}}},
+			{"number":3,"state":"open","head":{"ref":"other","sha":"abc","repo":{"full_name":"o/r"}},"base":{"repo":{"full_name":"o/r"}}},
+			{"number":4,"state":"open","head":{"ref":"agentarch/run-run-1","sha":"def","repo":{"full_name":"o/r"}},"base":{"repo":{"full_name":"o/r"}}},
+			{"number":5,"state":"open","head":{"ref":"agentarch/run-run-1","sha":"abc","repo":{"full_name":"o/r"}},"base":{"repo":{"full_name":"o/r"}}}
+		]`)
+	}))
+	defer server.Close()
+	client := NewWithEndpoint(server.URL, &recordingTokenSource{token: "read-token"}, server.Client())
+	pull, found, err := client.PullRequestByHead(context.Background(), "ws", "o/r", "agentarch/run-run-1", "abc")
+	if err != nil || !found {
+		t.Fatalf("PullRequestByHead() found=%v err=%v", found, err)
+	}
+	if pull.Number != 5 {
+		t.Fatalf("pull number = %d, want 5 (open, same repo, matching branch and sha)", pull.Number)
+	}
+	if gotPath != "/repos/o/r/pulls" || gotState != "open" || gotHead != "o:agentarch/run-run-1" {
+		t.Fatalf("request path=%q state=%q head=%q", gotPath, gotState, gotHead)
+	}
+}
+
+func TestPullRequestByHeadCommitFallbackAndForkRejection(t *testing.T) {
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_, _ = io.WriteString(w, `[{"number":9,"state":"open","head":{"ref":"agentarch/run-run-1","sha":"`+strings.Repeat("a", 40)+`","repo":{"full_name":"fork/r"}},"base":{"repo":{"full_name":"o/r"}}}]`)
+	}))
+	defer server.Close()
+	client := NewWithEndpoint(server.URL, &recordingTokenSource{token: "read-token"}, server.Client())
+	pull, found, err := client.PullRequestByHead(context.Background(), "ws", "o/r", "", strings.Repeat("a", 40))
+	if err != nil || found || pull.Number != 0 {
+		t.Fatalf("fork-only lookup = %+v found=%v err=%v, want not found", pull, found, err)
+	}
+	if gotPath != "/repos/o/r/commits/"+strings.Repeat("a", 40)+"/pulls" {
+		t.Fatalf("commit fallback path = %q", gotPath)
+	}
+}
+
+func TestPullRequestByHeadValidatesInputs(t *testing.T) {
+	client := NewWithEndpoint("http://example.invalid", &recordingTokenSource{token: "read-token"}, http.DefaultClient)
+	for name, tc := range map[string]struct{ repository, branch, sha string }{
+		"no branch or sha": {"o/r", "", ""},
+		"bad branch":       {"o/r", "agentarch/run-x?y", strings.Repeat("a", 40)},
+		"bad sha":          {"o/r", "", "abc/def"},
+		"bad repository":   {"not-a-repo", "agentarch/run-x", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, _, err := client.PullRequestByHead(context.Background(), "ws", tc.repository, tc.branch, tc.sha); err == nil {
+				t.Fatal("PullRequestByHead() accepted invalid input")
+			}
+		})
+	}
+}

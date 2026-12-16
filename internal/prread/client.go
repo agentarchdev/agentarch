@@ -134,8 +134,11 @@ type PullRequest struct {
 	MergedAt *string `json:"merged_at"`
 	User     User    `json:"user"`
 	Head     struct {
-		Ref string `json:"ref"`
-		SHA string `json:"sha"`
+		Ref  string `json:"ref"`
+		SHA  string `json:"sha"`
+		Repo struct {
+			FullName string `json:"full_name"`
+		} `json:"repo"`
 	} `json:"head"`
 	Base struct {
 		Ref  string `json:"ref"`
@@ -499,6 +502,81 @@ func (c *Client) PullRequest(ctx context.Context, workspace, repository string, 
 // GetPullRequest is an alias for PullRequest.
 func (c *Client) GetPullRequest(ctx context.Context, workspace, repository string, number int) (PullRequest, error) {
 	return c.PullRequest(ctx, workspace, repository, number)
+}
+
+// PullRequestByHead resolves the one open pull request in repository whose
+// head is branch and, when headSHA is set, whose head commit equals headSHA.
+// It is the read-only fallback used when a check_run payload carries neither
+// check_run.pull_requests nor check_suite.pull_requests. Only a same-repository
+// head is returned: a fork pull request is never a linked run pull request, so
+// it is treated as not found. When branch is empty and headSHA is set, the
+// commit's associated pull requests endpoint is read instead.
+func (c *Client) PullRequestByHead(
+	ctx context.Context, workspace, repository, branch, headSHA string,
+) (PullRequest, bool, error) {
+	token, err := c.token(ctx, workspace, repository)
+	if err != nil {
+		return PullRequest{}, false, err
+	}
+	owner, name, ok := splitRepository(repository)
+	if !ok {
+		return PullRequest{}, false, fmt.Errorf("prread: repository %q is not owner/name", repository)
+	}
+	branch = strings.TrimSpace(branch)
+	headSHA = strings.TrimSpace(headSHA)
+	if branch == "" && headSHA == "" {
+		return PullRequest{}, false, errors.New("prread: a head branch or head commit is required")
+	}
+	base := c.baseURL() + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name)
+	var endpoint string
+	switch {
+	case branch != "":
+		if strings.ContainsAny(branch, "?# \t\r\n") {
+			return PullRequest{}, false, fmt.Errorf("prread: branch %q is not a valid pull request head", branch)
+		}
+		query := url.Values{}
+		query.Set("state", "open")
+		query.Set("head", owner+":"+branch)
+		endpoint = base + "/pulls?" + query.Encode()
+	case headSHA != "":
+		if strings.ContainsAny(headSHA, "/?# \t\r\n") {
+			return PullRequest{}, false, fmt.Errorf("prread: head commit %q is not a valid commit id", headSHA)
+		}
+		endpoint = base + "/commits/" + url.PathEscape(headSHA) + "/pulls"
+	}
+	var out []PullRequest
+	err = c.listJSON(ctx, token, endpoint, func(raw []byte) (int, error) {
+		var page []PullRequest
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return 0, fmt.Errorf("prread: decode pull requests: %w", err)
+		}
+		out = append(out, page...)
+		return len(page), nil
+	})
+	if err != nil {
+		return PullRequest{}, false, err
+	}
+	for _, pull := range out {
+		if strings.ToLower(strings.TrimSpace(pull.State)) != "open" {
+			continue
+		}
+		if branch != "" && strings.TrimSpace(pull.Head.Ref) != branch {
+			continue
+		}
+		if headSHA != "" && !strings.EqualFold(strings.TrimSpace(pull.Head.SHA), headSHA) {
+			continue
+		}
+		if headRepo := strings.TrimSpace(pull.Head.Repo.FullName); headRepo != "" &&
+			!strings.EqualFold(headRepo, repository) {
+			continue
+		}
+		if baseRepo := strings.TrimSpace(pull.Base.Repo.FullName); baseRepo != "" &&
+			!strings.EqualFold(baseRepo, repository) {
+			continue
+		}
+		return pull, true, nil
+	}
+	return PullRequest{}, false, nil
 }
 
 // Reviews fetches a pull request's reviews, bounded and paginated.
