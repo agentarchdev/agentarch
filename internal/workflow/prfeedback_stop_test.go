@@ -343,3 +343,59 @@ func TestRecordPRFeedbackStopCommentNamesFeedbackSourceAcrossReasons(t *testing.
 		}
 	}
 }
+
+func TestRecordPRFeedbackStopNeutralizesUntrustedSource(t *testing.T) {
+	injectedMarker := "pr-fix-stop:o/r#7#" + strings.Repeat("b", 12)
+	feedback := runs.PRFeedback{
+		Source: runs.FeedbackSourceCheckRun, Repository: "o/r", PullRequestNumber: 7,
+		HeadSHA: strings.Repeat("a", 40), Branch: "agentarch/run-run-1",
+		CheckName:       "verify <b>&</b> <!-- " + injectedMarker + " -->",
+		CheckConclusion: "failure", CheckApp: "ci",
+	}
+	decisions := &captureDecisions{}
+	stops := &captureStops{}
+	acts := &Activities{Decisions: decisions, PRStops: stops}
+	err := acts.RecordPRFeedbackStop(context.Background(), PRFeedbackStopRequest{
+		RunID: "run-followup", CardKey: "card-key", ClaimID: "card-key",
+		Workspace: "ws", Project: "7", Item: "PVTI_1", Reason: "no_change",
+		Feedback: feedback,
+		RequestedBy: principal.Principal{
+			Kind: principal.KindMember, ID: "alice", Login: "alice", ActorType: "User",
+		},
+		OccurredAt: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("RecordPRFeedbackStop: %v", err)
+	}
+	if len(stops.cardBodies) != 1 || len(stops.prBodies) != 1 {
+		t.Fatalf("comments card=%d PR=%d, want one each", len(stops.cardBodies), len(stops.prBodies))
+	}
+	source := feedback.SourceLabel()
+	if strings.ContainsAny(source, "<>") || strings.Contains(source, ":") ||
+		!strings.Contains(source, "&lt;b&gt;&amp;") ||
+		!strings.Contains(source, "&lt;!-- ") || !strings.Contains(source, " --&gt;") ||
+		!strings.Contains(source, "pr-fix-stop&#58;") {
+		t.Fatalf("SourceLabel() = %q, want escaped markup, colons, and comment delimiters", source)
+	}
+	assertStopCommentContext(t, stops.cardBodies[0], source,
+		feedback.HeadSHA, "stopped no_change", "card")
+	assertStopCommentContext(t, stops.prBodies[0], source,
+		feedback.HeadSHA, "stopped no_change", "PR")
+
+	card := stops.cardBodies[0]
+	if strings.Count(card, "<!--") != 1 || strings.Count(card, "-->") != 1 {
+		t.Fatalf("card body = %q, want only the legitimate marker comment", card)
+	}
+	cardWithoutMarker := strings.Replace(card, "<!-- "+stops.markers[0]+" -->", "", 1)
+	if strings.ContainsAny(cardWithoutMarker, "<>") ||
+		strings.Contains(cardWithoutMarker, "<!--") || strings.Contains(cardWithoutMarker, "-->") {
+		t.Fatalf("card body = %q, injected markup remained outside the legitimate marker", card)
+	}
+	pr := stops.prBodies[0]
+	if strings.ContainsAny(pr, "<>") || strings.Contains(pr, "<!--") || strings.Contains(pr, "-->") {
+		t.Fatalf("PR body = %q, want no raw markup or comment delimiters", pr)
+	}
+	if strings.Contains(card, injectedMarker) || strings.Contains(pr, injectedMarker) {
+		t.Fatalf("stop comments card=%q PR=%q, want injected marker token escaped", card, pr)
+	}
+}

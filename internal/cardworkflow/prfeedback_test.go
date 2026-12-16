@@ -1025,3 +1025,50 @@ func TestPRFeedbackStartRefusalsCommentContext(t *testing.T) {
 		})
 	}
 }
+
+func TestPRFeedbackCommentNeutralizesUntrustedSource(t *testing.T) {
+	in := testInput()
+	in.State = feedbackState(in)
+	injectedMarker := "pr-fix-stop:o/r#7#" + strings.Repeat("b", 12)
+	feedback := prFeedbackFixture()
+	feedback.CheckName = "verify <b>&</b> <!-- " + injectedMarker + " -->"
+	feedback.CheckConclusion = "failure"
+	creator := &fakeCreator{}
+	board := &fakeBoard{}
+	decisions := &recordingDecisions{}
+	prComments := &fakePRCommenter{}
+	acts := &Activities{
+		Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Claims: &scriptedClaims{}, Decisions: decisions,
+		PRReader:   &fakePRReader{state: PRState{State: "open", HeadSHA: checkFeedbackHead, HeadRef: "agentarch/run-run-1"}},
+		PRComments: prComments,
+	}
+	runQueryCard(t, in, []CardEvent{prFeedbackEvent("d1", feedback)}, acts)
+	if creator.count() != 1 || board.count() != 1 || prComments.count() != 1 {
+		t.Fatalf("runs=%d card=%d PR=%d, want one each", creator.count(), board.count(), prComments.count())
+	}
+	source := feedback.SourceLabel()
+	if strings.ContainsAny(source, "<>") || strings.Contains(source, ":") ||
+		!strings.Contains(source, "&lt;b&gt;&amp;") ||
+		!strings.Contains(source, "&lt;!-- ") || !strings.Contains(source, " --&gt;") ||
+		!strings.Contains(source, "pr-fix-stop&#58;") {
+		t.Fatalf("SourceLabel() = %q, want escaped markup, colons, and comment delimiters", source)
+	}
+	assertPRFeedbackCommentPair(t, board, prComments, 0,
+		source, checkFeedbackHead, "started", "untrusted source")
+
+	legitComment := "<!-- " + board.comments[0] + " -->"
+	for _, body := range []string{board.bodies[0], prComments.bodies[0]} {
+		if strings.Count(body, "<!--") != 1 || strings.Count(body, "-->") != 1 {
+			t.Fatalf("body = %q, want only the legitimate marker comment", body)
+		}
+		withoutMarker := strings.Replace(body, legitComment, "", 1)
+		if strings.ContainsAny(withoutMarker, "<>") ||
+			strings.Contains(withoutMarker, "<!--") || strings.Contains(withoutMarker, "-->") {
+			t.Fatalf("body = %q, injected markup remained outside the legitimate marker", body)
+		}
+		if strings.Contains(body, injectedMarker) {
+			t.Fatalf("body = %q, want injected marker token escaped", body)
+		}
+	}
+}

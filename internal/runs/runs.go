@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/mcpconfig"
@@ -238,8 +239,10 @@ type PRFeedback struct {
 
 // SourceLabel returns a bounded single-line description of the feedback source
 // for user-visible card and pull-request comments. Check names, conclusions
-// and reviewer logins are untrusted text, so whitespace and control characters
-// collapse to single spaces and each field is bounded.
+// and reviewer logins are untrusted text, so control and format characters
+// are removed, whitespace collapses to single spaces, Markdown/HTML
+// metacharacters and marker-token colons are escaped, and the result is
+// bounded.
 func (f PRFeedback) SourceLabel() string {
 	switch strings.TrimSpace(f.Source) {
 	case FeedbackSourceReviewChangesReq:
@@ -262,34 +265,74 @@ func (f PRFeedback) SourceLabel() string {
 		}
 	default:
 		if source := compactFeedbackField(f.Source, 80); source != "" {
-			return source
+			return boundFeedbackLabel(source, MaxPRFeedbackSourceLabelRunes)
 		}
 		return "pull-request feedback"
 	}
 }
 
+// compactFeedbackField sanitizes one untrusted label component. Control and
+// Unicode format characters become spaces, whitespace collapses, the plain
+// text is bounded before escaping, and HTML metacharacters become entities so
+// no raw tag or HTML comment can form. Colon also becomes an entity because
+// comment dedupe matches marker tokens (for example "pr-fix:...") as raw
+// substrings, so an untrusted name must not be able to embed a marker token.
+// Escaping happens after plain truncation, and boundFeedbackLabel never splits
+// an entity produced here.
 func compactFeedbackField(value string, limit int) string {
 	value = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return ' '
 		}
 		return r
 	}, value)
-	return boundFeedbackLabel(strings.Join(strings.Fields(value), " "), limit)
+	plain := boundFeedbackLabel(strings.Join(strings.Fields(value), " "), limit)
+	return strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		":", "&#58;",
+	).Replace(plain)
 }
 
+// boundFeedbackLabel truncates value to at most limit runes and appends an
+// ellipsis when needed. It treats the HTML entities produced by
+// compactFeedbackField as indivisible tokens, so truncation cannot leave a
+// broken entity or a partial tag.
 func boundFeedbackLabel(value string, limit int) string {
 	if limit <= 0 {
 		return ""
 	}
-	runes := []rune(value)
-	if len(runes) <= limit {
+	if utf8.RuneCountInString(value) <= limit {
 		return value
 	}
 	if limit == 1 {
 		return "…"
 	}
-	return string(runes[:limit-1]) + "…"
+	var out strings.Builder
+	used := 0
+	for len(value) > 0 {
+		token, size := nextFeedbackLabelToken(value)
+		runes := utf8.RuneCountInString(token)
+		if used+runes > limit-1 {
+			break
+		}
+		out.WriteString(token)
+		used += runes
+		value = value[size:]
+	}
+	out.WriteString("…")
+	return out.String()
+}
+
+func nextFeedbackLabelToken(value string) (string, int) {
+	for _, entity := range []string{"&amp;", "&lt;", "&gt;", "&#58;"} {
+		if strings.HasPrefix(value, entity) {
+			return entity, len(entity)
+		}
+	}
+	_, size := utf8.DecodeRuneInString(value)
+	return value[:size], size
 }
 
 // Run is one agent run.
