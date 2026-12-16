@@ -69,7 +69,7 @@ spec:
           {{- end }}
           volumeMounts:
             - name: factory
-              mountPath: /factory/source
+              mountPath: /factory
               readOnly: true
             {{- if .Values.caBundle.enabled }}
             - name: ca-bundle
@@ -79,6 +79,7 @@ spec:
       volumes:
         - name: factory
           emptyDir: {}
+        {{- include "agentarch.gitSyncVolumes" . | nindent 8 }}
         {{- if $gitSync.existingSecret }}
         - name: factory-git-secret
           secret:

@@ -75,7 +75,7 @@ spec:
           volumeMounts:
             {{- include "agentarch.controlPlaneVolumeMounts" . | nindent 12 }}
             - name: factory
-              mountPath: /factory/source
+              mountPath: /factory
               readOnly: true
           {{- include "agentarch.probes" . | nindent 10 }}
           resources:
@@ -95,6 +95,7 @@ spec:
         {{- include "agentarch.controlPlaneVolumes" . | nindent 8 }}
         - name: factory
           emptyDir: {}
+        {{- include "agentarch.gitSyncVolumes" . | nindent 8 }}
         {{- if $gitSync.existingSecret }}
         - name: factory-git-secret
           secret:

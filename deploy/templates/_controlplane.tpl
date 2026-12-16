@@ -196,12 +196,25 @@ Secret.
 {{- end }}
 {{- end }}
 
+{{/*
+Writable scratch space for git-sync. The image defaults HOME and os.TempDir to
+/tmp and creates a private global gitconfig with os.CreateTemp at startup, so
+readOnlyRootFilesystem requires a writable /tmp. --root=/factory overrides the
+image's GITSYNC_ROOT=/git, so /git is not used.
+*/}}
+{{- define "agentarch.gitSyncVolumes" -}}
+- name: git-sync-tmp
+  emptyDir: {}
+{{- end }}
+
 {{- define "agentarch.gitSyncMounts" -}}
 {{- $cp := (index .Values "control-plane") | default dict }}
 {{- $factory := $cp.factory | default dict }}
 {{- $gitSync := $factory.gitSync | default dict }}
 - name: factory
   mountPath: /factory
+- name: git-sync-tmp
+  mountPath: /tmp
 {{- if and $gitSync.existingSecret }}
 - name: factory-git-secret
   mountPath: /etc/git-secret
@@ -214,13 +227,20 @@ Secret.
 {{- end }}
 {{- end }}
 
+{{/*
+git-sync v4 publishes the checked-out worktree through the --link symlink
+(--dest is only a deprecated alias). With --root=/factory and --link=source the
+symlink lives at /factory/source and points to a worktree under
+/factory/.worktrees/<hash>, so readers must mount the factory volume at
+/factory and read the tree at /factory/source.
+*/}}
 {{- define "agentarch.gitSyncArgs" -}}
 {{- $factory := ((index .Values "control-plane").factory) | default dict }}
 {{- $gitSync := $factory.gitSync | default dict }}
 - --repo={{ required "control-plane.factory.gitSync.repository is required for git sync" $gitSync.repository }}
 - --ref={{ $gitSync.revision | default "HEAD" }}
 - --root=/factory
-- --dest=source
+- --link=source
 - --period={{ $gitSync.period | default "30s" }}
 {{- end }}
 

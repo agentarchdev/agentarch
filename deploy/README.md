@@ -424,7 +424,7 @@ raw-body, header and body-limit contract at their own edge.
 | `control-plane.factory.policyMaxTimeoutSeconds` | `86400` | `POLICY_MAX_TIMEOUT_SECONDS`. |
 | `control-plane.factory.policyMaxBudgetUSD` | `50` | `POLICY_MAX_BUDGET_USD`. |
 | `control-plane.factory.git.repositories` | `{}` | Map of workspace = `owner/repo`, rendered sorted as `GIT_REPOSITORIES`. |
-| `control-plane.factory.gitSync.enabled` | `false` | Render one dedicated `factory-sync` Deployment (`replicas: 1`, `strategy: Recreate`) running the control-plane watcher and git-sync sidecar. API/worker pods keep `FACTORY_SOURCE_DIR` empty and do not receive git credentials, so only one process publishes snapshots. |
+| `control-plane.factory.gitSync.enabled` | `false` | Render one dedicated `factory-sync` Deployment (`replicas: 1`, `strategy: Recreate`) running the control-plane watcher and git-sync sidecar. The sidecar gets a writable `/tmp` emptyDir for its temporary gitconfig and publishes `/factory/source` via `--link=source`; the watcher mounts `factory` read-only at `/factory` so the symlink resolves. API/worker pods keep `FACTORY_SOURCE_DIR` empty and do not receive git credentials, so only one process publishes snapshots. |
 | `control-plane.factory.gitSync.image` | digest-pinned git-sync | `repository`, `tag`, `digest`, `pullPolicy`. |
 | `control-plane.factory.gitSync.repository` | `""` | Repository URL; required when gitSync or syncJob enabled. |
 | `control-plane.factory.gitSync.revision` | `""` | Revision/ref; required when gitSync or syncJob enabled. |

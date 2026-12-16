@@ -648,7 +648,7 @@ wrote configmap/agentarch-factory-ws-acceptance-0123456789ab (version 0123456789
 The commit is read from the checkout, not from a hand-set value. The control
 plane image has no git binary, so the loader reads the files git leaves.
 Verified against `registry.k8s.io/git-sync/git-sync:v4.4.0` with the chart's
-arguments (`--root=/factory --dest=source`, which v4 maps to `--link=source`):
+arguments (`--root=/factory --link=source`):
 the sidecar keeps `/factory/.git`,
 makes `/factory/source` a symlink to `.worktrees/<commit>`, and that worktree's
 `.git` file names a gitdir whose `HEAD` is the commit. The repository URL comes
@@ -840,8 +840,10 @@ at `/factory/.git`, checks the ref out into `.worktrees/<commit>`, and makes
 `/factory/source` a symlink to it; the sync reads the commit from that
 checkout (see
 [Which commit produced a version](#which-commit-produced-a-version)). The
-image's `--dest` flag is deprecated in favour of `--link`, and the chart's
-`--dest=source` still sets the same path.
+chart passes `--link=source`, and the watcher mounts the shared `factory`
+volume read-only at `/factory` so `/factory/source` resolves to the synced
+worktree. git-sync also receives a writable `/tmp` emptyDir because v4.4.0
+creates its temporary gitconfig there under `readOnlyRootFilesystem`.
 
 ## Version and size limits
 
