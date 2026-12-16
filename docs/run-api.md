@@ -762,11 +762,16 @@ conclusion is failing (`failure`, `timed_out`, `cancelled`, `action_required`,
 or `startup_failure`), whose check and suite Apps are not the platform's own
 (`agentarch`, `agentarch-coding`, `agentarch-board`) or a configured board
 login, and whose payload names a same-repository pull request whose head
-matches the check head and whose head branch is `agentarch/run-<run id>`. A
-`check_run` sender may be a bot: GitHub Actions on an App-pushed PR reports a
-bot sender, so sender login/type are recorded rather than treated as a human
-gate. The run metadata must exist, name a card, and match the repository. When
-both `check_run.pull_requests` and `check_suite.pull_requests` are empty, the
+matches the check head and whose head branch is `agentarch/run-<run id>`.
+Same-repository identity is checked between the pull request's head/base
+repositories and the payload `repository` on every available `full_name`,
+numeric `id`, and trailing-slash-normalized `url`; at least one signal must be
+compared and every compared signal must agree, so a fork or missing repository
+is ignored. A `check_run` sender may be a bot: GitHub Actions on an App-pushed
+PR reports a bot sender, so sender login/type are recorded rather than treated
+as a human gate. The run metadata must exist, name a card, and match the
+repository. When both `check_run.pull_requests` and
+`check_suite.pull_requests` are empty, the
 handler routes the feedback with pull request number `0` and the managed
 branch and head commit; the card workflow activity performs one bounded
 read-only lookup for the single open same-repository PR at that branch and
