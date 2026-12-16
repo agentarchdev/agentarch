@@ -527,6 +527,33 @@ Sandbox and Secret for debugging. On exit without `KEEP_RESOURCES=1`, the
 script deletes only test rows whose card key starts with
 `card-ws-acceptance-`.
 
+### Production-profile install acceptance
+
+```sh
+bash scripts/acceptance/prod-core-install.sh   # or make acceptance-production
+```
+
+This script installs the external-only production profile into isolated
+namespaces (`agentarch-prod-accept` and `agentarch-prod-accept-fixtures`) on
+the shared cluster. It builds a small fixture binary
+(`scripts/acceptance/prod-core-fixtures/`) that serves an OIDC issuer over TLS
+signed by a private CA, a LiteLLM-compatible management API and an
+OpenAI-compatible gateway sharing key state, and an OTLP/HTTP receiver, and it
+creates a disposable Postgres database and runtime role, an external Temporal
+namespace and task queue, and a pre-created Secret. It then proves one-pass
+`helm upgrade --install` including the migration hook, `helm test` and
+secret-free NOTES, OIDC 401 rejection and `requested_by`/`approved_by`
+attribution with client identity overrides refused, the run lifecycle and key
+revocation, a control-plane rollout restart preserving reads, cancel, approval,
+revoke and idempotent replay/409, two API replicas plus the separate Temporal
+worker, external NetworkPolicy connectivity with default-deny and CA trust, and
+cleanup of its namespaces, release, database, role, Temporal namespace and
+fixture image. Pass `PROD_ACCEPT_CHART='oci://...'` to run the same acceptance
+against a published chart artifact, and `PROD_ACCEPT_KEEP=1` to leave resources
+in place for debugging. The transcript goes to
+`ledger/evidence/production-core-install-<timestamp>.md`; secret values are
+never written to the transcript.
+
 Narrower targets are available when you do not need the whole gate:
 
 ```sh

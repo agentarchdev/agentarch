@@ -35,7 +35,11 @@ spec:
         app.kubernetes.io/component: migrate
         app.kubernetes.io/part-of: agentarch
     spec:
-      serviceAccountName: {{ include "agentarch.controlPlaneServiceAccountName" . }}
+      # The migration Job runs as a pre-install hook, before the chart creates
+      # its own ServiceAccount, so it cannot reference that account yet. It
+      # mounts no token and calls no Kubernetes API; the namespace default
+      # account is enough and exists before the release's regular resources.
+      serviceAccountName: default
       automountServiceAccountToken: false
       restartPolicy: Never
       enableServiceLinks: false

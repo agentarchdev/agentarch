@@ -214,9 +214,12 @@ images are digest-pinned in the default/examples. See
 | `database.migrate.command` | `[/migrate]` | Migration command; the chart appends `--runtime-role <role>`. |
 | `database.migrate.resources` | requests/limits | Migration Job resource requests/limits. |
 
-The migration Job runs with `MIGRATION_DATABASE_URL` from the existing Secret,
-does not mount the control-plane ServiceAccount token, and applies the
-runtime-role grants (including the durable run/key store schema) via `/migrate`.
+The migration Job runs with `MIGRATION_DATABASE_URL` from the existing Secret
+and applies the runtime-role grants (including the durable run/key store
+schema) via `/migrate`. It runs as the namespace `default` ServiceAccount with
+`automountServiceAccountToken: false`: a Helm pre-install hook runs before the
+chart creates the control-plane ServiceAccount, and the migration needs no
+Kubernetes API access.
 It never creates the role or database itself. With `flux`, ensure the Job runs
 before rolling the control-plane Deployment (for example via HelmRelease
 `dependsOn` or a sync wave); the Job is idempotent and has bounded backoff.
@@ -391,7 +394,7 @@ raw-body, header and body-limit contract at their own edge.
 | `control-plane.containerPort` | `8080` | API/worker HTTP port (`PORT`). |
 | `control-plane.metricsAddr` | `:9090` | `METRICS_ADDR`; empty disables the metrics port/Service entry. |
 | `control-plane.metricsPort` | `9090` | Metrics container/Service port. |
-| `control-plane.serviceAccount.create` / `name` / `annotations` | `true` / `""` / `{}` | Control-plane ServiceAccount (used by API, worker, migration and factory sync). |
+| `control-plane.serviceAccount.create` / `name` / `annotations` | `true` / `""` / `{}` | Control-plane ServiceAccount (used by API, worker and factory sync; the pre-install migration Job uses the namespace `default` account without a token so it can run before this account exists). |
 | `control-plane.resources` | requests/limits | API resource requests/limits. |
 | `control-plane.probes` | see above | Readiness `/readyz`, liveness `/healthz`. |
 | `control-plane.podDisruptionBudget.enabled` / `minAvailable` | `true` / `1` | API PDB when API replicas > 1; worker PDB when worker replicas > 1. |
@@ -502,6 +505,26 @@ missing/mutually-exclusive values.
 enabled) and the bundled egress proxy `/healthz`. Tests read no Secret and print
 no Secret material. They verify reachability, not external service health
 beyond what `/readyz` reports.
+
+For a cluster-level check of the production profile, run the isolated
+production-core install acceptance (it creates its own external fixtures,
+disposable database/role, Temporal namespace and pre-created Secret, then
+removes them):
+
+```sh
+bash scripts/acceptance/prod-core-install.sh   # or make acceptance-production
+```
+
+It proves single-pass `helm upgrade --install` with the migration hook,
+`helm test` and NOTES without secret values, OIDC rejection/attribution and
+approval identity, the run lifecycle and key revocation, control-plane rollout
+persistence (reads, cancel, approval, revoke, idempotent replay and 409),
+two API replicas with a separate worker, external NetworkPolicy connectivity
+with default-deny, CA trust and cleanup. Set
+`PROD_ACCEPT_CHART='oci://ghcr.io/...@sha256:...'` to test a published chart
+artifact instead of the `deploy` checkout. The transcript is written to
+`ledger/evidence/production-core-install-<timestamp>.md` and contains no
+secret values.
 
 ## Registry and air-gap
 

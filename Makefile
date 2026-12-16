@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -181,6 +181,13 @@ telemetry-install: telemetry-prereqs
 # cluster and writes ledger/evidence/acceptance-<timestamp>.md.
 acceptance:
 	bash scripts/acceptance/run-slice.sh
+
+# Production-profile install acceptance in isolated namespaces. It creates its
+# own external fixtures, disposable database/role, Temporal namespace and
+# pre-created Secret, then removes them, and writes
+# ledger/evidence/production-core-install-<timestamp>.md.
+acceptance-production: helm-deps
+	bash scripts/acceptance/prod-core-install.sh
 
 verify: lint test openapi factory-validate helm-lint helm-template chart-render-matrix egress-policy
 
