@@ -159,6 +159,28 @@ type PullRequestLink struct {
 	URL          string
 	HeadCommit   string
 	Now          time.Time
+	// FollowUp marks a link written by a same-card follow-up run. It may move
+	// the linked run and head commit forward, while cross-card, stale-token and
+	// same-run head conflicts are still refused.
+	FollowUp bool
+}
+
+// PullRequestRecord is the durable link between a linked pull request and the
+// card claim that owns it. It is read by the PR feedback path to refuse a
+// delivery for a PR linked to another card.
+type PullRequestRecord struct {
+	CardKey    string
+	RunID      string
+	Repo       string
+	Number     int64
+	URL        string
+	HeadCommit string
+}
+
+// PullRequestLookup reads pull-request links. It is an optional extension of
+// Store so existing stores and test doubles need not implement it.
+type PullRequestLookup interface {
+	LookupPullRequest(ctx context.Context, repo string, number int64) (PullRequestRecord, bool, error)
 }
 
 // IssueLink maps an issue node to a card.

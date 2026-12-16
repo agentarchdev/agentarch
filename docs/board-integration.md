@@ -5,8 +5,9 @@ directions. Outbound, a run may name a project item, and its terminal status
 moves the card to the workspace's success or failure column and posts one
 comment naming the run, reading each mutation back. Inbound, the unified App
 webhook route `POST /v1/hooks/github` verifies one signature and dispatches
-board deliveries to the workspace's squad card workflow and pull-request
-deliveries to the review lesson loop; a dedicated pull route remains. Neither
+board deliveries to the workspace's squad card workflow, pull-request
+deliveries to the review lesson loop, and failed `check_run` deliveries to
+bounded pull-request feedback auto-fix; a dedicated pull route remains. Neither
 inbound handler reads a card body to start work, and only GitHub Projects is
 adapted. The user wants the fuller shape: agents
 working boards a team already uses (GitHub Projects, Jira, Linear), moving
@@ -362,11 +363,11 @@ this repository:
   `githubWebhookSecret`), caps the body at 1 MiB, answers `503` when the secret
   is unset and `401` when the signature does not match. After verification it
   dispatches by `X-GitHub-Event`: `pull_request` and `pull_request_review`
-  follow the pull-request intake path, and `projects_v2_item` and
-  `issue_comment` follow the board path; any other verified event is
-  acknowledged with `202` without side effects. The handler returns `400` for
-  an unreadable or oversized body and for a handled event without
-  `X-GitHub-Delivery`. A live check on 2026-12-15 delivered real
+  follow the pull-request intake path, `check_run` follows the bounded PR
+  feedback ingress, and `projects_v2_item` and `issue_comment` follow the
+  board path; any other verified event is acknowledged with `202` without side
+  effects. The handler returns `400` for an unreadable or oversized body and
+  for a handled event without `X-GitHub-Delivery`. A live check on 2026-12-15 delivered real
   `projects_v2_item` and `issue_comment` payloads to a host control plane
   through a temporary organization webhook, proving those payload shapes and
   the issue-node-to-card mapping. Later on 2026-12-15 the `agentarch-coding`
@@ -383,7 +384,12 @@ this repository:
   `answer_recorded`, card still in `Todo` — the trigger move placed it there
   and the answer moved nothing), and a second `/answer q-1
   fast` (HTTP 202; App-bot refusal with state, ledger, and board unchanged).
-  Scratch cleanup was verified.
+  Scratch cleanup was verified. That capture subscribed the App to `issues`,
+  `issue_comment`, `projects_v2_item`, `pull_request`, and
+  `pull_request_review`; the bounded PR-feedback path additionally requires the
+  App to subscribe to `check_run` with `Checks: read` (and `Issues: write` for
+  its marked pull-request comments). No live PR-feedback delivery or follow-up
+  run has been captured.
 - **Board path.** For `projects_v2_item` and `issue_comment` deliveries, the
   handler deduplicates by `X-GitHub-Delivery` in a durable delivery record,
   decodes a `projects_v2_item` column change or an `issue_comment` `/answer`
@@ -431,8 +437,32 @@ this repository:
   delivery or lesson publication turn has been captured; check 16 uses signed
   synthetic deliveries on both the unified and dedicated routes. See
   [run-api.md](run-api.md#durable-run-metadata-and-pull-request-ingress).
-
-The comment also carries the run's own output, so a reader sees what the agent
+- **Pull-request feedback auto-fix.** A verified completed failing `check_run`
+  (conclusion `failure`, `timed_out`, `cancelled`, `action_required`, or
+  `startup_failure`; human sender; not the platform's own App; PR head matches
+  the check head; head branch `agentarch/run-<run id>`; run metadata repo and
+  card match) and a human `CHANGES_REQUESTED` review on the unified route
+  signal the linked card workflow with a non-column `pr_feedback` event. The
+  dedicated `POST /v1/hooks/github/pull` route keeps its rejection/lesson
+  behavior and does not signal auto-fix. The webhook request makes no GitHub,
+  model, or pod call; the card activity reads the pull request's open state
+  and current head with the read-only `prread` token. The card preserves its
+  stage, gate, approvals, and human rework attempt, deduplicates durably per
+  `(repository, pull request, head SHA)`, and starts at most one follow-up per
+  update and three per card (independent of `max_attempts`) on the same linked
+  branch and open pull request. Closed or merged pull requests, stale heads,
+  unavailable state, the cap, a busy coding slot, a refused start, or a
+  no-change wrapper result record a skip or stop and post one marked card
+  comment and one marked PR comment; nothing is queued or polled. Ledger entries
+  `pr_feedback_recorded`, `pr_fix_started`, `pr_fix_skipped`, and
+  `pr_fix_stopped` have deterministic retry-idempotent ids; platform comments
+  are never human senders and cannot retrigger. The coding wrapper receives
+  only the linked `AGENTARCH_BRANCH` and bounded untrusted
+  `AGENTARCH_FEEDBACK`, keeps its guards and token, commits on top,
+  fast-forward pushes, and reuses the open PR. The pinned `runtime-v0.3.0`
+  coding-harness image predates this wrapper; publishing a new image and
+  updating the catalogue digest is required before the deployed wrapper honors
+  follow-up mode.
 produced without opening the platform: a collapsed `<details>` block with the
 final answer from the run pod's log, capped at 4,000 characters, plus a Grafana
 trace link when `GRAFANA_URL` is set. The reads are bounded: up to 64 KiB from
@@ -451,6 +481,7 @@ output is absent; the handoff never fails because of the artifact.
 | Ledger and attribution | Implemented: card/run/pull ledger reads with cursor paging and `factoryctl ledger`; stable member or workspace/service actors from `members.yaml`; checks 21-22 |
 | Independent verification stage | Implemented: catalogue `verify` bundle pinned to the published runner digest; check 25 runs live pass/fail verify pods, proves read-only checkout, checks, model review, `verification_recorded`, and `on_success`/`on_failure` board landing |
 | Inbound pull hook and lesson loop | Implemented: unified App route dispatches `pull_request` and `pull_request_review` to the pull handler, and the dedicated `/v1/hooks/github/pull` route keeps its own secret; check 16 also posts a signed pull delivery to the unified route; rejection signal, lesson turn, draft lesson PR and dismissal retirement exercised in checks 16-19 against stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; live App-signed `pull_request.opened` and unlinked `COMMENTED` `pull_request_review.submitted` accepted and ignored as `review_state` on 2026-12-15; no live linked-run rejection or lesson publication turn captured |
+| Pull-request feedback auto-fix | Implemented: unified route dispatches `check_run` and human changes-requested review feedback to a non-column card event; card preserves stage/gate/approvals/attempt, caps at three follow-ups per card, dedupes per repo/PR/head, and stops closed/merged/stale/unavailable/capped/busy/refused/no-change with one marked card and PR comment; follow-up run uses the same branch/PR with `AGENTARCH_BRANCH` and bounded untrusted `AGENTARCH_FEEDBACK`; check 26 drives it against `cmd/board-stub` with signed deliveries; no live PR-feedback delivery or follow-up run captured, and the pinned coding-harness image needs a new publish and digest update |
 | Live GitHub semantics | Outbound proven with a static token on 2026-12-11 and with App fields in `agentarch-board-agentarch-live` in the 2026-12-15 credential pilot and live App-path capture. Real `projects_v2_item` and `issue_comment` payload shapes were captured on 2026-12-15 through a temporary organization webhook; the `agentarch-coding` App then delivered signed `projects_v2_item`, `issue_comment`, `pull_request`, and unlinked `COMMENTED` `pull_request_review` events through the stable `https://hooks.agentarch.dev/v1/hooks/github` edge, with App-authored board comments and verified scratch cleanup. The helper edge is manual-start and stopped when not running; GitHub does not retry while it is stopped |
 | Claim or lease on a card | Implemented in Postgres: a card claim has a holder, expiry, and fencing token; a second create for a live card returns `409 card_claimed`, and a stale holder cannot move or comment |
 | Card-body startup | Not built; board and pull-request webhooks never read a card body to start work. The comment route reads only the delivery's comment payload and does not mutate GitHub |
@@ -502,6 +533,13 @@ column choice, the move, the comment, and the read-backs that confirm or
 refuse them. The 422 contract cases are covered by check 1 and the handler
 tests, not by check 7. The transcript of a pass is written to
 `ledger/evidence/acceptance-<timestamp>.md`.
+
+Check 26 uses the same stub's deterministic GitHub REST surface (including
+pull-request issue comments) to drive signed `check_run` and changes-requested
+review deliveries through the card workflow: it asserts one linked branch and
+PR across three follow-ups, preserved card column/gate/approvals/attempt,
+marked card and PR comments, durable dedupe, bot/self-App/closed/merged/stale/
+busy/cap stops, no forbidden GitHub call, and ledger facts.
 
 What the stub cannot prove is GitHub's semantics: the live GraphQL schema and
 field ids, an App installation token against a real installation, the
@@ -567,6 +605,16 @@ until a create-time board check exists.
   require a squad route: it joins by run metadata and the workspace snapshot,
   and a workspace with no metadata role and no unique squad role records
   `role_unresolved` and starts no lesson.
+- **PR feedback has no queue, automatic redelivery, or approval path.** A busy
+  workspace coding slot stops the update with a `coding_busy` skip; nothing
+  queues it or retries when the slot frees, so a later delivery is needed. A
+  workspace whose edge is stopped receives no GitHub automatic redelivery, and
+  a manual redelivery with the same delivery id is acknowledged without side
+  effects. Follow-ups never mark a PR ready, approve, merge, or dismiss a
+  review, and the App must subscribe to `check_run` and hold `Issues: write`
+  for the marked PR comments. The wrapper changes need a new published
+  coding-harness image and catalogue digest before the deployed pod honors the
+  follow-up branch and no-change stop.
 - **A reused connection to GitHub can fail once.** The adapter uses Go's
   default transport, which keeps an idle connection for 90 seconds while
   GitHub's edge closes its own earlier, so a mutation can find the socket
@@ -599,9 +647,10 @@ the following remain unbuilt:
 - **No labels or properties, Jira or Linear, or card-body startup.** Board
   and pull-request deliveries never read a card body to start work: a board
   delivery starts work only by moving a card among the columns of a workspace
-  squad's configured stages, pull deliveries only record rejection signals,
-  and signed comment deliveries only record command answers. Labels,
-  properties, Jira and Linear are not adapted.
+  squad's configured stages, pull deliveries record rejection signals and
+  (on the unified route) bounded feedback follow-ups, and signed comment
+  deliveries only record command answers. Labels, properties, Jira and Linear
+  are not adapted.
 - **Persistent compute is not built.** Card claims and fencing are durable in
   Postgres, but `compute.mode: persistent` is refused; the repository
   catalogue carries a digest-pinned verify bundle and check 25 exercises the

@@ -23,6 +23,9 @@ bundles:
     # profile and the execution cap a checkout needs. Digest-pinned from the
     # runtime-v0.3.0 publish, which added the head-commit marker the verify
     # stage needs; a tag would make the snapshot's digest lie about what runs.
+    # That published wrapper predates pull-request follow-up mode
+    # (AGENTARCH_BRANCH, AGENTARCH_FEEDBACK, no_change stop); update this
+    # digest after publishing a new coding-harness image carries it.
     kind: coding
     image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:73653a485c260abde2c60e6fc3079a0d42da1544d1d101250bb638b02c331403
     default_model: deepseek-flash

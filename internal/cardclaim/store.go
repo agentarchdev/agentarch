@@ -453,10 +453,36 @@ func (s *SQLStore) LinkPullRequest(ctx context.Context, req PullRequestLink) err
 			req.Repo, req.Number,
 		).Scan(&existingCard, &existingRun, &existingURL, &existingHead)
 		if err == nil {
-			if existingCard != claim.CardKey || existingRun != req.RunID {
+			if existingCard != claim.CardKey {
 				return fmt.Errorf("%w: pull request %s#%d is linked to another claim", ErrConflict, req.Repo, req.Number)
 			}
 			head := deref(existingHead)
+			if existingRun != req.RunID {
+				if !req.FollowUp {
+					return fmt.Errorf("%w: pull request %s#%d is linked to another run", ErrConflict, req.Repo, req.Number)
+				}
+				// A same-card follow-up run moves the link and its head forward.
+				if req.HeadCommit != "" {
+					if _, err := tx.Exec(ctx, `
+						UPDATE claim_pull_requests
+						SET run_id = $3, head_commit = $4, url = $5, linked_at = $6
+						WHERE repo = $1 AND number = $2`,
+						req.Repo, req.Number, req.RunID, req.HeadCommit, req.URL, now,
+					); err != nil {
+						return fmt.Errorf("update pull request link for follow-up: %w", err)
+					}
+				} else {
+					if _, err := tx.Exec(ctx, `
+						UPDATE claim_pull_requests
+						SET run_id = $3, url = $4, linked_at = $5
+						WHERE repo = $1 AND number = $2`,
+						req.Repo, req.Number, req.RunID, req.URL, now,
+					); err != nil {
+						return fmt.Errorf("update pull request run for follow-up: %w", err)
+					}
+				}
+				return nil
+			}
 			if head != "" && req.HeadCommit != "" && head != req.HeadCommit {
 				return fmt.Errorf("%w: pull request head changed from %s to %s", ErrConflict, head, req.HeadCommit)
 			}
@@ -484,6 +510,28 @@ func (s *SQLStore) LinkPullRequest(ctx context.Context, req PullRequestLink) err
 		}
 		return nil
 	})
+}
+
+// LookupPullRequest reads the card claim a pull request is linked to.
+func (s *SQLStore) LookupPullRequest(ctx context.Context, repo string, number int64) (PullRequestRecord, bool, error) {
+	if repo == "" || number <= 0 {
+		return PullRequestRecord{}, false, fmt.Errorf("%w: repo and number are required", ErrInvalid)
+	}
+	var out PullRequestRecord
+	var head *string
+	err := s.db.QueryRow(ctx, `
+		SELECT card_key, run_id, repo, number, url, head_commit
+		FROM claim_pull_requests
+		WHERE repo = $1 AND number = $2`, repo, number,
+	).Scan(&out.CardKey, &out.RunID, &out.Repo, &out.Number, &out.URL, &head)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PullRequestRecord{}, false, nil
+	}
+	if err != nil {
+		return PullRequestRecord{}, false, fmt.Errorf("lookup pull request link: %w", err)
+	}
+	out.HeadCommit = deref(head)
+	return out, true, nil
 }
 
 // LiveRuns counts runs linked to the card that have not ended.

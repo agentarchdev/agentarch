@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -166,6 +167,64 @@ type VerificationResult struct {
 	Findings json.RawMessage `json:"findings,omitempty"`
 }
 
+// PR feedback sources. A follow-up run is started only for one of these
+// bounded external facts; the feedback text itself is untrusted input.
+const (
+	FeedbackSourceCheckRun         = "check_run"
+	FeedbackSourceReviewChangesReq = "review_changes_requested"
+	MaxPRFeedbackRunes             = 4000
+	MaxPRFeedbackFieldRunes        = 300
+	// RunBranchPrefix is the namespace of every server-generated run branch.
+	// A follow-up may name only a branch in this namespace.
+	RunBranchPrefix = "agentarch/run-"
+)
+
+// ValidRunBranch reports whether branch is a linked agentarch/run-* branch
+// whose suffix cannot be reinterpreted by git. It is the one server-side rule
+// for feedback-selected branches; the coding wrapper applies the same rule.
+func ValidRunBranch(branch string) bool {
+	branch = strings.TrimSpace(branch)
+	if !strings.HasPrefix(branch, RunBranchPrefix) || len(branch) > 200 {
+		return false
+	}
+	rest := strings.TrimPrefix(branch, RunBranchPrefix)
+	if rest == "" || strings.Contains(rest, "..") || strings.HasSuffix(rest, ".lock") {
+		return false
+	}
+	for _, r := range rest {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// PRFeedback is the bounded feedback a follow-up coding run is asked to
+// address. It travels into the run Secret's environment as
+// AGENTARCH_FEEDBACK and is rendered by the wrapper as untrusted text, never
+// as a rule. No field can choose a repository, branch, token or permission.
+type PRFeedback struct {
+	// Number is the per-card update number (1..3) this run serves.
+	Number            int    `json:"number,omitempty"`
+	Source            string `json:"source"`
+	Repository        string `json:"repository,omitempty"`
+	PullRequestNumber int    `json:"pull_request_number,omitempty"`
+	Branch            string `json:"branch,omitempty"`
+	HeadSHA           string `json:"head_sha,omitempty"`
+	CheckName         string `json:"check_name,omitempty"`
+	CheckConclusion   string `json:"check_conclusion,omitempty"`
+	CheckApp          string `json:"check_app,omitempty"`
+	ReviewID          int64  `json:"review_id,omitempty"`
+	ReviewState       string `json:"review_state,omitempty"`
+	Reviewer          string `json:"reviewer,omitempty"`
+	OriginalRunID     string `json:"original_run_id,omitempty"`
+	Actor             string `json:"actor,omitempty"`
+	ActorType         string `json:"actor_type,omitempty"`
+	Text              string `json:"text,omitempty"`
+}
+
 // Run is one agent run.
 type Run struct {
 	ID          string       `json:"id"`
@@ -244,6 +303,12 @@ type Run struct {
 	TaskTitles  []string `json:"-"`
 	BriefDigest string   `json:"-"`
 	TurnReason  string   `json:"-"`
+	// Branch, PRUpdate and PRFeedback carry a bounded follow-up requested by
+	// pull-request feedback. They stay hidden from the public run read; the
+	// wrapper receives the branch and feedback through the pod environment.
+	Branch     string      `json:"-"`
+	PRUpdate   bool        `json:"-"`
+	PRFeedback *PRFeedback `json:"-"`
 }
 
 // Creation is the outcome of a create attempt.
@@ -356,6 +421,11 @@ type StartRequest struct {
 	// and zero mean a run with no card claim, which is the pre-claim path.
 	CardKey      string
 	FencingToken int64
+	// Branch, PRUpdate and PRFeedback are set only for a follow-up run a card
+	// starts from pull-request feedback.
+	Branch     string
+	PRUpdate   bool
+	PRFeedback *PRFeedback
 }
 
 // BoardConfig is a workspace's board mapping copied into a run at create.

@@ -94,7 +94,9 @@ spec:
                   optional: true
             # The unified App webhook secret. Absent leaves POST /v1/hooks/github
             # answering 503; that route verifies this secret before dispatching
-            # board and pull-request events.
+            # board, pull-request, and check_run PR-feedback events. The App
+            # must subscribe to check_run with Checks: read and hold
+            # Issues: write for marked pull-request comments.
             - name: GITHUB_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:

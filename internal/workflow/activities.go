@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.temporal.io/sdk/activity"
@@ -17,6 +18,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
@@ -61,6 +63,110 @@ type Activities struct {
 	// Metrics records attempt counters and latencies. A nil Metrics records
 	// nothing.
 	Metrics *metrics.Metrics
+	// PRStops posts the marked card and PR comments for a follow-up run that
+	// stopped without changes. Nil records the ledger stop without comments.
+	PRStops PRStopWriter
+}
+
+// PRStopWriter posts the marked comments for a stopped pull-request follow-up.
+type PRStopWriter interface {
+	CommentCard(ctx context.Context, workspace, project, item, body, marker string) error
+	CommentPR(ctx context.Context, workspace, repository string, number int, body, marker string) error
+}
+
+// PRFeedbackStopRequest is the follow-up stop a run reports when its wrapper
+// made no changes.
+type PRFeedbackStopRequest struct {
+	RunID        string
+	CardKey      string
+	ClaimID      string
+	FencingToken int64
+	Workspace    string
+	Project      string
+	Item         string
+	Feedback     runs.PRFeedback
+	RequestedBy  principal.Principal
+	OccurredAt   time.Time
+}
+
+// RecordPRFeedbackStop records the no_change stop and posts one marked card
+// comment and one marked PR comment. The deterministic id makes a retried
+// activity a no-op.
+func (a *Activities) RecordPRFeedbackStop(ctx context.Context, req PRFeedbackStopRequest) error {
+	if err := a.verifyCardFence(ctx, req.CardKey, req.ClaimID, req.FencingToken); err != nil {
+		return err
+	}
+	key := prStopKey(req.Feedback.Repository, req.Feedback.PullRequestNumber, req.Feedback.HeadSHA)
+	occurred := req.OccurredAt.UTC()
+	if occurred.IsZero() {
+		occurred = time.Now().UTC()
+	}
+	outcome := map[string]any{
+		"source":              req.Feedback.Source,
+		"repository":          req.Feedback.Repository,
+		"pull_request_number": req.Feedback.PullRequestNumber,
+		"head_sha":            req.Feedback.HeadSHA,
+		"branch":              req.Feedback.Branch,
+		"stop_reason":         "no_change",
+		"run_id":              req.RunID,
+		"actor_kind":          req.RequestedBy.Kind,
+		"actor_type":          req.RequestedBy.ActorType,
+	}
+	if req.RequestedBy.Login != "" {
+		outcome["actor"] = req.RequestedBy.Login
+	}
+	if req.Feedback.CheckName != "" || req.Feedback.CheckConclusion != "" {
+		outcome["check"] = map[string]any{
+			"name": req.Feedback.CheckName, "conclusion": req.Feedback.CheckConclusion, "app": req.Feedback.CheckApp,
+		}
+	}
+	if req.Feedback.ReviewID != 0 || req.Feedback.ReviewState != "" {
+		outcome["review"] = map[string]any{
+			"id": req.Feedback.ReviewID, "state": req.Feedback.ReviewState, "reviewer": req.Feedback.Reviewer,
+		}
+	}
+	if a.Decisions != nil {
+		cardProvider := "github"
+		_, err := a.Decisions.Append(ctx, ledger.Entry{
+			ID:                "pr-fix:" + key + ":stopped",
+			Kind:              "pr_fix_stopped",
+			OccurredAt:        occurred,
+			CardKey:           req.CardKey,
+			CardProvider:      cardProvider,
+			CardProject:       req.Project,
+			CardItem:          req.Item,
+			RunID:             req.RunID,
+			PullRequestRepo:   req.Feedback.Repository,
+			PullRequestNumber: int64(req.Feedback.PullRequestNumber),
+			ActorKind:         req.RequestedBy.Kind,
+			ActorID:           req.RequestedBy.ID,
+			ActorLogin:        req.RequestedBy.Login,
+			ActorType:         req.RequestedBy.ActorType,
+			ActorResolution:   req.RequestedBy.Resolution,
+			Outcome:           outcome,
+			Why:               "the follow-up run made no changes; the branch and pull request were left unchanged",
+			SourceRunID:       req.RunID,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if a.PRStops == nil {
+		return nil
+	}
+	marker := "pr-fix-stop:" + key
+	body := fmt.Sprintf(
+		"Pull-request auto-fix stopped for %s#%d: the follow-up run made no changes, so the existing branch and pull request were left unchanged.",
+		req.Feedback.Repository, req.Feedback.PullRequestNumber,
+	)
+	if err := a.PRStops.CommentCard(ctx, req.Workspace, req.Project, req.Item, body+"\n\n<!-- "+marker+" -->", marker); err != nil {
+		return err
+	}
+	return a.PRStops.CommentPR(ctx, req.Workspace, req.Feedback.Repository, req.Feedback.PullRequestNumber, body, marker)
+}
+
+func prStopKey(repo string, number int, head string) string {
+	return strings.ToLower(strings.TrimSpace(repo)) + "#" + fmt.Sprintf("%d", number) + "#" + strings.ToLower(strings.TrimSpace(head))
 }
 
 // DecisionStore is the ledger seam the run workflow uses.
@@ -200,6 +306,8 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		TargetCommit:    in.TargetCommit,
 		TargetPRURL:     targetPRURL(in.TargetPullRequest),
 		TargetPRNumber:  targetPRNumber(in.TargetPullRequest),
+		Branch:          in.Branch,
+		Feedback:        formatPRFeedback(in.PRFeedback),
 		Checks:          append([]string(nil), in.Definition.Checks...),
 		SkillsConfigMap: in.SkillsConfigMap,
 		MCPServers:      in.MCPServers,
@@ -488,6 +596,8 @@ type LinkPullRequestRequest struct {
 	Number       int64
 	URL          string
 	HeadCommit   string
+	// FollowUp marks a same-card follow-up run updating the linked PR head.
+	FollowUp bool
 }
 
 // LinkPullRequest verifies the claim fence, then inserts the pull-request link
@@ -511,6 +621,7 @@ func (a *Activities) LinkPullRequest(ctx context.Context, req LinkPullRequestReq
 		Number:       req.Number,
 		URL:          req.URL,
 		HeadCommit:   req.HeadCommit,
+		FollowUp:     req.FollowUp,
 	})
 }
 
@@ -535,6 +646,37 @@ func targetPRNumber(pr *runs.PullRequest) int {
 		return 0
 	}
 	return pr.Number
+}
+
+// formatPRFeedback renders bounded feedback facts for the wrapper. The wrapper
+// treats the value as untrusted input and keeps it out of its rules.
+func formatPRFeedback(feedback *runs.PRFeedback) string {
+	if feedback == nil {
+		return ""
+	}
+	var b strings.Builder
+	if source := strings.TrimSpace(feedback.Source); source != "" {
+		fmt.Fprintf(&b, "Source: %s\n", source)
+	}
+	if feedback.Repository != "" || feedback.PullRequestNumber > 0 {
+		fmt.Fprintf(&b, "Pull request: %s#%d\n", feedback.Repository, feedback.PullRequestNumber)
+	}
+	if feedback.HeadSHA != "" {
+		fmt.Fprintf(&b, "Head: %s\n", feedback.HeadSHA)
+	}
+	if feedback.Branch != "" {
+		fmt.Fprintf(&b, "Branch: %s\n", feedback.Branch)
+	}
+	if feedback.CheckName != "" || feedback.CheckConclusion != "" {
+		fmt.Fprintf(&b, "Check: %s (%s) by %s\n", feedback.CheckName, feedback.CheckConclusion, feedback.CheckApp)
+	}
+	if feedback.Reviewer != "" || feedback.ReviewState != "" {
+		fmt.Fprintf(&b, "Review: %s by %s\n", feedback.ReviewState, feedback.Reviewer)
+	}
+	if text := strings.TrimSpace(feedback.Text); text != "" {
+		fmt.Fprintf(&b, "Details:\n%s\n", text)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // VerificationRecordRequest is the structured verification ledger write.

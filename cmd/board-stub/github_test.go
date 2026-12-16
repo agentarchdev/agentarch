@@ -169,6 +169,48 @@ func TestGitHubTokenMintAndPullReadRoundTrip(t *testing.T) {
 	}
 }
 
+func TestGitHubPullCommentPostAndReadBack(t *testing.T) {
+	server, st := newRESTTestServer(t)
+	seedStub(t, server, map[string]any{
+		"pulls": []map[string]any{{
+			"number": 15, "state": "open",
+			"head": map[string]any{"ref": "agentarch/run-comment", "sha": "h"},
+			"base": map[string]any{"ref": "main", "sha": "b", "repo": map[string]any{"full_name": "agentarchdev/agentarch"}},
+		}},
+	})
+	body, _ := json.Marshal(map[string]string{
+		"body": "Auto-fix started.\n\n<!-- pr-fix:agentarchdev/agentarch#15#head -->",
+	})
+	request, err := http.NewRequest(http.MethodPost,
+		server.URL+"/repos/agentarchdev/agentarch/issues/15/comments", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build POST: %v", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatalf("POST comment: %v", err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("POST comment HTTP = %d, want 201", response.StatusCode)
+	}
+	read, err := server.Client().Get(server.URL + "/repos/agentarchdev/agentarch/issues/15/comments")
+	if err != nil {
+		t.Fatalf("GET comments: %v", err)
+	}
+	defer read.Body.Close()
+	raw, _ := io.ReadAll(read.Body)
+	if read.StatusCode != http.StatusOK || !strings.Contains(string(raw), "pr-fix:agentarchdev/agentarch#15#head") {
+		t.Fatalf("GET comments = %d %s", read.StatusCode, raw)
+	}
+	snapshot := st.githubSnapshot()
+	forbidden, _ := snapshot["forbidden"].([]requestRecord)
+	if len(forbidden) != 0 {
+		t.Fatalf("forbidden requests = %+v, want none for a pull comment", forbidden)
+	}
+}
+
 func TestGitHubPaginationLinkKeepsTheSameOrigin(t *testing.T) {
 	server, _ := newRESTTestServer(t)
 	comments := make([]map[string]any, 0, 3)

@@ -64,9 +64,10 @@ Upgrading an existing install or runtime image from the old name? The
   added when `GRAFANA_URL` is set.
 - The unified inbound App hook `POST /v1/hooks/github` verifies one GitHub HMAC
   signature (`GITHUB_WEBHOOK_SECRET`) over the raw body, then dispatches
-  `projects_v2_item` and `issue_comment` deliveries to board intake and
-  `pull_request` and `pull_request_review` deliveries to pull-request intake;
-  other verified events return 202. Board deliveries deduplicate by delivery
+  `projects_v2_item` and `issue_comment` deliveries to board intake,
+  `pull_request` and `pull_request_review` deliveries to pull-request intake,
+  and `check_run` deliveries to bounded pull-request feedback ingress; other
+  verified events return 202. Board deliveries deduplicate by delivery
   id, resolve the project to the workspace whose published squad owns the
   board, and wake that card's Temporal workflow. The card workflow maps
   columns through `squad.yaml` (`leader`, `agent`, `verify`, `human`, `none`,
@@ -82,6 +83,24 @@ Upgrading an existing install or runtime image from the old name? The
   and a second distinct answer is refused. The board and pull-request hooks
   never read a card body to start work; the comment route reads only the
   delivery's comment payload and never mutates GitHub itself.
+- **Pull-request feedback auto-fix.** A verified completed failing `check_run`
+  or a human `CHANGES_REQUESTED` review on the unified App route signals the
+  linked card on a non-column `pr_feedback` event. The card preserves its
+  column, gate, approvals, and rework attempt, deduplicates per repository,
+  pull request, and head commit, and starts at most three follow-up coding runs
+  per card (independent of `max_attempts`) on the linked `agentarch/run-*`
+  branch and existing open pull request. Closed, merged, stale, unavailable,
+  capped, busy, refused, and no-change updates stop with one marked card
+  comment and one marked PR comment and no queue; ledger entries
+  `pr_feedback_recorded`, `pr_fix_started`, `pr_fix_skipped`, and
+  `pr_fix_stopped` carry deterministic ids. The coding wrapper receives the
+  linked branch as `AGENTARCH_BRANCH` and bounded feedback as an untrusted
+  `AGENTARCH_FEEDBACK` task section, keeps its guards, commits on top, pushes
+  fast-forward only, and reuses the open PR. The App must subscribe to
+  `check_run` with `Checks: read` and `Issues: write` is needed for the marked
+  PR comments; platform comments never retrigger. See
+  [docs/run-api.md](docs/run-api.md#pull-request-feedback-auto-fix) and
+  [docs/coding-harness.md](docs/coding-harness.md).
 - Card and workflow ledger reads are served by
   `GET /v1/decisions?card=...|run=...|pull_request=...` and
   `factoryctl ledger --card|--run|--pr`, oldest-first with cursor paging.
@@ -95,7 +114,9 @@ Upgrading an existing install or runtime image from the old name? The
   configured platform board logins (`GITHUB_BOARD_LOGINS`, chart value
   `githubBoardLogins`) from human-reviewer checks. They record create-only
   rejection signals for human review requests, dismissals, and unmerged closes
-  joined to coding runs, and start the lesson or retirement workflow. The
+  joined to coding runs, and start the lesson or retirement workflow; only the
+  unified route also signals bounded auto-fix from a human changes-requested
+  review. The
   lesson turn makes one tool-free model call through a capped ephemeral key and
   can open one draft lesson PR in the configuration repository through the
   separate `agentarch-lessons` App; it has no ready, approve, merge, or label
@@ -103,8 +124,8 @@ Upgrading an existing install or runtime image from the old name? The
   [docs/squad.md](docs/squad.md).
 - `cmd/board-stub` is an in-memory GitHub Projects endpoint used by the
   acceptance (it also serves the deterministic GitHub REST surface the
-  pull-request checks need). It drives the real adapter and workflows but not
-  GitHub.
+  pull-request and PR-feedback checks need, including marked PR comments). It
+  drives the real adapter and workflows but not GitHub.
 - `cmd/board-smoke` performs the outbound handoff once against a live project.
   A live run with a static token at `2026-12-11T21:09Z` proved the GraphQL
   shapes and both read-backs. On 2026-12-15 an App credential pilot and the
@@ -405,7 +426,7 @@ cluster-free unit test. It runs `make telemetry-prereqs` and
 including the bundled Postgres pod, port-forwards LiteLLM, Temporal, Tempo, and
 Postgres, runs the migrations with the owner URL without printing database
 URLs, grants the runtime role, builds the host control plane, and drives
-twenty-five checks: create and replay, Sandbox and pod environment, a real
+twenty-six checks: create and replay, Sandbox and pod environment, a real
 model call through the gateway, the status timeline, key revocation, and the
 Tempo trace and redaction (1-6); the board handoff scenarios (7); definition
 validation and publication, the agent-default and explicit-model paths, and
@@ -419,14 +440,18 @@ reads with cursor paging and `factoryctl ledger` (21); principal attribution on
 runs, `runmeta`, and ledger entries, including unknown and non-user actors
 (22); the leader question park, `/answer issue_comment` confirmation, replay
 and refusal, ledger record, and gate survival (23); strict `compute`
-validation for ephemeral, persistent, and unknown fields (24); and live verify
+validation for ephemeral, persistent, and unknown fields (24); live verify
 pods against passing and failing pinned commits plus real-bundle validation
-(25). The verify check uses the repository catalogue's digest-pinned runner,
-runs the catalogue checks and model review, and asserts verification routing
-and ledger recording. The board handoff, inbound board, and pull-request checks drive
-`cmd/board-stub`, not live GitHub; lesson turns in checks 16-17 use a local
-lesson gateway stub, while checks 18-19 drive leader turns through the
-in-cluster model gateway. A live check on 2026-12-14 verified GitHub-signed
+(25); and signed `check_run` plus changes-requested review feedback on the
+unified route starting bounded follow-ups on one linked branch/PR while
+preserving card column, gate, approvals, and attempt, with marked card/PR
+comments, durable dedupe, bot/self-App/closed/merged/stale/busy/cap stops, and
+ledger facts (26). The verify check uses the repository catalogue's
+digest-pinned runner, runs the catalogue checks and model review, and asserts
+verification routing and ledger recording. The board handoff, inbound board,
+pull-request, and PR-feedback checks drive `cmd/board-stub`, not live GitHub;
+lesson turns in checks 16-17 use a local lesson gateway stub, while checks
+18-19 drive leader turns through the in-cluster model gateway. A live check on 2026-12-14 verified GitHub-signed
 pull-request deliveries (a ping, an installation, and an unlinked closed draft
 PR) with the real cluster secret against a temporary host control plane. On
 2026-12-15 a live check delivered real `projects_v2_item` and `issue_comment`
@@ -443,12 +468,17 @@ refusal (an answer recorded for `member-bolacha`, one `answer_recorded`, board
 unchanged, App-bot comments), App-signed `pull_request.opened` acceptance, and
 an App-signed unlinked `COMMENTED` `pull_request_review.submitted` accepted
 and ignored as `review_state` (no rejection, lesson, runmeta, or decisions
-row); scratch cleanup was verified. The full 25-check acceptance also passed
-(843 PASS, 0 FAIL). The true remaining limit is that no live linked-run
-rejection or lesson publication turn has been captured; check 16 uses signed
-synthetic deliveries, including one on the unified App route. The helper is
-manual only and the edge is stopped when not running; App delivery history
-remains in GitHub. See `ledger/evidence/live-app-path-capture.md` and
+row); scratch cleanup was verified. The full 25-check acceptance then in the
+suite also passed (843 PASS, 0 FAIL); check 26 was added later in the
+pull-request feedback branch and requires the `check_run` App subscription,
+`Issues: write` for marked PR comments, and a newly published coding-harness
+image with its catalogue digest pin. The true remaining limit is that no live
+linked-run rejection, lesson publication turn, or PR-feedback auto-fix has
+been captured; check 16 uses signed synthetic deliveries, including one on the
+unified App route, and check 26 uses signed synthetic `check_run` and review
+deliveries against `cmd/board-stub`. The helper is manual only and the edge is
+stopped when not running; App delivery history remains in GitHub. See
+`ledger/evidence/live-app-path-capture.md` and
 `ledger/evidence/acceptance-20261215T215327Z.md`.
 The transcript is written to
 `ledger/evidence/acceptance-<timestamp>.md`; `KEEP_RESOURCES=1` keeps the run's

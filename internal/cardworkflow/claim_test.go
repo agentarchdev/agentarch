@@ -467,6 +467,46 @@ func TestMovingCardToGateKeepsClaimWhileStageRunLive(t *testing.T) {
 	}
 }
 
+// A pull-request follow-up is not recorded in state.Runs, but it still holds
+// the card's claim fence. A card parked at a gate must keep the lease while a
+// follow-up run is live so its link update and stop record find a live token.
+func TestFollowUpRunKeepsClaimWhileParkedAtGate(t *testing.T) {
+	in := gateInput()
+	state := newState(in)
+	state.Stage = "development"
+	state.Attempt = 1
+	state.PRFixes = []PRFixRecord{{
+		Number: 1, Key: "repo#7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Outcome: "started", RunID: "run-followup-live",
+	}}
+	state.Lease = &ClaimLease{
+		ClaimID: state.ClaimID, FencingToken: 7,
+		ExpiresAt: time.Now().UTC().Add(10 * time.Second),
+	}
+	in.State = &state
+	claims := &scriptedClaims{}
+	projection := &fakeRuns{}
+	projection.set("run-followup-live", runs.StatusRunning)
+	acts := &Activities{
+		Creator: &fakeCreator{}, Deliveries: &fakeRecorder{},
+		Boards: boardFor(newGateBoard()), Claims: claims, Runs: projection,
+	}
+	releasesAtQuery := -1
+	got := runQueryCardUntil(t, in, []CardEvent{
+		gateEvent("d1", "development", "review", "pm", "User"),
+	}, acts, 2*time.Second, 3*time.Second, func(env *testsuite.TestWorkflowEnvironment) {
+		env.RegisterDelayedCallback(func() {
+			releasesAtQuery = claims.releaseCount()
+		}, 2500*time.Millisecond)
+	})
+	if got.Gate == nil || got.Gate.Column != "review" {
+		t.Fatalf("gate = %+v, want the card parked at review", got.Gate)
+	}
+	if releasesAtQuery != 0 {
+		t.Fatalf("releases before cancellation = %d, want 0 while a follow-up run is live", releasesAtQuery)
+	}
+}
+
 // A card parked at a gate with a live child holds its lease until the child
 // ends. Parking is not proof that no work is left.
 func TestLiveChildKeepsClaimWhileParkedAtGate(t *testing.T) {

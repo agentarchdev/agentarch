@@ -41,6 +41,30 @@ servers, runs `go build ./...` and `make verify`, refuses to touch
 `.github/workflows`, refuses a diff that looks like a credential, pushes
 `agentarch/run-<id>`, and opens a draft pull request.
 
+### Pull-request follow-up mode
+
+A bounded pull-request feedback run (the card workflow starts at most three per
+card) reuses this wrapper with two optional environment variables. The adapter
+injects `AGENTARCH_BRANCH` only for a `kind: coding` follow-up and only after
+validating the linked `agentarch/run-*` branch, and injects bounded
+`AGENTARCH_FEEDBACK` (at most 4,000 runes) from the verified check or review
+feedback. Neither value can choose a repository, token, or permission; the
+server-generated branch must match the linked original run and the adapter's
+`AGENTARCH_REPOSITORY` and `GIT_TOKEN` stay platform-controlled.
+
+The wrapper treats the feedback text as untrusted input in its own task-file
+section after the card, never as a change to its rules. It clones the linked
+branch, confirms the checkout is on that branch, keeps the same workflow-file,
+credential-diff, pre-push, and gate checks, commits on top of the branch head,
+refuses a history rewrite or a non-descendant head, pushes the same branch
+fast-forward (never force), and reuses the existing open pull request rather
+than creating a new one; a follow-up branch with no open PR fails. When the
+feedback needs no changes, the wrapper makes no push or GitHub call, prints
+`agentarch-run: stopped no_change`, and exits successfully; the run workflow
+records a `pr_fix_stopped` no-change entry and one marked card and PR comment.
+The platform's marked PR comments use a workspace App token narrowed to one
+repository with `issues: write`, `pull_requests: read`, and `metadata: read`.
+
 The skills volume is a manifest (`index.json`) plus content-addressed blobs, not
 a directory per skill. The wrapper reads the index, writes only the selected
 skills to `/workspace/skills/<name>/`, and fails the run when a selected skill
@@ -83,6 +107,17 @@ docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:73653a485c260ab
 
 If that answers `unauthorized`, the run pod cannot pull it either.
 
+The repository catalogue currently pins the `runtime-v0.3.0` coding-harness
+digest above. That published image predates `AGENTARCH_BRANCH`,
+`AGENTARCH_FEEDBACK`, and the `no_change` stop marker. To activate follow-up
+mode, publish a new coding-harness runtime image (the `runtime-image.yml`
+`coding-harness` job on a `runtime-v*` tag), update `factory/catalog.yaml`'s
+coding image digest to the new multi-arch digest, verify the manifest, and run
+`go run ./cmd/factoryctl validate --source factory` (and `make factory-sync`
+for the local profile). Until that release and pin, follow-up runs execute the
+older wrapper, which ignores the two variables and clones the default branch.
+
+
 ## The GitHub App
 
 The run credential is a GitHub App installation token. Creating the App is the
@@ -95,14 +130,20 @@ outside the Secret.
 1. Open **Settings → Developer settings → GitHub Apps → New GitHub App** for
    the account that owns `agentarchdev/agentarch`.
 2. Name it, for example, `agentarch-coding`. Set the homepage URL to the
-   platform's URL; the webhook is not used, so leave **Active** unchecked.
+   platform's URL. The run credential reads no webhook, but if this App also
+   feeds the unified inbound route (`POST /v1/hooks/github`), set the webhook
+   URL to the platform edge, keep **Active** on, and subscribe to `issues`,
+   `issue_comment`, `projects_v2_item`, `pull_request`,
+   `pull_request_review`, and `check_run` (the last drives PR feedback
+   auto-fix; without it only human changes-requested reviews reach the card).
 3. Grant exactly these repository permissions and no others:
 
    | Permission | Level | Why |
    | --- | --- | --- |
    | Contents | Read and write | push the run branch |
    | Pull requests | Read and write | open the draft pull request |
-   | Checks | Read | read check results |
+   | Issues | Read and write | post marked PR conversation comments |
+   | Checks | Read | read check results and receive `check_run` |
    | Metadata | Read | mandatory for every App |
 
    Grant no Actions, Workflows, Secrets, Administration, or organization
@@ -249,6 +290,12 @@ What that does **not** prove:
   cannot be commented on; the platform now refuses one at handoff with a clear
   message. That guard and its tests landed after the live run, which used a real
   issue, so no live run has exercised the refusal.
+- **Follow-up mode is source-tested, not live and not yet in the pinned image.**
+  The wrapper's branch validation, bounded feedback, same-branch fast-forward
+  push, PR reuse, and `no_change` stop are covered by Go tests; the acceptance
+  check 26 drives the platform path against `cmd/board-stub`. No live run has
+  exercised follow-up mode, and the pinned `runtime-v0.3.0` image predates it;
+  publish and pin a new image before relying on it.
 - The run token has `contents: write`, so it can technically target `main`.
   The controls are the repository ruleset, the wrapper's
   `HEAD:refs/heads/agentarch/run-<id>` refspec, and the wrapper's pre-push

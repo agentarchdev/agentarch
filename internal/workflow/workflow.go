@@ -142,6 +142,12 @@ type Input struct {
 	// refs the public run read and handoff carry.
 	Lessons    []lesson.Selected  `json:"lessons,omitempty"`
 	LessonRefs []lesson.LessonRef `json:"lesson_refs,omitempty"`
+	// Branch, PRUpdate and PRFeedback describe a follow-up run a card started
+	// for pull-request feedback. Branch is restricted to the linked run branch;
+	// PRFeedback is bounded untrusted input, never rules.
+	Branch     string           `json:"branch,omitempty"`
+	PRUpdate   bool             `json:"pr_update,omitempty"`
+	PRFeedback *runs.PRFeedback `json:"pr_feedback,omitempty"`
 }
 
 // InputFromRequest builds the workflow input from the control plane's start
@@ -195,6 +201,9 @@ func InputFromRequest(req runs.StartRequest) Input {
 		Attempt:           req.Run.Attempt,
 		Lessons:           append([]lesson.Selected(nil), lessons...),
 		LessonRefs:        append([]lesson.LessonRef(nil), refs...),
+		Branch:            firstNonEmpty(req.Branch, req.Run.Branch),
+		PRUpdate:          req.PRUpdate || req.Run.PRUpdate,
+		PRFeedback:        cloneInputPRFeedback(req.PRFeedback, req.Run.PRFeedback),
 	}
 }
 
@@ -255,6 +264,9 @@ func (in Input) run() runs.Run {
 		Parent:            in.Parent,
 		Attempt:           in.Attempt,
 		Lessons:           append([]lesson.LessonRef(nil), refs...),
+		Branch:            in.Branch,
+		PRUpdate:          in.PRUpdate,
+		PRFeedback:        cloneInputPRFeedback(in.PRFeedback, nil),
 	}
 }
 
@@ -264,6 +276,27 @@ func cloneRunPullRequest(pr *runs.PullRequest) *runs.PullRequest {
 	}
 	copied := *pr
 	return &copied
+}
+
+func cloneInputPRFeedback(primary, fallback *runs.PRFeedback) *runs.PRFeedback {
+	if primary != nil {
+		copied := *primary
+		return &copied
+	}
+	if fallback != nil {
+		copied := *fallback
+		return &copied
+	}
+	return nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // RunWorkflow is the run state machine. It returns its final view, so tests
@@ -309,6 +342,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	// printed. artifactRead records a successful read so the deferred cleanup
 	// does not repeat it.
 	artifactRead := false
+	stoppedArtifact := ""
 	readArtifact := func(readCtx sdkworkflow.Context) error {
 		artifactCtx := sdkworkflow.WithActivityOptions(readCtx, sdkworkflow.ActivityOptions{
 			StartToCloseTimeout: 30 * time.Second,
@@ -328,6 +362,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		}
 		artifactRead = true
 		view.Run.TraceID = artifact.TraceID
+		stoppedArtifact = artifact.Stopped
 		if artifact.Verification != nil {
 			view.Run.Verification = &runs.VerificationResult{
 				Result:   artifact.Verification.Result,
@@ -417,6 +452,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 					Number:       int64(artifact.PullRequest.Number),
 					URL:          artifact.PullRequest.URL,
 					HeadCommit:   artifact.PullRequest.HeadCommit,
+					FollowUp:     in.PRUpdate,
 				}).Get(linkCtx, &linked); linkErr != nil {
 					sdkworkflow.GetLogger(ctx).Warn("link pull request", "error", linkErr)
 				}
@@ -498,7 +534,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		// cannot be reached is a fact to record, not a reason to retry for the
 		// retention window. The disconnected context means a canceled run
 		// still lands its card.
-		if in.ExternalRef != nil {
+		if in.ExternalRef != nil && !in.PRUpdate {
 			handoffCtx, cancelHandoff := sdkworkflow.NewDisconnectedContext(ctx)
 			defer cancelHandoff()
 			handoffCtx = sdkworkflow.WithActivityOptions(handoffCtx, sdkworkflow.ActivityOptions{
@@ -522,6 +558,43 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 				sdkworkflow.GetLogger(ctx).Info("board handoff",
 					"column", outcome.Column, "moved", outcome.Moved, "commented", outcome.Commented,
 					"kept", outcome.Kept, "kept_at_human", outcome.KeptAtHuman, "found", outcome.Found)
+			}
+		}
+
+		// A follow-up that made no changes reports an explicit stop. It never
+		// opened a new PR or moved the card; record the stop and the one marked
+		// card and PR comment. The disconnected context keeps this reachable on
+		// cancellation.
+		if stoppedArtifact != "" && in.PRUpdate && in.PRFeedback != nil {
+			stopCtx, cancelStop := sdkworkflow.NewDisconnectedContext(ctx)
+			defer cancelStop()
+			stopCtx = sdkworkflow.WithActivityOptions(stopCtx, sdkworkflow.ActivityOptions{
+				StartToCloseTimeout: time.Minute,
+				RetryPolicy: &temporal.RetryPolicy{
+					InitialInterval:    time.Second,
+					BackoffCoefficient: 2,
+					MaximumInterval:    10 * time.Second,
+					MaximumAttempts:    3,
+				},
+			})
+			req := PRFeedbackStopRequest{
+				RunID:        in.RunID,
+				CardKey:      in.CardKey,
+				ClaimID:      in.ClaimID,
+				FencingToken: in.FencingToken,
+				Workspace:    in.WorkspaceID,
+				Feedback:     *in.PRFeedback,
+				RequestedBy:  in.RequestedBy,
+				OccurredAt:   view.Run.UpdatedAt,
+			}
+			if in.ExternalRef != nil {
+				req.Project, req.Item = in.ExternalRef.Board, in.ExternalRef.Item
+			}
+			var ignored any
+			if stopErr := sdkworkflow.ExecuteActivity(
+				stopCtx, (*Activities).RecordPRFeedbackStop, req,
+			).Get(stopCtx, &ignored); stopErr != nil {
+				view.Run.Error = appendError(view.Run.Error, "pr_feedback_stop_unrecorded: "+handoffReason(stopErr))
 			}
 		}
 

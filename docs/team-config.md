@@ -286,6 +286,20 @@ children:
   cycle check, so `Development -> Verify -> Development` is refused and names
   the cycle.
 - `limits.max_attempts` caps rework attempts (default 2, ceiling 8).
+- Pull-request feedback is a non-column card event. A verified failing
+  `check_run` or a human changes-requested review on the unified route starts at
+  most one bounded follow-up coding run for the card without changing its
+  stage, gate, approvals, or attempt, and without adding a stage run. The
+  follow-up reuses the linked original run's role and agent (resolved from the
+  run record or `runmeta`, falling back to the current stage's role and agent,
+  then the first squad member) and must resolve to a `kind: coding` agent; a
+  non-coding result is refused with `422` and recorded as a skip/stop, never
+  queued. The durable per-card cap is three automatic follow-ups, independent
+  of `limits.max_attempts`; feedback is deduplicated durably per `(repository,
+  pull request, head SHA)`. Closed or merged pull requests, stale or changed
+  heads, unavailable state, the cap, a busy workspace coding slot, a refused
+  start, or a no-change wrapper result stop the update with one marked card
+  comment and one marked PR comment; no follow-up is queued or polled.
 
 `members.yaml` maps stable member ids to display names and GitHub logins:
 
@@ -676,7 +690,12 @@ Each run returns and stores:
 - the resolved `compute` mode, `requested_by` principal, and, for card-started
   runs, `stage`/`role`/`claim_id`/`parent`/`attempt`;
 - for a verify run, `target_run_id`, `target_commit`,
-  `target_pull_request` and the structured `verification` result.
+  `target_pull_request` and the structured `verification` result;
+- for a pull-request follow-up run, internal `branch`, `pr_update`, and
+  bounded `pr_feedback` values (hidden from the public run read) and `branch`
+  plus `pr_update` in `runmeta`; the public read keeps `stage` empty and
+  preserves `role` and `attempt`, and the card records the update in `pr_fixes`
+  with `pr_fix_count`.
 
 The resolved agent, the pinned board mapping, the skills ConfigMap name and the
 MCP server endpoints travel in the workflow input. The workflow holds the
@@ -704,6 +723,8 @@ the version it started with.
 | Verify stage binds a non-verify agent or verify agent sits on a non-verify stage | Validation and publish fail naming `squad.yaml` and the stage field; no run starts. |
 | `on_success`/`on_failure` names a missing, self, non-work failure, or cyclic edge | Validation fails naming the stage field and the column or cycle; the tree publishes nothing. |
 | `members.yaml` repeats an id or login | Validation fails naming the file and field; no snapshot is published. |
+| Pull-request follow-up names a branch outside `agentarch/run-*`, mismatched feedback, or a non-coding agent | The follow-up is refused with `422` (invalid); the card records a skip/stop and posts one marked comment, and no run is queued. |
+| Workspace coding slot is busy during a PR feedback update | The card records `coding_busy` skip and posts one marked comment; nothing queues or retries automatically. |
 | Definition changes while a run is in flight | The run keeps its recorded `config_version`; the next create uses the new one. |
 | Source is not a Git checkout | Published normally; no repository or commit is recorded, and the sync prints `source unknown@unknown`. |
 | More than five versions for one workspace | The sync retains five, ordered by creation time then object name, and never deletes the current pointer's target. |

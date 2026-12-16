@@ -133,6 +133,12 @@ type Request struct {
 	TargetPullRequest *runs.PullRequest
 	// SuccessColumn is the success column the caller pinned for this run.
 	SuccessColumn string
+	// Branch, PRUpdate and PRFeedback describe a bounded follow-up run a card
+	// starts for pull-request feedback. They stay hidden from the public run
+	// read and travel on the run record and workflow input.
+	Branch     string
+	PRUpdate   bool
+	PRFeedback *runs.PRFeedback
 }
 
 // Result is a created or replayed run and the metric label for it.
@@ -200,6 +206,65 @@ func (f *Failure) Error() string {
 // Unwrap exposes the cause so a caller can test it with errors.Is.
 func (f *Failure) Unwrap() error { return f.Err }
 
+// validateFollowUpRequest bounds the follow-up fields a card workflow supplies.
+// Feedback text is untrusted, but no field can choose a repository, branch
+// outside the linked run namespace, token or permission.
+func validateFollowUpRequest(req Request) string {
+	branch := strings.TrimSpace(req.Branch)
+	if !req.PRUpdate {
+		if branch != "" {
+			return "a branch override is allowed only for a pull-request follow-up run"
+		}
+		if req.PRFeedback != nil {
+			return "pull-request feedback requires a pull-request follow-up run"
+		}
+		return ""
+	}
+	if !runs.ValidRunBranch(branch) {
+		return "a pull-request follow-up branch must be a linked agentarch/run-* branch"
+	}
+	feedback := req.PRFeedback
+	if feedback == nil {
+		return "a pull-request follow-up requires bounded pull-request feedback"
+	}
+	if feedback.Source != runs.FeedbackSourceCheckRun && feedback.Source != runs.FeedbackSourceReviewChangesReq {
+		return "a pull-request follow-up has an unsupported feedback source"
+	}
+	if !runs.ValidRunBranch(feedback.Branch) || strings.TrimSpace(feedback.Branch) != branch {
+		return "pull-request feedback branch must match the linked agentarch/run-* follow-up branch"
+	}
+	if strings.TrimSpace(feedback.Repository) == "" || feedback.PullRequestNumber <= 0 || strings.TrimSpace(feedback.HeadSHA) == "" {
+		return "pull-request feedback requires a repository, pull request number and head commit"
+	}
+	for name, value := range map[string]string{
+		"repository":       feedback.Repository,
+		"head_sha":         feedback.HeadSHA,
+		"check_name":       feedback.CheckName,
+		"check_conclusion": feedback.CheckConclusion,
+		"check_app":        feedback.CheckApp,
+		"review_state":     feedback.ReviewState,
+		"reviewer":         feedback.Reviewer,
+		"actor":            feedback.Actor,
+		"actor_type":       feedback.ActorType,
+		"original_id":      feedback.OriginalRunID,
+	} {
+		if len([]rune(value)) > runs.MaxPRFeedbackFieldRunes {
+			return "pull-request feedback field " + name + " exceeds the bound"
+		}
+	}
+	if strings.TrimSpace(feedback.OriginalRunID) != "" &&
+		branch != runs.RunBranchPrefix+strings.TrimSpace(feedback.OriginalRunID) {
+		return "pull-request follow-up branch must name the linked original run"
+	}
+	if feedback.Number < 1 || feedback.Number > 3 {
+		return "pull-request follow-up number must be between 1 and 3"
+	}
+	if len([]rune(feedback.Text)) > runs.MaxPRFeedbackRunes {
+		return "pull-request feedback text exceeds the bound"
+	}
+	return ""
+}
+
 // Create makes the idempotency decision, resolves the definition, applies the
 // policy, mints the key, stores the record, writes the coding run's durable
 // metadata, and starts the workflow. A replayed creation starts nothing; it
@@ -258,6 +323,15 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		return Result{Creation: creation, Outcome: "replayed"}, nil
 	}
 
+	if problem := validateFollowUpRequest(req); problem != "" {
+		return Result{}, &Failure{
+			Status:  422,
+			Problem: problem,
+			Outcome: "invalid",
+			Refused: true,
+		}
+	}
+
 	// A genuinely new create resolves the agent before a key is minted or a
 	// run is stored: a missing snapshot or an unknown agent rejects the create
 	// with the object and name in the problem, and no pod is ever created.
@@ -283,6 +357,16 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				Outcome: "error",
 				Err:     err,
 			}
+		}
+	}
+	if req.PRUpdate && resolved.kind != "coding" {
+		return Result{}, &Failure{
+			Status:   422,
+			Problem:  "pull-request follow-ups require a coding agent",
+			Outcome:  "invalid",
+			Refused:  true,
+			Recorded: false,
+			Kept:     false,
 		}
 	}
 
@@ -568,6 +652,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		TaskTitles:  append([]string(nil), req.TaskTitles...),
 		BriefDigest: req.BriefDigest,
 		TurnReason:  req.TurnReason,
+		Branch:      req.Branch,
+		PRUpdate:    req.PRUpdate,
+		PRFeedback:  clonePRFeedback(req.PRFeedback),
 	}
 
 	// The key is minted before the pod exists, so it gets the Sandbox lifetime
@@ -770,6 +857,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Lessons:         append([]lesson.Selected(nil), resolved.lessons...),
 			CardKey:         cardKey,
 			FencingToken:    claimToken,
+			Branch:          req.Branch,
+			PRUpdate:        req.PRUpdate,
+			PRFeedback:      clonePRFeedback(req.PRFeedback),
 		}); err != nil {
 			kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
 			s.endFailedClaimRun(ctx, creation.Run.ID)
@@ -928,6 +1018,14 @@ func clonePullRequest(pr *runs.PullRequest) *runs.PullRequest {
 	return &copied
 }
 
+func clonePRFeedback(feedback *runs.PRFeedback) *runs.PRFeedback {
+	if feedback == nil {
+		return nil
+	}
+	copied := *feedback
+	return &copied
+}
+
 // ensureRunMeta writes the coding run's create-only metadata record. A record
 // already present is a duplicate and not an error. repository is the resolved
 // clone target on a first create; a replay falls back to the platform map,
@@ -967,6 +1065,8 @@ func runMetaRecord(run runs.Run, repository string) runmeta.Record {
 		BriefDigest:   boundPlain(run.BriefDigest, runmeta.MaxBriefDigestChars),
 		TurnReason:    boundText(run.TurnReason, runmeta.MaxTurnReasonChars),
 		RequestedBy:   run.RequestedBy,
+		Branch:        run.Branch,
+		PRUpdate:      run.PRUpdate,
 		CreatedAt:     run.CreatedAt,
 	}
 	if run.TargetPullRequest != nil {

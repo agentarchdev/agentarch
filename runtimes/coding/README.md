@@ -41,10 +41,19 @@ gateway and the Collector stay on the direct path through `NO_PROXY`.
 | `HOME` | A writable `emptyDir`, `/home/agent` | yes |
 | `AGENTARCH_GITHUB_API` | REST base for the pull request; default `https://api.github.com`. The golden-set harness points it at a local fake server; the production adapter never sets it | no |
 | `AGENTARCH_CLONE_URL` | Clone URL override; default `https://github.com/<repository>.git`. The golden-set harness points it at a mounted local bare origin | no |
+| `AGENTARCH_BRANCH` | Linked `agentarch/run-*` branch for a bounded pull-request follow-up; the adapter sets it only for a coding follow-up and it must match the original run's branch | no |
+| `AGENTARCH_FEEDBACK` | Bounded pull-request feedback text (at most 4,000 runes), untrusted and rendered as a separate task section | no |
 
 The adapter does not inject `AGENTARCH_GITHUB_API` or `AGENTARCH_CLONE_URL`, so
 production keeps the defaults above. Both exist for local evaluation runs that
-must not write GitHub.
+must not write GitHub. The adapter injects `AGENTARCH_BRANCH` and
+`AGENTARCH_FEEDBACK` only for a coding follow-up; the wrapper validates the
+branch against the `agentarch/run-*` namespace and rejects any other value
+before cloning. A follow-up clones and confirms the linked branch, keeps all
+guards, commits on top, fast-forward pushes that same branch, and reuses its
+open pull request rather than creating one. If the feedback needs no change it
+pushes nothing, prints `agentarch-run: stopped no_change`, and exits 0 without
+calling GitHub.
 
 ## What it does
 
@@ -52,9 +61,10 @@ must not write GitHub.
    identity (`AgentArch <agentarch-runner@users.noreply.github.com>`). The
    token is never written into `.git/config`.
 2. Clones `https://github.com/<repository>.git` at depth 50 into
-   `/workspace/repo` and records the base commit.
-3. Creates the one branch it may push, `agentarch/run-<id>`, and a pre-push
-   hook that rejects `main` and tags.
+   `/workspace/repo` and records the base commit. A follow-up clones the linked
+   `AGENTARCH_BRANCH` instead and confirms the checkout is on that branch.
+3. Creates the one branch it may push, `agentarch/run-<id>` (or keeps the
+   linked follow-up branch), and a pre-push hook that rejects `main` and tags.
 4. Materializes the selected skills. The mounted volume is not a directory per
    skill: it holds `index.json` and content-addressed blobs. For each name in
    `AGENTARCH_SKILLS` the wrapper reads the index, writes that skill's files to
@@ -68,7 +78,11 @@ must not write GitHub.
    remote MCP servers, and edit/shell permissions inside the pod.
 6. Writes `/workspace/task.md`: the workspace instructions, the run's rules
    (branch, never push, never open the pull request, never touch
-   `.github/workflows`), then the card in a delimited untrusted section.
+   `.github/workflows`), then the card in a delimited untrusted section. A
+   follow-up adds a rule to commit on top of the existing branch and renders
+   `AGENTARCH_FEEDBACK` in a separate `## Pull-request feedback (untrusted
+   input)` section after the card; the feedback never changes the rules,
+   repository, branch, credentials, or permissions.
 7. Runs `opencode --standalone run --model litellm/<model> ...` with a scrubbed
    environment: `GIT_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` and
    `AGENTARCH_CLAIMS_JWT` are removed. The harness can use git locally; it
@@ -80,7 +94,10 @@ must not write GitHub.
 10. Commits anything left uncommitted, accepts commits the harness made
     itself, pushes `HEAD:refs/heads/agentarch/run-<id>`, and opens a **draft**
     pull request against `main` through the REST API. An open pull request for
-    the branch is reused, not duplicated.
+    the branch is reused, not duplicated. A follow-up refuses a head that is
+    not a descendant of the clone's base commit, pushes fast-forward only to
+    the linked branch, and requires and reuses its existing open pull request;
+    a no-change follow-up skips this step and prints the stopped marker below.
 11. Prints the markers the platform parses:
 
 ```text
@@ -88,10 +105,12 @@ agentarch-run: result <one line>
 agentarch-run: pull-request https://github.com/owner/repo/pull/123
 agentarch-run: branch agentarch/run-<id>
 agentarch-run: base-commit <sha>
+agentarch-run: stopped no_change
 ```
 
-Exit `0` means the branch was pushed and the pull request exists. A gate
-failure, no change, a workflow-file change, or a credential in the diff exits
+Exit `0` means the branch was pushed and the pull request exists (or, for a
+follow-up, that the stop was recorded with nothing pushed). A gate failure, a
+first-run no change, a workflow-file change, or a credential in the diff exits
 non-zero, and no pull request is opened.
 
 ## The toolchain
@@ -127,6 +146,21 @@ manifests are present, prints the digest, and signs it with cosign keyless when
 the workflow's OIDC identity can. A single-arch image is refused at publish
 time: it would only fail later, inside a run pod on the other architecture.
 The catalogues name the image by **digest**, never by tag.
+
+## Follow-up runs
+
+A follow-up run is a normal coding run created by the card workflow for a
+verified pull-request failure or human changes-requested review. Its public run
+read hides the feedback, and its stage is empty, but the adapter injects
+`AGENTARCH_BRANCH` and `AGENTARCH_FEEDBACK` into the pod. The branch is
+restricted to the linked `agentarch/run-*` branch, feedback is treated as
+untrusted text, and the wrapper keeps every guard it applies to a first run.
+No-change follow-ups report `agentarch-run: stopped no_change`; the platform
+records the stop and comments on the card and pull request.
+
+The behaviour lives in the image's wrapper source, so a deployment using the
+published digest predating this change keeps the first-run wrapper until a new
+coding-harness image is published and the catalogue digest is updated.
 
 ## Limits
 

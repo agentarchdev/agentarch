@@ -275,13 +275,21 @@ paths:
         the deployment's GITHUB_WEBHOOK_SECRET; the request carries no user or
         service token, so the signature is the authentication. After verifying
         the signature once, the handler dispatches pull_request and
-        pull_request_review deliveries to pull-request lesson intake and
+        pull_request_review deliveries to pull-request lesson intake,
+        check_run deliveries to bounded pull-request feedback ingress, and
         projects_v2_item and issue_comment deliveries to board intake; any
-        other verified event is acknowledged with 202. Board deliveries are
-        deduplicated by X-GitHub-Delivery, resolved from project to workspace
-        through the published snapshots, and signalled to the card workflow.
-        Anything the platform will not retry is acknowledged with 202,
-        including a delivery that names a board no workspace owns.
+        other verified event is acknowledged with 202. Board and check_run
+        deliveries are deduplicated by X-GitHub-Delivery. A completed failing
+        check_run from a human sender for a linked open pull request on an
+        agentarch/run-* branch signals a non-column card event that may start a
+        bounded follow-up on the same branch and pull request; bot, platform,
+        self-App, non-failing, stale-head, unlinked, closed, merged, capped,
+        busy, and refused updates are ignored or stopped without queueing.
+        Only this unified route also signals auto-fix from a human
+        changes-requested review; the dedicated pull route keeps rejection and
+        lesson behavior alone. Anything the platform will not retry is
+        acknowledged with 202, including a delivery that names a board no
+        workspace owns or a pull request with no linked run.
       tags:
         - hooks
       security: []
@@ -295,13 +303,13 @@ paths:
         - name: X-GitHub-Delivery
           in: header
           required: false
-          description: Delivery id; required by the pull and board dispatches, while other verified events need none.
+          description: Delivery id; required by the pull, board, and check_run dispatches, while other verified events need none.
           schema:
             type: string
         - name: X-GitHub-Event
           in: header
           required: false
-          description: Event name; pull requests dispatch to pull intake, projects_v2_item and issue_comment to board intake.
+          description: Event name; pull requests dispatch to pull intake, check_run to bounded PR-feedback ingress, and projects_v2_item and issue_comment to board intake.
           schema:
             type: string
       requestBody:

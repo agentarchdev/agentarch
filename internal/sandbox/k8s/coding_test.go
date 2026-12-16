@@ -213,3 +213,42 @@ func TestCreateOmitsCodingInputForAShellRun(t *testing.T) {
 		t.Fatalf("shell run Secret has %s, want it coding-only", secretKeyGit)
 	}
 }
+
+func TestCreateInjectsFollowUpBranchAndFeedbackOnlyForCoding(t *testing.T) {
+	client := newFakeClient(t, templateObject())
+	adapter := newTestAdapter(t, client)
+	ctx := context.Background()
+	req := codingRequest()
+	req.Branch = "agentarch/run-original-1"
+	req.Feedback = "Source: check_run\nDetails:\nmake verify failed"
+	// Bundle entries cannot shadow the platform's follow-up inputs.
+	req.Env = append(req.Env,
+		sandbox.EnvVar{Name: envBranch, Value: "main"},
+		sandbox.EnvVar{Name: envFeedback, Value: "poisoned"},
+	)
+	if _, err := adapter.Create(ctx, req); err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	object := mustGetSandbox(t, client)
+	env := envByName(t, agentContainer(t, object))
+	if got := env[envBranch]["value"]; got != "agentarch/run-original-1" {
+		t.Fatalf("AGENTARCH_BRANCH = %v, want the linked branch", got)
+	}
+	if got := env[envFeedback]["value"]; got != req.Feedback {
+		t.Fatalf("AGENTARCH_FEEDBACK = %v, want the bounded feedback", got)
+	}
+
+	client2 := newFakeClient(t, templateObject())
+	adapter2 := newTestAdapter(t, client2)
+	req.Kind = ""
+	if _, err := adapter2.Create(ctx, req); err != nil {
+		t.Fatalf("Create shell unexpected error: %v", err)
+	}
+	shellEnv := envByName(t, agentContainer(t, mustGetSandbox(t, client2)))
+	if _, ok := shellEnv[envBranch]; ok {
+		t.Fatal("shell run received AGENTARCH_BRANCH")
+	}
+	if _, ok := shellEnv[envFeedback]; ok {
+		t.Fatal("shell run received AGENTARCH_FEEDBACK")
+	}
+}

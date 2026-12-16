@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -55,8 +56,17 @@ type Activities struct {
 	// Turns is the leader turn: one card read, one paid model call, and the
 	// key's removal. It is nil when the control plane has no gateway, and a
 	// leader stage then records a failed turn instead of calling anything.
-	Turns  *leaderturn.Turn
-	Logger *slog.Logger
+	Turns *leaderturn.Turn
+	// PRReader reads a linked pull request's open state and current head, and
+	// PRComments writes one marked pull-request comment. Both are optional in
+	// tests; production wires bounded clients on the control plane.
+	PRReader   PRReader
+	PRComments PRCommenter
+	// RunMeta supplies the linked run's implementation identity when the run
+	// projection no longer holds it (for example after a control-plane restart
+	// or for a seeded acceptance run). Nil falls back to the projection only.
+	RunMeta RunMetaReader
+	Logger  *slog.Logger
 }
 
 // StartRunRequest is what a stage needs to start one run.
@@ -112,6 +122,14 @@ type StartRunRequest struct {
 	TurnReason  string
 	// RequestedBy is the principal the card pins as the requester of this run.
 	RequestedBy principal.Principal `json:"requested_by,omitzero"`
+	// IdempotencyScope, when set, replaces the human stage/attempt scope for a
+	// follow-up run. Pull-request updates use pr-update-<n>, independent of the
+	// human attempt key.
+	IdempotencyScope string
+	// Branch, PRUpdate and PRFeedback describe a bounded follow-up run.
+	Branch     string
+	PRUpdate   bool
+	PRFeedback *runs.PRFeedback
 }
 
 // Start states. A start reports what exists, not what an error suggests.
@@ -151,6 +169,9 @@ type StartRunOutcome struct {
 	TimeoutSeconds int
 	// Reason is why the start did not create a run, as the platform said it.
 	Reason string
+	// Outcome is the run service's classification (for example coding_busy or
+	// policy_rejected) when a start was refused.
+	Outcome string
 }
 
 // UnconfiguredStageRequest is the one-time comment for a column the squad does
@@ -244,6 +265,9 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 	if req.TaskKey != "" {
 		key = claimStageKey(req.ClaimID, "child-"+stageScope(req.TaskKey, req.Attempt))
 	}
+	if strings.TrimSpace(req.IdempotencyScope) != "" {
+		key = claimStageKey(req.ClaimID, strings.TrimSpace(req.IdempotencyScope))
+	}
 	var budget *float64
 	if req.BudgetUSD > 0 {
 		budget = &req.BudgetUSD
@@ -274,6 +298,9 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		TurnReason:        req.TurnReason,
 		RequestedBy:       req.RequestedBy,
 		Requester:         requesterFromPrincipal(req.RequestedBy),
+		Branch:            req.Branch,
+		PRUpdate:          req.PRUpdate,
+		PRFeedback:        cloneRunsPRFeedback(req.PRFeedback),
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {
@@ -293,7 +320,7 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 			return a.askTheKey(ctx, request, key, err)
 		}
 		a.logStartFailure(req, failure, err)
-		outcome := StartRunOutcome{RunID: failure.RunID, Reason: failure.Error()}
+		outcome := StartRunOutcome{RunID: failure.RunID, Reason: failure.Error(), Outcome: failure.Outcome}
 		switch {
 		case failure.Refused:
 			outcome.State = StartRefused
@@ -326,6 +353,28 @@ func clonePullRequest(pr *runs.PullRequest) *runs.PullRequest {
 	}
 	copied := *pr
 	return &copied
+}
+
+func cloneRunsPRFeedback(feedback *runs.PRFeedback) *runs.PRFeedback {
+	if feedback == nil {
+		return nil
+	}
+	copied := *feedback
+	return &copied
+}
+
+// requestHashPRFeedback renders the feedback deterministically for the request
+// digest, so two different feedback updates cannot replay each other.
+func requestHashPRFeedback(feedback *runs.PRFeedback) string {
+	if feedback == nil {
+		return ""
+	}
+	raw, err := json.Marshal(feedback)
+	if err != nil {
+		return fmt.Sprintf("%+v", *feedback)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // runLater reports whether a is later than b by CreatedAt, then ID.
@@ -745,6 +794,9 @@ func requestHash(req runcreate.Request) string {
 		strconv.Itoa(req.Attempt),
 		req.TargetRunID,
 		req.TargetCommit,
+		req.Branch,
+		strconv.FormatBool(req.PRUpdate),
+		requestHashPRFeedback(req.PRFeedback),
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])

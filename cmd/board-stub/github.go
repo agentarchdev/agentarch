@@ -388,7 +388,9 @@ func servePullRequestReadAPI(st *state, w http.ResponseWriter, r *http.Request, 
 		writeJSONResponse(w, http.StatusNotFound, map[string]string{"message": "not found"})
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+	commentPost := r.Method == http.MethodPost && len(segments) == 3 &&
+		segments[0] == "issues" && segments[2] == "comments"
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && !commentPost {
 		st.mu.Lock()
 		st.github.recordForbidden(r)
 		st.mu.Unlock()
@@ -527,6 +529,46 @@ func serveIssueComments(st *state, w http.ResponseWriter, r *http.Request, rest 
 	}
 	number, err := strconv.Atoi(rest[0])
 	if err != nil || number <= 0 {
+		writeJSONResponse(w, http.StatusNotFound, map[string]string{"message": "not found"})
+		return
+	}
+	if r.Method == http.MethodPost {
+		var body struct {
+			Body string `json:"body"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&body); err != nil {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]string{"message": "invalid comment body"})
+			return
+		}
+		if strings.TrimSpace(body.Body) == "" {
+			writeJSONResponse(w, http.StatusUnprocessableEntity, map[string]string{"message": "body is required"})
+			return
+		}
+		st.mu.Lock()
+		if issue := st.github.issues[number]; issue != nil {
+			comment := issueCommentFixture{
+				ID: int64(len(issue.Comments) + 1), Body: body.Body,
+				CreatedAt: nowRFC3339(), UpdatedAt: nowRFC3339(),
+				User: actorFixture{Login: "agentarch-bot", Type: "Bot"},
+			}
+			issue.Comments = append(issue.Comments, comment)
+			st.mu.Unlock()
+			writeJSONResponse(w, http.StatusCreated, issueCommentJSON(comment))
+			return
+		}
+		if pull := st.github.pulls[number]; pull != nil {
+			comment := issueCommentFixture{
+				ID: int64(len(pull.IssueComments) + 1), Body: body.Body,
+				HTMLURL:   fmt.Sprintf("https://github.com/%s/pull/%d#issuecomment-%d", DefaultGitHubRepository, number, len(pull.IssueComments)+1),
+				CreatedAt: nowRFC3339(), UpdatedAt: nowRFC3339(),
+				User: actorFixture{Login: "agentarch-bot", Type: "Bot"},
+			}
+			pull.IssueComments = append(pull.IssueComments, comment)
+			st.mu.Unlock()
+			writeJSONResponse(w, http.StatusCreated, issueCommentJSON(comment))
+			return
+		}
+		st.mu.Unlock()
 		writeJSONResponse(w, http.StatusNotFound, map[string]string{"message": "not found"})
 		return
 	}

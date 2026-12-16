@@ -16,6 +16,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/principal"
+	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // Signal names.
@@ -35,6 +36,9 @@ const (
 	EventReconcile = "reconcile"
 	// EventIssueComment is a signed issue comment command delivery.
 	EventIssueComment = "issue_comment"
+	// EventPRFeedback is a verified pull-request check failure or human
+	// changes-requested review for a linked coding run. It never moves the card.
+	EventPRFeedback = "pr_feedback"
 )
 
 // CardRef names one card and derives its claim.
@@ -142,6 +146,9 @@ type CardEvent struct {
 	Repository  string `json:"repository,omitempty"`
 	CommentID   string `json:"comment_id,omitempty"`
 	CommentBody string `json:"comment_body,omitempty"`
+	// PRFeedback carries bounded pull-request feedback facts. It is only set on
+	// EventPRFeedback and never changes the card's stage, gate or attempt.
+	PRFeedback *runs.PRFeedback `json:"pr_feedback,omitempty"`
 }
 
 // ClaimLease is the card workflow's carried claim lease.
@@ -240,6 +247,18 @@ type CardState struct {
 	// ClaimPatch is the patchClaim answer, carried like GatePatch so replay
 	// follows the branch the card was recorded with.
 	ClaimPatch int `json:"claim_patch,omitempty"`
+	// PRFeedbackPatch gates the pull-request feedback auto-fix path and is
+	// carried across handoffs like the other behavior bits.
+	PRFeedbackPatch int `json:"pr_feedback_patch,omitempty"`
+	// PRFixCount is the card's durable count of started automatic PR follow-up
+	// runs. It is independent of the human rework attempt cap and caps at
+	// MaxPRFixes.
+	PRFixCount int `json:"pr_fix_count,omitempty"`
+	// PRFeedbackSeen is the bounded durable per-(repo, PR, head SHA) trigger
+	// dedupe list for pull-request feedback.
+	PRFeedbackSeen []string `json:"pr_feedback_seen,omitempty"`
+	// PRFixes logs started and stopped/skipped pull-request follow-ups.
+	PRFixes []PRFixRecord `json:"pr_fixes,omitempty"`
 	// RequestedBy is the principal that first asked for work on this card. It
 	// is pinned when the first delivery is accepted and carried across every
 	// handoff, so a later member directory publish cannot rewrite the record.
@@ -249,6 +268,21 @@ type CardState struct {
 	// it is separate from Gate, and answering it never records an approval.
 	Questions       []QuestionRecord `json:"questions,omitempty"`
 	WaitingQuestion string           `json:"waiting_question,omitempty"`
+}
+
+// PRFixRecord is one automatic pull-request follow-up decision.
+type PRFixRecord struct {
+	Number            int       `json:"number,omitempty"`
+	Key               string    `json:"key,omitempty"`
+	Source            string    `json:"source,omitempty"`
+	Repository        string    `json:"repository,omitempty"`
+	PullRequestNumber int       `json:"pull_request_number,omitempty"`
+	HeadSHA           string    `json:"head_sha,omitempty"`
+	Branch            string    `json:"branch,omitempty"`
+	RunID             string    `json:"run_id,omitempty"`
+	Outcome           string    `json:"outcome,omitempty"`
+	Reason            string    `json:"reason,omitempty"`
+	At                time.Time `json:"at,omitempty"`
 }
 
 // QuestionRecord is one leader question as the card carries it.
@@ -409,6 +443,12 @@ const (
 	MaxReworks   = 8
 	// MaxQuestions bounds the question/answer log carried across handoffs.
 	MaxQuestions = 8
+	// MaxPRFixes is the per-card cap on automatic pull-request follow-up runs.
+	MaxPRFixes = 3
+	// MaxPRFeedbackSeen bounds the trigger dedupe list carried across handoffs.
+	MaxPRFeedbackSeen = 64
+	// MaxPRFixLog bounds the carried auto-fix log.
+	MaxPRFixLog = 16
 	// ContinueAsNewTrigger is how many events one execution applies before it
 	// hands off to a fresh run. It is deliberately conservative: workflow
 	// history growth per card event is unmeasured, and experiment 8 tunes this

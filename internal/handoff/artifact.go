@@ -41,6 +41,9 @@ const (
 	// lesson ids whose advisory section the wrapper rendered into the task
 	// file. The ids are comma-separated.
 	lessonsPrefix = "agentarch-run: lessons "
+	// stoppedPrefix is a follow-up's no-change stop marker. It means the
+	// branch and open pull request were left unchanged.
+	stoppedPrefix = "agentarch-run: stopped "
 	// Verification markers from the read-only verify runner.
 	verificationPassPrefix     = "agentarch-run: verification-pass"
 	verificationFailPrefix     = "agentarch-run: verification-fail"
@@ -90,6 +93,8 @@ type Artifact struct {
 	// Lessons are the lesson ids the coding wrapper printed in its traceability
 	// marker, in the order printed.
 	Lessons []string
+	// Stopped is a follow-up's explicit stop reason, such as no_change.
+	Stopped string
 	// Verification is the verifier runner's pass/fail result and findings.
 	Verification *Verification
 }
@@ -124,6 +129,10 @@ func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Art
 	// answer handling.
 	artifact.PullRequest = pullRequestFromLog(head, tail)
 	artifact.Lessons = lessonsFromLog(head, tail)
+	artifact.Stopped = lastMarker(tail, stoppedPrefix)
+	if artifact.Stopped == "" {
+		artifact.Stopped = lastMarker(head, stoppedPrefix)
+	}
 	artifact.HeadCommit = lastMarker(tail, headCommitPrefix)
 	if artifact.HeadCommit == "" {
 		artifact.HeadCommit = lastMarker(head, headCommitPrefix)

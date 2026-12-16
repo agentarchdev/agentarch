@@ -40,6 +40,8 @@ const (
 	// command facts existed asks for, with the delivery id in the change id.
 	// See intakeCommandPatched.
 	patchIntakeCommand = "slice-5-intake-command:"
+	// patchPRFeedback gates the non-column pull-request feedback event.
+	patchPRFeedback = "slice-6-pr-feedback:"
 )
 
 // The gate is gated like the others, and the reason is a recorded history: the
@@ -70,6 +72,7 @@ type cardPatches struct {
 	gate            bool
 	rework          bool
 	claim           bool
+	prFeedback      bool
 }
 
 // askVersion takes one version answer and records it as a bit in the state.
@@ -88,6 +91,7 @@ func storedPatches(state *CardState) cardPatches {
 		gate:            state.GatePatch == 1,
 		rework:          state.ReworkPatch == 1,
 		claim:           state.ClaimPatch == 1,
+		prFeedback:      state.PRFeedbackPatch == 1,
 	}
 }
 
@@ -133,6 +137,17 @@ func intakeCommandPatched(ctx workflow.Context, event CardEvent) bool {
 	return askVersion(ctx, patchIntakeCommand+event.DeliveryID) >= 1
 }
 
+// prFeedbackPatched gates the pull-request feedback path. A fresh card carries
+// the answer in state; a pre-patch execution receiving its first feedback
+// delivery records the marker per delivery, and replay of that history finds
+// the same answer.
+func prFeedbackPatched(ctx workflow.Context, event CardEvent, patches cardPatches) bool {
+	if patches.prFeedback {
+		return true
+	}
+	return askVersion(ctx, patchPRFeedback+event.DeliveryID) >= 1
+}
+
 // settlementPatched reports whether this card uses the charge-on-finish
 // settlement.
 //
@@ -166,6 +181,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		state.GatePatch = askVersion(ctx, patchGate)
 		state.ReworkPatch = askVersion(ctx, patchRework)
 		state.ClaimPatch = askVersion(ctx, patchClaim)
+		state.PRFeedbackPatch = askVersion(ctx, patchPRFeedback)
 	}
 	patches := storedPatches(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {
@@ -403,6 +419,17 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	if event.Kind == EventIssueComment {
 		state.Events++
 		return handleIssueComment(ctx, state, in, event, patches)
+	}
+
+	// Verified pull-request feedback is handled after delivery dedupe and
+	// claim acquisition and before column or gate handling. It never changes
+	// Stage, Gate, Approvals or the human rework Attempt.
+	if event.Kind == EventPRFeedback {
+		state.Events++
+		if !prFeedbackPatched(ctx, event, patches) {
+			return nil
+		}
+		return handlePRFeedback(ctx, state, in, event)
 	}
 
 	column := event.To

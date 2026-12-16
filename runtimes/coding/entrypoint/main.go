@@ -42,7 +42,12 @@ func writeResultMarkers(w io.Writer, result Result) {
 	if result.Summary != "" {
 		fmt.Fprintf(w, "%s%s\n", ResultPrefix, result.Summary)
 	}
-	fmt.Fprintf(w, "%s%s\n", PullRequestPrefix, result.PullRequestURL)
+	if result.Stopped != "" {
+		fmt.Fprintf(w, "%s%s\n", StoppedPrefix, result.Stopped)
+	}
+	if result.PullRequestURL != "" {
+		fmt.Fprintf(w, "%s%s\n", PullRequestPrefix, result.PullRequestURL)
+	}
 	fmt.Fprintf(w, "%s%s\n", BranchPrefix, result.Branch)
 	fmt.Fprintf(w, "%s%s\n", BaseCommitPrefix, result.BaseCommit)
 	if result.HeadCommit != "" {
@@ -62,4 +67,5 @@ const (
 	BaseCommitPrefix  = "agentarch-run: base-commit "
 	HeadCommitPrefix  = "agentarch-run: head-commit "
 	LessonsPrefix     = "agentarch-run: lessons "
+	StoppedPrefix     = "agentarch-run: stopped "
 )
