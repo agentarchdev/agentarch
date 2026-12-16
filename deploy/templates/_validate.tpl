@@ -94,6 +94,10 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- $ca := .Values.caBundle | default dict -}}
 {{- $db := .Values.database | default dict -}}
 {{- $migrate := $db.migrate | default dict -}}
+{{- $migrateEnabled := true -}}
+{{- if hasKey $migrate "enabled" -}}
+{{- $migrateEnabled = $migrate.enabled -}}
+{{- end -}}
 {{- $runtime := .Values.runtime | default dict -}}
 {{- $otel := index .Values "opentelemetry-collector" | default dict -}}
 {{- $otelEnabled := $otel.enabled | default false -}}
@@ -157,7 +161,7 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- end -}}
 {{- end -}}
 {{- $migrateImage := $migrate.image | default dict -}}
-{{- if ne (toString ($migrate.enabled | default true)) "false" -}}
+{{- if $migrateEnabled -}}
 {{- if not $migrateImage.repository -}}
 {{- fail "database.migrate.image.repository is required when database.migrate.enabled=true" -}}
 {{- end -}}
@@ -175,6 +179,9 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- $hookMode := $migrate.hookMode | default "helm" -}}
 {{- if not (has $hookMode (list "helm" "argocd" "flux")) -}}
 {{- fail (printf "database.migrate.hookMode must be helm, argocd, or flux (got %q)" $hookMode) -}}
+{{- end -}}
+{{- if and $migrateEnabled (not $existingSecret) -}}
+{{- fail "database.migrate.enabled requires existingSecret pointing to a pre-created Secret with migrationDatabaseUrl: the chart-managed devSecrets Secret has no database URLs, and helm/argocd migration hooks run before chart-created resources exist. Set existingSecret to a pre-created Secret or set database.migrate.enabled=false" -}}
 {{- end -}}
 {{- end -}}
 

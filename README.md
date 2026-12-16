@@ -222,11 +222,15 @@ Upgrading an existing install or runtime image from the old name? The
   (workflow run `49830086757`), pinned in `deploy/values-production.example.yaml`,
   and the chart is published as
   `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154`
-  (version `0.2.0`, workflow run `49830093857`). Install the chart by digest:
+  (version `0.2.0`, workflow run `49830093857`). That published `0.2.0` chart
+  predates the migration-hook fix and is not safe for fresh production
+  installs. `deploy/Chart.yaml` is bumped to `0.2.1`; its OCI digest and
+  published-chart install command will be recorded in
+  [deploy/README.md](deploy/README.md#published-artifacts) after it is published
+  from merged `main`. Until then, install from the chart checkout:
 
   ```sh
-  helm upgrade --install agentarch \
-    oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154 \
+  helm upgrade --install agentarch deploy \
     --namespace agentarch --create-namespace \
     -f values-production.yaml
   ```
@@ -301,7 +305,9 @@ and exercised by check 25 against the live cluster.
 - `make`, `jq`, `curl`, `openssl`, Python 3 with PyYAML, `git`, and `base64`.
   The acceptance preflight checks the command-line tools; `make openapi` uses
   PyYAML.
-- Docker with Compose for the optional `make dev-litellm` stack only.
+- Docker with Compose for the optional `make dev-litellm` stack. The production
+  acceptance additionally requires a running Docker daemon and a `docker://`
+  k3s node runtime because it builds and loads a local fixture image.
 - Network access for the first Helm dependency resolution and for cluster
   image pulls. `make verify` itself does not touch a cluster.
 - For `make acceptance`: a reachable `kubectl` context, `OPENAI_COMPATIBLE_KEY` in
@@ -526,6 +532,44 @@ The transcript is written to
 Sandbox and Secret for debugging. On exit without `KEEP_RESOURCES=1`, the
 script deletes only test rows whose card key starts with
 `card-ws-acceptance-`.
+
+### Production-profile install acceptance
+
+```sh
+bash scripts/acceptance/prod-core-install.sh   # or make acceptance-production
+```
+
+This script installs the external-only production profile into isolated
+namespaces (`agentarch-prod-accept` and `agentarch-prod-accept-fixtures`) on
+the shared local cluster. It builds a small fixture binary
+(`scripts/acceptance/prod-core-fixtures/`) that serves an OIDC issuer over TLS
+signed by a private CA, a LiteLLM-compatible management API and an
+OpenAI-compatible gateway sharing key state, and an OTLP/HTTP receiver that
+counts incoming requests and payload bytes without parsing spans, and it
+creates a disposable Postgres database and runtime role, an external Temporal
+namespace and task queue, and a pre-created Secret. It then proves one-pass
+`helm upgrade --install` including the migration hook, `helm test` and
+secret-free NOTES, OIDC 401 rejection and `requested_by`/`approved_by`
+attribution with client identity overrides refused, the run lifecycle and key
+revocation, a control-plane rollout restart preserving reads, cancel, approval,
+revoke and idempotent replay/409, two API replicas plus the separate Temporal
+worker, external NetworkPolicy connectivity with default-deny and CA trust, and
+cleanup of its namespaces, release, database, role, Temporal namespace and
+fixture image. Pass `PROD_ACCEPT_CHART='oci://...'` to run the same acceptance
+against a published chart artifact, and `PROD_ACCEPT_KEEP=1` to leave resources
+in place for debugging. The transcript goes to
+`ledger/evidence/production-core-install-<timestamp>.md`; secret values are
+never written to the transcript.
+
+Prerequisites and limits: run it after the shared local stack is installed (it
+uses the `control-plane` Postgres pod, existing agent-sandbox CRDs/controller,
+Temporal, and a Docker daemon with a `docker://` k3s runtime). The OIDC issuer,
+LiteLLM-compatible management API, OpenAI-compatible gateway and OTLP/HTTP
+receiver are in-memory fixtures; no real IdP, LiteLLM, gateway or OTLP backend
+is exercised, the OTLP receiver does not parse spans, Temporal TLS/mTLS/API-key
+is not exercised, and the rollout check is a Kubernetes `rollout restart`, not
+node failure. The accepted PR #103 lease-pause residual race remains documented
+in `docs/run-api.md` and `docs/upgrade.md`.
 
 Narrower targets are available when you do not need the whole gate:
 

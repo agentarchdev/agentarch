@@ -43,6 +43,18 @@ expect_fail() {
   pass "fail-fast: $description"
 }
 
+expect_fail_local() {
+  local description="$1"
+  shift
+  if helm template agentarch deploy -n control-plane -f "$local" "$@" >"$tmp/unexpected.yaml" 2>"$tmp/unexpected.err"; then
+    fail "expected local render to fail: $description"
+  fi
+  if [ ! -s "$tmp/unexpected.err" ]; then
+    fail "local render failed without a diagnostic: $description"
+  fi
+  pass "fail-fast (local): $description"
+}
+
 # ---------------------------------------------------------------------------
 # Lint both supported profiles. The bare production defaults deliberately fail
 # (there is no usable default Secret or external endpoint), so the profiles are
@@ -263,10 +275,66 @@ named("Role", "prod-run-runtime")
 # Migration Job and private factory git sync.
 migrate = named("Job", "prod-control-plane-migrate")
 assert migrate["metadata"]["annotations"]["helm.sh/hook"] == "pre-install,pre-upgrade"
+migrate_pod = migrate["spec"]["template"]["spec"]
+assert migrate_pod.get("serviceAccountName") == "default", migrate_pod.get("serviceAccountName")
+assert migrate_pod.get("automountServiceAccountToken") is False, migrate_pod.get("automountServiceAccountToken")
 migrate_container = migrate["spec"]["template"]["spec"]["containers"][0]
 assert migrate_container["image"].endswith("@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"), f"migrate image is not the verified v0.3.1 digest with migrations 0001-0004: {migrate_container['image']}"
 assert migrate_container["env"][0]["name"] == "MIGRATION_DATABASE_URL"
 assert migrate_container["env"][0]["valueFrom"]["secretKeyRef"]["key"] == "migrationDatabaseUrl"
+
+# Pre-install hooks run before regular chart resources. Any ServiceAccount,
+# Secret or ConfigMap they reference must be pre-created or a namespace
+# default, never an object the same release creates as a normal resource.
+def has_helm_hook(doc):
+    annotations = doc.get("metadata", {}).get("annotations") or {}
+    return "helm.sh/hook" in annotations
+
+def is_pre_install(doc):
+    annotations = doc.get("metadata", {}).get("annotations") or {}
+    hooks = [h.strip() for h in str(annotations.get("helm.sh/hook", "")).split(",") if h.strip()]
+    return "pre-install" in hooks
+
+normal = [d for d in docs if not has_helm_hook(d)]
+normal_sas = {d["metadata"]["name"] for d in normal if d.get("kind") == "ServiceAccount"}
+normal_secrets = {d["metadata"]["name"] for d in normal if d.get("kind") == "Secret"}
+normal_configmaps = {d["metadata"]["name"] for d in normal if d.get("kind") == "ConfigMap"}
+pre_install_hooks = [d for d in docs if is_pre_install(d)]
+assert any(d.get("kind") == "Job" and d["metadata"]["name"] == "prod-control-plane-migrate" for d in pre_install_hooks), "migrate Job is not a pre-install hook"
+for hook in pre_install_hooks:
+    spec = hook.get("spec", {})
+    pod = spec.get("template", {}).get("spec", spec)
+    sa_name = pod.get("serviceAccountName") or "default"
+    assert sa_name not in normal_sas, f"{hook['metadata']['name']} references chart-created ServiceAccount {sa_name}"
+    secret_refs, configmap_refs = set(), set()
+    for container in (pod.get("containers") or []) + (pod.get("initContainers") or []):
+        for env in container.get("env") or []:
+            value_from = env.get("valueFrom") or {}
+            if value_from.get("secretKeyRef"):
+                secret_refs.add(value_from["secretKeyRef"].get("name"))
+            if value_from.get("configMapKeyRef"):
+                configmap_refs.add(value_from["configMapKeyRef"].get("name"))
+        for env_from in container.get("envFrom") or []:
+            if env_from.get("secretRef"):
+                secret_refs.add(env_from["secretRef"].get("name"))
+            if env_from.get("configMapRef"):
+                configmap_refs.add(env_from["configMapRef"].get("name"))
+    for volume in pod.get("volumes") or []:
+        if volume.get("secret"):
+            secret_refs.add(volume["secret"].get("secretName"))
+        if volume.get("configMap"):
+            configmap_refs.add(volume["configMap"].get("name"))
+        for source in (volume.get("projected") or {}).get("sources") or []:
+            if source.get("secret"):
+                secret_refs.add(source["secret"].get("name"))
+            if source.get("configMap"):
+                configmap_refs.add(source["configMap"].get("name"))
+    for pull_secret in pod.get("imagePullSecrets") or []:
+        secret_refs.add(pull_secret.get("name") if isinstance(pull_secret, dict) else pull_secret)
+    secret_refs.discard(None)
+    configmap_refs.discard(None)
+    assert not (secret_refs & normal_secrets), f"{hook['metadata']['name']} references chart-created Secret(s) {sorted(secret_refs & normal_secrets)}"
+    assert not (configmap_refs & normal_configmaps), f"{hook['metadata']['name']} references chart-created ConfigMap(s) {sorted(configmap_refs & normal_configmaps)}"
 
 # Ingress/TLS: webhook paths and API on the http port only; metrics not routed.
 ingress = [d for d in docs if d.get("kind") == "Ingress"][0]
@@ -522,6 +590,8 @@ pass "sandbox.initImage registry-only, prefix-only and full-reference forms"
 
 render "$tmp/init-tag-local.yaml" agentarch deploy -n control-plane -f "$local" \
   --set control-plane.enabled=true \
+  --set existingSecret=agentarch-control-plane \
+  --set-json 'devSecrets=null' \
   --set images.registry=registry.example.com \
   --set images.prefix=mirror/agentarch \
   --set sandbox.initImage=busybox:1.36
@@ -548,13 +618,33 @@ elif mode == "argocd":
     assert not any(k.startswith("helm.sh/hook") for k in annotations)
 else:
     assert not any(k.startswith("helm.sh/hook") or k.startswith("argocd.argoproj.io/") for k in annotations)
+pod = job["spec"]["template"]["spec"]
+assert pod.get("serviceAccountName") == "default", pod.get("serviceAccountName")
+assert pod.get("automountServiceAccountToken") is False, pod.get("automountServiceAccountToken")
+normal_secrets = {
+    d["metadata"]["name"]
+    for d in docs
+    if d.get("kind") == "Secret"
+    and "helm.sh/hook" not in ((d.get("metadata", {}).get("annotations") or {}))
+}
+secret_refs = set()
+for container in (pod.get("containers") or []) + (pod.get("initContainers") or []):
+    for env in container.get("env") or []:
+        ref = (env.get("valueFrom") or {}).get("secretKeyRef")
+        if ref and ref.get("name"):
+            secret_refs.add(ref["name"])
+assert not (secret_refs & normal_secrets), f"migrate hook references chart-created Secret(s) {sorted(secret_refs & normal_secrets)}"
+assert "agentarch-control-plane" in secret_refs, secret_refs
 PY
 done
-pass "migration hook modes helm/argocd/flux"
+pass "migration hook modes helm/argocd/flux keep default ServiceAccount, no token and pre-created Secret"
 
 # Local development profile keeps the dev path and the strict egress shape.
 render "$tmp/local.yaml" agentarch deploy -n control-plane -f "$local"
-if ! helm template agentarch deploy -n control-plane -f "$local" --set control-plane.enabled=true | python3 scripts/check_egress_policy.py >/dev/null; then
+if ! helm template agentarch deploy -n control-plane -f "$local" \
+  --set control-plane.enabled=true \
+  --set existingSecret=agentarch-control-plane \
+  --set-json 'devSecrets=null' | python3 scripts/check_egress_policy.py >/dev/null; then
   fail "local egress policy check failed"
 fi
 python3 - "$tmp/local.yaml" <<'PY'
@@ -571,7 +661,50 @@ assert any(d.get("kind") == "Secret" and d.get("metadata", {}).get("name") == "a
 PY
 pass "local development profile keeps bundled services and egress policy shape"
 
+# Local in-cluster control plane uses a pre-created Secret (the one
+# scripts/dev/bootstrap-secrets.sh creates) so its migration hook has all
+# required keys before the release renders.
+render "$tmp/local-incluster.yaml" agentarch deploy -n control-plane -f "$local" \
+  --set control-plane.enabled=true \
+  --set existingSecret=agentarch-control-plane \
+  --set-json 'devSecrets=null'
+python3 - "$tmp/local-incluster.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+def named(kind, name):
+    for d in docs:
+        if d.get("kind") == kind and d.get("metadata", {}).get("name") == name:
+            return d
+    raise AssertionError(f"missing {kind}/{name}")
+assert named("Deployment", "agentarch-control-plane")
+job = named("Job", "agentarch-control-plane-migrate")
+assert job["metadata"]["annotations"]["helm.sh/hook"] == "pre-install,pre-upgrade"
+pod = job["spec"]["template"]["spec"]
+assert pod.get("serviceAccountName") == "default"
+assert pod.get("automountServiceAccountToken") is False
+assert not any(d.get("kind") == "Secret" and d.get("metadata", {}).get("name") == "agentarch-control-plane" for d in docs), "existingSecret must not also be rendered as a chart-managed Secret"
+ref = pod["containers"][0]["env"][0]["valueFrom"]["secretKeyRef"]
+assert ref["name"] == "agentarch-control-plane" and ref["key"] == "migrationDatabaseUrl", ref
+PY
+pass "local in-cluster render uses a pre-created Secret and safe migration hook"
+
+render "$tmp/local-migrate-disabled.yaml" agentarch deploy -n control-plane -f "$local" \
+  --set control-plane.enabled=true \
+  --set database.migrate.enabled=false
+python3 - "$tmp/local-migrate-disabled.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+assert not any(d.get("kind") == "Job" and d.get("metadata", {}).get("name") == "agentarch-control-plane-migrate" for d in docs), "database.migrate.enabled=false must not render the migrate Job"
+assert any(d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "agentarch-control-plane" for d in docs)
+PY
+pass "local in-cluster render with database.migrate.enabled=false omits the migrate Job"
+
 # Fail-fast cases.
+for mode in helm argocd flux; do
+  expect_fail_local "local chart-managed devSecrets with $mode migration hook" \
+    --set control-plane.enabled=true --set database.migrate.hookMode="$mode"
+  grep -q 'database.migrate.enabled requires existingSecret' "$tmp/unexpected.err" || fail "local migration failure message is not actionable ($mode)"
+done
 expect_fail "production without existingSecret" --set existingSecret=
 expect_fail "production devSecrets" --set devSecrets.someKey=value
 expect_fail "production dev auth" --set auth.mode=dev

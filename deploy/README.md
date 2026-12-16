@@ -44,54 +44,43 @@ Use `deploy/` (or the published OCI chart) for every install.
    control-plane image (`ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`,
    tag `0.2.0`, built from `dda4e17`); keep that digest unless you build or
    mirror your own image.
-3. Install or upgrade in one pass. Prefer the immutable OCI chart digest:
-
-```sh
-helm upgrade --install agentarch \
-  oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154 \
-  --namespace agentarch --create-namespace \
-  -f values-production.yaml
-```
-
-The same chart version `0.2.0` can be selected by tag, though a digest does
-not change if a tag is ever overwritten:
-
-```sh
-helm upgrade --install agentarch \
-  oci://ghcr.io/agentarchdev/charts/agentarch \
-  --version 0.2.0 \
-  --namespace agentarch --create-namespace \
-  -f values-production.yaml
-```
-
-For a chart checkout, replace the OCI reference with `deploy`:
+3. Install or upgrade in one pass. **Chart `0.2.1` has not been published
+   yet.** The published `0.2.0` chart predates the migration-hook fix and is
+   not safe for fresh production installs. Until `0.2.1` is published from
+   merged `main`, install from the chart checkout:
 
 ```sh
 helm upgrade --install agentarch deploy \
   --namespace agentarch --create-namespace \
-  -f deploy/values-production.example.yaml
+  -f values-production.yaml
 ```
 
-The same command works for a local chart after editing the example. No
-Makefile targets, host-run processes, tunnel or out-of-band Gateway API steps
-are needed for a production install. `NOTES.txt` prints the resulting endpoints
-and the Secret key names needed for enabled features, never their values.
+After `0.2.1` publication, use its immutable OCI digest recorded in
+[Published artifacts](#published-artifacts) (do not use the `0.2.0` chart for
+a fresh install). The same checkout command works for a local chart after
+editing the example. No Makefile targets, host-run processes, tunnel or
+out-of-band Gateway API steps are needed for a production install. `NOTES.txt`
+prints the resulting endpoints and the Secret key names needed for enabled
+features, never their values.
 
 ### Published artifacts
 
 | Artifact | Published reference | Source |
 | --- | --- | --- |
-| Chart OCI `agentarch` 0.2.0 | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154` (tag `0.2.0`) | `publish-chart.yml` run [49830093857](https://github.com/agentarchdev/agentarch/actions/runs/49830093857) on `dda4e17` |
+| Chart OCI `agentarch` 0.2.0 (published, superseded; not safe for fresh installs) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154` (tag `0.2.0`) | `publish-chart.yml` run [49830093857](https://github.com/agentarchdev/agentarch/actions/runs/49830093857) on `dda4e17`; predates the migration-hook fix |
+| Chart OCI `agentarch` 0.2.1 (pending publication) | Digest and tag will be recorded after `publish-chart.yml` runs from merged `main` | `deploy/Chart.yaml` version `0.2.1` |
 | Control-plane image 0.2.0 | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c` (tag `0.2.0`) | `control-plane-image.yml` run [49830086757](https://github.com/agentarchdev/agentarch/actions/runs/49830086757) on `dda4e17`; verified `linux/amd64` + `linux/arm64`, user `nonroot:nonroot`, entrypoint `/control-plane` |
 
 The published control-plane image is public and pulls anonymously from GHCR;
 `helm pull oci://ghcr.io/agentarchdev/charts/agentarch --version 0.2.0` also
-succeeds anonymously. The chart is installed by digest above; the image digest
-is pinned in `values-production.example.yaml`. Both are built from the merged
-`main` commit `dda4e17`. The chart package's bundled example snapshot was
-taken at publication time; use the pinned example from the repository at the
-release commit (or set `control-plane.image.digest` explicitly in your own
-values file).
+succeeds anonymously, but that chart predates the migration-hook fix and must
+not be used for fresh installs. The image digest is pinned in
+`values-production.example.yaml`. The chart `0.2.1` source will be published
+from merged `main` and this table updated with its digest before installation
+by digest is recommended. The example snapshot was taken at the `0.2.0`
+publication time; use the pinned example from the repository at the release
+commit (or set `control-plane.image.digest` explicitly in your own values
+file).
 
 ## Secret contract
 
@@ -214,12 +203,26 @@ images are digest-pinned in the default/examples. See
 | `database.migrate.command` | `[/migrate]` | Migration command; the chart appends `--runtime-role <role>`. |
 | `database.migrate.resources` | requests/limits | Migration Job resource requests/limits. |
 
-The migration Job runs with `MIGRATION_DATABASE_URL` from the existing Secret,
-does not mount the control-plane ServiceAccount token, and applies the
-runtime-role grants (including the durable run/key store schema) via `/migrate`.
+The migration Job runs with `MIGRATION_DATABASE_URL` from the existing Secret
+and applies the runtime-role grants (including the durable run/key store
+schema) via `/migrate`. It runs as the namespace `default` ServiceAccount with
+`automountServiceAccountToken: false`: a Helm pre-install hook runs before the
+chart creates the control-plane ServiceAccount, and the migration needs no
+Kubernetes API access.
 It never creates the role or database itself. With `flux`, ensure the Job runs
 before rolling the control-plane Deployment (for example via HelmRelease
 `dependsOn` or a sync wave); the Job is idempotent and has bounded backoff.
+
+Because `helm` and `argocd` migration hooks run before regular chart resources
+exist, and the chart-managed development Secret carries only `devSecrets` keys
+(no `databaseUrl`/`migrationDatabaseUrl`), validation rejects
+`database.migrate.enabled=true` with `control-plane.enabled=true` whenever
+`existingSecret` is empty. Point `existingSecret` at a pre-created Secret with
+`migrationDatabaseUrl`, or set `database.migrate.enabled=false` and run the
+migration out of band. The local host-run profile keeps
+`control-plane.enabled=false`; a local in-cluster render must use the Secret
+created by `scripts/dev/bootstrap-secrets.sh` as `existingSecret` and empty
+`devSecrets`.
 
 ### Temporal
 
@@ -391,7 +394,7 @@ raw-body, header and body-limit contract at their own edge.
 | `control-plane.containerPort` | `8080` | API/worker HTTP port (`PORT`). |
 | `control-plane.metricsAddr` | `:9090` | `METRICS_ADDR`; empty disables the metrics port/Service entry. |
 | `control-plane.metricsPort` | `9090` | Metrics container/Service port. |
-| `control-plane.serviceAccount.create` / `name` / `annotations` | `true` / `""` / `{}` | Control-plane ServiceAccount (used by API, worker, migration and factory sync). |
+| `control-plane.serviceAccount.create` / `name` / `annotations` | `true` / `""` / `{}` | Control-plane ServiceAccount (used by API, worker and factory sync; the pre-install migration Job uses the namespace `default` account without a token so it can run before this account exists). |
 | `control-plane.resources` | requests/limits | API resource requests/limits. |
 | `control-plane.probes` | see above | Readiness `/readyz`, liveness `/healthz`. |
 | `control-plane.podDisruptionBudget.enabled` / `minAvailable` | `true` / `1` | API PDB when API replicas > 1; worker PDB when worker replicas > 1. |
@@ -503,6 +506,38 @@ enabled) and the bundled egress proxy `/healthz`. Tests read no Secret and print
 no Secret material. They verify reachability, not external service health
 beyond what `/readyz` reports.
 
+For a cluster-level check of the production profile, run the isolated
+production-core install acceptance (it creates its own external fixtures,
+disposable database/role, Temporal namespace and pre-created Secret, then
+removes them):
+
+```sh
+bash scripts/acceptance/prod-core-install.sh   # or make acceptance-production
+```
+
+It proves single-pass `helm upgrade --install` with the migration hook,
+`helm test` and NOTES without secret values, OIDC rejection/attribution and
+approval identity, the run lifecycle and key revocation, control-plane rollout
+persistence (reads, cancel, approval, revoke, idempotent replay and 409),
+two API replicas with a separate worker, external NetworkPolicy connectivity
+with default-deny, CA trust and cleanup. Set
+`PROD_ACCEPT_CHART='oci://ghcr.io/...@sha256:...'` to test a published chart
+artifact instead of the `deploy` checkout. The transcript is written to
+`ledger/evidence/production-core-install-<timestamp>.md` and contains no
+secret values.
+
+Prerequisites and limits: run it on the local Colima k3s cluster after the
+shared stack is installed (it uses the `control-plane` Postgres pod, existing
+agent-sandbox CRDs/controller, and Temporal, and requires a Docker daemon plus
+a `docker://` k3s node runtime to build and load its fixture image). The OIDC
+issuer, LiteLLM-compatible management API, OpenAI-compatible gateway and
+OTLP/HTTP receiver are in-memory fixtures; the receiver counts requests and
+bytes and does not parse spans. No real IdP, LiteLLM, gateway or OTLP backend
+is exercised, Temporal TLS/mTLS/API-key is not exercised, and the rollout
+check is a Kubernetes `rollout restart`, not node failure. The accepted PR #103
+lease-pause residual race remains documented in `docs/run-api.md` and
+`docs/upgrade.md`.
+
 ## Registry and air-gap
 
 Platform-owned images are digest-pinned in `values.yaml` /
@@ -511,7 +546,7 @@ Platform-owned images are digest-pinned in `values.yaml` /
 | Image | Reference / source |
 | --- | --- |
 | control-plane | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c` (v0.2.0, built by `control-plane-image.yml` from `dda4e17`, run `49830086757`) |
-| chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154` (0.2.0, built by `publish-chart.yml` from `dda4e17`, run `49830093857`) |
+| chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154` (0.2.0, built by `publish-chart.yml` from `dda4e17`, run `49830093857`; superseded and not safe for fresh installs, `0.2.1` publication pending) |
 | factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7` (v0.3.1, built by `publish-factoryctl.yml` from `df13140`; `/migrate` embeds migrations 0001–0004) |
 | egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d` — built by `egress-proxy-image.yml` |
 | git-sync | `registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0` |
@@ -586,8 +621,10 @@ prefer digests for production.
   `nonroot`, entrypoint `/control-plane`) is published by
   `.github/workflows/control-plane-image.yml` and pinned by digest in
   `values-production.example.yaml`; the `agentarch` chart `0.2.0` is published
-  as an OCI artifact by `.github/workflows/publish-chart.yml` and can be
-  installed by digest. What remains instance-specific: the pre-created Secret
+  as an OCI artifact by `.github/workflows/publish-chart.yml` but predates the
+  migration-hook fix and must not be used for fresh installs. Chart `0.2.1`
+  source is in this tree and awaits publication from merged `main`. What
+  remains instance-specific: the pre-created Secret
   contents, external PostgreSQL/Temporal/LiteLLM/gateway/OTLP endpoints and
   credentials, OIDC issuer/audience, run egress CIDRs/hostnames, private-registry
   mirror and pull secrets, TLS certificate/Secret, factory Git repository and

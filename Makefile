@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -92,7 +92,10 @@ helm-lint: helm-deps
 helm-template: helm-deps
 	@set -e; prod=$$(mktemp); local=$$(mktemp); trap 'rm -f "$$prod" "$$local"' EXIT; \
 	helm template agentarch deploy -n agentarch -f deploy/values-production.example.yaml > "$$prod"; \
-	helm template agentarch deploy -n control-plane -f deploy/values-local.yaml --set control-plane.enabled=true > "$$local"; \
+	helm template agentarch deploy -n control-plane -f deploy/values-local.yaml \
+		--set control-plane.enabled=true \
+		--set existingSecret=agentarch-control-plane \
+		--set-json 'devSecrets=null' > "$$local"; \
 	helm template agentarch deploy \
 		-f deploy/values-production.example.yaml \
 		--set control-plane.factory.git.repositories.acceptance=agentarchdev/agentarch \
@@ -108,6 +111,8 @@ helm-template: helm-deps
 	grep -q 'AGENTARCH_CLAIMS_PRIVATE_KEY_FILE' "$$prod"; \
 	! grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$prod"; \
 	grep -q 'helm.sh/hook": pre-install,pre-upgrade' "$$prod"; \
+	grep -q 'serviceAccountName: default' "$$prod"; \
+	grep -q 'automountServiceAccountToken: false' "$$prod"; \
 	grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7' "$$prod"; \
 	grep -q 'readinessProbe' "$$prod"; \
 	grep -q 'path: /readyz' "$$prod"; \
@@ -115,6 +120,8 @@ helm-template: helm-deps
 	grep -q 'GITHUB_BOARD_LOGINS: "agentarch-board"' "$$local"; \
 	grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$local"; \
 	grep -q 'image: "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"' "$$local"; \
+	grep -q 'serviceAccountName: default' "$$local"; \
+	grep -q 'automountServiceAccountToken: false' "$$local"; \
 	grep -q 'name: agentarch-otel-collector' "$$local"; \
 	grep -q 'kind: SandboxTemplate' "$$local"
 
@@ -134,6 +141,8 @@ chart-render-matrix: helm-deps
 egress-policy: helm-deps
 	helm template agentarch deploy -n control-plane -f deploy/values-local.yaml \
 		--set control-plane.enabled=true \
+		--set existingSecret=agentarch-control-plane \
+		--set-json 'devSecrets=null' \
 		| python3 scripts/check_egress_policy.py
 
 check-egress-live:
@@ -181,6 +190,13 @@ telemetry-install: telemetry-prereqs
 # cluster and writes ledger/evidence/acceptance-<timestamp>.md.
 acceptance:
 	bash scripts/acceptance/run-slice.sh
+
+# Production-profile install acceptance in isolated namespaces. It creates its
+# own external fixtures, disposable database/role, Temporal namespace and
+# pre-created Secret, then removes them, and writes
+# ledger/evidence/production-core-install-<timestamp>.md.
+acceptance-production: helm-deps
+	bash scripts/acceptance/prod-core-install.sh
 
 verify: lint test openapi factory-validate helm-lint helm-template chart-render-matrix egress-policy
 

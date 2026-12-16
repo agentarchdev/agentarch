@@ -3687,11 +3687,13 @@ if [ -n "$CHECK_BOUNDS_FILE" ]; then
   exit "$rc"
 fi
 
+git_state="clean"
+if [ -n "$(git -C "$ACCEPT_ROOT" status --porcelain 2>/dev/null || true)" ]; then git_state="dirty working tree"; fi
 {
   printf '# Run API acceptance — %s\n\n' "$ACCEPT_STAMP"
   printf -- '- Host: `%s`\n' "$(hostname)"
   printf -- '- Repo: `%s`\n' "$ACCEPT_ROOT"
-  printf -- '- Git: `%s` (working tree, not committed)\n' "$(git -C "$ACCEPT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  printf -- '- Git: `%s` (%s)\n' "$(git -C "$ACCEPT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)" "$git_state"
   printf -- '- Context: `%s`\n' "$(kubectl config current-context 2>/dev/null || echo unknown)"
   printf -- '- Run: workspace `%s`, project `%s`, spec `%s`, agent `%s`, model `%s`, budget `%s`, timeout `%ss`\n' \
     "$WORKSPACE_ID" "$PROJECT_ID" "$SPEC_ID" "$AGENT" "$MODEL" "$BUDGET_USD" "$RUN_TIMEOUT_SECONDS"

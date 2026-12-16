@@ -194,6 +194,41 @@ observed values, not only PASS. The host process is stopped, the run's Sandbox
 and Secret are deleted, and the test-only factory snapshots are removed on exit
 (set `KEEP_RESOURCES=1` to keep them for debugging).
 
+## Production-profile install acceptance
+
+```sh
+bash scripts/acceptance/prod-core-install.sh   # or make acceptance-production
+```
+
+This is the separate cluster acceptance for the external-only production
+profile. It creates isolated namespaces (`agentarch-prod-accept` and
+`agentarch-prod-accept-fixtures`), builds the fixture binary in
+`scripts/acceptance/prod-core-fixtures/` (OIDC issuer over TLS with a private
+CA, LiteLLM-compatible management API, OpenAI-compatible gateway and an
+OTLP/HTTP receiver that counts requests and bytes without parsing spans), a
+disposable Postgres database and runtime role on the shared Postgres pod, an
+external Temporal namespace and task queue, and a pre-created Secret. It then
+installs the chart reading from `deploy/` (or `PROD_ACCEPT_CHART` when set) in
+one pass, runs the migration hook, `helm test` and NOTES assertions, checks
+OIDC rejection and identity attribution, the run lifecycle and key revocation,
+a rollout restart preserving reads/cancel/approval/revoke/replay, two API
+replicas and the separate worker, external NetworkPolicy connectivity with
+default-deny and CA trust, and cleans up every resource it created. The
+transcript is `ledger/evidence/production-core-install-<timestamp>.md`; it
+records no secret values. `PROD_ACCEPT_KEEP=1` leaves resources in place for
+debugging (the script's `cleanup_all` runs at the start of the next invocation).
+
+Prerequisites and limits: the shared local stack must already be installed
+(the acceptance uses the `control-plane` Postgres pod, existing agent-sandbox
+CRDs/controller and Temporal), and the Docker daemon plus a `docker://` k3s
+node runtime are required to build and load the local fixture image. The OIDC
+issuer, LiteLLM-compatible management API, OpenAI-compatible gateway and
+OTLP/HTTP receiver are in-memory fixtures; no real IdP, LiteLLM, gateway or
+OTLP backend is exercised, the OTLP receiver does not parse spans, Temporal
+TLS/mTLS/API-key is not exercised, and the rollout check is a Kubernetes
+`rollout restart`, not node failure. The accepted PR #103 lease-pause residual
+race remains documented in `docs/run-api.md` and `docs/upgrade.md`.
+
 ## Manual inbound edge
 
 `scripts/dev/inbound-edge.sh` runs the host control plane behind a named
