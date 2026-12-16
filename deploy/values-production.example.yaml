@@ -1,0 +1,246 @@
+# ==============================================================================
+# AgentArch production-core values example
+# ==============================================================================
+# Copy this file to values-production.yaml, replace every example endpoint,
+# Secret name, host, CIDR and digest with your environment's values, then run:
+#
+#   helm upgrade --install agentarch oci://ghcr.io/agentarchdev/charts/agentarch \
+#     --version <chart-version> \
+#     --namespace agentarch --create-namespace \
+#     -f values-production.yaml
+#
+# Pre-create the Secret named by existingSecret (or sync it with External
+# Secrets) in the same namespace. Required keys:
+#   databaseUrl, migrationDatabaseUrl, litellmMasterKey, internalToken,
+#   claimsPrivateKey
+# Optional keys depending on configured features:
+#   githubWebhookSecret, githubPullWebhookSecret, temporalApiKey,
+#   temporalTlsCa (TLS), temporalTlsCert/temporalTlsKey (mTLS), caBundle
+# No secret values belong in this file. See deploy/README.md for the complete
+# Secret and rotation contract.
+# ==============================================================================
+
+environment: production
+existingSecret: agentarch-control-plane
+
+# Optional private-registry mirror and pull secrets. They apply to every pod
+# and SandboxTemplate.
+images:
+  registry: ""
+  prefix: ""
+  pullSecrets: []
+  # pullSecrets:
+  #   - name: registry-credentials
+
+auth:
+  mode: oidc
+  issuer: https://idp.example.com/realms/acme
+  audience: agentarch
+  jwksURL: ""
+
+database:
+  runtimeRole: agentarch_runtime
+  migrate:
+    enabled: true
+    hookMode: helm
+    backoffLimit: 4
+    activeDeadlineSeconds: 600
+    image:
+      repository: ghcr.io/agentarchdev/agentarch/factoryctl
+      tag: ""
+      digest: sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd
+      pullPolicy: IfNotPresent
+
+temporal:
+  mode: external
+  enabled: false
+  hostPort: temporal.example.com:7233
+  namespace: agentarch
+  taskQueue: agentarch-runs
+  tls:
+    enabled: true
+    serverName: temporal.example.com
+    mtls: false
+    # Secret defaults to existingSecret; keys temporalTlsCa,
+    # temporalTlsCert and temporalTlsKey when mTLS is enabled.
+  apiKey:
+    existingSecret: ""
+    key: temporalApiKey
+
+litellm:
+  mode: external
+  enabled: false
+  url: https://litellm.example.com
+
+gateway:
+  url: https://gateway.example.com/v1
+  runURL: https://gateway.example.com/v1
+  lessonURL: ""
+  lessonModel: deepseek-flash
+
+telemetry:
+  allowUnscrubbed: false
+  # External OTLP endpoint used by the control plane and run pods. To instead
+  # run the bundled scrubbing Collector, keep these as the Collector address
+  # (or leave empty) and set:
+  #   opentelemetry-collector.enabled: true
+  #   telemetry.collector.externalExporter.endpoint: https://otlp.example.com:4318
+  otlpEndpoint: https://otlp.example.com:4318
+  agentOtlpEndpoint: https://otlp.example.com:4318
+  debugExporter: false
+  tempo:
+    enabled: false
+
+caBundle:
+  # Enable for a private CA. Mounts the source key at
+  # /etc/agentarch/ca/ca-bundle.crt and sets SSL_CERT_FILE.
+  enabled: false
+  existingSecret: ""
+  key: caBundle
+
+egressProxy:
+  enabled: true
+  # Empty derives http://<release-fullname>-egress-proxy.<namespace>.svc:8080.
+  url: ""
+  noProxy: >-
+    localhost,127.0.0.1,::1,.svc,.cluster.local,gateway.example.com,otlp.example.com
+  hosts:
+    - github.com
+    - api.github.com
+    - codeload.github.com
+    - objects.githubusercontent.com
+    - proxy.golang.org
+    - sum.golang.org
+  replicas: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  topologySpread:
+    enabled: true
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+  # To use an operator-run CONNECT proxy instead of the bundled proxy, set
+  # egressProxy.enabled=false, external.enabled=true and the URL/CIDR below.
+  external:
+    enabled: false
+    url: ""
+    cidrs: []
+    ports: []
+
+# Default-deny for run pods with explicit external endpoint rules. NetworkPolicy
+# cannot match DNS names: list the resolved address ranges/namespace selectors
+# for the external model gateway, OTLP endpoint and (if external) egress proxy.
+networkPolicy:
+  enabled: true
+  gatewayNamespace: ""
+  external:
+    gateway:
+      cidrs:
+        - 203.0.113.10/32
+      ports:
+        - 443
+    collector:
+      cidrs:
+        - 203.0.113.20/32
+      ports:
+        - 4318
+    proxy:
+      cidrs: []
+      ports: []
+
+ingress:
+  enabled: true
+  className: nginx
+  host: agentarch.example.com
+  annotations:
+    # Keep the API/webhook edge contract: raw bodies, 1 MiB cap, headers passed
+    # through unchanged, and TLS termination at the edge. The metrics port is
+    # never exposed by this Ingress.
+    nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+  tls:
+    enabled: true
+    secretName: agentarch-tls
+
+sandbox:
+  enabled: true
+  templateName: agent-run
+  initImage: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+  image:
+    repository: busybox
+    tag: "1.36"
+    digest: sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    pullPolicy: IfNotPresent
+
+tests:
+  image:
+    repository: busybox
+    tag: "1.36"
+    digest: sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    pullPolicy: IfNotPresent
+
+control-plane:
+  enabled: true
+  replicaCount: 2
+  workflowWorker: false
+  worker:
+    enabled: true
+    replicaCount: 1
+  image:
+    repository: ghcr.io/agentarchdev/agentarch/control-plane
+    tag: "0.1.0"
+    # Replace with the digest published by the control-plane-image workflow.
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  topologySpread:
+    enabled: true
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+  factory:
+    workspaces:
+      - platform
+    allowedImageRegistries:
+      - ghcr.io
+    mcpAllowedHosts: []
+    git:
+      repositories:
+        platform: acme/platform
+    gitSync:
+      enabled: true
+      repository: https://github.com/acme/agentarch-config.git
+      revision: main
+      existingSecret: agentarch-factory-git
+      usernameKey: username
+      passwordKey: password
+    syncJob:
+      enabled: false
+  githubBoardLogins: ""
+  grafanaURL: ""
+
+agent-sandbox:
+  enabled: true
+  image:
+    repository: registry.k8s.io/agent-sandbox/agent-sandbox-controller
+    tag: v1.0.14
+    digest: sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3
+
+# Bundled add-ons stay disabled in production.
+agentgateway-crds:
+  enabled: false
+agentgateway:
+  enabled: false
+tempo:
+  enabled: false
+opentelemetry-collector:
+  enabled: false

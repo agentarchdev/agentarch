@@ -1,38 +1,24 @@
 {{- /*
-The egress proxy: the only internet path a run pod has.
+The bundled egress proxy: the only internet path a run pod has.
 
-The run NetworkPolicy (networkpolicy.yaml) admits the proxy and nothing else
-public. This Deployment forwards only the hosts in its mounted allow-list and
-refuses every other host with a 403 that names it. The proxy is a byte tunnel
-for CONNECT, so it never sees a token or a request body in the clear.
+The run NetworkPolicy admits the proxy and nothing else public. This
+Deployment forwards only the hosts in its mounted allow-list and refuses every
+other host with a 403 that names it. The proxy is a byte tunnel for CONNECT, so
+it never sees a token or a request body in the clear.
 
 Its own policy is the one object that reaches the internet; it excludes every
-private range and the link-local metadata address. The run pods cannot use that
+private range and the link-local metadata address. Run pods cannot use that
 path except through the proxy's host check.
+
+Set egressProxy.enabled=false and egressProxy.external.enabled=true to use an
+operator-run CONNECT proxy instead; then this proxy's objects are not rendered
+and the run NetworkPolicy uses networkPolicy.external.proxy.
 */ -}}
 {{- $proxy := .Values.egressProxy | default dict }}
-{{- $global := .Values.global | default dict }}
-{{- $globalProxy := $global.egressProxy | default dict }}
-{{- $enabled := $proxy.enabled | default false }}
-{{- $url := $globalProxy.url | default "" }}
-{{- if ne $enabled (not (empty $url)) }}
-{{- fail "egressProxy.enabled and global.egressProxy.url disagree: enable the proxy when run pods receive its URL, and set an empty url when it is disabled" }}
-{{- end }}
-{{- if $enabled }}
-{{- if not $proxy.hosts }}
-{{- fail "egressProxy.hosts must name at least one host when the proxy is enabled" }}
-{{- end }}
-{{- range $proxy.hosts }}
-{{- if or (contains "*" .) (contains "/" .) (contains ":" .) (contains " " .) }}
-{{- fail (printf "egressProxy.hosts entry %q is not a bare hostname" .) }}
-{{- end }}
-{{- end }}
+{{- if $proxy.enabled }}
+{{- $port := dig "service" "port" 8080 $proxy }}
 {{- $image := $proxy.image | default dict }}
-{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" (toString $image.digest)) }}
-{{- fail "egressProxy.image.digest must be a pinned sha256 digest" }}
-{{- end }}
-{{- $namespace := $global.namespace | default .Release.Namespace }}
-{{- $port := $proxy.service.port | default 8080 }}
+{{- $replicas := $proxy.replicas | default 2 }}
 {{- $np := .Values.networkPolicy | default dict }}
 {{- $dnsNamespace := $np.dnsNamespace | default "kube-system" }}
 {{- $publicPorts := $np.proxyPublicPorts | default (list 80 443) }}
@@ -41,9 +27,10 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ .Release.Name }}-egress-proxy
-  namespace: {{ $namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/part-of: agentarch
 data:
   hosts.txt: |
@@ -57,12 +44,14 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-egress-proxy
-  namespace: {{ $namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/part-of: agentarch
 spec:
-  replicas: {{ $proxy.replicas | default 2 }}
+  replicas: {{ $replicas }}
+  revisionHistoryLimit: 10
   selector:
     matchLabels:
       app.kubernetes.io/name: agentarch-egress-proxy
@@ -70,9 +59,9 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: agentarch-egress-proxy
+        app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/part-of: agentarch
       annotations:
-        # Roll the pods when the allow-list changes.
         checksum/hosts: {{ join "," $proxy.hosts | sha256sum }}
     spec:
       automountServiceAccountToken: false
@@ -83,9 +72,13 @@ spec:
         runAsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
+      {{- if include "agentarch.hasPullSecrets" . }}
+      imagePullSecrets:
+        {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+      {{- end }}
       containers:
         - name: proxy
-          image: "{{ $image.repository }}@{{ $image.digest }}"
+          image: {{ include "agentarch.egressProxyImage" . | quote }}
           imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
           env:
             - name: EGRESS_PROXY_LISTEN
@@ -111,25 +104,38 @@ spec:
               mountPath: /etc/egress-proxy
               readOnly: true
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-                - ALL
+            {{- include "agentarch.containerSecurity" . | nindent 12 }}
           resources:
             {{- toYaml ($proxy.resources | default dict) | nindent 12 }}
       volumes:
         - name: hosts
           configMap:
             name: {{ .Release.Name }}-egress-proxy
+      {{- if ($proxy.topologySpread | default dict).enabled }}
+      topologySpreadConstraints:
+        {{- include "agentarch.topologySpread" (dict "ts" $proxy.topologySpread "labels" (dict "app.kubernetes.io/name" "agentarch-egress-proxy" "app.kubernetes.io/instance" .Release.Name)) | nindent 8 }}
+      {{- end }}
+      {{- with $proxy.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $proxy.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $proxy.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ .Release.Name }}-egress-proxy
-  namespace: {{ $namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/part-of: agentarch
 spec:
   selector:
@@ -139,13 +145,32 @@ spec:
       port: {{ $port }}
       targetPort: proxy
 ---
+{{- $pdb := $proxy.podDisruptionBudget | default dict }}
+{{- if and $pdb.enabled (gt (int $replicas) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-egress-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/part-of: agentarch
+spec:
+  minAvailable: {{ ternary $pdb.minAvailable 1 (hasKey $pdb "minAvailable") }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentarch-egress-proxy
+---
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ .Release.Name }}-egress-proxy
-  namespace: {{ $namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/part-of: agentarch
 spec:
   podSelector:
@@ -154,7 +179,7 @@ spec:
   policyTypes:
     - Ingress
     - Egress
-  # Only a run pod may use the proxy. Nothing else in the cluster can borrow
+  # Only run pods may use the proxy. Nothing else in the cluster can borrow
   # its internet path.
   ingress:
     - from:
@@ -165,7 +190,6 @@ spec:
         - protocol: TCP
           port: {{ $port }}
   egress:
-    # Resolve the requested host before connecting to it.
     - to:
         - namespaceSelector:
             matchLabels:

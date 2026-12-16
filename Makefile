@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -81,30 +81,59 @@ helm-deps:
 		:; \
 	fi
 
+# Production defaults intentionally refuse to render without an existing
+# Secret, an external Temporal/LiteLLM/gateway/OTLP endpoint and digest-pinned
+# images. Lint both supported profiles rather than the bare defaults, which
+# are covered as a fail-fast case by chart-render-matrix.
 helm-lint: helm-deps
-	helm lint deploy
+	helm lint deploy -f deploy/values-production.example.yaml
+	helm lint deploy -f deploy/values-local.yaml
 
 helm-template: helm-deps
-	helm template agentarch deploy > /dev/null
-	@helm template agentarch deploy \
+	@set -e; prod=$$(mktemp); local=$$(mktemp); trap 'rm -f "$$prod" "$$local"' EXIT; \
+	helm template agentarch deploy -n agentarch -f deploy/values-production.example.yaml > "$$prod"; \
+	helm template agentarch deploy -n control-plane -f deploy/values-local.yaml --set control-plane.enabled=true > "$$local"; \
+	helm template agentarch deploy \
+		-f deploy/values-production.example.yaml \
 		--set control-plane.factory.git.repositories.acceptance=agentarchdev/agentarch \
-		| grep -q 'GIT_REPOSITORIES: "acceptance=agentarchdev/agentarch"'
-	@helm template agentarch deploy | grep -q 'GITHUB_PULL_WEBHOOK_SECRET'
-	@helm template agentarch deploy | grep -q 'githubPullWebhookSecret'
-	@helm template agentarch deploy | grep -q 'GITHUB_BOARD_LOGINS: "agentarch-board"'
-	@helm template agentarch deploy | grep -q 'name: DATABASE_URL'
-	@helm template agentarch deploy | grep -q 'key: databaseUrl'
-	@helm template agentarch deploy | grep -q 'name: MIGRATION_DATABASE_URL'
-	@helm template agentarch deploy | grep -q 'key: migrationDatabaseUrl'
-	@helm template agentarch deploy | grep -q 'helm.sh/hook": pre-install,pre-upgrade'
-	@helm template agentarch deploy | grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0'
+		| grep -q 'acceptance=agentarchdev/agentarch'; \
+	grep -q 'GITHUB_PULL_WEBHOOK_SECRET' "$$prod"; \
+	grep -q 'githubPullWebhookSecret' "$$prod"; \
+	grep -q 'name: DATABASE_URL' "$$prod"; \
+	grep -q 'key: databaseUrl' "$$prod"; \
+	grep -q 'name: MIGRATION_DATABASE_URL' "$$prod"; \
+	grep -q 'key: migrationDatabaseUrl' "$$prod"; \
+	grep -q 'AGENTARCH_ENV: "production"' "$$prod"; \
+	grep -q 'AUTH_MODE: "oidc"' "$$prod"; \
+	grep -q 'AGENTARCH_CLAIMS_PRIVATE_KEY_FILE' "$$prod"; \
+	! grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$prod"; \
+	grep -q 'helm.sh/hook": pre-install,pre-upgrade' "$$prod"; \
+	grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl@sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd' "$$prod"; \
+	grep -q 'readinessProbe' "$$prod"; \
+	grep -q 'path: /readyz' "$$prod"; \
+	grep -q 'path: /healthz' "$$prod"; \
+	grep -q 'GITHUB_BOARD_LOGINS: "agentarch-board"' "$$local"; \
+	grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$local"; \
+	grep -q 'image: "ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0"' "$$local"; \
+	grep -q 'name: agentarch-otel-collector' "$$local"; \
+	grep -q 'kind: SandboxTemplate' "$$local"
+
+# The cross-field contract lives in deploy/templates/_validate.tpl and
+# deploy/values.schema.json. The matrix lints both supported profiles, renders
+# feature combinations (CA bundle, Temporal mTLS, external Collector exporter,
+# registry mirroring, external proxy, migration hook modes) and asserts the
+# production defaults fail fast for each missing requirement.
+chart-render-matrix: helm-deps
+	./scripts/chart-render-matrix.sh
 
 # The run pod's egress boundary is a platform control, so it is checked against
-# the rendered chart rather than trusted to review. The policy and proxy are on
-# by default; assert the default render, because that is what an install gets.
-# `check-egress-live` is the cluster-only companion (the live effective state).
+# the rendered chart rather than trusted to review. The strict gateway and
+# collector namespaces come from the local dev profile, which is the profile
+# the egress proof installs; production uses configurable destinations covered
+# by chart-render-matrix. `check-egress-live` is the cluster-only companion.
 egress-policy: helm-deps
-	helm template agentarch deploy \
+	helm template agentarch deploy -n control-plane -f deploy/values-local.yaml \
+		--set control-plane.enabled=true \
 		| python3 scripts/check_egress_policy.py
 
 check-egress-live:
@@ -153,7 +182,7 @@ telemetry-install: telemetry-prereqs
 acceptance:
 	bash scripts/acceptance/run-slice.sh
 
-verify: lint test openapi factory-validate helm-lint helm-template egress-policy
+verify: lint test openapi factory-validate helm-lint helm-template chart-render-matrix egress-policy
 
 # ==============================================================================
 # Observability is optional and local. `make verify` never resolves or lints

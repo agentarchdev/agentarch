@@ -1,0 +1,97 @@
+{{- if and (index .Values "control-plane").enabled (ne (toString (.Values.database.migrate.enabled | default true)) "false") }}
+{{- $db := .Values.database | default dict }}
+{{- $migrate := $db.migrate | default dict }}
+{{- $hookMode := $migrate.hookMode | default "helm" }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "agentarch.controlPlaneName" . }}-migrate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentarch.labels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    {{- if eq $hookMode "helm" }}
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": {{ $migrate.hookWeight | default -5 | quote }}
+    "helm.sh/hook-delete-policy": {{ $migrate.hookDeletePolicy | default "before-hook-creation" | quote }}
+    {{- else if eq $hookMode "argocd" }}
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: {{ $migrate.hookWeight | default -5 | quote }}
+    {{- end }}
+spec:
+  backoffLimit: {{ $migrate.backoffLimit | default 4 }}
+  activeDeadlineSeconds: {{ $migrate.activeDeadlineSeconds | default 600 }}
+  {{- if $migrate.ttlSecondsAfterFinished }}
+  ttlSecondsAfterFinished: {{ $migrate.ttlSecondsAfterFinished }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+        app.kubernetes.io/part-of: agentarch
+    spec:
+      serviceAccountName: {{ include "agentarch.controlPlaneServiceAccountName" . }}
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      enableServiceLinks: false
+      securityContext:
+        {{- include "agentarch.controlPlanePodSecurity" . | nindent 8 }}
+      {{- if include "agentarch.hasPullSecrets" . }}
+      imagePullSecrets:
+        {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: {{ include "agentarch.migrateImage" . | quote }}
+          imagePullPolicy: {{ ($migrate.image | default dict).pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- include "agentarch.containerSecurity" . | nindent 12 }}
+          command:
+            {{- toYaml ($migrate.command | default (list "/migrate")) | nindent 12 }}
+          args:
+            - --runtime-role
+            - {{ $db.runtimeRole | default "agentarch_runtime" | quote }}
+          env:
+            - name: MIGRATION_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agentarch.secretName" . | quote }}
+                  key: migrationDatabaseUrl
+            {{- if .Values.caBundle.enabled }}
+            - name: SSL_CERT_FILE
+              value: /etc/agentarch/ca/ca-bundle.crt
+            - name: SSL_CERT_DIR
+              value: /etc/agentarch/ca
+            {{- end }}
+          {{- if .Values.caBundle.enabled }}
+          volumeMounts:
+            - name: ca-bundle
+              mountPath: /etc/agentarch/ca
+              readOnly: true
+          {{- end }}
+          resources:
+            {{- toYaml ($migrate.resources | default dict) | nindent 12 }}
+      {{- if .Values.caBundle.enabled }}
+      volumes:
+        {{- $ca := .Values.caBundle | default dict }}
+        - name: ca-bundle
+          {{- if $ca.configMap }}
+          configMap:
+            name: {{ $ca.configMap | quote }}
+            items:
+              - key: {{ $ca.key | quote }}
+                path: ca-bundle.crt
+          {{- else }}
+          secret:
+            secretName: {{ include "agentarch.caSecretName" . | quote }}
+            items:
+              - key: {{ $ca.key | quote }}
+                path: ca-bundle.crt
+          {{- end }}
+      {{- end }}
+{{- end }}

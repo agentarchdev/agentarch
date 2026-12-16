@@ -6,13 +6,14 @@ spec.podTemplate into every Sandbox it creates, then adds the per-run Secret
 env, the telemetry attributes, and the shutdown time. Keep this template free
 of credentials and of any per-run value; only the adapter may inject those.
 
-The template is Unmanaged for NetworkPolicy: the chart's own policy is the
-only one that selects a run pod, so the controller cannot add a permissive
-default beside it.
+The template is Unmanaged for NetworkPolicy: the chart's own policy is the only
+one that selects a run pod, so the controller cannot add a permissive default
+beside it. Image digests, registry mirroring, pull secrets and the optional
+private CA bundle are rendered here and inherited by every Sandbox pod.
 
-Phase 6 (agentgateway and the OTel Collector) must not edit this file. Phase 7
-changed the runner to make one instrumented call; the adapter still owns every
-per-run value it injects, including OTEL_EXPORTER_OTLP_ENDPOINT.
+The runner is the instrumented stub kept from Phase 7; its two wget calls pass
+-Y off because busybox wget ignores NO_PROXY and must not send in-cluster calls
+through the egress proxy.
 */ -}}
 {{- $sandbox := .Values.sandbox | default dict }}
 {{- $image := $sandbox.image | default dict }}
@@ -21,9 +22,10 @@ apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
 metadata:
   name: {{ $sandbox.templateName | default "agent-run" }}
-  namespace: {{ .Values.global.namespace | default .Release.Namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentarch-run
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/part-of: agentarch
 spec:
   # The platform owns the run pod's NetworkPolicy. The controller's Managed
@@ -48,10 +50,21 @@ spec:
         runAsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
+      {{- if include "agentarch.hasPullSecrets" . }}
+      imagePullSecrets:
+        {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+      {{- end }}
       containers:
         - name: agent
-          image: "{{ $image.repository | default "busybox" }}:{{ $image.tag | default "1.36" }}"
+          image: {{ include "agentarch.sandboxRunnerImage" . | quote }}
           imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
+          {{- if .Values.caBundle.enabled }}
+          env:
+            - name: SSL_CERT_FILE
+              value: /etc/agentarch/ca/ca-bundle.crt
+            - name: SSL_CERT_DIR
+              value: /etc/agentarch/ca
+          {{- end }}
           # The runner is a shell: one real chat completion through the
           # gateway with only the mounted virtual key, one OTLP span for that
           # call, then a tail sleep so the status walk can observe running.
@@ -143,6 +156,11 @@ spec:
               mountPath: /tmp
             - name: agentarch-home
               mountPath: /home/agent
+            {{- if .Values.caBundle.enabled }}
+            - name: ca-bundle
+              mountPath: /etc/agentarch/ca
+              readOnly: true
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -161,4 +179,21 @@ spec:
           emptyDir: {}
         - name: agentarch-home
           emptyDir: {}
+        {{- if .Values.caBundle.enabled }}
+        {{- $ca := .Values.caBundle | default dict }}
+        - name: ca-bundle
+          {{- if $ca.configMap }}
+          configMap:
+            name: {{ $ca.configMap | quote }}
+            items:
+              - key: {{ $ca.key | quote }}
+                path: ca-bundle.crt
+          {{- else }}
+          secret:
+            secretName: {{ include "agentarch.caSecretName" . | quote }}
+            items:
+              - key: {{ $ca.key | quote }}
+                path: ca-bundle.crt
+          {{- end }}
+        {{- end }}
 {{- end }}

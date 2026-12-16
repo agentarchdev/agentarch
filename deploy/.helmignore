@@ -5,3 +5,7 @@
 # its vendored charts and dashboards in every platform release Secret, which
 # blows past the 1 MiB Secret limit.
 observability/
+
+# Container image build contexts are repository build inputs, not chart files.
+# Keeping them out avoids shipping the Dockerfile in every Helm release Secret.
+images/

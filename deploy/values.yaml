@@ -1,197 +1,227 @@
-# Platform-wide configuration. Subcharts receive the `global` block, so shared
-# settings live there; the top-level `runtime` and `telemetry` keys mirror them
-# as the documented platform contract for umbrella templates added in Phase 1.
-global:
-  namespace: control-plane
-  runtime:
-    mode: sandbox
-  telemetry:
-    allowUnscrubbed: false
-    otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
-  # The run pod's only internet path. The adapter injects this URL as
-  # HTTP_PROXY/HTTPS_PROXY, and NO_PROXY keeps the gateway, the Collector and
-  # other cluster Services off the proxy. The control-plane subchart reads
-  # these through `global`. An empty url disables injection; the umbrella
-  # template fails a render when that disagrees with egressProxy.enabled.
-  egressProxy:
-    url: http://agentarch-egress-proxy.control-plane.svc:8080
-    noProxy: >-
-      localhost,127.0.0.1,::1,.svc,.cluster.local,agentgateway.agentgateway-system.svc,agentarch-otel-collector.control-plane.svc
+# ==============================================================================
+# AgentArch platform chart — production external-only defaults
+# ==============================================================================
+# This chart is the single install interface for AgentArch. The defaults in
+# this file assume a production install backed by external services:
+#
+#   - PostgreSQL (existing Secret keys databaseUrl / migrationDatabaseUrl)
+#   - Temporal (external frontend; TLS/mTLS/API key optional but rendered)
+#   - a LiteLLM-compatible management API (LITELLM_URL + litellmMasterKey)
+#   - an OpenAI-compatible model gateway (GATEWAY_URL / RUN_GATEWAY_URL)
+#   - an OTLP endpoint, or the bundled scrubbing Collector exporting externally
+#   - an OIDC issuer/audience for user authentication
+#
+# Bundled LiteLLM, Temporal, PostgreSQL, Tempo, Gateway API/agentgateway and
+# observability are disabled here and are enabled only by the explicit dev/add-on
+# profile (deploy/values-local.yaml) or a deliberate add-on override.
+#
+# Required production inputs intentionally have no usable defaults. Copy
+# deploy/values-production.example.yaml, fill it in, and install with:
+#
+#   helm upgrade --install agentarch deploy -n agentarch --create-namespace \
+#     -f values-production.yaml
+#
+# Required values are validated by values.schema.json and templates/_validate.tpl
+# before any resource renders.
+# ==============================================================================
 
-runtime:
-  # sandbox | kagent. kagent requires Kubernetes 1.37+ (ADR-008).
-  mode: sandbox
+# Rendered to AGENTARCH_ENV. Production fails closed on "production": OIDC auth,
+# a pre-created Secret, external services and digest-pinned images are required.
+environment: production
 
-telemetry:
-  # Never enable outside local development (ADR-010).
-  allowUnscrubbed: false
-  # The Collector is the scrubbing hop (ADR-004/ADR-010 as amended); Willow is
-  # an allowed implementation behind the same endpoint. Every exporter in the
-  # platform points here, and the Collector is the only process that talks to
-  # Tempo.
-  otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
-  collector:
-    # Name of the Service the opentelemetry-collector subchart creates (its
-    # fullnameOverride) and the gRPC OTLP port.
-    serviceName: agentarch-otel-collector
-    port: 4317
-  # Adds the debug exporter to the traces pipeline. Off by default: it prints
-  # span contents. The local proof renders the same template with it on.
-  debugExporter: false
-  tempo:
-    # Off until the tempo dependency is installed. The exporter is omitted
-    # from the Collector config while this is false, so the pipeline stays
-    # valid with the debug exporter alone.
+# Name of the pre-created control-plane Secret. Required in production; the
+# chart never generates credentials in production. See deploy/README.md for the
+# complete key list. Empty is allowed only in the dev profile, where devSecrets
+# below renders a Secret (and is rejected under environment=production).
+existingSecret: ""
+
+# Dev profile only. Never set this in production; validation rejects it.
+devSecrets: {}
+
+# Additional env/volumes/mounts applied to the control-plane API and worker
+# Deployments. The same values are also accepted under control-plane.*; both
+# lists are merged so either spelling works.
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
+
+# Global image registry/prefix and pull secrets apply to every platform pod and
+# to SandboxTemplate pod specs. Platform-owned images are digest-pinned by
+# default; a digest takes precedence over a tag.
+images:
+  # Replace the registry host on platform images, for example
+  # registry.example.com. The first path segment is replaced only when it looks
+  # like a registry (contains a dot or colon, or is localhost).
+  registry: ""
+  # Optional path prefix inserted after the registry, for example mirror/agentarch.
+  prefix: ""
+  # Applied to every pod template and SandboxTemplate: list of Secret names or
+  # {name: ...} objects in the release namespace.
+  pullSecrets: []
+
+# User authentication (stream contract: AUTH_MODE / OIDC_*).
+auth:
+  mode: oidc            # oidc | dev; production requires oidc
+  issuer: ""            # required for oidc, e.g. https://idp.example.com/realms/acme
+  audience: ""          # required for oidc, e.g. agentarch
+  jwksURL: ""           # optional; discovery at <issuer>/.well-known/openid-configuration when empty
+
+# Postgres contract. databaseUrl and migrationDatabaseUrl live in existingSecret.
+database:
+  runtimeRole: agentarch_runtime
+  migrate:
+    enabled: true
+    # helm: pre-install/pre-upgrade Helm hooks (default)
+    # argocd: Argo CD Sync hook annotations (no Helm hooks)
+    # flux: plain Job for Flux/HelmRelease ordering (no Helm hooks)
+    hookMode: helm
+    hookWeight: -5
+    hookDeletePolicy: before-hook-creation
+    # Retry/backoff for a transiently unreachable database.
+    backoffLimit: 4
+    activeDeadlineSeconds: 600
+    ttlSecondsAfterFinished: 3600
+    # The published factoryctl image contains /migrate alongside /factoryctl.
+    image:
+      repository: ghcr.io/agentarchdev/agentarch/factoryctl
+      tag: ""
+      digest: sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd
+      pullPolicy: IfNotPresent
+    command:
+      - /migrate
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+# Temporal client + optional bundled Temporal subchart (dev/add-on only).
+temporal:
+  # bundled installs the Temporal subchart (dev/add-on profile only);
+  # external points at an operator-run Temporal frontend.
+  mode: external       # external | bundled; production requires external
+  enabled: false       # bundled subchart condition; must be false for mode=external
+  hostPort: ""         # required production, e.g. temporal.example.com:7233
+  namespace: default
+  taskQueue: agentarch-runs
+  tls:
     enabled: false
-    otlpEndpoint: http://tempo.control-plane.svc:4318
+    serverName: ""     # defaults to the host part of hostPort when TLS is on
+    mtls: false        # requires client cert/key in the Secret
+    # systemRoots=true uses the OS trust store instead of mounting a CA file;
+    # otherwise caKey is required when TLS is enabled.
+    systemRoots: false
+    # Secret name defaults to existingSecret; keys default to the fixed
+    # contract names temporalTlsCa/temporalTlsCert/temporalTlsKey.
+    existingSecret: ""
+    caKey: temporalTlsCa
+    certKey: temporalTlsCert
+    keyKey: temporalTlsKey
+  apiKey:
+    existingSecret: ""
+    key: temporalApiKey
 
-control-plane:
-  enabled: true
-  image:
-    repository: ghcr.io/agentarchdev/agentarch/control-plane
-    tag: "0.1.0"
-    pullPolicy: IfNotPresent
-  replicaCount: 1
-  service:
-    type: ClusterIP
-    port: 80
+# LiteLLM-compatible management API (LITELLM_URL + litellmMasterKey).
+litellm:
+  mode: external       # external | bundled; production requires external
+  enabled: false       # bundled LiteLLM/Postgres subchart condition; dev/add-on only
+  url: ""              # required production, absolute base URL without /v1
+
+# OpenAI-compatible model gateway and lesson turn endpoint.
+gateway:
+  url: ""              # required production (GATEWAY_URL)
+  runURL: ""           # RUN_GATEWAY_URL; defaults to url when empty
+  lessonURL: ""        # LESSON_GATEWAY_URL; empty falls back to url in the process
+  lessonModel: deepseek-flash
+  # Bundled agentgateway/Gateway API is dev/add-on only; production does not
+  # require Gateway API or agentgateway CRDs.
+  namespace: ""        # Gateway namespace when agentgateway is enabled
+  name: agentgateway
+  className: agentgateway
+  backend:
+    service: ""        # defaults to the LiteLLM Service name when bundled
+    port: 4000
+  tracing:
+    enabled: true
   resources:
     requests:
-      cpu: 100m
-      memory: 128Mi
+      cpu: 50m
+      memory: 64Mi
     limits:
       cpu: 500m
       memory: 256Mi
-  # Pre-created Secret holding litellmMasterKey, internalToken, and (dev only)
-  # devAuthToken.
-  existingSecret: agentarch-control-plane
-  # LiteLLM proxy base URL. Empty leaves the key client stubbed.
-  litellmURL: ""
-  # Virtual-key lifetime used when a run sets no timeout.
+
+# Telemetry: either an external OTLP endpoint (collector disabled) or the
+# bundled scrubbing Collector exporting to an external OTLP endpoint (or Tempo
+# in the dev profile). Scrubbing contract: see otel-collector-config.yaml.
+telemetry:
+  allowUnscrubbed: false
+  # Control-plane/platform OTLP endpoint (OTEL_EXPORTER_OTLP_ENDPOINT). Required
+  # in production when the bundled Collector is disabled.
+  otlpEndpoint: ""
+  # Run-pod OTLP/HTTP base (AGENT_OTEL_EXPORTER_OTLP_ENDPOINT). When empty with
+  # the Collector disabled it defaults to otlpEndpoint; when the Collector is
+  # enabled it defaults to the Collector Service's HTTP port.
+  agentOtlpEndpoint: ""
+  debugExporter: false
+  collector:
+    # Empty derives the Service name from the opentelemetry-collector subchart
+    # fullname helper; set it explicitly when overriding that name.
+    serviceName: ""
+    port: 4317
+    httpPort: 4318
+    # External exporter used when the bundled scrubbing Collector is enabled.
+    # Protocol: http (otlphttp) | grpc (otlp). Required in production when the
+    # bundled Collector is enabled.
+    externalExporter:
+      endpoint: ""
+      protocol: http
+      headers: {}
+  # Bundled Tempo trace store is a dev/add-on profile only.
+  tempo:
+    enabled: false
+    otlpEndpoint: ""
+
+# Runtime defaults (existing run API process contract).
+runtime:
+  mode: sandbox        # sandbox | kagent (kagent is not implemented)
   runKeyTTL: 24h
-  # How long a run may wait for its Sandbox to become ready. Separate from the
-  # run's timeout_seconds, which measures execution from Ready.
   runStartupTimeout: 15m
-  # Team-owned factory definitions. Empty sourceDir disables the in-process
-  # sync; see deploy/charts/control-plane/values.yaml for gitSync.
-  factory:
-    sourceDir: ""
-    syncInterval: 30s
-    # Platform-owned: only these workspaces are published. A team's merged
-    # folder is not live until the platform adds it here. The repository ships
-    # one workspace, so the default publishes exactly it.
-    workspaces:
-      - ws-acceptance
-    # Platform-owned workspace-to-repository map for coding runs. A coding
-    # workspace with no entry is refused at create, so a team file can never
-    # aim a run at another repository. Empty keeps coding bundles refused.
-    git:
-      repositories: {}
-      # acceptance: agentarchdev/agentarch
-    # Platform-owned allow-lists and ceilings. Both fail closed: an empty
-    # registry list refuses every runtime.yaml image, and an empty MCP host
-    # list approves no host.
-    allowedImageRegistries: []
-    mcpAllowedHosts: []
-    policyMaxTimeoutSeconds: 86400
-    policyMaxBudgetUSD: 50
-    gitSync:
-      enabled: false
-      repository: ""
-      revision: ""
-  # Temporal frontend for run workflows. The temporal dependency below is
-  # installed in this release's namespace, so the short service name works.
-  temporal:
-    hostPort: temporal-frontend:7233
-    namespace: default
-    taskQueue: agentarch-runs
-    worker: true
-  # Board handoff. An empty provider keeps it off. The per-workspace credential
-  # Secret (agentarch-board-<workspace_id>) is provisioned per team, not by this
-  # chart; the handoff reads it at handoff time. The workspace's mapping comes
-  # from factory.yaml's board: block and is pinned at create; the ConfigMap of
-  # the same name is only a fallback for a run created before pinning.
-  board:
-    provider: ""
-    apiURL: https://api.github.com
-  # Platform-owned GitHub login excluded from the human pull-reviewer check
-  # even though GitHub types it as User. The local acceptance board stub moves
-  # cards as agentarch-board; set the deployment's real board login in shared
-  # environments.
-  githubBoardLogins: "agentarch-board"
-  # Grafana web base for the trace link in a card comment. The link opens the
-  # provisioned Tempo datasource (uid `tempo`). Empty omits the link.
-  grafanaURL: ""
 
-# Vendored upstream chart (deploy/charts/agent-sandbox). The run adapter reads
-# the SandboxTemplate CRD in Phase 4, so the extensions controller must be on;
-# it defaults to false upstream.
-agent-sandbox:
-  enabled: true
-  image:
-    # The chart deliberately has no default tag, so a missing value would
-    # render an untagged image. Pin the release we vendored.
-    tag: v1.0.14
-  controller:
-    extensions: true
-  # The controller watches Sandboxes in every namespace; keep its own namespace
-  # separate from control-plane so runtime and control plane can be torn down
-  # independently.
-  namespace:
-    create: true
-    name: agent-sandbox-system
+# Optional CA bundle for private PKI (HTTPS/gRPC external endpoints). Mounted at
+# /etc/agentarch/ca/ca-bundle.crt with SSL_CERT_FILE set in the control plane
+# (and in the run SandboxTemplate pod spec when enabled).
+caBundle:
+  enabled: false
+  # Source: a pre-created Secret or ConfigMap. If neither is named, the control
+  # plane's existingSecret is used.
+  existingSecret: ""
+  configMap: ""
+  key: caBundle
 
-# Run Sandbox blueprint (Phase 4). The adapter copies spec.podTemplate from
-# SandboxTemplate agent-run into each Sandbox. The agent stays a shell in this
-# slice: it proves the runtime hop, not the model call (Phase 6).
-sandbox:
-  enabled: true
-  templateName: agent-run
-  # The controller must not add its own policy: when Managed it creates
-  # `agent-run-network-policy`, which admits every public address on every
-  # port. A NetworkPolicy is additive, so that policy would widen whatever
-  # this chart installs. Unmanaged makes the platform's policy the only one
-  # that selects a run pod. The controller deletes the policy it owns when a
-  # template switches to Unmanaged.
-  networkPolicyManagement: Unmanaged
-  image:
-    repository: busybox
-    # Phase 1 already pulled 1.36 onto the local node, so runs start warm.
-    tag: "1.36"
-    pullPolicy: IfNotPresent
-  # Seconds the pod sleeps after printing its start line. Long enough to
-  # observe Ready and to exercise cancel.
-  runSeconds: 20
-
-# The egress boundary for a run pod. A coding run holds a repository write
-# token and runs model-generated commands, so it must not reach arbitrary
-# cluster or internet destinations.
-#
-# A NetworkPolicy cannot match a hostname. This proxy is the host allow-list:
-# the run policy admits DNS, the model gateway, the Collector and the proxy,
-# and nothing else; the proxy forwards only the hosts below. It is on by
-# default because the promise is a platform control, not an option. Disabling
-# it (together with global.egressProxy.url) leaves runs with no internet path
-# except the gateway and breaks the coding harness.
+# Egress boundary for run pods. The bundled proxy is the platform-owned host
+# allow-list; alternatively point runs at an external HTTP CONNECT proxy.
 egressProxy:
   enabled: true
+  # Run-pod proxy URL. When empty with the bundled proxy enabled it derives from
+  # the Service name/namespace/port. Set explicitly when using an external proxy.
+  url: ""
+  # NO_PROXY for run pods. Keep cluster Services and external gateway/collector
+  # hosts off the proxy.
+  noProxy: >-
+    localhost,127.0.0.1,::1,.svc,.cluster.local
   image:
     repository: ghcr.io/agentarchdev/agentarch/egress-proxy
     # Multi-arch index published by .github/workflows/egress-proxy-image.yml.
-    # Never a tag: a tag would let the allow-list enforcement move under a
-    # fixed chart version.
     digest: sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d
     pullPolicy: IfNotPresent
-  # Two replicas keep a rolling update from cutting an in-flight run's only
-  # internet path.
   replicas: 2
   service:
     port: 8080
-  # The closed set of internet hosts a run may reach. Exact hostnames only:
-  # evilgithub.com, github.com.evil.net and sub.github.com do not match. The
-  # gateway and the Collector are reached directly (NO_PROXY) and are not
-  # here. proxy.golang.org and sum.golang.org keep the harness's documented
-  # path for a change that adds a Go dependency.
+  # Closed exact-host allow-list (bare hostnames only). Empty fails validation
+  # when the bundled proxy is enabled.
   hosts:
     - github.com
     - api.github.com
@@ -206,37 +236,46 @@ egressProxy:
     limits:
       cpu: 200m
       memory: 64Mi
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  topologySpread:
+    enabled: false
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+  # External CONNECT proxy. Mutually exclusive with the bundled proxy.
+  external:
+    enabled: false
+    url: ""
+    # One or both of cidrs / namespaceSelector/ podSelector allow the run
+    # NetworkPolicy to reach the external proxy.
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
+    ports:
+      - 3128
 
-# Egress and ingress for one run pod. A coding run holds a repository write
-# token and runs model-generated commands, so it must not reach arbitrary
-# cluster or internet destinations.
-#
-# The policy admits DNS, the platform's model gateway, the OTLP Collector and
-# the egress proxy. Public addresses are unreachable from the run pod; the
-# proxy is the only process that reaches the internet, which is what lets it
-# enforce the host list. Off by default would be a false control on a CNI that
-# ignores NetworkPolicy; on by default makes the promise the installed state.
+# Run pod default-deny NetworkPolicy. In-cluster rules are rendered for the dev
+# profile; external endpoint rules are configured explicitly by address
+# (namespace selectors and/or CIDRs) because NetworkPolicy cannot match hosts.
 networkPolicy:
   enabled: true
   dnsNamespace: kube-system
-  # The Gateway data-plane Service lives in its own namespace. The adapter's
-  # GATEWAY_URL uses this namespace and port.
-  gatewayNamespace: agentgateway-system
+  # In-cluster gateway rule (dev profile / in-cluster add-on); empty disables.
+  gatewayNamespace: ""
   gatewayPort: 80
-  # The Collector's OTLP gRPC and HTTP ports, in this platform's namespace.
+  # In-cluster Collector rule is rendered automatically when the bundled
+  # Collector is enabled (in the release namespace).
   collectorPorts:
     - 4317
     - 4318
-  # The proxy Service port. The run reaches the proxy pods directly; the
-  # proxy's own policy is in egress-proxy.yaml.
+  # In-cluster proxy rule is rendered automatically when the bundled proxy is
+  # enabled.
   proxyPort: 8080
-  # Public ports the proxy may open. HTTPS carries GitHub and the module
-  # proxy; plain HTTP exists so the proxy's forward path is complete.
   proxyPublicPorts:
     - 80
     - 443
-  # Never reachable by the proxy, even on an allowed port: private networks,
-  # the link-local metadata address, loopback and carrier NAT.
   ipBlockExcept:
     - 10.0.0.0/8
     - 172.16.0.0/12
@@ -244,193 +283,95 @@ networkPolicy:
     - 169.254.0.0/16
     - 127.0.0.0/8
     - 100.64.0.0/10
+  # External endpoint egress rules. Each entry supports cidrs and/or
+  # namespaceSelector/podSelector plus ports (TCP/UDP integers or port specs).
+  external:
+    gateway:
+      cidrs: []
+      namespaceSelector: {}
+      podSelector: {}
+      ports: []
+    collector:
+      cidrs: []
+      namespaceSelector: {}
+      podSelector: {}
+      ports: []
+    proxy:
+      cidrs: []
+      namespaceSelector: {}
+      podSelector: {}
+      ports: []
 
-
-# ==============================================================================
-# Phase 6: the telemetry path. Every dependency below starts disabled so a
-# render or install for another phase stays small; the checks that need one
-# flip it on in values-local.yaml or with --set. Footprints are sized for the
-# 12 GB local cluster and recorded in ledger/evidence/phase6-telemetry.md.
-# ==============================================================================
-
-# CRDs for AgentgatewayPolicy, AgentgatewayParameters, and friends. The proxy
-# chart ships none, so this separate chart is a required dependency.
-agentgateway-crds:
+# Optional Ingress for the control-plane API and GitHub webhook paths. The
+# webhook contract (raw body, X-Hub-Signature-256/X-GitHub-Delivery headers,
+# 1 MiB body cap, metrics off the public edge) is documented in deploy/README.md.
+ingress:
   enabled: false
+  className: ""
+  host: ""             # required when enabled
+  annotations: {}
+  tls:
+    enabled: false
+    secretName: ""     # required when tls.enabled
+  servicePort: http
+  paths:
+    - path: /v1/hooks/github
+      pathType: Prefix
+    - path: /v1/hooks/github/pull
+      pathType: Prefix
+    - path: /v1
+      pathType: Prefix
 
-agentgateway:
-  enabled: false
-  fullnameOverride: agentgateway
-  # Controller only; the data-plane proxy is provisioned per Gateway.
+# Run SandboxTemplate (Phase 4 runtime). The image is the instrumented stub
+# runner; production defaults are digest-pinned. initImage is rendered as
+# SANDBOX_INIT_IMAGE for the egress-settle init container; production requires
+# an explicit digest. An empty initImage keeps the process default in dev.
+sandbox:
+  enabled: true
+  templateName: agent-run
+  networkPolicyManagement: Unmanaged
+  image:
+    repository: busybox
+    tag: "1.36"
+    digest: sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    pullPolicy: IfNotPresent
+  initImage: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+  runSeconds: 20
+
+# `helm test` smoke-check image (no secrets are read or printed by the tests).
+tests:
+  image:
+    repository: busybox
+    tag: "1.36"
+    digest: sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    pullPolicy: IfNotPresent
   resources:
     requests:
-      cpu: 50m
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 100m
       memory: 64Mi
-    limits:
-      cpu: 500m
-      memory: 256Mi
-  # Attach proxy resources to the default GatewayClass the controller manages.
-  gatewayClassParametersRefs:
-    agentgateway:
-      name: agentgateway
-      namespace: agentgateway-system
 
-gateway:
-  # The run Sandbox points at agentgateway.agentgateway-system.svc; a Gateway's
-  # data-plane Service is named after the Gateway and lives in its namespace,
-  # so both values are load-bearing, not cosmetic.
-  namespace: agentgateway-system
-  name: agentgateway
-  className: agentgateway
-  backend:
-    service: litellm
-    port: 4000
-  # Gateway spans cross the same Collector and scrubbing processors as pod and
-  # LiteLLM spans. Off would leave the gateway silent but still proxying.
-  tracing:
-    enabled: true
-  # The per-Gateway proxy deployment. Small: one replica forwards one agent.
-  resources:
-    requests:
-      cpu: 50m
-      memory: 64Mi
-    limits:
-      cpu: 500m
-      memory: 256Mi
-
-# In-cluster LiteLLM is the acceptance path; dev/compose.yaml remains the fast
-# harness for key-lifecycle work. The upstream OpenAI-compatible key and URL and
-# the LiteLLM salt come from the agentarch-litellm-upstream Secret, created
-# imperatively from dev/.env.local; they are never a value or a file in this
-# repository.
-litellm:
-  enabled: false
-  fullnameOverride: litellm
-  # Reuse the control plane's master key instead of the chart generating a
-  # second one, so both halves administer the same proxy.
-  masterkeySecretName: agentarch-control-plane
-  masterkeySecretKey: litellmMasterKey
-  environmentSecrets:
-    - agentarch-litellm-upstream
-  # OTel v2 (LITELLM_OTEL_V2) emits one trace per proxy request with the
-  # canonical gen_ai.* attributes plus the virtual-key identity. Export goes to
-  # the Collector over OTLP/HTTP so the Collector's Tempo exporter stays the
-  # only process that talks to the trace store.
-  envVars:
-    LITELLM_OTEL_V2: "true"
-    OTEL_EXPORTER: otlp_http
-    OTEL_ENDPOINT: http://agentarch-otel-collector.control-plane.svc:4318
-    OTEL_SERVICE_NAME: litellm
-  proxy_config:
-    model_list:
-      - model_name: deepseek-flash
-        litellm_params:
-          # The upstream OpenAI-compatible endpoint serves the
-          # deepseek-v4.1-flash-1214 snapshot, not deepseek-flash. model_info
-          # pins that family's rate ($0.30/1M input and $1.20/1M output) so
-          # spend is tracked and max_budget can be enforced.
-          model: deepseek/deepseek-v4.1-flash-1214
-          api_base: os.environ/OPENAI_COMPATIBLE_URL
-          api_key: os.environ/OPENAI_COMPATIBLE_KEY
-        model_info:
-          input_cost_per_token: 0.0000003
-          output_cost_per_token: 0.0000012
-      - model_name: deepseek-chat
-        litellm_params:
-          # Kept as the legacy app alias; the upstream endpoint serves the same
-          # deepseek-v4.1-flash-1214 snapshot for it.
-          model: deepseek/deepseek-v4.1-flash-1214
-          api_base: os.environ/OPENAI_COMPATIBLE_URL
-          api_key: os.environ/OPENAI_COMPATIBLE_KEY
-        model_info:
-          input_cost_per_token: 0.0000003
-          output_cost_per_token: 0.0000012
-    general_settings:
-      master_key: os.environ/PROXY_MASTER_KEY
-    litellm_settings:
-      # One status means out of budget everywhere (design question 6).
-      budget_exceeded_status_code: 429
-  resources:
-    requests:
-      cpu: 250m
-      memory: 512Mi
-    limits:
-      cpu: "1"
-      memory: 2Gi
-  # Bundled Postgres. Its Service is <release>-postgresql (the chart hardcodes
-  # that name for DATABASE_HOST), which Temporal also uses; keep the release
-  # name `agentarch` or update temporal.server.config.persistence below.
-  postgresql:
-    auth:
-      username: litellm
-      database: litellm
-    primary:
-      initdb:
-        scripts:
-          # Temporal asks the server to create its own databases; the chart's
-          # user needs the privilege. Runs only on first init of the volume.
-          grant-createdb.sql: |
-            ALTER ROLE litellm CREATEDB;
-    resources:
-      requests:
-        cpu: 50m
-        memory: 64Mi
-      limits:
-        cpu: 500m
-        memory: 256Mi
-
-temporal:
-  enabled: false
-  fullnameOverride: temporal
-  server:
-    config:
-      # The chart default is "debug,info"; debug is too chatty for a run trace.
-      logLevel: info
-      persistence:
-        defaultStore: default
-        visibilityStore: visibility
-        # Cannot change after the first install.
-        numHistoryShards: 512
-        datastores:
-          default:
-            sql:
-              createDatabase: true
-              manageSchema: true
-              defaultDb: postgres
-              pluginName: postgres12
-              driverName: postgres12
-              databaseName: temporal
-              connectAddr: agentarch-postgresql:5432
-              connectProtocol: tcp
-              user: litellm
-              # Secret rendered by the litellm subchart for its bundled
-              # Postgres. Same credentials, one database server.
-              existingSecret: litellm-dbcredentials
-              secretKey: password
-              maxConns: 10
-              maxIdleConns: 10
-          visibility:
-            sql:
-              createDatabase: true
-              manageSchema: true
-              defaultDb: postgres
-              pluginName: postgres12
-              driverName: postgres12
-              databaseName: temporal_visibility
-              connectAddr: agentarch-postgresql:5432
-              connectProtocol: tcp
-              user: litellm
-              existingSecret: litellm-dbcredentials
-              secretKey: password
-              maxConns: 10
-              maxIdleConns: 10
-      # The run workflow uses the default namespace; three-day retention is the
-      # documented limit of this slice.
-      namespaces:
-        create: true
-        namespace:
-          - name: default
-            retention: 72h
+# Control-plane workload (API + optional separate Temporal worker).
+control-plane:
+  # Set false only for the dev host-run profile.
+  enabled: true
+  image:
+    repository: ghcr.io/agentarchdev/agentarch/control-plane
+    tag: ""
+    digest: ""         # required in production; e.g. sha256:...
+    pullPolicy: IfNotPresent
+  # API replicas.
+  replicaCount: 1
+  # WORKFLOW_WORKER on API pods. Set false when a separate worker Deployment is
+  # enabled (validation enforces the split).
+  workflowWorker: true
+  worker:
+    enabled: false
+    replicaCount: 1
+    # Optional resource override for the worker Deployment. Empty inherits
+    # control-plane.resources.
     resources:
       requests:
         cpu: 100m
@@ -438,75 +379,189 @@ temporal:
       limits:
         cpu: 500m
         memory: 512Mi
-    history:
-      resources:
-        requests:
-          cpu: 100m
-          memory: 256Mi
-        limits:
-          cpu: "1"
-          memory: 1Gi
-  # Neither the admin-tools Deployment nor the web UI is needed to run a
-  # workflow; the schema jobs still use the admin-tools image directly.
-  admintools:
+  service:
+    type: ClusterIP
+    port: 80
+  containerPort: 8080
+  metricsAddr: ":9090"
+  metricsPort: 9090
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  probes:
+    readiness:
+      path: /readyz
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      path: /healthz
+      initialDelaySeconds: 10
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
+  podDisruptionBudget:
+    enabled: true
+    # Rendered only for workloads with more than one replica.
+    minAvailable: 1
+  topologySpread:
     enabled: false
-  web:
-    enabled: false
-  schema:
-    resources:
-      requests:
-        cpu: 50m
-        memory: 64Mi
-      limits:
-        cpu: 500m
-        memory: 256Mi
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+  topologySpreadConstraints: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  # Team-owned factory definitions. Allow-lists fail closed.
+  factory:
+    sourceDir: ""
+    syncInterval: 30s
+    workspaces: []
+    allowedImageRegistries: []
+    mcpAllowedHosts: []
+    policyMaxTimeoutSeconds: 86400
+    policyMaxBudgetUSD: 50
+    git:
+      repositories: {}
+    gitSync:
+      enabled: false
+      image:
+        repository: registry.k8s.io/git-sync/git-sync
+        tag: ""
+        digest: sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0
+        pullPolicy: IfNotPresent
+      repository: ""
+      revision: ""
+      period: 30s
+      # Optional pre-created Secret for private repositories. Keys are
+      # individually configurable; only configured keys are mounted.
+      existingSecret: ""
+      usernameKey: username
+      passwordKey: password
+      sshKey: ""
+      knownHostsKey: ""
+      sshKnownHosts: true
+    # Optional one-shot `factoryctl sync` Job (alternative to the git-sync
+    # sidecar) for private Git or GitOps pipelines.
+    syncJob:
+      enabled: false
+      backoffLimit: 2
+      activeDeadlineSeconds: 600
+      image:
+        repository: ghcr.io/agentarchdev/agentarch/factoryctl
+        tag: ""
+        digest: sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd
+        pullPolicy: IfNotPresent
+  board:
+    provider: ""
+    apiURL: https://api.github.com
+  githubBoardLogins: ""
+  grafanaURL: ""
 
+# Vendored upstream agent-sandbox controller/CRDs (upstream v1.0.14). Disable
+# when the cluster already provides the controller and CRDs; alternatively
+# install with --skip-crds when only the controller should be managed.
+# Production core does not depend on Gateway API or agentgateway CRDs.
+agent-sandbox:
+  enabled: true
+  nameOverride: ""
+  namespace:
+    create: true
+    name: agent-sandbox-system
+  image:
+    repository: registry.k8s.io/agent-sandbox/agent-sandbox-controller
+    tag: v1.0.14
+    # Multi-arch digest for agent-sandbox-controller v1.0.14. A digest takes
+    # precedence over the tag and is required in production when enabled.
+    digest: sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3
+    pullPolicy: IfNotPresent
+  # Additive to images.pullSecrets; set here only for a controller-specific
+  # service account.
+  imagePullSecrets: []
+  replicaCount: 1
+  deploymentLabels: {}
+  podAnnotations: {}
+  podLabels: {}
+  controller:
+    leaderElect: true
+    extensions: true
+    extraArgs: []
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  topologySpreadConstraints: []
+  pdb:
+    enabled: false
+    minAvailable: 1
+  service:
+    name: agent-sandbox-controller
+  metrics:
+    serviceMonitor:
+      enabled: false
+      additionalLabels: {}
+      interval: 30s
+      scrapeTimeout: ""
+    prometheusRule:
+      enabled: false
+      additionalLabels: {}
+      additionalGroups: []
+
+# Bundled agentgateway/Gateway API add-on (dev only).
+agentgateway-crds:
+  enabled: false
+
+agentgateway:
+  enabled: false
+  fullnameOverride: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+# Bundled LiteLLM/Postgres add-on (dev only). Add-on configuration lives in
+# deploy/values-local.yaml; production uses litellm.url above.
+# (litellm block is declared above.)
+
+# Bundled Tempo add-on (dev only); production exports to an external backend.
 tempo:
   enabled: false
-  # The Collector exporter and the acceptance check expect the Service `tempo`.
-  fullnameOverride: tempo
-  tempo:
-    # No anonymous usage reporting to Grafana Labs.
-    reportingEnabled: false
-    # The chart's default ballast is 1 GiB, which the local proof does not need.
-    memBallastSizeMbs: 0
-    retention: 72h
-    # Local filesystem storage: one workload, no Kafka and no object store.
-    storage:
-      trace:
-        backend: local
-        local:
-          path: /var/tempo/traces
-        wal:
-          path: /var/tempo/wal
-    resources:
-      requests:
-        cpu: 100m
-        memory: 256Mi
-      # A Generations search fetches span content, so the headroom is sized for
-      # a dashboard open, not only idle ingestion. At the old 512Mi limit the
-      # shipped default query OOM-killed Tempo (exit 137). The query is also
-      # bounded in the dashboard; see docs/observability.md.
-      limits:
-        cpu: 500m
-        memory: 1Gi
-  persistence:
-    enabled: true
-    size: 4Gi
+  fullnameOverride: ""
 
+# Bundled scrubbing OpenTelemetry Collector. Disabled by default; production can
+# either use an external OTLP endpoint or enable this chart with
+# telemetry.collector.externalExporter configured.
 opentelemetry-collector:
   enabled: false
-  fullnameOverride: agentarch-otel-collector
+  fullnameOverride: ""
+  nameOverride: ""
   mode: deployment
   replicaCount: 1
   image:
-    # contrib is required for the transform and redaction processors.
     repository: otel/opentelemetry-collector-contrib
-  # The config lives in deploy/templates/otel-collector-config.yaml; the chart
-  # mounts it under the key it expects (`relay`).
+  # The config lives in deploy/templates/otel-collector-config.yaml. The
+  # subchart resolves this template in its own context to its fullname.
   configMap:
     create: false
-    existingName: agentarch-otel-collector
+    existingName: '{{ include "opentelemetry-collector.fullname" . }}'
   serviceAccount:
     automountServiceAccountToken: false
   ports:

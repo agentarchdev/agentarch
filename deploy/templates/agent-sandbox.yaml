@@ -1,0 +1,398 @@
+{{- /*
+Vendored agent-sandbox controller resources (upstream v1.0.14).
+
+CRDs live in the conditional CRD-only dependency
+deploy/charts/agent-sandbox/crds/ and are installed by Helm before templates;
+the controller and CRDs are optional via agent-sandbox.enabled so a cluster
+that already runs the controller can skip both. Everything here derives from the release and the
+global image registry/prefix and pull-secret settings. The controller pod
+template deliberately carries no helm.sh/chart label, so chart upgrades do not
+roll it.
+*/ -}}
+{{- $as := index .Values "agent-sandbox" | default dict }}
+{{- if $as.enabled }}
+{{- $namespace := include "agentarch.agentSandboxNamespace" . }}
+{{- $serviceName := include "agentarch.agentSandboxServiceName" . }}
+{{- $controller := $as.controller | default dict }}
+{{- $labels := include "agentarch.agentSandboxLabels" . | fromYaml }}
+{{- $image := $as.image | default dict }}
+{{- $pullSecrets := include "agentarch.agentSandboxPullSecrets" . }}
+{{- $pdb := $as.pdb | default dict }}
+{{- $metrics := $as.metrics | default dict }}
+{{- $serviceMonitor := $metrics.serviceMonitor | default dict }}
+{{- $prometheusRule := $metrics.prometheusRule | default dict }}
+{{- if dig "namespace" "create" true $as }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+---
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-sandbox-controller
+  namespace: {{ $namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agent-sandbox-controller
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumeclaims
+  - pods
+  - services
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - agents.x-k8s.io
+  resources:
+  - sandboxes
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - agents.x-k8s.io
+  resources:
+  - sandboxes/finalizers
+  - sandboxes/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agent-sandbox-controller-extensions
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+  - update
+- apiGroups:
+  - agents.x-k8s.io
+  resources:
+  - sandboxes
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - extensions.agents.x-k8s.io
+  resources:
+  - sandboxclaims
+  - sandboxtemplates
+  - sandboxwarmpools
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - extensions.agents.x-k8s.io
+  resources:
+  - sandboxclaims/finalizers
+  - sandboxclaims/status
+  - sandboxtemplates/finalizers
+  - sandboxwarmpools/finalizers
+  - sandboxwarmpools/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agent-sandbox-controller
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+subjects:
+- kind: ServiceAccount
+  name: agent-sandbox-controller
+  namespace: {{ $namespace }}
+roleRef:
+  kind: ClusterRole
+  name: agent-sandbox-controller
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agent-sandbox-controller-extensions
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+subjects:
+- kind: ServiceAccount
+  name: agent-sandbox-controller
+  namespace: {{ $namespace }}
+roleRef:
+  kind: ClusterRole
+  name: agent-sandbox-controller-extensions
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-sandbox-controller
+  namespace: {{ $namespace }}
+  labels:
+    {{- $deploymentLabels := merge (dict) $labels ($as.deploymentLabels | default dict) }}
+    {{- toYaml $deploymentLabels | nindent 4 }}
+spec:
+  replicas: {{ $as.replicaCount | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "agentarch.agentSandboxSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- $selectorLabels := include "agentarch.agentSandboxSelectorLabels" . | fromYaml }}
+      {{- $podLabels := merge (dict) $selectorLabels ($as.podLabels | default dict) }}
+      labels:
+        {{- toYaml $podLabels | nindent 8 }}
+      {{- with $as.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: agent-sandbox-controller
+      {{- with $as.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $pullSecrets }}
+      imagePullSecrets:
+        {{- $pullSecrets | nindent 8 }}
+      {{- end }}
+      containers:
+      - name: agent-sandbox-controller
+        image: {{ include "agentarch.agentSandboxImage" . | quote }}
+        imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
+        args:
+        {{- include "agentarch.agentSandboxControllerArgs" . | nindent 8 }}
+        ports:
+        - name: metrics
+          containerPort: 8080
+          protocol: TCP
+        - name: healthz
+          containerPort: 8081
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: healthz
+          initialDelaySeconds: 15
+          periodSeconds: 20
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: healthz
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        {{- with $as.resources }}
+        resources:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with $as.containerSecurityContext }}
+        securityContext:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        volumeMounts:
+        - name: config-volume
+          mountPath: /etc/sandbox-config
+          readOnly: true
+      {{- with $as.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $as.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $as.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $as.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with $as.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+      - name: config-volume
+        configMap:
+          name: agent-sandbox-config
+          optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $serviceName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  selector:
+    {{- include "agentarch.agentSandboxSelectorLabels" . | nindent 4 }}
+  ports:
+  - name: metrics
+    port: 8080
+    targetPort: metrics
+    protocol: TCP
+{{- if $pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agent-sandbox-controller
+  namespace: {{ $namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  minAvailable: {{ ternary $pdb.minAvailable 1 (hasKey $pdb "minAvailable") }}
+  selector:
+    matchLabels:
+      {{- include "agentarch.agentSandboxSelectorLabels" . | nindent 6 }}
+{{- end }}
+{{- if $serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: agent-sandbox-controller
+  namespace: {{ $namespace }}
+  labels:
+    {{- $smLabels := merge (dict) $labels ($serviceMonitor.additionalLabels | default dict) }}
+    {{- toYaml $smLabels | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "agentarch.agentSandboxSelectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      scheme: http
+      {{- with $serviceMonitor.interval }}
+      interval: {{ . }}
+      {{- end }}
+      {{- with $serviceMonitor.scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+{{- end }}
+{{- if $prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: agent-sandbox-controller
+  namespace: {{ $namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+    {{- with $prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: agent-sandbox-controller.rules
+      rules:
+        - alert: AgentSandboxControllerMetricsTargetsDown
+          expr: |
+            absent(up{namespace="{{ $namespace }}", service="{{ $serviceName }}"}) or
+            max by (namespace, service) (up{namespace="{{ $namespace }}", service="{{ $serviceName }}"}) < 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Agent Sandbox controller metrics targets are down
+            description: Prometheus has been unable to scrape any {{ $serviceName }} metrics target for 5 minutes.
+    {{- with $prometheusRule.additionalGroups }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

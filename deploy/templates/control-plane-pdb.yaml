@@ -1,0 +1,36 @@
+{{- if (index .Values "control-plane").enabled }}
+{{- $cp := (index .Values "control-plane") | default dict }}
+{{- $pdb := $cp.podDisruptionBudget | default dict }}
+{{- if and $pdb.enabled (gt (int ($cp.replicaCount | default 1)) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "agentarch.controlPlaneName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentarch.controlPlaneLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ ternary $pdb.minAvailable 1 (hasKey $pdb "minAvailable") }}
+  selector:
+    matchLabels:
+      {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: api
+---
+{{- end }}
+{{- $worker := $cp.worker | default dict }}
+{{- if and $worker.enabled $pdb.enabled (gt (int ($worker.replicaCount | default 1)) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "agentarch.controlPlaneName" . }}-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentarch.workerLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ ternary $pdb.minAvailable 1 (hasKey $pdb "minAvailable") }}
+  selector:
+    matchLabels:
+      {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+{{- end }}
+{{- end }}
