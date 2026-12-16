@@ -70,12 +70,12 @@ python3 - <<'PY'
 import pathlib, yaml
 chart = yaml.safe_load(pathlib.Path("deploy/Chart.yaml").read_text())
 assert chart["version"] == "0.2.2", f"deploy/Chart.yaml version is {chart['version']!r}, want '0.2.2'"
-digest = "sha256:e3b9912b113eac20bfa4f663fe39a6d3f2dd579b97d35eb9530674d8d5bcadc9"
+digest = "sha256:d5296208d4061bf4827ea52540988ec6f460f11209c28cc169b3953ac4409550"
 for path in ("README.md", "deploy/README.md", "deploy/values-production.example.yaml"):
     text = pathlib.Path(path).read_text()
-    assert digest in text, f"{path} does not pin the published chart 0.2.1 digest {digest}"
+    assert digest in text, f"{path} does not pin the published chart 0.2.2 digest {digest}"
 PY
-pass "chart 0.2.2 version and published chart 0.2.1 digest pins"
+pass "chart 0.2.2 version and published chart 0.2.2 digest pins"
 
 if helm template agentarch deploy >"$tmp/default.yaml" 2>"$tmp/default.err"; then
   fail "bare production defaults rendered without required production values"
