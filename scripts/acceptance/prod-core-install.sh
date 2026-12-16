@@ -216,7 +216,10 @@ write_secret() {
 record "# Production-core install acceptance — $STAMP"
 record ""
 record "- Repo: \`$ROOT\`"
-record "- Git: \`$(git rev-parse --short HEAD 2>/dev/null || echo unknown)\` (working tree, not committed)"
+git_head="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+git_state="clean"
+if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then git_state="dirty working tree"; fi
+record "- Git: \`$git_head\` ($git_state)"
 record "- Context: \`$(kubectl config current-context 2>/dev/null || echo unknown)\`"
 record "- Namespace \`$NS\`, release \`$RELEASE\`, fixture namespace \`$FIX_NS\`"
 record "- Chart source: \`$CHART_SOURCE\`"
