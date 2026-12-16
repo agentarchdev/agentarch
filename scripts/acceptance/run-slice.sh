@@ -983,12 +983,13 @@ wait_factory_version() {
 }
 
 # sandbox_env_value reads one literal env value from the Sandbox's copied pod
-# template. It needs no Ready pod, only the object the workflow created.
+# template without truncating multiline values. It needs no Ready pod, only the
+# object the workflow created.
 sandbox_env_value() {
   kubectl -n control-plane get sandbox "$1" -o json 2>/dev/null |
     jq -r --arg name "$2" \
-      '.spec.podTemplate.spec.containers[0].env[] | select(.name == $name) | .value // empty' \
-      2>/dev/null | head -n 1
+      '[.spec.podTemplate.spec.containers[0].env[]? | select(.name == $name) | .value // empty] | first // empty' \
+      2>/dev/null
 }
 
 wait_sandbox() {
@@ -3937,11 +3938,16 @@ PY
 
 # seed_feedback_pr reseeds the stub's pull-request fixture for check 26 while
 # preserving the conversation comments this check's marked PR comments wrote.
+# Optional review_id, review_body, and review_submitted_at add the review the
+# lesson resolver reads back from the live pull request.
 seed_feedback_pr() {
   local out="$1" number="$2" branch="$3" head="$4" state="$5" merged="$6" comments_file="$7"
-  python3 - "$out" "$number" "$branch" "$head" "$state" "$merged" "$comments_file" <<'PY'
+  local review_id="${8:-}" review_body="${9:-}" review_submitted_at="${10:-}"
+  python3 - "$out" "$number" "$branch" "$head" "$state" "$merged" "$comments_file" \
+    "$review_id" "$review_body" "$review_submitted_at" <<'PY'
 import json, os, sys
-out, number, branch, head, state, merged, comments_file = sys.argv[1:8]
+(out, number, branch, head, state, merged, comments_file,
+ review_id, review_body, review_submitted_at) = sys.argv[1:11]
 number = int(number)
 merged = merged == "true"
 comments = []
@@ -3949,6 +3955,19 @@ if comments_file and os.path.exists(comments_file):
     with open(comments_file, encoding="utf-8") as handle:
         comments = json.load(handle) or []
 repo = "agentarchdev/agentarch"
+pull_url = "https://github.com/%s/pull/%d" % (repo, number)
+reviews = []
+if review_id:
+    review_id = int(review_id)
+    reviews = [{
+        "id": review_id,
+        "state": "CHANGES_REQUESTED",
+        "body": review_body,
+        "html_url": "%s#pullrequestreview-%d" % (pull_url, review_id),
+        "commit_id": head,
+        "submitted_at": review_submitted_at,
+        "user": {"login": "alice", "type": "User"},
+    }]
 pull = {
     "number": number,
     "title": "PR feedback auto-fix fixture %d" % number,
@@ -3956,11 +3975,11 @@ pull = {
     "state": state,
     "merged": merged,
     "merged_at": "2026-12-15T11:00:00Z" if merged else None,
-    "html_url": "https://github.com/%s/pull/%d" % (repo, number),
+    "html_url": pull_url,
     "user": {"login": "agentarchdev", "type": "Organization"},
     "head": {"ref": branch, "sha": head, "repo": {"full_name": repo}},
     "base": {"ref": "main", "sha": "0" * 40, "repo": {"full_name": repo}},
-    "reviews": [], "review_comments": [], "issue_comments": comments, "files": [],
+    "reviews": reviews, "review_comments": [], "issue_comments": comments, "files": [],
 }
 with open(out, "w", encoding="utf-8") as handle:
     json.dump({"pulls": [pull]}, handle, separators=(",", ":"))
@@ -6442,6 +6461,7 @@ check_pr_feedback() {
   local token_busy token_busy2 token_stale token_closed token_merged token_cap
   local token_followup1 token_followup2 token_followup3 token_start1
   local did1 rev_id rid record feedback_env decisions entry entry2 reason marker count
+  local review_body review_submitted_at
 
   retire_card "$item"
   start_card_stub "$item" feedback "Please fix the failing checks and review comments." || return 1
@@ -6848,15 +6868,18 @@ EOF
   feedback_save_pr_comments "$pr_number" "$comments_file"
 
   # --- Second follow-up: a signed changes-requested review on the unified route. ---
-  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start2" open false "$comments_file" || return 1
+  rev_id=$(acceptance_number 26-feedback-review)
+  review_body="Please keep the retry path documented and cover it with a test."
+  review_submitted_at="2026-12-13T15:00:00Z"
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start2" open false "$comments_file" \
+    "$rev_id" "$review_body" "$review_submitted_at" || return 1
   lesson_gateway_reset
   lesson_gateway_scenario noop
-  rev_id=$(acceptance_number 26-feedback-review)
   rid=$(review_rejection_id "$rev_id")
   payload="$ACCEPT_TMP/check26-review.json"
   make_pull_payload "$payload" review action=submitted review_id="$rev_id" \
     review_state=CHANGES_REQUESTED \
-    review_body="Please keep the retry path documented and cover it with a test." \
+    review_body="$review_body" submitted_at="$review_submitted_at" \
     commit_id="$head_start2" pr_number="$pr_number" head_ref="$branch" head_sha="$head_start2" \
     reviewer=alice reviewer_type=User
   code=$(post_feedback_delivery "$payload" pull_request_review feedback-review "$ACCEPT_TMP/hook-26-review.json")
