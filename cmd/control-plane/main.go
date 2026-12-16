@@ -648,7 +648,11 @@ func run(logger *slog.Logger) error {
 	}
 	defer temporalClient.Close()
 
-	store := runs.NewMemoryStore()
+	// The durable run store is shared by every API replica and by Temporal
+	// workers (including a separately scaled WORKFLOW_WORKER process), so a
+	// restart keeps the key record and idempotency outcome, and cross-replica
+	// creates serialize on database leases.
+	store := runs.NewPostgresStore(dbPool)
 	// The store holds the record written at create. It answers a GET whose
 	// workflow query is not ready yet, so a read immediately after POST sees
 	// the pending run instead of a 500.

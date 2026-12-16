@@ -479,6 +479,24 @@ type Store interface {
 	ReleaseIdempotency(ctx context.Context, id, idempotencyKey string) error
 }
 
+// Locker is an optional Store capability for stores shared by several
+// control-plane replicas. LockCreate serializes run creation for one
+// Idempotency-Key, and LockWorkspaceCoding serializes coding-run creation for
+// one workspace, from the replay check through workflow start and any failed
+// start cleanup. Each call returns a release function; releasing more than
+// once is safe. A crash releases the lease when it expires.
+type Locker interface {
+	LockCreate(ctx context.Context, idempotencyKey string) (release func(), err error)
+	LockWorkspaceCoding(ctx context.Context, workspaceID string) (release func(), err error)
+}
+
+// CodingRunLister is an optional Store capability that returns only the
+// stored coding runs for one workspace, so the one-active-coding-run guard
+// does not scan every run in a shared store.
+type CodingRunLister interface {
+	CodingRuns(ctx context.Context, workspaceID string) ([]Run, error)
+}
+
 // Projection supplies the status the client reads. The Temporal-backed
 // implementation in temporal.go is the one the control plane serves.
 type Projection interface {

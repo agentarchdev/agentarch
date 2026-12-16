@@ -32,8 +32,9 @@ Upgrading an existing install or runtime image from the old name? The
 - Startup has its own budget (`RUN_STARTUP_TIMEOUT`, default `15m`).
   `timeout_seconds` counts execution from the moment the Sandbox reports
   `running`. In the normal path the workflow revokes the key at the terminal
-  state; a control-plane restart that loses the in-memory key record is the
-  documented exception. The key's lifetime is startup plus the execution
+  state; run records, virtual keys, and idempotency outcomes live in durable
+  Postgres, with the remaining crash-before-persist window documented in
+  [docs/run-api.md](docs/run-api.md#retention-scale-and-durability). The key's lifetime is startup plus the execution
   window plus four minutes: a three-minute margin for create and scheduling
   before the readiness clock starts, and one minute so the revoke still
   authenticates after the pod's deadline (`internal/runs/lifetime.go`); an

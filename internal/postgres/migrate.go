@@ -126,6 +126,9 @@ func GrantRuntime(ctx context.Context, db DB, role string) error {
 			`GRANT SELECT, INSERT, UPDATE ON card_claims, claim_runs, claim_pull_requests, card_issues TO ` + quotedRole,
 			`GRANT SELECT, INSERT ON decisions TO ` + quotedRole,
 			`REVOKE UPDATE, DELETE, TRUNCATE ON decisions FROM ` + quotedRole,
+			// The durable run store needs full row lifecycle: Discard and
+			// idempotency release delete rows, and updates replace records.
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON runs, run_keys, run_idempotency, run_create_locks TO ` + quotedRole,
 		}
 		for _, stmt := range stmts {
 			if _, err := tx.Exec(ctx, stmt); err != nil {

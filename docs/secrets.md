@@ -188,7 +188,7 @@ are named `agentarch-board-<workspace_id>` in the platform namespace. The
 | `POLICY_MAX_BUDGET_USD` | ConfigMap `POLICY_MAX_BUDGET_USD` | Platform ceiling on a workspace's budget maximum; default `50`. |
 | `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds` and the workspace policy declares no default. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m` (a 3m create-and-scheduling margin plus 1m for the revoke), plus the workspace's approval window when its policy requires approval, because the key is minted before the pod exists (`internal/runs/lifetime.go`). |
 | `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
-| `DATABASE_URL` | Secret key `databaseUrl` | Runtime-role Postgres URL for claims, issue mappings, pull-request links, and the decision ledger. Required; missing or unreachable fails startup fast. |
+| `DATABASE_URL` | Secret key `databaseUrl` | Runtime-role Postgres URL for the durable run/key store, claims, issue mappings, pull-request links, and the decision ledger. Required; missing or unreachable fails startup fast. The run key value is stored in `run_keys` for revoke; protect database access and backups. |
 | `MIGRATION_DATABASE_URL` | Secret key `migrationDatabaseUrl` | Owner/admin Postgres URL used by `cmd/migrate` and the Helm pre-install/pre-upgrade hook, never by the serving control-plane process. |
 | `DATABASE_RUNTIME_ROLE` | ConfigMap/flag, default `agentarch_runtime` | Runtime role the migrator grants privileges to; chart key `control-plane.database.runtimeRole`. |
 | `AUTH_MODE` | ConfigMap/values, default `dev` outside production | `dev` or `oidc`. `AGENTARCH_ENV=production` requires `oidc`, refuses `dev`, and fails startup when missing. |
@@ -257,10 +257,12 @@ credentials.
 `POST /v1/internal/runs/{run_id}/revoke` is the only internal route. It
 authenticates with `INTERNAL_SERVICE_TOKEN`, not the user's bearer, and answers
 204 when the key is gone, including the second call. The workflow uses the same
-delete through its `RevokeKey` activity. A missing in-memory run record answers
-404; a key LiteLLM already soft-deleted is still 204 because delete is
-idempotent. The acceptance check does not retry a 500 into a 204: the first
-response must be 204.
+delete through its `RevokeKey` activity. The key record is read from the
+durable Postgres run store, so the route works across restarts and from an API
+replica that did not create the run. A missing run key record answers 404; a
+key LiteLLM already soft-deleted is still 204 because delete is idempotent.
+The acceptance check does not retry a 500 into a 204: the first response must
+be 204.
 
 ## Acceptance and dev tokens
 
