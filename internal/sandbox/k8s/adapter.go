@@ -84,7 +84,7 @@ const (
 	// is refused even though the policy admits the destination. The coding
 	// harness clones immediately, so its first network call would fail.
 	egressSettleInitName = "agentarch-egress-settle"
-	egressSettleImage    = "busybox:1.36"
+	egressSettleImage    = DefaultEgressSettleImage
 	egressSettleSeconds  = "3"
 
 	// homePath is where the writable home emptyDir is mounted.
@@ -203,6 +203,10 @@ type Config struct {
 	// EgressNoProxy lists destinations that bypass the proxy. Empty uses the
 	// platform default when EgressProxyURL is set.
 	EgressNoProxy string
+	// InitImage is the egress-settle init container image. Empty uses
+	// DefaultEgressSettleImage; a configured image must be digest-pinned or
+	// tagged.
+	InitImage string
 	// Now is injectable for deterministic shutdownTime tests.
 	Now func() time.Time
 }
@@ -216,6 +220,7 @@ type Adapter struct {
 	otlpEndpoint  string
 	egressProxy   string
 	egressNoProxy string
+	initImage     string
 	now           func() time.Time
 }
 
@@ -235,6 +240,13 @@ func New(cfg Config) (*Adapter, error) {
 	case cfg.OTLPEndpoint == "":
 		return nil, errors.New("sandbox: OTLP endpoint is required")
 	}
+	initImage := cfg.InitImage
+	if initImage == "" {
+		initImage = DefaultEgressSettleImage
+	}
+	if err := ValidateInitImage(initImage); err != nil {
+		return nil, fmt.Errorf("sandbox: invalid egress settle init image %q: %w", initImage, err)
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -247,6 +259,7 @@ func New(cfg Config) (*Adapter, error) {
 		otlpEndpoint:  cfg.OTLPEndpoint,
 		egressProxy:   cfg.EgressProxyURL,
 		egressNoProxy: cfg.EgressNoProxy,
+		initImage:     initImage,
 		now:           now,
 	}, nil
 }
@@ -286,7 +299,7 @@ func (a *Adapter) Create(ctx context.Context, req sandbox.RunRequest) (sandbox.R
 	if err != nil {
 		return sandbox.RunRef{}, err
 	}
-	if err := injectRunEnv(blueprint, a.runEnv(secretName, req), req, secretName); err != nil {
+	if err := injectRunEnv(blueprint, a.runEnv(secretName, req), req, secretName, a.initImage); err != nil {
 		return sandbox.RunRef{}, fmt.Errorf("prepare pod template: %w", err)
 	}
 

@@ -81,6 +81,13 @@ Agent Substrate requires Kubernetes 1.37+.
 
 The control-plane subchart is intentionally disabled in `deploy/values-local.yaml`.
 `make acceptance` builds and runs the control plane on the host instead.
+Local development talks to the in-cluster Temporal frontend in plaintext
+(`TEMPORAL_TLS=false`). External deployments enable `TEMPORAL_TLS` with
+optional CA/mTLS/API-key settings, and trust private CAs through the mounted
+bundle and `SSL_CERT_FILE`; see [run-api.md](run-api.md#configuration) and
+[secrets.md](secrets.md#control-plane-environment). `GET /healthz` remains a
+local liveness check and `GET /readyz` reports Postgres and Temporal
+reachability.
 
 ## Teardown
 

@@ -54,7 +54,7 @@ func (a *Adapter) podTemplate(ctx context.Context) (map[string]any, error) {
 // A team image runs its own entrypoint: the template's shell command is
 // removed. A catalogue image keeps it. Both get writable /tmp and $HOME; the
 // root filesystem stays read-only.
-func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandbox.RunRequest, secretName string) error {
+func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandbox.RunRequest, secretName, initImage string) error {
 	containers, found, err := unstructured.NestedSlice(podTemplate, "spec", "containers")
 	if err != nil {
 		return fmt.Errorf("decode podTemplate containers: %w", err)
@@ -167,7 +167,10 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 	if err := ensureVolumes(podTemplate, volumes); err != nil {
 		return err
 	}
-	return ensureEgressSettleInit(podTemplate)
+	if initImage == "" {
+		initImage = DefaultEgressSettleImage
+	}
+	return ensureEgressSettleInitWithImage(podTemplate, initImage)
 }
 
 // ensureEgressSettleInit adds a short init container that keeps the agent from
@@ -177,6 +180,10 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 // before it can reach the proxy. The container is idempotent and does not
 // replace one a template already declares.
 func ensureEgressSettleInit(podTemplate map[string]any) error {
+	return ensureEgressSettleInitWithImage(podTemplate, DefaultEgressSettleImage)
+}
+
+func ensureEgressSettleInitWithImage(podTemplate map[string]any, image string) error {
 	existing, found, err := unstructured.NestedSlice(podTemplate, "spec", "initContainers")
 	if err != nil {
 		return fmt.Errorf("decode podTemplate initContainers: %w", err)
@@ -195,7 +202,7 @@ func ensureEgressSettleInit(podTemplate map[string]any) error {
 	}
 	settle := map[string]any{
 		"name":            egressSettleInitName,
-		"image":           egressSettleImage,
+		"image":           image,
 		"imagePullPolicy": "IfNotPresent",
 		"command":         []any{"sleep", egressSettleSeconds},
 		"securityContext": map[string]any{

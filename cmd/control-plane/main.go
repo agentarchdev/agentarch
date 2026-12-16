@@ -126,6 +126,10 @@ func buildRuntime(logger *slog.Logger) (sandbox.AgentRun, error) {
 	if err != nil {
 		return nil, err
 	}
+	initImage, err := config.SandboxInitImage()
+	if err != nil {
+		return nil, err
+	}
 	kubeConfig, err := kubeConfig()
 	if err != nil {
 		return nil, err
@@ -142,13 +146,14 @@ func buildRuntime(logger *slog.Logger) (sandbox.AgentRun, error) {
 		OTLPEndpoint:   otlpEndpoint,
 		EgressProxyURL: egressProxyURL,
 		EgressNoProxy:  config.EgressNoProxy(),
+		InitImage:      initImage,
 	})
 	if err != nil {
 		return nil, err
 	}
 	logger.Info("using the agent-sandbox runtime adapter",
 		"namespace", namespace, "template", templateName,
-		"egress_proxy", egressProxyURL != "")
+		"egress_proxy", egressProxyURL != "", "init_image", initImage)
 	return adapter, nil
 }
 
@@ -571,6 +576,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	temporalTLS, err := config.TemporalTLSFromEnv()
+	if err != nil {
+		return err
+	}
 	runWorker, err := config.WorkflowWorker()
 	if err != nil {
 		return err
@@ -608,13 +617,14 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
-	temporalClient, err := client.NewLazyClient(client.Options{
-		HostPort:  temporalHostPort,
-		Namespace: temporalNamespace,
-		// The worker emits the run workflow's per-run counters through this
-		// handler; the SDK suppresses them during replay.
-		MetricsHandler: runworkflow.NewMetricsHandler(metricSet),
-	})
+	temporalOptions, err := temporalTLS.ClientOptions(temporalHostPort, temporalNamespace)
+	if err != nil {
+		return fmt.Errorf("configure Temporal client: %w", err)
+	}
+	// The worker emits the run workflow's per-run counters through this
+	// handler; the SDK suppresses them during replay.
+	temporalOptions.MetricsHandler = runworkflow.NewMetricsHandler(metricSet)
+	temporalClient, err := client.NewLazyClient(temporalOptions)
 	if err != nil {
 		return fmt.Errorf("create Temporal client: %w", err)
 	}
@@ -843,7 +853,11 @@ func run(logger *slog.Logger) error {
 			worker.Stop()
 		}()
 		logger.Info("run workflow worker started",
-			"hostport", temporalHostPort, "namespace", temporalNamespace, "taskQueue", taskQueue)
+			"hostport", temporalHostPort, "namespace", temporalNamespace, "taskQueue", taskQueue,
+			"tls", temporalTLS.Enabled, "mtls", temporalTLS.ClientCertificateConfigured(),
+			"apiKey", temporalTLS.APIKeyConfigured())
+	} else {
+		logger.Info("run workflow worker disabled: WORKFLOW_WORKER is false; serving API only")
 	}
 
 	// The board route index is a read model over the same published snapshots
@@ -930,6 +944,18 @@ func run(logger *slog.Logger) error {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintln(w, `{"status":"ok"}`)
 	})
+	// Readiness probes the dependencies this process actually needs. A failed
+	// check returns 503 and never exits the process; /healthz above stays a
+	// local liveness check so dependency outages do not restart the pod.
+	mux.HandleFunc("GET /readyz", httpapi.ReadinessHandler(httpapi.ReadinessConfig{
+		Checks: []httpapi.ReadinessCheck{
+			{Name: "postgres", Check: dbPool.Ping},
+			{Name: "temporal", Check: func(ctx context.Context) error {
+				_, err := temporalClient.CheckHealth(ctx, &client.CheckHealthRequest{})
+				return err
+			}},
+		},
+	}))
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, "{\"service\":\"control-plane\",\"version\":%q}\n", version)
