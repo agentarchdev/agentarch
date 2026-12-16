@@ -113,10 +113,20 @@ COPY --from=build /out/agentarch-harness /usr/local/bin/agentarch-harness
 COPY --from=build /out/charts /opt/agentarch/charts
 COPY --from=build /opt/agentarch/gomodcache /opt/agentarch/gomodcache
 
+# The baked cache at /opt/agentarch/gomodcache is a read-only seed, not the
+# working cache: the pod's root filesystem is read-only and runs as uid 65534.
+# $HOME is a writable emptyDir, so modules downloaded for a repository's own
+# go.sum live under /home/agent/go/pkg/mod for one run only. GOPROXY serves the
+# baked AgentArch dependencies from the seed through the local module-proxy
+# layout first, then proxy.golang.org, and falls back to direct VCS fetches for
+# modules whose proxy download redirects to a host outside the egress
+# allow-list (for example storage.googleapis.com). The pipe fallback does not
+# widen the egress allow-list; checksum verification remains on.
 ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin \
     GOTOOLCHAIN=local \
-    GOMODCACHE=/opt/agentarch/gomodcache \
+    GOMODCACHE=/home/agent/go/pkg/mod \
     GOCACHE=/home/agent/.cache/go-build \
+    GOPROXY=file:///opt/agentarch/gomodcache/cache/download,https://proxy.golang.org|direct \
     HOME=/home/agent
 
 # The pod's security context already enforces non-root, a read-only root and no

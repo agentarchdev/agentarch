@@ -224,8 +224,15 @@ terminating TLS, matches the requested host exactly, and refuses anything else
 with a 403 naming the host. The default list is `github.com`,
 `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`,
 `proxy.golang.org` and `sum.golang.org`; the last two keep the harness's
-documented `go mod` path for a change that adds a dependency. A workspace that
-uses a remote MCP server needs that host added to `egressProxy.hosts`.
+documented `go mod` path for a change that adds a dependency. The coding and
+verify images set `GOPROXY` with a pipe fallback (`...|direct`), so a module
+download that `proxy.golang.org` redirects to `storage.googleapis.com` falls
+back to a direct GitHub fetch instead of requiring that shared host on the
+allow-list; checksum verification through `sum.golang.org` stays enabled. The
+coding image serves its baked AgentArch module cache through a read-only local
+`file://` module proxy and keeps the working module and build caches in the
+writable per-run `$HOME`. A workspace that uses a remote MCP server needs that
+host added to `egressProxy.hosts`.
 
 The adapter injects `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` into every run
 pod. `NO_PROXY` keeps the gateway, the Collector and every `.svc` name on the

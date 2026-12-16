@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 type recordingExec struct {
@@ -338,5 +339,260 @@ func TestChecksDoNotReceiveGitToken(t *testing.T) {
 	}
 	if !result.Passed || len(result.Findings.Checks) != 1 || !result.Findings.Checks[0].Passed {
 		t.Fatalf("result = %+v, want the check to run without GIT_TOKEN in its environment", result)
+	}
+}
+
+func writeAndCommit(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "update "+name)
+	return git(t, dir, "rev-parse", "HEAD")
+}
+
+func initRepo(t *testing.T, root string) string {
+	t.Helper()
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, work, "init", "-q")
+	git(t, work, "config", "user.email", "test@example.com")
+	git(t, work, "config", "user.name", "Test")
+	git(t, work, "checkout", "-q", "-b", "main")
+	return work
+}
+
+func bareClone(t *testing.T, root, work string) string {
+	t.Helper()
+	bare := filepath.Join(root, "remote.git")
+	git(t, root, "clone", "-q", "--bare", work, bare)
+	return bare
+}
+
+func verifyConfig(t *testing.T, bare, target, serverURL string, checks []string) Config {
+	t.Helper()
+	return Config{
+		RunID:         "verify-1",
+		Workspace:     "ws",
+		Agent:         "verifier",
+		Repository:    "org/repo",
+		TargetRunID:   "impl-1",
+		TargetCommit:  target,
+		TargetPRURL:   "https://github.com/org/repo/pull/7",
+		Model:         "review-model",
+		OpenAIBaseURL: serverURL + "/v1",
+		OpenAIAPIKey:  "sk-test",
+		GitToken:      "ghs_test",
+		Home:          filepath.Join(t.TempDir(), "home"),
+		WorkDir:       t.TempDir(),
+		CloneURL:      bare,
+		Checks:        checks,
+		Log:           io.Discard,
+	}
+}
+
+func reviewPrompt(t *testing.T, requests []map[string]any) string {
+	t.Helper()
+	if len(requests) == 0 {
+		t.Fatal("no review request recorded")
+	}
+	messages, ok := requests[0]["messages"].([]any)
+	if !ok || len(messages) == 0 {
+		t.Fatalf("review messages = %#v", requests[0]["messages"])
+	}
+	message, ok := messages[0].(map[string]any)
+	if !ok {
+		t.Fatalf("review message = %#v", messages[0])
+	}
+	prompt, _ := message["content"].(string)
+	if prompt == "" {
+		t.Fatal("review prompt is empty")
+	}
+	return prompt
+}
+
+func TestShallowFetchIncludesParentAndReviewPromptHasRealDiff(t *testing.T) {
+	root := t.TempDir()
+	work := initRepo(t, root)
+	writeAndCommit(t, work, "base.txt", "base only\n")
+	target := writeAndCommit(t, work, "feature.go", "package feature\n\nconst answer = 42\n")
+	bare := bareClone(t, root, work)
+	server, requests := reviewServer(t, http.StatusOK, "no issues found")
+	cfg := verifyConfig(t, bare, target, server.URL, []string{"true"})
+	cfg.HTTP = server.Client()
+	cfg.Task = "Implement the feature request"
+	rec := &recordingExec{t: t}
+	cfg.Exec = rec.exec
+
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.Passed || result.HeadCommit != target {
+		t.Fatalf("result = %+v, want pass at exact target %s", result, target)
+	}
+	prompt := reviewPrompt(t, *requests)
+	for _, want := range []string{
+		"Implement the feature request",
+		"feature.go",
+		"+package feature",
+		"+const answer = 42",
+		"parent ",
+		"-> head ",
+		"- true: passed",
+		target,
+		"https://github.com/org/repo/pull/7",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "base.txt") {
+		t.Fatalf("prompt treats the change as a root commit and leaks base.txt:\n%s", prompt)
+	}
+	fetched := false
+	for _, call := range rec.calls {
+		if len(call) < 2 || call[0] != "git" || call[1] != "fetch" {
+			continue
+		}
+		fetched = true
+		if strings.Contains(strings.Join(call, " "), "--depth=1") {
+			t.Fatalf("shallow fetch still used: %v", call)
+		}
+	}
+	if !fetched {
+		t.Fatal("no git fetch recorded")
+	}
+}
+
+func TestRootCommitFallbackDiffsAgainstEmptyTree(t *testing.T) {
+	root := t.TempDir()
+	work := initRepo(t, root)
+	rootCommit := writeAndCommit(t, work, "rootfile.txt", "root content\n")
+	bare := bareClone(t, root, work)
+	server, requests := reviewServer(t, http.StatusOK, "no issues found")
+	cfg := verifyConfig(t, bare, rootCommit, server.URL, []string{"true"})
+	cfg.HTTP = server.Client()
+	cfg.Exec = (&recordingExec{t: t}).exec
+
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.Passed || result.HeadCommit != rootCommit {
+		t.Fatalf("result = %+v, want pass at root %s", result, rootCommit)
+	}
+	prompt := reviewPrompt(t, *requests)
+	for _, want := range []string{
+		"root commit ",
+		"diff against the empty tree",
+		"rootfile.txt",
+		"+root content",
+		"new file mode",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("root prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestMergeCommitReviewUsesFirstParent(t *testing.T) {
+	root := t.TempDir()
+	work := initRepo(t, root)
+	writeAndCommit(t, work, "base.txt", "base\n")
+	git(t, work, "checkout", "-q", "-b", "feature")
+	writeAndCommit(t, work, "feature.txt", "feature change\n")
+	git(t, work, "checkout", "-q", "main")
+	writeAndCommit(t, work, "main-only.txt", "main branch change\n")
+	git(t, work, "merge", "-q", "--no-ff", "feature", "-m", "merge feature")
+	merge := git(t, work, "rev-parse", "HEAD")
+	bare := bareClone(t, root, work)
+	server, requests := reviewServer(t, http.StatusOK, "no issues found")
+	cfg := verifyConfig(t, bare, merge, server.URL, []string{"true"})
+	cfg.HTTP = server.Client()
+	cfg.Exec = (&recordingExec{t: t}).exec
+
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.Passed || result.HeadCommit != merge {
+		t.Fatalf("result = %+v, want pass at merge %s", result, merge)
+	}
+	prompt := reviewPrompt(t, *requests)
+	for _, want := range []string{
+		"first parent of merge",
+		"feature.txt",
+		"+feature change",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("merge prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	for _, notWant := range []string{"main-only.txt", "base.txt"} {
+		if strings.Contains(prompt, notWant) {
+			t.Fatalf("merge prompt includes first-parent-only file %q:\n%s", notWant, prompt)
+		}
+	}
+}
+
+func TestReviewPromptTruncatesLargeTaskAndDiffWithMarker(t *testing.T) {
+	root := t.TempDir()
+	work := initRepo(t, root)
+	writeAndCommit(t, work, "base.txt", "base\n")
+	hugeLine := "line of code that pads the diff significantly\n"
+	target := writeAndCommit(t, work, "huge.txt", strings.Repeat(hugeLine, 2000))
+	bare := bareClone(t, root, work)
+	server, requests := reviewServer(t, http.StatusOK, "no issues found")
+	cfg := verifyConfig(t, bare, target, server.URL, []string{"true"})
+	cfg.HTTP = server.Client()
+	cfg.Task = strings.Repeat("task detail ", 1000)
+	cfg.Exec = (&recordingExec{t: t}).exec
+
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.Passed {
+		t.Fatalf("result = %+v, want pass", result)
+	}
+	prompt := reviewPrompt(t, *requests)
+	if len(prompt) > 25000 {
+		t.Fatalf("prompt length = %d, want bounded prompt (<= 25000 bytes)", len(prompt))
+	}
+	for _, want := range []string{
+		"[task truncated:",
+		"[diff truncated:",
+		"bytes omitted]",
+		"huge.txt",
+		"line of code that pads the diff",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt[:min(len(prompt), 500)])
+		}
+	}
+	if strings.Count(prompt, hugeLine) >= 500 {
+		t.Fatal("prompt includes an unbounded number of diff lines")
+	}
+}
+
+func TestBoundedPromptTextStaysWithinBoundAndValidUTF8(t *testing.T) {
+	text := strings.Repeat("😀", 200) + "\nend\n"
+	out := boundedPromptText(text, 101, "diff")
+	if len(out) > 101 {
+		t.Fatalf("bounded prompt length = %d, want <= 101", len(out))
+	}
+	if !utf8.ValidString(out) {
+		t.Fatalf("bounded prompt is not valid UTF-8: %q", out)
+	}
+	if !strings.Contains(out, "[diff truncated:") || !strings.Contains(out, "bytes omitted]") {
+		t.Fatalf("bounded prompt has no truncation marker: %q", out)
 	}
 }

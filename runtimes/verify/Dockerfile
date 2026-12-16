@@ -50,9 +50,15 @@ RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" \
 
 COPY --from=build /out/agentarch-verify /usr/local/bin/agentarch-verify
 
+# $HOME is the pod's writable emptyDir. The module and build caches are per
+# run there, and the pipe in GOPROXY lets a module whose proxy download
+# redirects to storage.googleapis.com fall back to a direct GitHub fetch
+# without adding that host to the egress allow-list. Checksums stay verified.
 ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin \
     GOTOOLCHAIN=local \
+    GOMODCACHE=/home/agent/go/pkg/mod \
     GOCACHE=/home/agent/.cache/go-build \
+    GOPROXY=https://proxy.golang.org|direct \
     HOME=/home/agent
 
 USER 65534:65534
