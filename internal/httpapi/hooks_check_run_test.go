@@ -1,8 +1,6 @@
 package httpapi_test
 
 import (
-	"context"
-	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -53,20 +51,6 @@ func checkRunMeta() runmeta.Record {
 	}
 }
 
-type fakePRHeads struct {
-	head  httpapi.PRHead
-	found bool
-	err   error
-	calls int
-}
-
-func (f *fakePRHeads) PullRequestByHead(
-	_ context.Context, _, _, _, _ string,
-) (httpapi.PRHead, bool, error) {
-	f.calls++
-	return f.head, f.found, f.err
-}
-
 func checkRunWithoutPullRequests(senderLogin, senderType string) string {
 	head := strings.Repeat("a", 40)
 	return `{
@@ -89,59 +73,36 @@ func checkRunWithoutPullRequests(senderLogin, senderType string) string {
 	}`
 }
 
-func TestUnifiedCheckRunEmptyPullRequestsFallbackLookup(t *testing.T) {
-	heads := &fakePRHeads{
-		found: true,
-		head: httpapi.PRHead{
-			Number: 123, HTMLURL: "https://github.com/" + pullRepo + "/pull/123", State: "open",
-			HeadRef: "agentarch/run-run-1", HeadSHA: strings.Repeat("a", 40),
-			HeadRepo: pullRepo, BaseRepo: pullRepo,
-		},
-	}
-	h, starter, _ := hookHarness(t, func(d *httpapi.Deps) { d.PRHeads = heads })
-	h.runMeta.set(checkRunMeta())
-	response := unifiedHookDo(t, h.handler, hookSecret, webhook.EventCheckRun, "delivery-empty-prs", checkRunWithoutPullRequests("agentarch-coding[bot]", "Bot"))
-	if response.Code != http.StatusAccepted {
-		t.Fatalf("status = %d body=%s, want 202", response.Code, response.Body.String())
-	}
-	if heads.calls != 1 || starter.count() != 1 {
-		t.Fatalf("lookup calls=%d signals=%d, want one fallback lookup and one follow-up", heads.calls, starter.count())
-	}
-	fb := starter.events[0].PRFeedback
-	if fb.PullRequestNumber != 123 || fb.HeadSHA != strings.Repeat("a", 40) ||
-		fb.Branch != "agentarch/run-run-1" || fb.CheckAppSlug != "github-actions" ||
-		fb.CheckAppID != 15368 || fb.ActorType != "Bot" {
-		t.Fatalf("feedback = %+v", fb)
-	}
-}
-
-func TestUnifiedCheckRunEmptyPullRequestsRejectsForkOrMissingLookup(t *testing.T) {
+// When both pull_requests arrays are empty the handler makes no GitHub call:
+// it accepts and routes the bounded branch/head facts with PullRequestNumber 0
+// so the card workflow activity resolves the same-repository pull request.
+func TestUnifiedCheckRunEmptyPullRequestsRoutesMissingPRToCardActivity(t *testing.T) {
+	head := strings.Repeat("a", 40)
 	cases := []struct {
-		name  string
-		heads *fakePRHeads
+		name       string
+		sender     string
+		senderType string
 	}{
-		{name: "no lookup configured"},
-		{name: "not found", heads: &fakePRHeads{found: false}},
-		{name: "fork head", heads: &fakePRHeads{found: true, head: httpapi.PRHead{
-			Number: 123, State: "open", HeadRef: "agentarch/run-run-1", HeadSHA: strings.Repeat("a", 40),
-			HeadRepo: "fork/agentarch", BaseRepo: pullRepo,
-		}}},
-		{name: "closed", heads: &fakePRHeads{found: true, head: httpapi.PRHead{
-			Number: 123, State: "closed", HeadRef: "agentarch/run-run-1", HeadSHA: strings.Repeat("a", 40),
-			HeadRepo: pullRepo, BaseRepo: pullRepo,
-		}}},
+		{name: "bot sender", sender: "agentarch-coding[bot]", senderType: "Bot"},
+		{name: "human sender", sender: "alice", senderType: "User"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h, starter, _ := hookHarness(t, func(d *httpapi.Deps) {
-				if tc.heads != nil {
-					d.PRHeads = tc.heads
-				}
-			})
+			h, starter, _ := hookHarness(t, nil)
 			h.runMeta.set(checkRunMeta())
-			response := unifiedHookDo(t, h.handler, hookSecret, webhook.EventCheckRun, "delivery-empty-"+tc.name, checkRunWithoutPullRequests("alice", "User"))
-			if response.Code != http.StatusAccepted || starter.count() != 0 {
-				t.Fatalf("status=%d signals=%d, want accepted no follow-up", response.Code, starter.count())
+			response := unifiedHookDo(t, h.handler, hookSecret, webhook.EventCheckRun, "delivery-empty-prs-"+tc.name, checkRunWithoutPullRequests(tc.sender, tc.senderType))
+			if response.Code != http.StatusAccepted {
+				t.Fatalf("status = %d body=%s, want 202", response.Code, response.Body.String())
+			}
+			if starter.count() != 1 {
+				t.Fatalf("signals = %d, want 1", starter.count())
+			}
+			fb := starter.events[0].PRFeedback
+			if fb == nil || fb.PullRequestNumber != 0 || fb.HeadSHA != head ||
+				fb.Branch != "agentarch/run-run-1" || fb.OriginalRunID != "run-1" ||
+				fb.CheckAppSlug != "github-actions" || fb.CheckAppID != 15368 ||
+				fb.Actor != tc.sender || fb.ActorType != tc.senderType {
+				t.Fatalf("feedback = %+v", fb)
 			}
 		})
 	}
@@ -370,18 +331,5 @@ func TestBotReviewStillSignalsNoFollowUp(t *testing.T) {
 	response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequestReview, "delivery-bot-review", body)
 	if response.Code != http.StatusAccepted || rejections.signalCount() != 0 || starter.count() != 0 {
 		t.Fatalf("bot review status=%d signals=%d followups=%d", response.Code, rejections.signalCount(), starter.count())
-	}
-}
-
-func TestUnifiedCheckRunEmptyPullRequestsLookupErrorIsRetryable(t *testing.T) {
-	heads := &fakePRHeads{err: errors.New("github unavailable")}
-	h, starter, _ := hookHarness(t, func(d *httpapi.Deps) { d.PRHeads = heads })
-	h.runMeta.set(checkRunMeta())
-	response := unifiedHookDo(t, h.handler, hookSecret, webhook.EventCheckRun, "delivery-empty-error", checkRunWithoutPullRequests("agentarch-coding[bot]", "Bot"))
-	if response.Code != http.StatusInternalServerError || starter.count() != 0 {
-		t.Fatalf("status=%d signals=%d, want 500 without follow-up so GitHub retries", response.Code, starter.count())
-	}
-	if heads.calls != 1 {
-		t.Fatalf("lookup calls = %d, want 1", heads.calls)
 	}
 }

@@ -127,9 +127,10 @@ type CheckRunResult struct {
 	StartedAt         string
 	// PullRequestMissing is set when neither check_run.pull_requests nor
 	// check_suite.pull_requests named a pull request. Repository, HeadSHA,
-	// HeadRef and RunID are already validated; the handler resolves the one
-	// open pull request for that managed branch with a bounded read-only
-	// lookup before accepting the feedback.
+	// HeadRef and RunID are already validated; the webhook handler routes the
+	// feedback with PullRequestNumber 0 and the card workflow activity resolves
+	// the one open same-repository pull request for that managed branch and
+	// head commit with a bounded read-only lookup.
 	PullRequestMissing bool
 }
 
@@ -249,8 +250,8 @@ func DecodeCheckRun(event, deliveryID string, body []byte, now time.Time, exclud
 		// check_run.pull_requests and check_suite.pull_requests are both
 		// allowed to be empty on App-token branch and draft pull requests.
 		// The managed branch and head commit still identify the linked run;
-		// the handler resolves the open pull request with a bounded read-only
-		// lookup before trusting the delivery.
+		// the card workflow activity resolves the open same-repository pull
+		// request with a bounded read-only lookup before trusting the link.
 		if headSHA == "" || headRef == "" {
 			return CheckRunResult{}, fmt.Errorf("%w: check_run names no linked pull request and no managed head branch", ErrCheckRunIgnored)
 		}

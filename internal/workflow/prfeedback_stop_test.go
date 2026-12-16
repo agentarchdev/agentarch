@@ -9,6 +9,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/principal"
+	"github.com/agentarchdev/agentarch/internal/prmarker"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -171,10 +172,94 @@ func TestRecordPRFeedbackStopCarriesReasonDetailAndAppFacts(t *testing.T) {
 	if !strings.Contains(stops.cardBodies[0], "canceled before it completed") || !strings.Contains(stops.cardBodies[0], "run detail:") {
 		t.Fatalf("card body = %q, want canceled wording and detail", stops.cardBodies[0])
 	}
-	if !strings.Contains(stops.cardBodies[0], "<!-- pr-fix-stop:"+key+" -->") {
-		t.Fatalf("card body lacks marker %q: %s", "pr-fix-stop:"+key, stops.cardBodies[0])
+	marker := prmarker.RunStopped(key, "run-followup")
+	if !strings.Contains(stops.cardBodies[0], "<!-- "+marker+" -->") {
+		t.Fatalf("card body lacks marker %q: %s", marker, stops.cardBodies[0])
+	}
+	if stops.markers[0] != marker || stops.markers[1] != marker {
+		t.Fatalf("stop markers = %v, want %q", stops.markers, marker)
 	}
 	if !strings.Contains(stops.prBodies[0], "canceled before it completed") {
 		t.Fatalf("PR body = %q, want canceled wording", stops.prBodies[0])
+	}
+}
+
+// dedupeStops models the real card and PR commenters: a marker already
+// present suppresses a duplicate comment, while a new marker always posts.
+type dedupeStops struct {
+	cardMarkers []string
+	prMarkers   []string
+}
+
+func (d *dedupeStops) has(list []string, marker string) bool {
+	for _, existing := range list {
+		if strings.Contains(existing, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *dedupeStops) CommentCard(_ context.Context, _, _, _, body, marker string) error {
+	if d.has(d.cardMarkers, marker) {
+		return nil
+	}
+	if !strings.Contains(body, marker) {
+		return nil
+	}
+	d.cardMarkers = append(d.cardMarkers, "<!-- "+marker+" -->")
+	return nil
+}
+
+func (d *dedupeStops) CommentPR(_ context.Context, _, _ string, _ int, body, marker string) error {
+	if d.has(d.prMarkers, marker) {
+		return nil
+	}
+	if !strings.Contains(body, marker) {
+		body += "\n\n<!-- " + marker + " -->"
+	}
+	d.prMarkers = append(d.prMarkers, body)
+	return nil
+}
+
+func TestRecordPRFeedbackStopPostsAfterEarlierSkipStartAndDedupesRetry(t *testing.T) {
+	key := prmarker.Key("o/r", 7, strings.Repeat("a", 40))
+	skipMarker := prmarker.Skipped(key, "delivery-1")
+	startMarker := prmarker.Started(key)
+	stopMarker := prmarker.RunStopped(key, "run-followup")
+	if skipMarker == stopMarker || startMarker == stopMarker {
+		t.Fatalf("terminal stop marker %q collided with skip %q or start %q", stopMarker, skipMarker, startMarker)
+	}
+	stops := &dedupeStops{
+		cardMarkers: []string{"<!-- " + skipMarker + " -->", "<!-- " + startMarker + " -->"},
+		prMarkers:   []string{"<!-- " + skipMarker + " -->", "<!-- " + startMarker + " -->"},
+	}
+	decisions := &captureDecisions{}
+	acts := &Activities{Decisions: decisions, PRStops: stops}
+	req := PRFeedbackStopRequest{
+		RunID: "run-followup", CardKey: "card-key", ClaimID: "card-key",
+		Workspace: "ws", Project: "7", Item: "PVTI_1",
+		Feedback: runs.PRFeedback{
+			Source: runs.FeedbackSourceCheckRun, Repository: "o/r", PullRequestNumber: 7,
+			HeadSHA: strings.Repeat("a", 40), Branch: "agentarch/run-run-1",
+		},
+		RequestedBy: principal.Principal{Kind: principal.KindMember, ID: "alice", Login: "alice", ActorType: "User"},
+		OccurredAt:  time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+	}
+	if err := acts.RecordPRFeedbackStop(context.Background(), req); err != nil {
+		t.Fatalf("RecordPRFeedbackStop: %v", err)
+	}
+	if len(stops.cardMarkers) != 3 || len(stops.prMarkers) != 3 {
+		t.Fatalf("stop comments card=%d pr=%d, want one new stop after skip and start", len(stops.cardMarkers), len(stops.prMarkers))
+	}
+	if !strings.Contains(stops.cardMarkers[2], stopMarker) || !strings.Contains(stops.prMarkers[2], stopMarker) {
+		t.Fatalf("posted markers card=%q pr=%q, want %q", stops.cardMarkers[2], stops.prMarkers[2], stopMarker)
+	}
+	// An activity retry derives the same marker and posts nothing new.
+	if err := acts.RecordPRFeedbackStop(context.Background(), req); err != nil {
+		t.Fatalf("retried RecordPRFeedbackStop: %v", err)
+	}
+	if len(stops.cardMarkers) != 3 || len(stops.prMarkers) != 3 {
+		t.Fatalf("retry comments card=%d pr=%d, want deduped", len(stops.cardMarkers), len(stops.prMarkers))
 	}
 }

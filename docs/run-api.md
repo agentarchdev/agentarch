@@ -750,9 +750,11 @@ A verified `check_run` delivery on the unified route and a human
 `CHANGES_REQUESTED` review on that same route can start at most one bounded
 follow-up run on the linked coding run's existing branch and pull request.
 The App must subscribe to `check_run` (with `Checks: read`); the `check_run`
-handler only decodes and routes, and the card workflow activity resolves the
-pull request's current open state and head with the read-only `prread` client,
-never in the webhook request.
+handler only decodes and routes and makes no GitHub call. The card workflow
+activity resolves a payload whose `pull_requests` arrays are both empty by its
+managed branch and head commit, then resolves the pull request's current open
+state and head with the read-only `prread` client, never in the webhook
+request.
 
 The `check_run` ingress answers `202` for a delivery it accepts or ignores and
 `400` for a malformed payload. It acts only on a completed check run whose
@@ -765,9 +767,12 @@ matches the check head and whose head branch is `agentarch/run-<run id>`. A
 bot sender, so sender login/type are recorded rather than treated as a human
 gate. The run metadata must exist, name a card, and match the repository. When
 both `check_run.pull_requests` and `check_suite.pull_requests` are empty, the
-handler performs one bounded read-only lookup for the single open PR at that
-same-repository branch and head commit; a missing, closed, fork, or mismatched
-PR is accepted and ignored. Non-completed actions or status, passing or
+handler routes the feedback with pull request number `0` and the managed
+branch and head commit; the card workflow activity performs one bounded
+read-only lookup for the single open same-repository PR at that branch and
+head commit. A missing, closed, fork, or mismatched candidate, or a lookup
+error, is accepted and ignored without touching card state (the head remains
+retryable for a later delivery). Non-completed actions or status, passing or
 neutral conclusions, self or platform App checks, fork-head pulls, stale-head
 checks, pulls with no linked run branch, and unknown or mismatched runs are
 accepted and ignored; a missing delivery id answers `400` and a delivery
@@ -823,13 +828,23 @@ decisions, where `<delivery-token>` is the first six SHA-256 bytes of the
 delivery id (`manual` when absent), plus `pr_fix_stopped`
 (`pr-fix:<key>:stopped`) for one terminal follow-up run. Entries carry the
 source, repository, pull number, head, branch, actor, and check or review
-facts, plus `stop_reason` on a stop. The card comment and PR comment carry
-`<!-- pr-fix:<key> -->` for a started update and `<!-- pr-fix-stop:<key> -->`
-for a skip or stop; the PR comment writer uses a token narrowed to one
-repository with `issues: write`, `pull_requests: read`, and `metadata: read`,
-reads markers back, refuses redirects, and never marks ready, approves,
-merges, or dismisses a review. Platform-authored comments are not human
-senders, so they never retrigger the loop.
+facts, plus `stop_reason` on a stop. Card and PR comments use distinct bounded
+markers so a later required comment is never suppressed by an earlier one,
+while a retry of the same delivery or stop stays deduped:
+`<!-- pr-fix:<key> -->` for a started update,
+`<!-- pr-fix-skip:<key>:<delivery-token> -->` for a transient skip,
+`<!-- pr-fix-stop:<key>:<delivery-token> -->` for a terminal card skip
+(`closed`, `merged`, `stale_head`, `cap`), and
+`<!-- pr-fix-stop:<key>:run:<run-token> -->` for a terminal follow-up run stop,
+where `<run-token>` is the same 12-character SHA-256 scope token of the run
+id. Markers stay within 240 runes (a long key is replaced by its SHA-256
+digest). Repeated transient skips for different deliveries each post their own
+comment; a terminal skip and the terminal stop of a started follow-up always
+post after earlier skips or starts. The PR comment writer uses a token narrowed
+to one repository with `issues: write`, `pull_requests: read`, and
+`metadata: read`, reads markers back, refuses redirects, and never marks
+ready, approves, merges, or dismisses a review. Platform-authored comments are
+not human senders, so they never retrigger the loop.
 
 A follow-up run records the linked branch and bounded feedback only in internal
 run fields and run metadata (`branch`, `pr_update`); the public run read keeps
@@ -844,9 +859,11 @@ a repository, branch, token, or permission. The wrapper frames its result,
 pull-request, branch, commit, and stop markers with a fresh random nonce
 generated after the harness exits; the parser reads only the last complete
 frame when a frame exists. Migration `0003_pr_link_identity.sql` adds
-`branch` and `original_run_id` to `claim_pull_requests`; the link writer fills
-them from the original run and preserves them as a same-card follow-up updates
-the linked run and head. Cross-card links, stale tokens, changed branch or
+`branch` and `original_run_id` to `claim_pull_requests` and backfills existing
+links from their linked run (`original_run_id = run_id`,
+`branch = 'agentarch/run-' || run_id`) so pre-upgrade links keep resolving; the
+link writer fills them from the original run and preserves them as a same-card
+follow-up updates the linked run and head. Cross-card links, stale tokens, changed branch or
 original run, and same-run head conflicts are refused. Because the wrapper
 source changed, follow-up behavior and marker framing require publishing a new
 coding-harness image and replacing the digest on `factory/catalog.yaml`'s

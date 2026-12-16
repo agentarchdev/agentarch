@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -16,8 +15,11 @@ import (
 )
 
 // handleCheckRunDelivery handles a verified check_run delivery on the unified
-// App route. It only decodes and routes: the linked pull request's open state
-// and current head are resolved later by the card workflow activity.
+// App route. It only decodes and routes: the webhook request makes no GitHub
+// call. The card workflow activity resolves a payload whose pull_requests
+// arrays are both empty by its managed branch and head commit, and resolves
+// the linked pull request's open state and current head, with the read-only
+// GitHub client.
 func (h *handlers) handleCheckRunDelivery(w http.ResponseWriter, r *http.Request, body []byte) {
 	deps := h.deps
 	deliveryID := strings.TrimSpace(r.Header.Get(webhook.DeliveryHeader))
@@ -86,29 +88,10 @@ func (h *handlers) handleCheckRunDelivery(w http.ResponseWriter, r *http.Request
 		writeAccepted(w)
 		return
 	}
-	if result.PullRequestMissing {
-		resolved, ok, err := h.resolveCheckRunPullRequest(r.Context(), meta.Workspace, result)
-		if err != nil {
-			h.hookError(r, "resolve check_run pull request failed", err)
-			writeProblem(w, r, http.StatusInternalServerError, "could not resolve the check_run pull request")
-			return
-		}
-		if !ok {
-			if deps.Logger != nil {
-				deps.Logger.Info("pr_not_linked",
-					"pull_request", result.PullRequestNumber, "repository", result.Repository,
-					"delivery", deliveryID, "reason", "no open same-repository pull request for the managed check_run branch")
-			}
-			writeAccepted(w)
-			return
-		}
-		result.PullRequestNumber = resolved.Number
-		result.PullRequestURL = strings.TrimSpace(resolved.HTMLURL)
-		if result.PullRequestURL == "" {
-			result.PullRequestURL = fmt.Sprintf("https://github.com/%s/pull/%d", result.Repository, result.PullRequestNumber)
-		}
-		result.PullRequestMissing = false
-	}
+	// When both pull_requests arrays were empty the feedback carries number 0
+	// and the managed branch/head; the card activity resolves the bounded
+	// same-repository pull request by head before the link proof and state
+	// read. No GitHub call happens in this request.
 	feedback := &runs.PRFeedback{
 		Source:            runs.FeedbackSourceCheckRun,
 		Repository:        result.Repository,
@@ -139,44 +122,6 @@ func (h *handlers) handleCheckRunDelivery(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeAccepted(w)
-}
-
-// resolveCheckRunPullRequest is the documented fallback for a GitHub
-// check_run or check_suite payload whose pull_requests arrays are both empty.
-// It reads the one open pull request for the managed run branch through the
-// bounded read-only client and accepts it only when the head repository,
-// branch and commit still match the check_run.
-func (h *handlers) resolveCheckRunPullRequest(
-	ctx context.Context, workspace string, result webhook.CheckRunResult,
-) (PRHead, bool, error) {
-	if h.deps.PRHeads == nil {
-		return PRHead{}, false, nil
-	}
-	pr, found, err := h.deps.PRHeads.PullRequestByHead(
-		ctx, workspace, result.Repository, result.HeadRef, result.HeadSHA,
-	)
-	if err != nil {
-		return PRHead{}, false, err
-	}
-	if !found || pr.Number <= 0 {
-		return PRHead{}, false, nil
-	}
-	if state := strings.ToLower(strings.TrimSpace(pr.State)); state != "" && state != "open" {
-		return PRHead{}, false, nil
-	}
-	if !webhook.SameRepositoryHead(result.Repository, pr.HeadRepo) {
-		return PRHead{}, false, nil
-	}
-	if pr.BaseRepo != "" && !strings.EqualFold(strings.TrimSpace(pr.BaseRepo), result.Repository) {
-		return PRHead{}, false, nil
-	}
-	if pr.HeadRef != "" && !strings.EqualFold(strings.TrimSpace(pr.HeadRef), result.HeadRef) {
-		return PRHead{}, false, nil
-	}
-	if pr.HeadSHA != "" && !strings.EqualFold(strings.TrimSpace(pr.HeadSHA), result.HeadSHA) {
-		return PRHead{}, false, nil
-	}
-	return pr, true, nil
 }
 
 // signalPRFeedback joins one PR feedback event to its card and signals the

@@ -57,10 +57,13 @@ type Activities struct {
 	// key's removal. It is nil when the control plane has no gateway, and a
 	// leader stage then records a failed turn instead of calling anything.
 	Turns *leaderturn.Turn
-	// PRReader reads a linked pull request's open state and current head, and
-	// PRComments writes one marked pull-request comment. Both are optional in
-	// tests; production wires bounded clients on the control plane.
+	// PRReader reads a linked pull request's open state and current head,
+	// PRHeads resolves a check_run whose payload names no pull request by its
+	// managed branch and head commit, and PRComments writes one marked
+	// pull-request comment. All three are optional in tests; production wires
+	// bounded read-only clients on the control plane.
 	PRReader   PRReader
+	PRHeads    PRHeadResolver
 	PRComments PRCommenter
 	// RunMeta supplies the linked run's implementation identity when the run
 	// projection no longer holds it (for example after a control-plane restart

@@ -327,20 +327,20 @@ func (r prFeedbackReader) PullRequestState(
 	}, nil
 }
 
-// prHeadLookup adapts the same read-only PR client to the check_run fallback
-// for payloads whose pull_requests arrays are empty.
+// prHeadLookup adapts the read-only PR client to the card workflow's fallback
+// for check_run payloads whose pull_requests arrays are both empty.
 type prHeadLookup struct{ client *prread.Client }
 
 func (l prHeadLookup) PullRequestByHead(
 	ctx context.Context, workspace, repository, branch, headSHA string,
-) (httpapi.PRHead, bool, error) {
+) (cardworkflow.PRHead, bool, error) {
 	pr, found, err := l.client.PullRequestByHead(ctx, workspace, repository, branch, headSHA)
 	if err != nil || !found {
-		return httpapi.PRHead{}, false, err
+		return cardworkflow.PRHead{}, false, err
 	}
-	return httpapi.PRHead{
+	return cardworkflow.PRHead{
 		Number:   pr.Number,
-		HTMLURL:  pr.HTMLURL,
+		URL:      pr.HTMLURL,
 		State:    pr.State,
 		HeadRef:  pr.Head.Ref,
 		HeadSHA:  pr.Head.SHA,
@@ -727,6 +727,7 @@ func run(logger *slog.Logger) error {
 		Tokens:      githubapp.New(lessonAPIURL, nil),
 	}, nil)
 	cardActivities.PRReader = prFeedbackReader{client: lessonPRRead}
+	cardActivities.PRHeads = prHeadLookup{client: lessonPRRead}
 	cardActivities.PRComments = prFeedbackComments{client: prCommentClient}
 	var lessonCards lessonturn.CardFor
 	if cardBoards != nil {
@@ -914,7 +915,6 @@ func run(logger *slog.Logger) error {
 		Claims:                  claimStore,
 		IssueCards:              claimStore,
 		Decisions:               decisions,
-		PRHeads:                 prHeadLookup{client: lessonPRRead},
 	})
 
 	// The public half of the claims key, for any workload that verifies a

@@ -3856,6 +3856,8 @@ PY
 # pull request linked to a server-generated agentarch/run-* branch. Options are
 # key=value pairs; the check_run and its pull_requests entry carry head_sha so
 # ingress accepts the event before the activity reads the live pull request.
+# pull_requests=empty omits the linked PR arrays and supplies check_suite
+# head_branch/head_sha, exercising the card activity's bounded PR-by-head lookup.
 make_check_run_payload() {
   local out="$1"
   shift
@@ -3902,6 +3904,13 @@ payload = {
     "repository": {"full_name": repo},
     "sender": {"login": sender, "type": sender_type},
 }
+if opts.get("pull_requests") == "empty":
+    payload["check_run"]["pull_requests"] = []
+    payload["check_suite"] = {
+        "head_sha": head_sha,
+        "head_branch": branch,
+        "pull_requests": [],
+    }
 with open(out, "w", encoding="utf-8") as handle:
     json.dump(payload, handle, separators=(",", ":"))
 PY
@@ -6367,7 +6376,8 @@ check_pr_feedback() {
   local orig_run branch pr_number holder_line holder_run followup1 followup2 followup3
   local head_busy head_stale head_current head_closed head_merged head_start1 head_start2 head_start3 head_cap
   local key_busy key_stale key_closed key_merged key_start1 key_start2 key_start3 key_cap
-  local token_busy token_start1
+  local token_busy token_busy2 token_stale token_closed token_merged token_cap
+  local token_followup1 token_followup2 token_followup3 token_start1
   local did1 rev_id rid record feedback_env decisions entry entry2 reason marker count nochange_script
 
   retire_card "$item"
@@ -6423,7 +6433,9 @@ check_pr_feedback() {
   comments_file="$ACCEPT_TMP/check26-pr-comments.json"
   printf '[]\n' >"$comments_file"
   head_busy="1111111111111111111111111111111111111111"
-  head_stale="2222222222222222222222222222222222222222"
+  # The stale delivery reuses head_busy after the holder is canceled so the
+  # terminal stale skip follows two transient skips on the same repo/PR/head.
+  head_stale="$head_busy"
   head_current="3333333333333333333333333333333333333333"
   head_closed="4444444444444444444444444444444444444444"
   head_merged="5555555555555555555555555555555555555555"
@@ -6440,6 +6452,11 @@ check_pr_feedback() {
   key_start3="agentarchdev/agentarch#$pr_number#$head_start3"
   key_cap="agentarchdev/agentarch#$pr_number#$head_cap"
   token_busy=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-busy")
+  token_busy2=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-busy-2")
+  token_stale=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-stale")
+  token_closed=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-closed")
+  token_merged=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-merged")
+  token_cap=$(feedback_delivery_token "delivery-$ACCEPT_STAMP-feedback-cap")
   did1="delivery-$ACCEPT_STAMP-feedback-start1"
   token_start1=$(feedback_delivery_token "$did1")
 
@@ -6569,13 +6586,31 @@ PY
   assert_eq "$(printf '%s' "$state" | jq -r '.pr_fix_count // 0')" 0 "busy refusal did not consume the auto-fix cap"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].outcome // ""')" skipped "busy refusal outcome"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].reason // ""')" coding_busy "busy refusal reason"
-  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_busy" 60; then
-    fail "busy refusal posted no marked card and PR stop comment"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-skip:$key_busy:$token_busy" 60; then
+    fail "busy refusal posted no marked card and PR skip comment"
     cancel_and_await "$holder_run" || true
     return 1
   fi
-  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-stop:$key_busy -->" '[.comments[]? | select(contains($m))] | length')" 1 "busy refusal card comment marker"
-  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix-stop:$key_busy -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "busy refusal PR comment marker"
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy -->" '[.comments[]? | select(contains($m))] | length')" 1 "busy refusal card comment marker"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix-skip:$key_busy:$token_busy -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "busy refusal PR comment marker"
+  # A second distinct delivery for the same transient busy head posts its own
+  # skip comment instead of being suppressed by the first skip's marker.
+  code=$(post_feedback_delivery "$payload" check_run feedback-busy-2 "$ACCEPT_TMP/hook-26-busy-2.json")
+  assert_eq "$code" 202 "second busy check_run delivery HTTP"
+  if ! wait_card_state "$item" 'select(((.pr_fixes // []) | length) == 2 and ((.pr_fixes // [])[-1].reason // "") == "coding_busy") | (.pr_fix_count // 0)' 90; then
+    fail "second busy check_run was not recorded as a coding_busy skip"
+    cancel_and_await "$holder_run" || true
+    return 1
+  fi
+  assert_eq "$(card_state "$item" | jq -r '.pr_fix_count // 0')" 0 "second busy refusal did not consume the auto-fix cap"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-skip:$key_busy:$token_busy2" 60; then
+    fail "second busy refusal posted no marked card and PR skip comment"
+    cancel_and_await "$holder_run" || true
+    return 1
+  fi
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy -->" '[.comments[]? | select(contains($m))] | length')" 1 "first busy skip card comment kept"
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy2 -->" '[.comments[]? | select(contains($m))] | length')" 1 "second busy skip card comment marker"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix-skip:$key_busy:$token_busy2 -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "second busy skip PR comment marker"
   feedback_save_pr_comments "$pr_number" "$comments_file"
   cancel_and_await "$holder_run" || true
 
@@ -6592,10 +6627,12 @@ PY
     return 1
   fi
   assert_eq "$(card_state "$item" | jq -r '.pr_fix_count // 0')" 0 "stale check_run started no follow-up"
-  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_stale" 60; then
-    fail "stale check_run posted no marked card and PR stop comment"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_stale:$token_stale" 60; then
+    fail "stale check_run posted no marked card and PR stop comment after earlier skips"
     return 1
   fi
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy -->" '[.comments[]? | select(contains($m))] | length')" 1 "stale stop kept the first transient skip comment"
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-skip:$key_busy:$token_busy2 -->" '[.comments[]? | select(contains($m))] | length')" 1 "stale stop kept the second transient skip comment"
   feedback_save_pr_comments "$pr_number" "$comments_file"
 
   # --- Closed and merged pull requests stop before any follow-up. ---
@@ -6610,7 +6647,7 @@ PY
     fail "closed PR check_run was not recorded as a closed skip"
     return 1
   fi
-  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_closed" 60; then
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_closed:$token_closed" 60; then
     fail "closed PR check_run posted no marked card and PR stop comment"
     return 1
   fi
@@ -6627,7 +6664,7 @@ PY
     fail "merged PR check_run was not recorded as a merged skip"
     return 1
   fi
-  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_merged" 60; then
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_merged:$token_merged" 60; then
     fail "merged PR check_run posted no marked card and PR stop comment"
     return 1
   fi
@@ -6636,9 +6673,12 @@ PY
   # --- First follow-up: a signed failing check_run on the unified route. ---
   seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start1" open false "$comments_file" || return 1
   payload="$ACCEPT_TMP/check26-start1.json"
+  # Empty pull_requests arrays route pull number 0; the card activity resolves
+  # this open same-repository PR by the managed branch and head commit.
   make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
     head_sha="$head_start1" conclusion=failure sender=acceptance sender_type=User \
-    app_slug=external-ci check_name=verify text="Check verify failed; fix the assertion."
+    app_slug=external-ci check_name=verify pull_requests=empty \
+    text="Check verify failed; fix the assertion."
   code=$(post_feedback_delivery "$payload" check_run feedback-start1 "$ACCEPT_TMP/hook-26-start1.json" "$did1")
   assert_eq "$code" 202 "start check_run delivery HTTP"
   if ! wait_card_state "$item" 'select((.pr_fix_count // 0) == 1 and (((.pr_fixes // [])[-1].outcome // "") == "started")) | .pr_fix_count' 120; then
@@ -6652,6 +6692,7 @@ PY
     return 1
   fi
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $followup1"
+  token_followup1=$(feedback_delivery_token "$followup1")
   pass "check_run started follow-up run $followup1"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].number // 0')" 1 "first follow-up number"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].source // ""')" check_run "first follow-up source"
@@ -6701,7 +6742,7 @@ PY
   sleep 2
   state=$(card_state "$item")
   assert_eq "$(printf '%s' "$state" | jq -r '.pr_fix_count // 0')" 1 "replayed check_run started no second follow-up"
-  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 5 "replayed check_run added no PR fix record"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 6 "replayed check_run added no PR fix record"
   assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix:$key_start1 -->" '[.comments[]? | select(contains($m))] | length')" 1 "replayed check_run kept one card comment"
   assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix:$key_start1 -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "replayed check_run kept one PR comment"
   # A different delivery for the same repo, PR and head is deduped durably.
@@ -6710,7 +6751,7 @@ PY
   sleep 2
   state=$(card_state "$item")
   assert_eq "$(printf '%s' "$state" | jq -r '.pr_fix_count // 0')" 1 "same-head check_run started no second follow-up"
-  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 5 "same-head check_run added no PR fix record"
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 6 "same-head check_run added no PR fix record"
   cancel_and_await "$followup1" || true
   feedback_save_pr_comments "$pr_number" "$comments_file"
 
@@ -6747,6 +6788,7 @@ PY
     return 1
   fi
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $followup2"
+  token_followup2=$(feedback_delivery_token "$followup2")
   pass "changes-requested review started follow-up run $followup2"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].number // 0')" 2 "second follow-up number"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].source // ""')" review_changes_requested "second follow-up source"
@@ -6831,6 +6873,7 @@ sleep 10"
     return 1
   fi
   EXTRA_RUN_IDS="$EXTRA_RUN_IDS $followup3"
+  token_followup3=$(feedback_delivery_token "$followup3")
   pass "check_run started third follow-up run $followup3"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].number // 0')" 3 "third follow-up number"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].source // ""')" check_run "third follow-up source"
@@ -6866,12 +6909,12 @@ sleep 10"
   fi
   assert_eq "$LAST_STATUS" succeeded "third follow-up no-change run status"
   assert_eq "$(jq -r '.pull_request // empty' "$LAST_BODY")" "" "third follow-up no-change opened no new pull request"
-  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_start3" 60; then
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_start3:run:$token_followup3" 60; then
     fail "third follow-up no-change stop posted no marked card and PR stop comment"
     return 1
   fi
-  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-stop:$key_start3 -->" '[.comments[]? | select(contains($m))] | length')" 1 "third follow-up no-change card stop comment marker"
-  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix-stop:$key_start3 -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "third follow-up no-change PR stop comment marker"
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-stop:$key_start3:run:$token_followup3 -->" '[.comments[]? | select(contains($m))] | length')" 1 "third follow-up no-change card stop comment marker"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix-stop:$key_start3:run:$token_followup3 -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "third follow-up no-change PR stop comment marker"
   feedback_save_pr_comments "$pr_number" "$comments_file"
 
   # --- Capped card: a fourth head is skipped with one comment and no run. ---
@@ -6889,8 +6932,8 @@ sleep 10"
   state=$CARD_STATE
   assert_eq "$(printf '%s' "$state" | jq -r '.pr_fix_count // 0')" 3 "cap kept the started follow-up count at three"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].outcome // ""')" skipped "cap refusal outcome"
-  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 8 "cap refusal added one PR fix record"
-  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_cap" 60; then
+  assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // []) | length')" 9 "cap refusal added one PR fix record"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_cap:$token_cap" 60; then
     fail "capped check_run posted no marked card and PR stop comment"
     return 1
   fi
@@ -6910,10 +6953,10 @@ sleep 10"
   assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "stopped")] | length')" 3 "three follow-up runs settled stopped"
   assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "stopped" and (.reason // "") == "canceled")] | length')" 2 "two canceled follow-ups settled stopped"
   assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "stopped" and (.reason // "") == "no_change")] | length')" 1 "no-change follow-up settled stopped"
-  assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "skipped")] | length')" 5 "five feedback updates skipped"
+  assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "skipped")] | length')" 6 "six feedback updates skipped"
   assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "final feedback board column"
   assert_eq "$(board_state | jq -r '.github.forbidden | length')" 0 "PR feedback made no forbidden GitHub call"
-  assert_eq "$(board_state | jq -r --arg n "$pr_number" '.github.pulls[$n].issue_comments | length')" 11 "PR feedback posted one start or stop comment per decision"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" '.github.pulls[$n].issue_comments | length')" 12 "PR feedback posted one start, skip, or stop comment per decision"
 
   # Ledger facts: recorded, started, skipped and stopped entries name the
   # source, PR, head, branch and check/review facts with retry-idempotent ids.
@@ -6922,15 +6965,17 @@ sleep 10"
     --data-urlencode "card=$card_key" --data-urlencode "limit=200" || true)
   assert_eq "$code" 200 "GET PR feedback card decisions HTTP"
   decisions=$(cat "$ACCEPT_TMP/check26-decisions.json")
-  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_feedback_recorded")] | length')" 8 "PR feedback recorded entries"
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_feedback_recorded")] | length')" 9 "PR feedback recorded entries"
   assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_started")] | length')" 3 "PR feedback started entries"
-  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_skipped")] | length')" 5 "PR feedback skipped entries"
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_skipped")] | length')" 6 "PR feedback skipped entries"
   assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_stopped")] | length')" 3 "PR feedback stopped entries"
-  for reason in coding_busy stale_head closed merged cap; do
+  for reason in stale_head closed merged cap; do
     count=$(printf '%s' "$decisions" | jq -r --arg reason "$reason" \
       '[.entries[] | select(.kind == "pr_fix_skipped" and (.outcome.stop_reason // "") == $reason)] | length')
     assert_eq "$count" 1 "PR feedback ledger stop_reason $reason"
   done
+  count=$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_skipped" and (.outcome.stop_reason // "") == "coding_busy")] | length')
+  assert_eq "$count" 2 "PR feedback ledger stop_reason coding_busy"
   for reason in canceled no_change; do
     count=$(printf '%s' "$decisions" | jq -r --arg reason "$reason" \
       '[.entries[] | select(.kind == "pr_fix_stopped" and (.outcome.stop_reason // "") == $reason)] | length')
@@ -6943,6 +6988,7 @@ sleep 10"
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-feedback:$key_start1:$token_start1" '[.entries[] | select(.id == $id)] | length')" 1 "feedback ledger id is delivery-scoped and deterministic"
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_start1:started:$token_start1" '[.entries[] | select(.id == $id)] | length')" 1 "started ledger id is delivery-scoped and deterministic"
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_busy:skipped:$token_busy" '[.entries[] | select(.id == $id)] | length')" 1 "skipped ledger id is delivery-scoped and deterministic"
+  assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_busy:skipped:$token_busy2" '[.entries[] | select(.id == $id)] | length')" 1 "second skipped ledger id is delivery-scoped and deterministic"
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_start3:stopped" '[.entries[] | select(.id == $id)] | length')" 1 "stopped ledger id is run-scoped and deterministic"
 
   entry=$(printf '%s' "$decisions" | jq -c --arg r "$followup1" '[.entries[] | select(.kind == "pr_fix_started" and .run_id == $r)][0]')
@@ -7002,12 +7048,15 @@ sleep 10"
   done
 
   # One marked card comment and one marked PR comment for every update or stop.
-  assert_eq "$(board_state | jq -r '[.comments[]? | select(contains("<!-- pr-fix"))] | length')" 11 "card feedback comment markers"
-  assert_eq "$(board_state | jq -r --arg n "$pr_number" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains("<!-- pr-fix"))] | length')" 11 "PR feedback comment markers"
+  assert_eq "$(board_state | jq -r '[.comments[]? | select(contains("<!-- pr-fix"))] | length')" 12 "card feedback comment markers"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains("<!-- pr-fix"))] | length')" 12 "PR feedback comment markers"
   for marker in "pr-fix:$key_start1" "pr-fix:$key_start2" "pr-fix:$key_start3" \
-    "pr-fix-stop:$key_busy" "pr-fix-stop:$key_stale" "pr-fix-stop:$key_closed" \
-    "pr-fix-stop:$key_merged" "pr-fix-stop:$key_start1" "pr-fix-stop:$key_start2" \
-    "pr-fix-stop:$key_start3" "pr-fix-stop:$key_cap"; do
+    "pr-fix-skip:$key_busy:$token_busy" "pr-fix-skip:$key_busy:$token_busy2" \
+    "pr-fix-stop:$key_busy:$token_stale" "pr-fix-stop:$key_closed:$token_closed" \
+    "pr-fix-stop:$key_merged:$token_merged" "pr-fix-stop:$key_cap:$token_cap" \
+    "pr-fix-stop:$key_start1:run:$token_followup1" \
+    "pr-fix-stop:$key_start2:run:$token_followup2" \
+    "pr-fix-stop:$key_start3:run:$token_followup3"; do
     assert_eq "$(board_state | jq -r --arg m "<!-- $marker -->" '[.comments[]? | select(contains($m))] | length')" 1 "card marker $marker"
     assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- $marker -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "PR marker $marker"
   done

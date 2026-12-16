@@ -2,14 +2,13 @@ package cardworkflow
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/principal"
+	"github.com/agentarchdev/agentarch/internal/prmarker"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"go.temporal.io/sdk/workflow"
@@ -34,9 +33,29 @@ type PRState struct {
 }
 
 // PRReader resolves a linked pull request's open state and current head. The
-// activity, not the webhook request, uses the read-only GitHub client.
+// card activity, never the webhook request, uses the read-only GitHub client.
 type PRReader interface {
 	PullRequestState(ctx context.Context, workspace, repository string, number int) (PRState, error)
+}
+
+// PRHead is the bounded pull-request identity returned by the fallback
+// lookup for a check_run whose payload names no pull request.
+type PRHead struct {
+	Number   int
+	URL      string
+	State    string
+	HeadSHA  string
+	HeadRef  string
+	HeadRepo string
+	BaseRepo string
+}
+
+// PRHeadResolver resolves the one open same-repository pull request for a
+// managed run branch and head commit. The card activity uses it only when
+// both check_run pull_requests arrays were empty; the webhook request never
+// calls GitHub.
+type PRHeadResolver interface {
+	PullRequestByHead(ctx context.Context, workspace, repository, branch, headSHA string) (PRHead, bool, error)
 }
 
 // PRCommenter writes one marked pull-request comment. It confirms the marker
@@ -63,6 +82,7 @@ type ResolvePRFeedbackRequest struct {
 // implementation identity a follow-up should reuse.
 type ResolvePRFeedbackResult struct {
 	Status  string
+	Number  int
 	HeadSHA string
 	HeadRef string
 	URL     string
@@ -86,20 +106,52 @@ const (
 )
 
 // ResolvePRFeedback reads the PR link, the PR's open state and current head,
-// and the linked run's implementation identity. A PR linked to another card is
-// refused rather than updated. A PR without a card-owned link whose branch and
-// original run match the feedback is also refused: an open pull request whose
-// head merely parses as agentarch/run-<id> is not proof it belongs to this run.
+// and the linked run's implementation identity. When the check_run payload
+// named no pull request (Number 0), it first resolves the bounded open
+// same-repository pull request for the managed branch and head commit; a
+// missing, closed, fork or mismatched candidate, or a lookup error, is
+// reported as unlinked so the card ignores the delivery without touching
+// state and a later delivery for the same head can retry. A PR linked to
+// another card is refused rather than updated. A PR without a card-owned link
+// whose branch and original run match the feedback is also refused: an open
+// pull request whose head merely parses as agentarch/run-<id> is not proof it
+// belongs to this run.
 func (a *Activities) ResolvePRFeedback(ctx context.Context, req ResolvePRFeedbackRequest) (ResolvePRFeedbackResult, error) {
 	if err := a.verifyFence(ctx, req.Card.Key(), req.ClaimID, req.FencingToken); err != nil {
 		return ResolvePRFeedbackResult{}, err
 	}
 	runID := strings.TrimSpace(req.OriginalRunID)
+	number := req.Number
+	if number <= 0 {
+		// A check_run or check_suite payload may name no pull request. The
+		// branch and head commit still identify the linked run, so resolve the
+		// one open same-repository pull request here in the activity, never in
+		// the webhook request. A missing, closed, fork or mismatched candidate
+		// or a lookup error is accepted and ignored: there is no PR number to
+		// comment on or record, the head stays retryable, and a later delivery
+		// for the same head can resolve it.
+		if a.PRHeads == nil || strings.TrimSpace(req.Branch) == "" || strings.TrimSpace(req.HeadSHA) == "" {
+			return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "check_run names no pull request and no pull request lookup is configured"}, nil
+		}
+		head, found, err := a.PRHeads.PullRequestByHead(
+			ctx, req.Workspace, req.Repository, strings.TrimSpace(req.Branch), strings.TrimSpace(req.HeadSHA),
+		)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ResolvePRFeedbackResult{}, err
+			}
+			return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "pull request lookup for the managed branch failed: " + err.Error()}, nil
+		}
+		if !found || !prHeadMatchesRequest(req, head) {
+			return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "no open same-repository pull request matches the managed branch and head"}, nil
+		}
+		number = head.Number
+	}
 	lookup, ok := a.Claims.(cardclaim.PullRequestLookup)
 	if !ok {
 		return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "pull request link proof is not available"}, nil
 	}
-	record, found, err := lookup.LookupPullRequest(ctx, req.Repository, int64(req.Number))
+	record, found, err := lookup.LookupPullRequest(ctx, req.Repository, int64(number))
 	if err != nil {
 		return ResolvePRFeedbackResult{}, err
 	}
@@ -110,7 +162,7 @@ func (a *Activities) ResolvePRFeedback(ctx context.Context, req ResolvePRFeedbac
 		return ResolvePRFeedbackResult{Status: PRStatusForeignCard, Reason: "pull request is linked to another card"}, nil
 	}
 	if !strings.EqualFold(strings.TrimSpace(record.Repo), strings.TrimSpace(req.Repository)) ||
-		record.Number != int64(req.Number) {
+		record.Number != int64(number) {
 		return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "pull request link does not match the repository and number"}, nil
 	}
 	linkedBranch := strings.TrimSpace(record.Branch)
@@ -127,7 +179,7 @@ func (a *Activities) ResolvePRFeedback(ctx context.Context, req ResolvePRFeedbac
 		return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "pull request link names no run"}, nil
 	}
 	runID = strings.TrimSpace(record.RunID)
-	result := ResolvePRFeedbackResult{RunID: runID}
+	result := ResolvePRFeedbackResult{Number: number, RunID: runID}
 	if a.Runs != nil && runID != "" {
 		if run, err := a.Runs.Get(ctx, runID); err == nil {
 			result.Agent = run.Agent
@@ -162,7 +214,7 @@ func (a *Activities) ResolvePRFeedback(ctx context.Context, req ResolvePRFeedbac
 	if a.PRReader == nil {
 		return ResolvePRFeedbackResult{Status: PRStatusUnavailable, Reason: "the pull request reader is not configured"}, nil
 	}
-	pr, err := a.PRReader.PullRequestState(ctx, req.Workspace, req.Repository, req.Number)
+	pr, err := a.PRReader.PullRequestState(ctx, req.Workspace, req.Repository, number)
 	if err != nil {
 		if errors.Is(err, cardclaim.ErrNotFound) || errors.Is(err, ErrPRNotFound) {
 			return ResolvePRFeedbackResult{Status: PRStatusClosed, Reason: "pull request was not found"}, nil
@@ -199,6 +251,31 @@ func (a *Activities) ResolvePRFeedback(ctx context.Context, req ResolvePRFeedbac
 	}
 	result.Status = PRStatusOpen
 	return result, nil
+}
+
+// prHeadMatchesRequest validates the fallback PR-by-head candidate before its
+// number is trusted: it must be open, in this repository on both sides, on the
+// managed branch and at the checked head commit when those fields are present.
+func prHeadMatchesRequest(req ResolvePRFeedbackRequest, head PRHead) bool {
+	if head.Number <= 0 {
+		return false
+	}
+	if state := strings.ToLower(strings.TrimSpace(head.State)); state != "" && state != "open" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(head.HeadRepo), strings.TrimSpace(req.Repository)) {
+		return false
+	}
+	if base := strings.TrimSpace(head.BaseRepo); base != "" && !strings.EqualFold(base, strings.TrimSpace(req.Repository)) {
+		return false
+	}
+	if ref := strings.TrimSpace(head.HeadRef); ref != "" && !strings.EqualFold(ref, strings.TrimSpace(req.Branch)) {
+		return false
+	}
+	if sha := strings.TrimSpace(head.HeadSHA); sha != "" && !strings.EqualFold(sha, strings.TrimSpace(req.HeadSHA)) {
+		return false
+	}
+	return true
 }
 
 // ErrPRNotFound is the sentinel a PR reader wraps for a GitHub 404; the
@@ -238,20 +315,16 @@ func (a *Activities) CommentPRFeedback(ctx context.Context, req PRCommentRequest
 }
 
 func prFeedbackKey(repo string, number int, head string) string {
-	return strings.ToLower(strings.TrimSpace(repo)) + "#" + fmt.Sprintf("%d", number) + "#" + strings.ToLower(strings.TrimSpace(head))
+	return prmarker.Key(repo, number, head)
 }
 
-// prDeliveryToken scopes ledger ids to one delivery. A transient skip for a
-// head does not consume the feedback, so a later delivery for the same head
-// must be able to record its own attempt without colliding with the earlier
-// entry; a redelivery of the same delivery produces the same id and digest.
+// prDeliveryToken scopes ledger ids and skip markers to one delivery. A
+// transient skip for a head does not consume the feedback, so a later
+// delivery for the same head must be able to record and post its own attempt
+// without colliding with the earlier entry; a redelivery of the same delivery
+// produces the same token and marker.
 func prDeliveryToken(deliveryID string) string {
-	deliveryID = strings.TrimSpace(deliveryID)
-	if deliveryID == "" {
-		return "manual"
-	}
-	sum := sha256.Sum256([]byte(deliveryID))
-	return hex.EncodeToString(sum[:6])
+	return prmarker.Token(deliveryID)
 }
 
 // prStopIsTerminal reports whether a skip permanently suppresses retries for
@@ -304,11 +377,13 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 	number := feedback.PullRequestNumber
 	head := strings.TrimSpace(feedback.HeadSHA)
 	branch := strings.TrimSpace(feedback.Branch)
-	if repo == "" || number <= 0 || head == "" || !runs.ValidRunBranch(branch) {
+	if repo == "" || number < 0 || head == "" || !runs.ValidRunBranch(branch) {
 		return nil
 	}
-	key := prFeedbackKey(repo, number, head)
-	if prFeedbackSeen(*state, key) {
+	if number == 0 && feedback.Source != runs.FeedbackSourceCheckRun {
+		return nil
+	}
+	if number > 0 && prFeedbackSeen(*state, prFeedbackKey(repo, number, head)) {
 		return nil
 	}
 
@@ -336,6 +411,17 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 		// A PR linked to another card, an unlinked branch-collision PR, a
 		// mismatched branch/original run, or a fork head is ignored without
 		// touching the card, the dedupe state or the PR.
+		return nil
+	}
+	if resolved.Number > 0 && number <= 0 {
+		number = resolved.Number
+		feedback.PullRequestNumber = number
+	}
+	if number <= 0 {
+		return nil
+	}
+	key := prFeedbackKey(repo, number, head)
+	if prFeedbackSeen(*state, key) {
 		return nil
 	}
 
@@ -369,7 +455,14 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 	stop := func(kind, reason, why, body string) error {
 		ledgerKind := "pr_fix_skipped"
 		idSuffix := "skipped"
-		marker := "pr-fix-stop:" + key
+		// A transient skip is delivery-scoped under its own prefix so repeated
+		// attempts each post a comment while a same-delivery retry stays
+		// deduped. A terminal skip uses the stop prefix, so it can never be
+		// suppressed by an earlier transient skip for the same head.
+		marker := prmarker.Skipped(key, event.DeliveryID)
+		if prStopIsTerminal(reason) {
+			marker = prmarker.CardStopped(key, event.DeliveryID)
+		}
 		if kind == "stopped" {
 			ledgerKind = "pr_fix_stopped"
 			idSuffix = "stopped"
@@ -527,7 +620,7 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 	if err := recordCardDecision(ctx, state, in, decision); err != nil {
 		return err
 	}
-	marker := "pr-fix:" + key
+	marker := prmarker.Started(key)
 	body := fmt.Sprintf(
 		"Pull-request auto-fix started for %s#%d at %s. Follow-up run `%s` is updating the existing branch `%s`; this card's column, gate and attempt are unchanged.",
 		repo, number, shortSHA(head), started.RunID, branch,

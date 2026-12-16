@@ -11,6 +11,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/principal"
+	"github.com/agentarchdev/agentarch/internal/prmarker"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -54,14 +55,22 @@ type fakePRCommenter struct {
 	mu      sync.Mutex
 	bodies  []string
 	markers []string
+	seen    map[string]bool
 }
 
 func (f *fakePRCommenter) Comment(_ context.Context, _, _ string, _ int, body, marker string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.seen == nil {
+		f.seen = map[string]bool{}
+	}
+	if f.seen[marker] {
+		return nil
+	}
 	if !strings.Contains(body, marker) {
 		return errors.New("marker missing from body")
 	}
+	f.seen[marker] = true
 	f.bodies = append(f.bodies, body)
 	f.markers = append(f.markers, marker)
 	return nil
@@ -129,7 +138,7 @@ func TestPRFeedbackStartsOneFollowUpWithoutChangingCardWorkflowFields(t *testing
 	in := testInput()
 	in.State = feedbackState(in)
 	creator := &fakeCreator{}
-	board := &fakeBoard{}
+	board := &fakeBoard{dedupeComments: true}
 	decisions := &recordingDecisions{}
 	prReader := &fakePRReader{state: PRState{State: "open", HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HeadRef: "agentarch/run-run-1", URL: "https://github.com/agentarchdev/agentarch/pull/7"}}
 	prComments := &fakePRCommenter{}
@@ -288,6 +297,22 @@ func TestPRFeedbackBusyRefusalIsNotQueued(t *testing.T) {
 	}
 }
 
+type fakePRHeadResolver struct {
+	head  PRHead
+	found bool
+	err   error
+	calls int
+	last  []string
+}
+
+func (f *fakePRHeadResolver) PullRequestByHead(
+	_ context.Context, workspace, repository, branch, headSHA string,
+) (PRHead, bool, error) {
+	f.calls++
+	f.last = []string{workspace, repository, branch, headSHA}
+	return f.head, f.found, f.err
+}
+
 type foreignClaims struct {
 	scriptedClaims
 	record cardclaim.PullRequestRecord
@@ -362,6 +387,7 @@ type transientCreator struct {
 	mu        sync.Mutex
 	calls     int
 	failFirst *runcreate.Failure
+	failures  []*runcreate.Failure
 	requests  []runcreate.Request
 }
 
@@ -370,6 +396,9 @@ func (c *transientCreator) Create(_ context.Context, req runcreate.Request, _, _
 	defer c.mu.Unlock()
 	c.calls++
 	c.requests = append(c.requests, req)
+	if c.calls <= len(c.failures) && c.failures[c.calls-1] != nil {
+		return runcreate.Result{}, c.failures[c.calls-1]
+	}
 	if c.calls == 1 && c.failFirst != nil {
 		return runcreate.Result{}, c.failFirst
 	}
@@ -420,7 +449,7 @@ func TestPRFeedbackTransientSkipsRemainRetryableAcrossDeliveries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			in := testInput()
 			in.State = feedbackState(in)
-			board := &fakeBoard{}
+			board := &fakeBoard{dedupeComments: true}
 			decisions := &recordingDecisions{}
 			prComments := &fakePRCommenter{}
 			acts := &Activities{
@@ -449,6 +478,251 @@ func TestPRFeedbackTransientSkipsRemainRetryableAcrossDeliveries(t *testing.T) {
 			assertDecisionID(t, ids, "pr-feedback:"+key+":"+prDeliveryToken("d2"))
 			assertDecisionID(t, ids, "pr-fix:"+key+":skipped:"+prDeliveryToken("d1"))
 			assertDecisionID(t, ids, "pr-fix:"+key+":started:"+prDeliveryToken("d2"))
+		})
+	}
+}
+
+func TestPRFeedbackRepeatedTransientSkipsPostOneCommentPerDelivery(t *testing.T) {
+	in := testInput()
+	in.State = feedbackState(in)
+	busy := &runcreate.Failure{Status: 429, Outcome: "coding_busy", Refused: true}
+	creator := &transientCreator{failures: []*runcreate.Failure{busy, busy}}
+	board := &fakeBoard{dedupeComments: true}
+	decisions := &recordingDecisions{}
+	prComments := &fakePRCommenter{}
+	acts := &Activities{
+		Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Claims: &scriptedClaims{}, Decisions: decisions,
+		PRReader:   &fakePRReader{state: PRState{State: "open", HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HeadRef: "agentarch/run-run-1"}},
+		PRComments: prComments,
+	}
+	state := runQueryCard(t, in, []CardEvent{
+		prFeedbackEvent("d1", prFeedbackFixture()),
+		prFeedbackEvent("d2", prFeedbackFixture()),
+	}, acts)
+	if state.PRFixCount != 0 || len(state.PRFeedbackSeen) != 0 {
+		t.Fatalf("transient skips consumed the head: count=%d seen=%v", state.PRFixCount, state.PRFeedbackSeen)
+	}
+	if len(state.PRFixes) != 2 || state.PRFixes[0].Reason != "coding_busy" || state.PRFixes[1].Reason != "coding_busy" {
+		t.Fatalf("PRFixes = %+v, want two coding_busy skips", state.PRFixes)
+	}
+	if board.count() != 2 || prComments.count() != 2 {
+		t.Fatalf("comments board=%d pr=%d, want one per distinct skip delivery", board.count(), prComments.count())
+	}
+	key := prFeedbackKey("agentarchdev/agentarch", 7, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	want := []string{prmarker.Skipped(key, "d1"), prmarker.Skipped(key, "d2")}
+	if want[0] == want[1] {
+		t.Fatal("distinct delivery skip markers collided")
+	}
+	for i, marker := range want {
+		if board.comments[i] != marker || prComments.markers[i] != marker {
+			t.Fatalf("comment %d markers board=%q pr=%q, want %q", i, board.comments[i], prComments.markers[i], marker)
+		}
+		assertDecisionID(t, decisions.ids(), "pr-fix:"+key+":skipped:"+prDeliveryToken(eventID(i)))
+	}
+}
+
+func eventID(i int) string {
+	if i == 0 {
+		return "d1"
+	}
+	return "d2"
+}
+
+func TestPRFeedbackTerminalSkipAfterTransientSkipPostsDistinctStopComment(t *testing.T) {
+	in := testInput()
+	in.State = feedbackState(in)
+	creator := &transientCreator{}
+	board := &fakeBoard{dedupeComments: true}
+	decisions := &recordingDecisions{}
+	prComments := &fakePRCommenter{}
+	reader := &sequencedPRReader{
+		states: []PRState{
+			{},
+			{State: "open", HeadSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", HeadRef: "agentarch/run-run-1"},
+		},
+		errs: []error{errors.New("github unavailable"), nil},
+	}
+	acts := &Activities{
+		Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Claims: &scriptedClaims{}, Decisions: decisions, PRReader: reader, PRComments: prComments,
+	}
+	state := runQueryCard(t, in, []CardEvent{
+		prFeedbackEvent("d1", prFeedbackFixture()),
+		prFeedbackEvent("d2", prFeedbackFixture()),
+		prFeedbackEvent("d3", prFeedbackFixture()),
+	}, acts)
+	if len(state.PRFixes) != 2 ||
+		state.PRFixes[0].Reason != "refused" || state.PRFixes[1].Reason != "stale_head" {
+		t.Fatalf("PRFixes = %+v, want transient refusal then terminal stale skip", state.PRFixes)
+	}
+	if len(state.PRFeedbackSeen) != 1 {
+		t.Fatalf("seen = %v, want the terminal stale head consumed after the transient skip", state.PRFeedbackSeen)
+	}
+	if board.count() != 2 || prComments.count() != 2 {
+		t.Fatalf("comments board=%d pr=%d, want skip and terminal stop comments", board.count(), prComments.count())
+	}
+	key := prFeedbackKey("agentarchdev/agentarch", 7, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	skipMarker := prmarker.Skipped(key, "d1")
+	stopMarker := prmarker.CardStopped(key, "d2")
+	if skipMarker == stopMarker {
+		t.Fatal("transient skip and terminal stop markers collided")
+	}
+	if board.comments[0] != skipMarker || board.comments[1] != stopMarker ||
+		prComments.markers[0] != skipMarker || prComments.markers[1] != stopMarker {
+		t.Fatalf("markers board=%v pr=%v, want [%q %q]", board.comments, prComments.markers, skipMarker, stopMarker)
+	}
+	ids := decisions.ids()
+	assertDecisionID(t, ids, "pr-fix:"+key+":skipped:"+prDeliveryToken("d1"))
+	assertDecisionID(t, ids, "pr-fix:"+key+":skipped:"+prDeliveryToken("d2"))
+}
+
+func prFeedbackFallbackFixture() *runs.PRFeedback {
+	feedback := prFeedbackFixture()
+	feedback.PullRequestNumber = 0
+	return feedback
+}
+
+func validFallbackHead() PRHead {
+	return PRHead{
+		Number:   7,
+		URL:      "https://github.com/agentarchdev/agentarch/pull/7",
+		State:    "open",
+		HeadRef:  "agentarch/run-run-1",
+		HeadSHA:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		HeadRepo: "agentarchdev/agentarch",
+		BaseRepo: "agentarchdev/agentarch",
+	}
+}
+
+func TestPRFeedbackMissingPRResolvesByHeadInCardActivity(t *testing.T) {
+	in := testInput()
+	in.State = feedbackState(in)
+	creator := &fakeCreator{}
+	board := &fakeBoard{}
+	decisions := &recordingDecisions{}
+	prComments := &fakePRCommenter{}
+	heads := &fakePRHeadResolver{found: true, head: validFallbackHead()}
+	acts := &Activities{
+		Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Claims: &scriptedClaims{}, Decisions: decisions,
+		PRReader:   &fakePRReader{state: PRState{State: "open", HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HeadRef: "agentarch/run-run-1", URL: "https://github.com/agentarchdev/agentarch/pull/7"}},
+		PRHeads:    heads,
+		PRComments: prComments,
+	}
+	state := runQueryCard(t, in, []CardEvent{prFeedbackEvent("d1", prFeedbackFallbackFixture())}, acts)
+	if heads.calls != 1 || len(heads.last) != 4 ||
+		heads.last[0] != "ws" || heads.last[1] != "agentarchdev/agentarch" ||
+		heads.last[2] != "agentarch/run-run-1" || heads.last[3] != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("PR-by-head calls=%d args=%v, want one bounded lookup for the managed branch/head", heads.calls, heads.last)
+	}
+	if creator.count() != 1 {
+		t.Fatalf("follow-up runs = %d, want 1", creator.count())
+	}
+	req := creator.requests[0]
+	if req.PRFeedback == nil || req.PRFeedback.PullRequestNumber != 7 {
+		t.Fatalf("follow-up feedback = %+v, want resolved PR number 7", req.PRFeedback)
+	}
+	key := prFeedbackKey("agentarchdev/agentarch", 7, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	if state.PRFixCount != 1 || len(state.PRFeedbackSeen) != 1 || state.PRFeedbackSeen[0] != key {
+		t.Fatalf("state count=%d seen=%v, want resolved key consumed", state.PRFixCount, state.PRFeedbackSeen)
+	}
+	if board.count() != 1 || prComments.count() != 1 {
+		t.Fatalf("comments board=%d pr=%d, want one each", board.count(), prComments.count())
+	}
+	if !strings.Contains(prComments.bodies[0], "agentarchdev/agentarch#7") {
+		t.Fatalf("PR comment = %q, want the resolved PR number", prComments.bodies[0])
+	}
+	ids := decisions.ids()
+	token := prDeliveryToken("d1")
+	assertDecisionID(t, ids, "pr-feedback:"+key+":"+token)
+	assertDecisionID(t, ids, "pr-fix:"+key+":started:"+token)
+	for _, e := range decisions.entries {
+		if e.Kind == "pr_fix_started" && (e.PullRequestNumber != 7 || outcomePullRequestNumber(e) != 7) {
+			t.Fatalf("started ledger PR number = %d outcome=%v, want 7", e.PullRequestNumber, e.Outcome)
+		}
+	}
+}
+
+func outcomePullRequestNumber(e ledger.Entry) int {
+	outcome, ok := e.Outcome.(map[string]any)
+	if !ok {
+		return 0
+	}
+	switch value := outcome["pull_request_number"].(type) {
+	case int:
+		return value
+	case int64:
+		return int(value)
+	case float64:
+		return int(value)
+	default:
+		return 0
+	}
+}
+
+func TestPRFeedbackMissingPRFallbackIgnoresUnresolvedCandidates(t *testing.T) {
+	valid := validFallbackHead()
+	cases := []struct {
+		name     string
+		resolver PRHeadResolver
+	}{
+		{name: "no resolver configured"},
+		{name: "not found", resolver: &fakePRHeadResolver{found: false}},
+		{name: "fork head", resolver: &fakePRHeadResolver{found: true, head: func() PRHead {
+			h := valid
+			h.HeadRepo = "fork/agentarch"
+			return h
+		}()}},
+		{name: "fork base", resolver: &fakePRHeadResolver{found: true, head: func() PRHead {
+			h := valid
+			h.BaseRepo = "fork/agentarch"
+			return h
+		}()}},
+		{name: "closed", resolver: &fakePRHeadResolver{found: true, head: func() PRHead {
+			h := valid
+			h.State = "closed"
+			return h
+		}()}},
+		{name: "wrong branch", resolver: &fakePRHeadResolver{found: true, head: func() PRHead {
+			h := valid
+			h.HeadRef = "agentarch/run-other"
+			return h
+		}()}},
+		{name: "wrong head commit", resolver: &fakePRHeadResolver{found: true, head: func() PRHead {
+			h := valid
+			h.HeadSHA = strings.Repeat("b", 40)
+			return h
+		}()}},
+		{name: "lookup error", resolver: &fakePRHeadResolver{err: errors.New("github unavailable")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := testInput()
+			in.State = feedbackState(in)
+			creator := &fakeCreator{}
+			board := &fakeBoard{}
+			decisions := &recordingDecisions{}
+			prComments := &fakePRCommenter{}
+			acts := &Activities{
+				Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+				Claims: &scriptedClaims{}, Decisions: decisions,
+				PRReader:   &fakePRReader{state: PRState{State: "open", HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HeadRef: "agentarch/run-run-1"}},
+				PRHeads:    tc.resolver,
+				PRComments: prComments,
+			}
+			state := runQueryCard(t, in, []CardEvent{prFeedbackEvent("d1", prFeedbackFallbackFixture())}, acts)
+			if creator.count() != 0 || board.count() != 0 || prComments.count() != 0 {
+				t.Fatalf("unresolved fallback produced runs=%d board=%d pr=%d", creator.count(), board.count(), prComments.count())
+			}
+			if state.PRFixCount != 0 || len(state.PRFixes) != 0 || len(state.PRFeedbackSeen) != 0 {
+				t.Fatalf("unresolved fallback changed state: count=%d fixes=%+v seen=%v", state.PRFixCount, state.PRFixes, state.PRFeedbackSeen)
+			}
+			for _, id := range decisions.ids() {
+				if !strings.HasPrefix(id, "intake:") {
+					t.Fatalf("unresolved fallback recorded decision %q", id)
+				}
+			}
 		})
 	}
 }

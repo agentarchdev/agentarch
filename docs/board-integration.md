@@ -447,17 +447,19 @@ this repository:
   GitHub App bot (GitHub Actions on an App-pushed PR): the sender is recorded,
   not treated as a human gate, while the check and suite App slugs/names are
   matched exactly against the platform Apps and configured board logins. When
-  both `pull_requests` arrays are empty, the handler does one bounded read-only
-  lookup for the single open same-repository PR at that branch and head commit
-  before accepting it. A fork PR is ignored at ingress and again by the card
-  activity. The dedicated `POST /v1/hooks/github/pull` route keeps its
-  rejection/lesson behavior and does not signal auto-fix. The webhook request
-  makes no GitHub, model, or pod call on the normal path; the card activity
-  reads the pull request's open state, head/base repositories, and current head
-  with the read-only `prread` token. Positive proof is required: an existing
-  card-owned `claim_pull_requests` link whose branch and original run match the
-  feedback branch and run. Unlinked, fork, foreign-card, and mismatched links
-  are ignored without a comment. The card preserves its stage, gate, approvals,
+  both `pull_requests` arrays are empty, the handler routes pull request number
+  `0` with the managed branch and head commit; the card workflow activity does
+  one bounded read-only lookup for the single open same-repository PR at that
+  branch and head commit, ignoring a missing, closed, fork, mismatched or
+  lookup-error candidate without touching card state. A fork PR is ignored at
+  ingress and again by the card activity. The dedicated
+  `POST /v1/hooks/github/pull` route keeps its rejection/lesson behavior and
+  does not signal auto-fix. The webhook request makes no GitHub, model, or pod
+  call; the card activity reads the pull request's open state, head/base
+  repositories, and current head with the read-only `prread` token. Positive
+  proof is required: an existing card-owned `claim_pull_requests` link whose
+  branch and original run match the feedback branch and run. Unlinked, fork,
+  foreign-card, and mismatched links are ignored without a comment. The card preserves its stage, gate, approvals,
   and human rework attempt, starts at most one follow-up per update and three
   per card (independent of `max_attempts`) on the same linked branch and open
   pull request, and settles each started follow-up to `succeeded` or `stopped`
@@ -465,7 +467,9 @@ this repository:
   state, the cap, a busy coding slot, a refused start, a wrapper no-change
   result, and every failed, canceled, timed-out, budget-exhausted, or
   workflow-error follow-up record a skip or stop and post one marked card
-  comment and one marked PR comment; nothing is queued or polled. A started
+  comment and one marked PR comment; transient skip, terminal skip and run stop
+  markers are delivery- or run-scoped, so each required comment posts while a
+  retry of the same delivery or stop stays deduped. Nothing is queued or polled. A started
   follow-up and terminal skips (`closed`, `merged`, `stale_head`, `cap`)
   durably consume the `(repository, pull request, head SHA)` key; transient
   skips (`coding_busy`, unavailable state, refused start) leave it retryable so
@@ -500,7 +504,7 @@ this repository:
 | Ledger and attribution | Implemented: card/run/pull ledger reads with cursor paging and `factoryctl ledger`; stable member or workspace/service actors from `members.yaml`; checks 21-22 |
 | Independent verification stage | Implemented: catalogue `verify` bundle pinned to the published runner digest; check 25 runs live pass/fail verify pods, proves read-only checkout, checks, model review, `verification_recorded`, and `on_success`/`on_failure` board landing |
 | Inbound pull hook and lesson loop | Implemented: unified App route dispatches `pull_request` and `pull_request_review` to the pull handler, and the dedicated `/v1/hooks/github/pull` route keeps its own secret; check 16 also posts a signed pull delivery to the unified route; rejection signal, lesson turn, draft lesson PR and dismissal retirement exercised in checks 16-19 against stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; live App-signed `pull_request.opened` and unlinked `COMMENTED` `pull_request_review.submitted` accepted and ignored as `review_state` on 2026-12-15; no live linked-run rejection or lesson publication turn captured |
-| Pull-request feedback auto-fix | Implemented: unified route dispatches `check_run` (bot sender accepted, exact self-App/board-login exclusion, same-repo head, bounded PR fallback lookup) and human changes-requested review feedback to a non-column card event; card requires a card-owned pull-request link whose branch and original run match, preserves stage/gate/approvals/attempt, caps at three follow-ups per card, leaves transient skips retryable while terminal skips/started consume the head, settles follow-up outcomes, and stops closed/merged/stale/unavailable/capped/busy/refused/no-change/failed/canceled/timed-out/budget-exhausted/workflow-error with one marked card and PR comment; follow-up run uses the same branch/PR with `AGENTARCH_BRANCH` and bounded untrusted `AGENTARCH_FEEDBACK`; check 26 drives it against `cmd/board-stub` with signed deliveries; no live PR-feedback delivery or follow-up run captured, and the pinned coding-harness image needs a new publish and digest update |
+| Pull-request feedback auto-fix | Implemented: unified route dispatches `check_run` (bot sender accepted, exact self-App/board-login exclusion, same-repo head; empty PR arrays routed for card-activity bounded PR-by-head lookup) and human changes-requested review feedback to a non-column card event; card requires a card-owned pull-request link whose branch and original run match (migration 0003 backfills pre-existing links), preserves stage/gate/approvals/attempt, caps at three follow-ups per card, leaves transient skips retryable while terminal skips/started consume the head, settles follow-up outcomes, and stops closed/merged/stale/unavailable/capped/busy/refused/no-change/failed/canceled/timed-out/budget-exhausted/workflow-error with delivery- or run-scoped marked card and PR comments; follow-up run uses the same branch/PR with `AGENTARCH_BRANCH` and bounded untrusted `AGENTARCH_FEEDBACK`; check 26 drives it against `cmd/board-stub` with signed deliveries, including empty-array fallback and repeated/terminal marker paths; no live PR-feedback delivery or follow-up run captured, and the pinned coding-harness image needs a new publish and digest update |
 | Live GitHub semantics | Outbound proven with a static token on 2026-12-11 and with App fields in `agentarch-board-agentarch-live` in the 2026-12-15 credential pilot and live App-path capture. Real `projects_v2_item` and `issue_comment` payload shapes were captured on 2026-12-15 through a temporary organization webhook; the `agentarch-coding` App then delivered signed `projects_v2_item`, `issue_comment`, `pull_request`, and unlinked `COMMENTED` `pull_request_review` events through the stable `https://hooks.agentarch.dev/v1/hooks/github` edge, with App-authored board comments and verified scratch cleanup. The helper edge is manual-start and stopped when not running; GitHub does not retry while it is stopped |
 | Claim or lease on a card | Implemented in Postgres: a card claim has a holder, expiry, and fencing token; a second create for a live card returns `409 card_claimed`, and a stale holder cannot move or comment |
 | Card-body startup | Not built; board and pull-request webhooks never read a card body to start work. The comment route reads only the delivery's comment payload and does not mutate GitHub |

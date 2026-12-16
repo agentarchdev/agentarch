@@ -19,6 +19,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/principal"
+	"github.com/agentarchdev/agentarch/internal/prmarker"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
@@ -101,7 +102,7 @@ func (a *Activities) RecordPRFeedbackStop(ctx context.Context, req PRFeedbackSto
 	if err := a.verifyCardFence(ctx, req.CardKey, req.ClaimID, req.FencingToken); err != nil {
 		return err
 	}
-	key := prStopKey(req.Feedback.Repository, req.Feedback.PullRequestNumber, req.Feedback.HeadSHA)
+	key := prmarker.Key(req.Feedback.Repository, req.Feedback.PullRequestNumber, req.Feedback.HeadSHA)
 	occurred := req.OccurredAt.UTC()
 	if occurred.IsZero() {
 		occurred = time.Now().UTC()
@@ -192,7 +193,11 @@ func (a *Activities) RecordPRFeedbackStop(ctx context.Context, req PRFeedbackSto
 	if a.PRStops == nil {
 		return nil
 	}
-	marker := "pr-fix-stop:" + key
+	// The stop marker is scoped to this follow-up run, so a terminal stop
+	// always posts after any earlier transient skip, started update, or stop
+	// of another follow-up on the same head, while a retry of this activity
+	// derives the same marker and stays deduped.
+	marker := prmarker.RunStopped(key, req.RunID)
 	body := prStopComment(req.Feedback.Repository, req.Feedback.PullRequestNumber, reason, detail)
 	if err := a.PRStops.CommentCard(ctx, req.Workspace, req.Project, req.Item, body+"\n\n<!-- "+marker+" -->", marker); err != nil {
 		return err
@@ -221,10 +226,6 @@ func prStopComment(repository string, number int, reason, detail string) string 
 		return fmt.Sprintf("%s: %s (run detail: %s).", subject, outcome, detail)
 	}
 	return fmt.Sprintf("%s: %s.", subject, outcome)
-}
-
-func prStopKey(repo string, number int, head string) string {
-	return strings.ToLower(strings.TrimSpace(repo)) + "#" + fmt.Sprintf("%d", number) + "#" + strings.ToLower(strings.TrimSpace(head))
 }
 
 // DecisionStore is the ledger seam the run workflow uses.

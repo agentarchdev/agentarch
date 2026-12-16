@@ -142,10 +142,12 @@ func (f *fakeCreator) count() int {
 }
 
 type fakeBoard struct {
-	mu        sync.Mutex
-	comments  []string
-	resolved  []string
-	contentID string
+	mu             sync.Mutex
+	comments       []string
+	seen           map[string]bool
+	dedupeComments bool
+	resolved       []string
+	contentID      string
 }
 
 func (f *fakeBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
@@ -178,6 +180,15 @@ func (f *fakeBoard) resolvedCount() int {
 func (f *fakeBoard) Comment(_ context.Context, _ board.ItemRef, body, marker string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.dedupeComments {
+		if f.seen == nil {
+			f.seen = map[string]bool{}
+		}
+		if f.seen[marker] {
+			return nil
+		}
+		f.seen[marker] = true
+	}
 	f.comments = append(f.comments, marker)
 	if !strings.Contains(body, marker) {
 		return fmt.Errorf("%w: comment marker %q was not found after posting", board.ErrUnconfirmed, marker)
