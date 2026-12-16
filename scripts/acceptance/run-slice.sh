@@ -408,12 +408,15 @@ cleanup() {
   if [ -n "${LEADER_AGENT_BACKUP:-}" ] && [ -f "$LEADER_AGENT_BACKUP" ]; then
     cp "$LEADER_AGENT_BACKUP" "$ACCEPT_TMP/factory/$WORKSPACE_ID/agents/$LEAD_AGENT.yaml" 2>/dev/null || true
   fi
-  # Check 25 temporarily patches the shared SandboxTemplate command so its
-  # shell implementer emits the target markers. Always put the original
-  # command back, even when the check failed partway.
+  # Checks 25 and 26 temporarily patch the shared SandboxTemplate: check 25
+  # replaces the shell command, and check 26 mounts a synthetic harness over
+  # the coding image entrypoint. Always put the original podTemplate back, even
+  # when a check failed partway.
   if [ -n "${SANDBOX_TEMPLATE_BACKUP:-}" ]; then
     restore_sandbox_template || true
   fi
+  kubectl -n control-plane delete configmap "agentarch-check26-harness-$ACCEPT_STAMP" \
+    --ignore-not-found >/dev/null 2>&1 || true
   if [ "${KEEP_RESOURCES:-0}" != "1" ] && [ -n "${POSTGRES_PORT:-}" ]; then
     cleanup_acceptance_db
   fi
@@ -1736,10 +1739,15 @@ tempo_working_set_mi() {
 }
 
 # search_names_trace reports whether a Tempo search body contains $2, and fails
-# loudly when the body is not the expected JSON shape.
+# loudly when the body is not the expected JSON shape. Tempo's /api/search JSON
+# drops leading zero hex digits from traceID (for example 0bdf... becomes bdfb...),
+# so compare both ids lowercased with leading zeros stripped.
 search_names_trace() {
   local body="$1" trace_id="$2"
-  jq -e --arg t "$trace_id" '(.traces // []) | any(.traceID == $t)' "$body" >/dev/null 2>&1
+  jq -e --arg t "$trace_id" '
+    def norm: ascii_downcase | sub("^0+"; "") | if . == "" then "0" else . end;
+    (.traces // []) | any(((.traceID // "") | tostring | norm) == ($t | norm))
+  ' "$body" >/dev/null 2>&1
 }
 
 # search_has_selected_attributes checks the panel's SELECT projection against
@@ -5927,8 +5935,8 @@ PY
 }
 
 # sandbox_template_backup saves the live SandboxTemplate once before check 25
-# changes its shell command. The backup stays until restore puts the exact
-# original command array back.
+# or check 26 changes it. The backup stays until restore puts the exact
+# original spec.podTemplate back.
 sandbox_template_backup() {
   if [ -n "${SANDBOX_TEMPLATE_BACKUP:-}" ] && [ -f "$SANDBOX_TEMPLATE_BACKUP" ]; then
     return 0
@@ -5960,8 +5968,53 @@ PY
   kubectl -n control-plane patch sandboxtemplate agent-run --type=json -p "$patch" >/dev/null
 }
 
-# restore_sandbox_template puts the exact original command array back. It is
-# safe to call from cleanup and from the check itself.
+# patch_sandbox_template_harness mounts a synthetic executable over the coding
+# image ENTRYPOINT. The adapter deletes container command/args for kind coding,
+# so a template command cannot replace the harness; a ConfigMap file mounted at
+# /usr/local/bin/agentarch-harness is unaffected by that deletion.
+patch_sandbox_template_harness() {
+  local script_file="$1" configmap="agentarch-check26-harness-$ACCEPT_STAMP" patch
+  sandbox_template_backup || return 1
+  kubectl -n control-plane create configmap "$configmap" \
+    --from-file=agentarch-harness="$script_file" \
+    --dry-run=client -o yaml |
+    kubectl -n control-plane apply -f - >/dev/null || return 1
+  python3 - "$configmap" >"$ACCEPT_TMP/sandbox-template-harness-patch.json" <<'PY'
+import json
+import sys
+
+name = sys.argv[1]
+print(json.dumps([
+    {
+        "op": "add",
+        "path": "/spec/podTemplate/spec/volumes/-",
+        "value": {
+            "name": "acceptance-synthetic-harness",
+            "configMap": {"name": name, "defaultMode": 493},
+        },
+    },
+    {
+        "op": "add",
+        "path": "/spec/podTemplate/spec/containers/0/volumeMounts/-",
+        "value": {
+            "name": "acceptance-synthetic-harness",
+            "mountPath": "/usr/local/bin/agentarch-harness",
+            "subPath": "agentarch-harness",
+            "readOnly": True,
+        },
+    },
+]))
+PY
+  patch=$(cat "$ACCEPT_TMP/sandbox-template-harness-patch.json")
+  if ! kubectl -n control-plane patch sandboxtemplate agent-run --type=json -p "$patch" >/dev/null; then
+    kubectl -n control-plane delete configmap "$configmap" --ignore-not-found >/dev/null 2>&1 || true
+    return 1
+  fi
+}
+
+# restore_sandbox_template puts the exact original spec.podTemplate back,
+# covering both check 25's command replacement and check 26's mounted harness.
+# It is safe to call from cleanup and from the check itself.
 restore_sandbox_template() {
   local backup="${SANDBOX_TEMPLATE_BACKUP:-}" patch
   [ -n "$backup" ] && [ -f "$backup" ] || return 0
@@ -5970,14 +6023,11 @@ import json
 import sys
 
 obj = json.load(open(sys.argv[1], encoding="utf-8"))
-container = obj["spec"]["podTemplate"]["spec"]["containers"][0]
-patch = [{
-    "op": "replace" if "command" in container else "remove",
-    "path": "/spec/podTemplate/spec/containers/0/command",
-}]
-if "command" in container:
-    patch[0]["value"] = container["command"]
-print(json.dumps(patch))
+print(json.dumps([{
+    "op": "replace",
+    "path": "/spec/podTemplate",
+    "value": obj["spec"]["podTemplate"],
+}]))
 PY
   patch=$(cat "$ACCEPT_TMP/sandbox-template-restore.json")
   if kubectl -n control-plane patch sandboxtemplate agent-run --type=json -p "$patch" >/dev/null; then
@@ -6380,7 +6430,7 @@ check_pr_feedback() {
   local key_busy key_stale key_closed key_merged key_start1 key_start2 key_start3 key_cap
   local token_busy token_busy2 token_stale token_closed token_merged token_cap
   local token_followup1 token_followup2 token_followup3 token_start1
-  local did1 rev_id rid record feedback_env decisions entry entry2 reason marker count nochange_script
+  local did1 rev_id rid record feedback_env decisions entry entry2 reason marker count
 
   retire_card "$item"
   start_card_stub "$item" feedback "Please fix the failing checks and review comments." || return 1
@@ -6672,6 +6722,35 @@ PY
   fi
   feedback_save_pr_comments "$pr_number" "$comments_file"
 
+  # Coding follow-ups ignore the template command, so mount a synthetic
+  # executable over the image ENTRYPOINT for all three follow-ups. Follow-ups
+  # 1 and 2 stay nonterminal until canceled; the unique third feedback text
+  # prints a complete framed no-change result and exits 0.
+  {
+    cat <<'EOF'
+#!/bin/sh
+set -eu
+if printf '%s' "${AGENTARCH_FEEDBACK:-}" | grep -Fq 'A second failing check exhausted its timeout.'; then
+  echo 'agentarch-run: markers-begin acceptance-26-nochange'
+  echo 'agentarch-run: result acceptance check 26 synthetic no-change follow-up'
+  echo 'agentarch-run: stopped no_change'
+EOF
+    printf "  echo 'agentarch-run: branch %s'\n" "$branch"
+    printf "  echo 'agentarch-run: base-commit %s'\n" "$head_start3"
+    printf "  echo 'agentarch-run: head-commit %s'\n" "$head_start3"
+    cat <<'EOF'
+  echo 'agentarch-run: markers-end acceptance-26-nochange'
+  sleep 10
+  exit 0
+fi
+exec sleep 300
+EOF
+  } >"$ACCEPT_TMP/check26-harness.sh"
+  if ! patch_sandbox_template_harness "$ACCEPT_TMP/check26-harness.sh"; then
+    fail "PR feedback: could not mount the synthetic follow-up harness"
+    return 1
+  fi
+
   # --- First follow-up: a signed failing check_run on the unified route. ---
   seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start1" open false "$comments_file" || return 1
   payload="$ACCEPT_TMP/check26-start1.json"
@@ -6834,24 +6913,11 @@ PY
   feedback_save_pr_comments "$pr_number" "$comments_file"
 
   # --- Third follow-up: no-change stop, then the durable cap of three. ---
-  # Replace the SandboxTemplate command for this one follow-up pod so it
-  # prints the wrapper's no-change markers without touching GitHub. The run
+  # The synthetic harness installed above prints the wrapper's no-change
+  # markers for this follow-up's feedback text without touching GitHub. The run
   # still creates its Sandbox with the branch and feedback environment and
   # reaches succeeded; the workflow's stop path records the ledger entry and
   # the marked card and PR comments.
-  nochange_script="set -eu
-echo 'agentarch-run: markers-begin acceptance-26-nochange'
-echo 'agentarch-run: result acceptance check 26 synthetic no-change follow-up'
-echo 'agentarch-run: stopped no_change'
-echo 'agentarch-run: branch $branch'
-echo 'agentarch-run: base-commit $head_start3'
-echo 'agentarch-run: head-commit $head_start3'
-echo 'agentarch-run: markers-end acceptance-26-nochange'
-sleep 10"
-  if ! patch_sandbox_template_command "$nochange_script"; then
-    fail "third follow-up: could not patch SandboxTemplate for the synthetic no-change pod"
-    return 1
-  fi
   seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start3" open false "$comments_file" || {
     restore_sandbox_template || true
     return 1
@@ -6942,8 +7008,22 @@ sleep 10"
   feedback_save_pr_comments "$pr_number" "$comments_file"
 
   # Final card state: every feedback update left the workflow fields alone and
-  # the cap started exactly three follow-ups on one linked branch/PR.
-  state=$(card_state "$item")
+  # the cap started exactly three follow-ups on one linked branch/PR. Poll
+  # until settlePRFixes has converted every started record to stopped instead
+  # of racing the workflow's release activity with one snapshot.
+  if ! wait_card_state "$item" '
+    select(
+      ([.pr_fixes[]? | select(.outcome == "started")] | length) == 0 and
+      ([.pr_fixes[]? | select(.outcome == "stopped")] | length) == 3 and
+      ([.pr_fixes[]? | select(.outcome == "stopped" and (.reason // "") == "canceled")] | length) == 2 and
+      ([.pr_fixes[]? | select(.outcome == "stopped" and (.reason // "") == "no_change")] | length) == 1 and
+      ([.pr_fixes[]? | select(.outcome == "skipped")] | length) == 6
+    ) | .pr_fix_count // 0
+  ' 60; then
+    fail "PR feedback follow-ups did not settle to stopped"
+    return 1
+  fi
+  state=$CARD_STATE
   assert_eq "$(printf '%s' "$state" | jq -r '.stage // ""')" "$BOARD_SUCCESS_COLUMN" "final feedback stage"
   assert_eq "$(printf '%s' "$state" | jq -r '.attempt // 0')" 1 "final feedback attempt"
   assert_eq "$(printf '%s' "$state" | jq -r '.gate.column // ""')" "$BOARD_SUCCESS_COLUMN" "final feedback gate"
