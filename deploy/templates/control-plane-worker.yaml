@@ -1,0 +1,115 @@
+{{- if (index .Values "control-plane").enabled }}
+{{- $cp := (index .Values "control-plane") | default dict }}
+{{- $worker := $cp.worker | default dict }}
+{{- if $worker.enabled }}
+{{- $tls := .Values.temporal.tls | default dict }}
+{{- $sourceDir := include "agentarch.factorySourceDir" . }}
+{{- $hasVolumes := or .Values.extraVolumes $cp.extraVolumes .Values.caBundle.enabled $sourceDir (eq (.Values.environment | default "") "production") (and $tls.enabled (or (and (not $tls.systemRoots) $tls.caKey) $tls.mtls)) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agentarch.controlPlaneName" . }}-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentarch.workerLabels" . | nindent 4 }}
+spec:
+  replicas: {{ $worker.replicaCount | default 1 }}
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: agentarch
+      {{- with $cp.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "agentarch.controlPlaneServiceAccountName" . }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      securityContext:
+        {{- include "agentarch.controlPlanePodSecurity" . | nindent 8 }}
+      {{- if include "agentarch.hasPullSecrets" . }}
+      imagePullSecrets:
+        {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: control-plane-worker
+          image: {{ include "agentarch.controlPlaneImage" . | quote }}
+          imagePullPolicy: {{ ($cp.image | default dict).pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- include "agentarch.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ $cp.containerPort | default 8080 }}
+              protocol: TCP
+            {{- if $cp.metricsAddr }}
+            - name: metrics
+              containerPort: {{ $cp.metricsPort | default 9090 }}
+              protocol: TCP
+            {{- end }}
+          env:
+            {{- include "agentarch.controlPlaneEnv" . | nindent 12 }}
+            - name: WORKFLOW_WORKER
+              value: "true"
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with $cp.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "agentarch.controlPlaneName" . }}
+          {{- if $hasVolumes }}
+          volumeMounts:
+            {{- include "agentarch.controlPlaneVolumeMounts" . | nindent 12 }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with $cp.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- include "agentarch.probes" . | nindent 10 }}
+          resources:
+            {{- toYaml (($worker.resources | default dict) | default $cp.resources | default dict) | nindent 12 }}
+      {{- if $hasVolumes }}
+      volumes:
+        {{- include "agentarch.controlPlaneVolumes" . | nindent 8 }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with $cp.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      {{- with $cp.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- else }}
+      {{- if ($cp.topologySpread | default dict).enabled }}
+      topologySpreadConstraints:
+        {{- include "agentarch.topologySpread" (dict "ts" $cp.topologySpread "labels" (dict "app.kubernetes.io/name" "control-plane" "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "worker")) | nindent 8 }}
+      {{- end }}
+      {{- end }}
+      {{- with $cp.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cp.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cp.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}

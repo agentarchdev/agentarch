@@ -1,0 +1,120 @@
+{{- if (index .Values "control-plane").enabled }}
+{{- $cp := (index .Values "control-plane") | default dict }}
+{{- $factory := $cp.factory | default dict }}
+{{- $syncJob := $factory.syncJob | default dict }}
+{{- $gitSync := $factory.gitSync | default dict }}
+{{- if $syncJob.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "agentarch.controlPlaneName" . }}-factory-sync
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentarch.labels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: factory-sync
+spec:
+  backoffLimit: {{ $syncJob.backoffLimit | default 2 }}
+  activeDeadlineSeconds: {{ $syncJob.activeDeadlineSeconds | default 600 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: factory-sync
+        app.kubernetes.io/part-of: agentarch
+    spec:
+      serviceAccountName: {{ include "agentarch.controlPlaneServiceAccountName" . }}
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      enableServiceLinks: false
+      securityContext:
+        {{- include "agentarch.controlPlanePodSecurity" . | nindent 8 }}
+      {{- if include "agentarch.hasPullSecrets" . }}
+      imagePullSecrets:
+        {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: factory-git-sync
+          image: {{ include "agentarch.gitSyncImage" . | quote }}
+          imagePullPolicy: {{ ($gitSync.image | default dict).pullPolicy | default "IfNotPresent" }}
+          args:
+            {{- include "agentarch.gitSyncArgs" . | nindent 12 }}
+            - --one-time
+          env:
+            {{- include "agentarch.gitSyncEnv" . | nindent 12 }}
+          securityContext:
+            {{- include "agentarch.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            {{- include "agentarch.gitSyncMounts" . | nindent 12 }}
+      containers:
+        - name: factory-sync
+          image: {{ include "agentarch.factoryctlImage" . | quote }}
+          imagePullPolicy: {{ ($syncJob.image | default dict).pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- include "agentarch.containerSecurity" . | nindent 12 }}
+          command:
+            - /factoryctl
+          args:
+            - sync
+            - --source
+            - /factory/source
+            - --namespace
+            - {{ .Release.Namespace | quote }}
+            - --workspaces
+            - {{ join "," ($factory.workspaces | default (list)) | quote }}
+          {{- if .Values.caBundle.enabled }}
+          env:
+            {{- include "agentarch.caTrustEnv" . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: factory
+              mountPath: /factory/source
+              readOnly: true
+            {{- if .Values.caBundle.enabled }}
+            - name: ca-bundle
+              mountPath: /etc/agentarch/ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: factory
+          emptyDir: {}
+        {{- if $gitSync.existingSecret }}
+        - name: factory-git-secret
+          secret:
+            secretName: {{ $gitSync.existingSecret | quote }}
+            items:
+              {{- if $gitSync.sshKey }}
+              - key: {{ $gitSync.sshKey | quote }}
+                path: ssh
+                mode: 0400
+              {{- if and $gitSync.sshKnownHosts $gitSync.knownHostsKey }}
+              - key: {{ $gitSync.knownHostsKey | quote }}
+                path: known_hosts
+                mode: 0400
+              {{- end }}
+              {{- else }}
+              - key: {{ $gitSync.passwordKey | default "password" | quote }}
+                path: password
+                mode: 0400
+              {{- end }}
+        {{- end }}
+        {{- if .Values.caBundle.enabled }}
+        {{- $ca := .Values.caBundle | default dict }}
+        - name: ca-bundle
+          {{- if $ca.configMap }}
+          configMap:
+            name: {{ $ca.configMap | quote }}
+            items:
+              - key: {{ $ca.key | quote }}
+                path: ca-bundle.crt
+          {{- else }}
+          secret:
+            secretName: {{ include "agentarch.caSecretName" . | quote }}
+            items:
+              - key: {{ $ca.key | quote }}
+                path: ca-bundle.crt
+          {{- end }}
+        {{- end }}
+{{- end }}
+{{- end }}

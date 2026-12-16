@@ -1,15 +1,20 @@
 {{- /*
-Gateway and route for agentgateway.
+Gateway and route for agentgateway (dev/add-on only).
 
 The controller runs in the release namespace, but a Gateway's data-plane
-Service is created in the Gateway's own namespace and named after it. The run
-Sandbox already points at http://agentgateway.agentgateway-system.svc/v1, so
-the Gateway lives in that namespace and the HTTPRoute next to it. LiteLLM is in
-the release namespace, which makes the backend reference cross-namespace and
-needs the ReferenceGrant below.
+Service is created in the Gateway's own namespace and named after it. The
+gateway namespace defaults to the release namespace; the local profile keeps
+agentgateway-system explicitly as dev-profile subchart wiring. The run
+Sandbox points at gateway.runURL, and LiteLLM is in the release namespace,
+which makes the backend reference cross-namespace and needs the ReferenceGrant
+below.
 */ -}}
 {{- if .Values.agentgateway.enabled }}
-{{- $ns := .Values.gateway.namespace }}
+{{- $gateway := .Values.gateway | default dict }}
+{{- $backend := $gateway.backend | default dict }}
+{{- $ns := $gateway.namespace | default .Release.Namespace }}
+{{- $backendService := $backend.service | default (include "agentarch.litellmServiceName" .) }}
+{{- if ne $ns .Release.Namespace }}
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -18,16 +23,17 @@ metadata:
     app.kubernetes.io/part-of: agentarch
     agentarch.dev/component: gateway
 ---
+{{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
-  name: {{ .Values.gateway.name }}
+  name: {{ $gateway.name | default "agentgateway" }}
   namespace: {{ $ns }}
   labels:
     app.kubernetes.io/part-of: agentarch
     agentarch.dev/component: gateway
 spec:
-  gatewayClassName: {{ .Values.gateway.className }}
+  gatewayClassName: {{ $gateway.className | default "agentgateway" }}
   listeners:
     - name: http
       protocol: HTTP
@@ -45,7 +51,7 @@ metadata:
     app.kubernetes.io/part-of: agentarch
 spec:
   parentRefs:
-    - name: {{ .Values.gateway.name }}
+    - name: {{ $gateway.name | default "agentgateway" }}
   rules:
     # The OpenAI-compatible surface of the proxy, which is what the agent pod
     # calls. Key management stays on the control plane's own client.
@@ -56,14 +62,14 @@ spec:
       backendRefs:
         - group: ""
           kind: Service
-          name: {{ .Values.gateway.backend.service }}
+          name: {{ $backendService }}
           namespace: {{ .Release.Namespace }}
-          port: {{ .Values.gateway.backend.port }}
+          port: {{ $backend.port | default 4000 }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: ReferenceGrant
 metadata:
-  name: agentgateway-litellm
+  name: {{ $gateway.name | default "agentgateway" }}-litellm
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/part-of: agentarch
@@ -76,18 +82,17 @@ spec:
   to:
     - group: ""
       kind: Service
-      name: {{ .Values.gateway.backend.service }}
+      name: {{ $backendService }}
 ---
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayParameters
 metadata:
-  name: {{ .Values.gateway.name }}
+  name: {{ $gateway.name | default "agentgateway" }}
   namespace: {{ $ns }}
   labels:
     app.kubernetes.io/part-of: agentarch
 spec:
-  # The proxy is provisioned per Gateway. Keep its footprint bounded on the
-  # 12 GB local cluster.
+  # The proxy is provisioned per Gateway. Keep its footprint bounded.
   resources:
-    {{- toYaml .Values.gateway.resources | nindent 4 }}
+    {{- toYaml ($gateway.resources | default dict) | nindent 4 }}
 {{- end }}

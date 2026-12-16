@@ -1222,7 +1222,7 @@ The control plane reads:
 | `LITELLM_URL` | empty | LiteLLM base URL. Empty keeps the key client stubbed. The chart leaves it empty; an in-cluster operator sets `http://litellm:4000`, the Service the chart's LiteLLM subchart renders. |
 | `LITELLM_MASTER_KEY` | empty | Admin credential for `/key/*`, read from Secret key `litellmMasterKey`. Empty leaves the key client stubbed. |
 | `RUN_KEY_TTL` | `24h` | Default execution window when a run sets no `timeout_seconds` and the workspace policy declares no default; the window starts at `running`. The key is minted at create, before the pod exists, so its lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m`: a 3m create-and-scheduling margin plus 1m so the revoke still authenticates. An approval gate adds its window (`internal/runs/lifetime.go`). |
-| `RUN_STARTUP_TIMEOUT` | `15m` | Readiness budget for the Sandbox to report `Ready=True`. Chart key `control-plane.runStartupTimeout` (subchart `runStartupTimeout`). Startup time is not charged to `timeout_seconds`. |
+| `RUN_STARTUP_TIMEOUT` | `15m` | Readiness budget for the Sandbox to report `Ready=True`. Chart key `runtime.runStartupTimeout`. Startup time is not charged to `timeout_seconds`. |
 | `RUNTIME_MODE` | `sandbox` | Runtime adapter. `kagent` is accepted by parsing but not implemented. |
 | `BOARD_PROVIDER` | empty | Board handoff provider. Empty lands no cards. `github` is the only accepted value; any other value fails startup. |
 | `BOARD_API_URL` | `https://api.github.com` | Board API base. The adapter appends `/graphql`, and the App token source appends its installation token path. A stub endpoint works the same way. |
@@ -1256,7 +1256,7 @@ The control plane reads:
 | `AGENTARCH_CLAIMS_AUDIENCE` | `agentarch-agent` | `aud` claim on every run token. |
 | `DATABASE_URL` | required | Runtime-role Postgres URL for the durable run store (runs, keys, idempotency, create leases), claims, claim runs, card issues, pull-request links, and the decision ledger, read from Secret key `databaseUrl`. Missing or unreachable fails startup fast. |
 | `MIGRATION_DATABASE_URL` | empty | Owner/admin Postgres URL used by `cmd/migrate` and the Helm migrate hook, read from Secret key `migrationDatabaseUrl`. The control plane itself does not run migrations. |
-| `DATABASE_RUNTIME_ROLE` | `agentarch_runtime` | Runtime role the migrator grants `SELECT`/`INSERT` on `decisions`, claim-table privileges, and `SELECT`/`INSERT`/`UPDATE`/`DELETE` on the run-store tables. Chart key `control-plane.database.runtimeRole`. |
+| `DATABASE_RUNTIME_ROLE` | `agentarch_runtime` | Runtime role the migrator grants `SELECT`/`INSERT` on `decisions`, claim-table privileges, and `SELECT`/`INSERT`/`UPDATE`/`DELETE` on the run-store tables. Chart key `database.runtimeRole`. |
 | `AUTH_MODE` | `dev` outside production | User authentication mode: `dev` or `oidc`. Optional outside production; `AGENTARCH_ENV=production` requires `oidc` and fails startup when missing or `dev`. |
 | `OIDC_ISSUER` | empty | OIDC issuer URL, required when `AUTH_MODE=oidc`. The token's `iss` must match it exactly and discovery must report the same exact issuer. Must use `https` in production. Validation errors never echo the value. |
 | `OIDC_AUDIENCE` | empty | OIDC audience, required when `AUTH_MODE=oidc`. The token's `aud` must include it. Validation errors never echo the value. |
@@ -1272,18 +1272,23 @@ agent span, so the acceptance does not depend on an application-side switch.
 Which of these values come from Secrets or ConfigMaps, and how the Secrets are
 created, is in [secrets.md](secrets.md#control-plane-environment).
 
-The chart exposes the Temporal values as `control-plane.temporal.hostPort`,
-`control-plane.temporal.namespace`, `control-plane.temporal.taskQueue`, and
-`control-plane.temporal.worker`, and the startup budget as
-`control-plane.runStartupTimeout` (subchart `runStartupTimeout`). It renders
-the LiteLLM URL, key TTL, startup budget, run runtime, gateway, and agent
-telemetry endpoints into the control-plane ConfigMap, which the Deployment
-consumes with `envFrom`. The board handoff is
-`control-plane.board.provider` and `control-plane.board.apiURL`; the
-per-workspace Secret and ConfigMap are not chart objects, because a team
-provisions them. `docs/secrets.md` lists the credential keys; the
-`agentarch-control-plane` Secret supplies the master key, the internal token, and
-the dev bearer token.
+The chart exposes the Temporal client values at the top level as
+`temporal.hostPort`, `temporal.namespace`, `temporal.taskQueue`,
+`temporal.tls.*`, and `temporal.apiKey.*`; the startup budget is
+`runtime.runStartupTimeout`. API and worker scaling is configured with
+`control-plane.replicaCount`, `control-plane.workflowWorker`, and
+`control-plane.worker.enabled` / `replicaCount`. The chart renders the LiteLLM
+URL, key TTL, startup budget, run runtime, gateway, and agent telemetry
+endpoints into the control-plane ConfigMap, which the Deployments consume with
+`envFrom`. The board handoff is `control-plane.board.provider` and
+`control-plane.board.apiURL`; the per-workspace Secret and ConfigMap are not
+chart objects, because a team provisions them. `FACTORY_SOURCE_DIR` remains
+empty on API and worker pods: `control-plane.factory.gitSync` renders one
+single-replica `factory-sync` Deployment (Recreate) with the git-sync sidecar
+and watcher, or `control-plane.factory.syncJob` runs the one-shot `factoryctl
+sync` Job. `docs/secrets.md` lists the credential keys; the
+`agentarch-control-plane` Secret supplies the master key, the internal token,
+and the dev bearer token.
 
 ### Temporal TLS and API-key configuration
 

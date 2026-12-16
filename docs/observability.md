@@ -330,7 +330,8 @@ silently ignored, while `--set tempo.tempo.retention=1h` renders
 `block_retention: 1h`. Check the rendered value with:
 
 ```sh
-helm template agentarch deploy --set tempo.tempo.retention=1h \
+helm template agentarch deploy -f deploy/values-local.yaml \
+  --set tempo.tempo.retention=1h \
   | grep block_retention
 ```
 

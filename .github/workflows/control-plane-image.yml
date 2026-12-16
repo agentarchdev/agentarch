@@ -1,0 +1,138 @@
+name: control-plane-image
+
+# Publish the control-plane API/worker as a multi-architecture container image.
+# Every control-plane-v* tag (or a manual dispatch with a version) publishes
+# linux/amd64 and linux/arm64, signs the digest best-effort with cosign, and
+# refuses a single-architecture result. The digest printed in the job summary
+# is the immutable reference pinned in deploy/values-production.example.yaml.
+on:
+  push:
+    tags:
+      - 'control-plane-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Image version, for example 0.2.0
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: control-plane-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: control-plane
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            version="${INPUT_VERSION}"
+          else
+            version="${GITHUB_REF_NAME#control-plane-v}"
+          fi
+          case "$version" in
+            ''|*[!0-9A-Za-z._-]*) echo "invalid control-plane image version: $version" >&2; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/images/control-plane/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/agentarchdev/agentarch/control-plane:${{ steps.version.outputs.version }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Sign the digest
+        # Signing is a setting, not a precondition; a failure is reported and
+        # the digest below is still the artifact the chart pins.
+        continue-on-error: true
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          cosign sign --yes \
+            ghcr.io/agentarchdev/agentarch/control-plane@${{ steps.build.outputs.digest }}
+
+      - name: Pull and inspect the published digest
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/agentarchdev/agentarch/control-plane@${{ steps.build.outputs.digest }}"
+          docker pull "$ref"
+          entrypoint="$(docker image inspect --format '{{json .Config.Entrypoint}}' "$ref")"
+          grep -q '/control-plane' <<<"$entrypoint"
+          user="$(docker image inspect --format '{{.Config.User}}' "$ref")"
+          if [ -z "$user" ] || [ "$user" = "root" ] || [ "$user" = "0" ]; then
+            echo "$ref has no non-root user configured" >&2
+            exit 1
+          fi
+
+      - name: Summary
+        run: |
+          {
+            echo "### control-plane ${{ steps.version.outputs.version }}"
+            echo
+            echo '```'
+            echo "ghcr.io/agentarchdev/agentarch/control-plane:${{ steps.version.outputs.version }}"
+            echo "ghcr.io/agentarchdev/agentarch/control-plane@${{ steps.build.outputs.digest }}"
+            echo '```'
+            echo
+            echo "Platforms: linux/amd64, linux/arm64."
+            echo
+            echo "Pin the digest above in deploy/values-production.example.yaml and release values."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assert the pushed image is multi-arch
+        # A single-arch image fails on the other architecture after install.
+        # Refuse to publish one.
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/agentarchdev/agentarch/control-plane@${{ steps.build.outputs.digest }}"
+          docker buildx imagetools inspect "$ref"
+          manifest="$(docker manifest inspect "$ref")"
+          for arch in amd64 arm64; do
+            if ! grep -q "\"architecture\": \"$arch\"" <<<"$manifest"; then
+              echo "$ref has no linux/$arch manifest; refusing a single-arch control-plane image" >&2
+              exit 1
+            fi
+          done

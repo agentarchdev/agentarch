@@ -36,6 +36,9 @@ jobs:
       # image fails here, not on the next release tag.
       - run: docker build --build-arg VERSION=ci -t factoryctl:ci .
       - run: docker run --rm --network none -v "$PWD/factory:/config:ro" factoryctl:ci validate --source /config
+      # The control-plane image is published by control-plane-image.yml; keep
+      # its Dockerfile building on every change before a release tag.
+      - run: docker build --build-arg VERSION=ci -f deploy/images/control-plane/Dockerfile -t control-plane:ci .
 
   chart:
     name: chart
@@ -50,10 +53,13 @@ jobs:
       # Chart.lock only when a dependency is missing or wrong, keeping CI and
       # local checks on one code path.
       - run: make helm-deps
-      - run: helm lint deploy
-      - run: helm template agentarch deploy > /dev/null
       - name: Install YAML parser
         run: python3 -m pip install --disable-pip-version-check pyyaml
+      # Production defaults intentionally refuse to render without an existing
+      # Secret and external endpoints; lint/render the production example and
+      # the local dev profile, then fail fast on every missing requirement.
+      - run: make helm-lint
+      - run: make chart-render-matrix
       - name: Check the run pod's egress policy
         run: make egress-policy
 
@@ -70,10 +76,10 @@ jobs:
           # The bootstrap script is the local profile in shell form: it writes
           # the same DEV ONLY literals into the cluster's Secrets, because the
           # local install disables the subchart that would render them. It is
-          # never part of a shared-environment install.
+          # never part of a shared-environment install. The archived root
+          # illustrative values live under docs/ and are design history only.
           hits=$(grep -rIl --exclude-dir=.git --exclude-dir=.factory --exclude-dir=.agents -- "$marker" . \
             | grep -v '^./deploy/values-local.yaml$' \
-            | grep -v '^./values-local.yaml$' \
             | grep -v '^./scripts/dev/bootstrap-secrets.sh$' \
             | grep -v '^./docs/' || true)
           if [ -n "$hits" ]; then

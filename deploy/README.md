@@ -1,0 +1,585 @@
+# AgentArch platform Helm chart
+
+`deploy/` is the single runnable `agentarch` chart. It installs the control
+plane, its optional separate Temporal worker, the run SandboxTemplate and
+default-deny run NetworkPolicy, the optional egress proxy, optional Ingress,
+the migration Job, and the optional agent-sandbox controller and CRDs.
+
+The default profile (`values.yaml`) is **production external-only**. It
+requires an existing Kubernetes Secret and external PostgreSQL, Temporal, a
+LiteLLM-compatible management API, an OpenAI-compatible gateway and an OTLP
+endpoint (or the scrubbing Collector exporting externally). Bundled LiteLLM,
+PostgreSQL, Temporal, Gateway API/agentgateway and Tempo are disabled and are
+rejected in production; they are available only through the explicit local
+profile (`values-local.yaml`) or a deliberate add-on profile.
+
+The root-level illustrative `Chart.yaml` and `values-local.yaml` are no longer
+installable charts. They are archived under
+[`docs/design/illustrative-chart/`](../docs/design/illustrative-chart/README.md).
+Use `deploy/` (or the published OCI chart) for every install.
+
+## Requirements
+
+- Kubernetes `>=1.34.0-0` (the agent-sandbox v1 runtime requirement).
+- Helm 3.22 or newer for the OCI chart and CRD handling.
+- A CNI that enforces `NetworkPolicy` for the run egress boundary.
+- Cluster permission to create the agent-sandbox CRDs and cluster RBAC when
+  `agent-sandbox.enabled=true` (the default). Set `agent-sandbox.enabled=false`
+  when the cluster already provides the controller and CRDs. `--skip-crds`
+  skips the CRDs while still managing the controller if desired.
+- External services and images reachable from the cluster (or through the
+  configured registry mirror). The production core does **not** require Gateway
+  API or agentgateway CRDs.
+
+## Production quickstart
+
+1. Create the namespace and the pre-created Secret (or sync it with External
+   Secrets). The Secret carries `databaseUrl`, `migrationDatabaseUrl`,
+   `litellmMasterKey`, `internalToken`, `claimsPrivateKey`, and optional
+   feature keys listed in [Secret contract](#secret-contract). No secret
+   material belongs in chart values.
+2. Copy `deploy/values-production.example.yaml` to `values-production.yaml`
+   and replace every example endpoint, Secret name, host, CIDR and digest.
+   **Replace the control-plane image digest placeholder** with the digest
+   published by the `control-plane-image` workflow (or your registry build).
+   The placeholder is syntactically valid so the chart renders offline, but it
+   cannot be pulled.
+3. Install or upgrade in one pass:
+
+```sh
+helm upgrade --install agentarch \
+  oci://ghcr.io/agentarchdev/charts/agentarch \
+  --version 0.2.0 \
+  --namespace agentarch --create-namespace \
+  -f values-production.yaml
+```
+
+For a chart checkout, replace the OCI reference with `deploy`:
+
+```sh
+helm upgrade --install agentarch deploy \
+  --namespace agentarch --create-namespace \
+  -f deploy/values-production.example.yaml
+```
+
+The same command works for a local chart after editing the example. No
+Makefile targets, host-run processes, tunnel or out-of-band Gateway API steps
+are needed for a production install. `NOTES.txt` prints the resulting endpoints
+and the Secret key names needed for enabled features, never their values.
+
+## Secret contract
+
+`existingSecret` (production: required) names a Secret in the release
+namespace, created by the team or an External Secrets controller. The chart
+never generates credentials in production. `devSecrets` exists only for the
+local profile and is rejected when `environment=production`.
+
+| Key | Required | Used by |
+| --- | --- | --- |
+| `databaseUrl` | yes | control plane runtime database URL (`DATABASE_URL`) |
+| `migrationDatabaseUrl` | yes when `database.migrate.enabled` | migration Job (`MIGRATION_DATABASE_URL`) |
+| `internalToken` | yes | `INTERNAL_SERVICE_TOKEN` internal API calls |
+| `litellmMasterKey` | yes | `LITELLM_MASTER_KEY` LiteLLM management calls |
+| `claimsPrivateKey` | yes | mounted at `/etc/agentarch/claims/claims-private-key.pem`; production sets `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` and never the inline env |
+| `githubWebhookSecret` | optional | unified GitHub webhook route (`GITHUB_WEBHOOK_SECRET`) |
+| `githubPullWebhookSecret` | optional | dedicated pull webhook route (`GITHUB_PULL_WEBHOOK_SECRET`) |
+| `temporalApiKey` | optional | `TEMPORAL_API_KEY` via `secretKeyRef`; never logged |
+| `temporalTlsCa` | when Temporal TLS uses a private CA | mounted as `/etc/agentarch/temporal/ca.crt` |
+| `temporalTlsCert`, `temporalTlsKey` | when `temporal.tls.mtls=true` | mounted as `/etc/agentarch/temporal/tls.crt` and `tls.key` |
+| `caBundle` | when `caBundle.enabled` and using `existingSecret` | mounted as `/etc/agentarch/ca/ca-bundle.crt` with `SSL_CERT_FILE`/`SSL_CERT_DIR` |
+| `devAuthToken` | dev profile only | `CONTROL_PLANE_DEV_AUTH_TOKEN`; never rendered in production |
+
+Temporal TLS can use a dedicated Secret via `temporal.tls.existingSecret`
+(and API key via `temporal.apiKey.existingSecret`), with configurable key
+names (`caKey`, `certKey`, `keyKey`, `apiKey.key`). CA bundle can use a
+dedicated Secret or ConfigMap through `caBundle.existingSecret` /
+`caBundle.configMap` and `caBundle.key`. Private factory Git credentials use
+`control-plane.factory.gitSync.existingSecret` with configurable username,
+password, SSH key and known-hosts keys; only configured keys are mounted.
+
+Secret rotation is a rollout operation: update the Secret and restart/roll the
+control-plane and worker Deployments. There is no automatic secret hot reload
+or rotation job (both are explicit non-goals). Changing keys that feed the
+pre-install migration Job requires the new value before the next upgrade.
+
+## Environment contract rendered by the chart
+
+The control-plane ConfigMap renders non-secret settings; Secret values are
+referenced with `secretKeyRef` or mounted files. The fixed names are:
+
+- General: `AGENTARCH_ENV`, `PORT`, `RUNTIME_MODE`, `RUN_KEY_TTL`,
+  `RUN_STARTUP_TIMEOUT`, `METRICS_ADDR`, `DATABASE_URL`,
+  `DATABASE_RUNTIME_ROLE`, `GATEWAY_URL`, `RUN_GATEWAY_URL`,
+  `LESSON_GATEWAY_URL`, `LESSON_MODEL`,
+  `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT`, `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE`,
+  `LITELLM_URL`, `LITELLM_MASTER_KEY`, `WORKFLOW_WORKER`.
+- Auth: `AUTH_MODE`, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`.
+  Production requires `AUTH_MODE=oidc` and rejects `CONTROL_PLANE_DEV_AUTH_TOKEN`.
+- Temporal: `TEMPORAL_HOSTPORT`, `TEMPORAL_NAMESPACE`,
+  `TEMPORAL_TASK_QUEUE`, `TEMPORAL_TLS`, `TEMPORAL_TLS_SERVER_NAME`,
+  `TEMPORAL_TLS_CA_FILE`, `TEMPORAL_TLS_CERT_FILE`,
+  `TEMPORAL_TLS_KEY_FILE`, `TEMPORAL_API_KEY`.
+- Sandbox/run: `SANDBOX_NAMESPACE`, `SANDBOX_TEMPLATE`,
+  `SANDBOX_INIT_IMAGE`, `EGRESS_PROXY_URL`, `EGRESS_NO_PROXY`,
+  `OTEL_EXPORTER_OTLP_ENDPOINT`, `TELEMETRY_ALLOW_UNSCRUBBED`.
+- Factory/board: `BOARD_PROVIDER`, `BOARD_API_URL`, `GITHUB_BOARD_LOGINS`,
+  `GRAFANA_URL`, `FACTORY_SOURCE_DIR`, `FACTORY_SYNC_INTERVAL`,
+  `FACTORY_WORKSPACES`, `ALLOWED_IMAGE_REGISTRIES`, `MCP_ALLOWED_HOSTS`,
+  `POLICY_MAX_TIMEOUT_SECONDS`, `POLICY_MAX_BUDGET_USD`, `GIT_REPOSITORIES`.
+- Migration Job: `MIGRATION_DATABASE_URL`.
+- CA trust when `caBundle.enabled`: `SSL_CERT_FILE=/etc/agentarch/ca/ca-bundle.crt`
+  and `SSL_CERT_DIR=/etc/agentarch/ca` on the control-plane, worker, migration
+  Job, factory sync Job and git-sync sidecar; the SandboxTemplate sets the same
+  env and mount for run pods. `git-sync` also receives `GIT_SSL_CAINFO`.
+- Temporal TLS mounts `/etc/agentarch/temporal/{ca.crt,tls.crt,tls.key}` and
+  points the env file variables at those paths. `tls.systemRoots=true` uses
+  the OS trust store instead of mounting a private CA; mTLS still mounts the
+  client certificate and key.
+
+`extraEnv`, `extraVolumes` and `extraVolumeMounts` are applied to the API and
+worker Deployments (the worker shares the control-plane spec contract), so
+environment-specific additions do not require patching the Deployment. They
+are accepted at the top level and under `control-plane.*`; both lists are
+merged. `extraEnv` is appended after the chart-managed env entries.
+
+## Values reference
+
+Every input in `values.yaml` is documented here. Defaults are production
+defaults unless marked otherwise; `values-local.yaml` is the explicit dev
+profile.
+
+### Top level and images
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `environment` | `production` | Rendered to `AGENTARCH_ENV`. `production` fails closed; `development`/`local`/`dev` enable the dev profile rules. |
+| `existingSecret` | `""` | Pre-created Secret name. Required in production. |
+| `devSecrets` | `{}` | Dev-only Secret data rendered into `agentarch-control-plane`. Rejected in production and mutually exclusive with `existingSecret`. |
+| `images.registry` | `""` | Bare registry host replacing the leading registry of every platform image (or prepending one when absent). |
+| `images.prefix` | `""` | Optional path prefix inserted after the registry, e.g. `mirror/agentarch`. |
+| `images.pullSecrets` | `[]` | Secret names or `{name: ...}` entries applied to every platform pod and the SandboxTemplate. Additive with `agent-sandbox.imagePullSecrets`. |
+
+Image references use a digest when present, otherwise a tag. Platform-owned
+images are digest-pinned in the default/examples. See
+[Registry and air-gap](#registry-and-air-gap).
+
+### Authentication
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `auth.mode` | `oidc` | `oidc` or `dev`. Production requires `oidc`; dev profile uses `dev`. |
+| `auth.issuer` | `""` | OIDC issuer URL; required for OIDC/production. |
+| `auth.audience` | `""` | OIDC audience; required for OIDC/production. |
+| `auth.jwksURL` | `""` | Optional explicit JWKS URL; empty uses `<issuer>/.well-known/openid-configuration`. |
+
+### Database and migrations
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `database.runtimeRole` | `agentarch_runtime` | Runtime Postgres role passed to `/migrate --runtime-role` and rendered as `DATABASE_RUNTIME_ROLE`. |
+| `database.migrate.enabled` | `true` | Render the migration Job. |
+| `database.migrate.hookMode` | `helm` | `helm` (pre-install/pre-upgrade hook), `argocd` (Sync hook annotations) or `flux` (plain Job for Flux/HelmRelease ordering). |
+| `database.migrate.hookWeight` | `-5` | Helm hook weight or Argo CD sync wave. |
+| `database.migrate.hookDeletePolicy` | `before-hook-creation` | Helm hook delete policy. |
+| `database.migrate.backoffLimit` | `4` | Job retry budget for transient database failures. |
+| `database.migrate.activeDeadlineSeconds` | `600` | Job deadline. |
+| `database.migrate.ttlSecondsAfterFinished` | `3600` | Job retention. |
+| `database.migrate.image` | digest-pinned `factoryctl` | Image containing `/migrate`; supports `repository`, `tag`, `digest`, `pullPolicy`. |
+| `database.migrate.command` | `[/migrate]` | Migration command; the chart appends `--runtime-role <role>`. |
+| `database.migrate.resources` | requests/limits | Migration Job resource requests/limits. |
+
+The migration Job runs with `MIGRATION_DATABASE_URL` from the existing Secret,
+does not mount the control-plane ServiceAccount token, and applies the
+runtime-role grants (including the durable run/key store schema) via `/migrate`.
+It never creates the role or database itself. With `flux`, ensure the Job runs
+before rolling the control-plane Deployment (for example via HelmRelease
+`dependsOn` or a sync wave); the Job is idempotent and has bounded backoff.
+
+### Temporal
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `temporal.mode` | `external` | `external` in production; `bundled` in the local profile. |
+| `temporal.enabled` | `false` | Bundled Temporal subchart condition; rejected in production. |
+| `temporal.hostPort` | `""` | External frontend `host:port`; required in production. |
+| `temporal.namespace` | `default` | Temporal namespace. |
+| `temporal.taskQueue` | `agentarch-runs` | Worker task queue. |
+| `temporal.tls.enabled` | `false` | Enable TLS (`TEMPORAL_TLS=true`). |
+| `temporal.tls.serverName` | `""` | TLS server name; defaults to the host part of `hostPort`. |
+| `temporal.tls.mtls` | `false` | Require client certificate and key (`temporalTlsCert`/`temporalTlsKey`). |
+| `temporal.tls.systemRoots` | `false` | Use the OS trust store instead of a mounted CA file. |
+| `temporal.tls.existingSecret` | `""` | Override the Secret for Temporal TLS; defaults to `existingSecret`. |
+| `temporal.tls.caKey` | `temporalTlsCa` | Secret key mounted as `/etc/agentarch/temporal/ca.crt`. |
+| `temporal.tls.certKey` | `temporalTlsCert` | Secret key mounted as `/etc/agentarch/temporal/tls.crt`. |
+| `temporal.tls.keyKey` | `temporalTlsKey` | Secret key mounted as `/etc/agentarch/temporal/tls.key`. |
+| `temporal.apiKey.existingSecret` | `""` | Override the Secret for the Temporal API key; defaults to `existingSecret`. |
+| `temporal.apiKey.key` | `temporalApiKey` | Secret key referenced as `TEMPORAL_API_KEY`. |
+
+TLS requires a CA file unless `systemRoots=true`; cert and key must be provided
+together for mTLS; API key and mTLS may coexist. The API key and certificate
+files are never printed by the chart or `NOTES.txt`.
+
+### LiteLLM and model gateway
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `litellm.mode` | `external` | `external` in production; `bundled` in local profile. |
+| `litellm.enabled` | `false` | Bundled LiteLLM/PostgreSQL subchart condition; rejected in production. |
+| `litellm.url` | `""` | External LiteLLM-compatible management API base URL; required in production. |
+| `gateway.url` | `""` | Model gateway base URL (`GATEWAY_URL`); required in production. |
+| `gateway.runURL` | `""` | Pod-facing gateway URL (`RUN_GATEWAY_URL`); defaults to `gateway.url`. |
+| `gateway.lessonURL` | `""` | Lesson turn endpoint; empty lets the process fall back to `gateway.url`. |
+| `gateway.lessonModel` | `deepseek-flash` | Lesson model name; required in production. |
+| `gateway.namespace` | `""` | Gateway namespace for the bundled add-on; in-cluster NetworkPolicy gateway namespace when set in local profile. |
+| `gateway.name` | `agentgateway` | Gateway resource name (bundled add-on). |
+| `gateway.className` | `agentgateway` | GatewayClass name (bundled add-on). |
+| `gateway.backend.service` | `""` | Gateway backend Service; defaults to the bundled LiteLLM Service. |
+| `gateway.backend.port` | `4000` | Gateway backend port. |
+| `gateway.tracing.enabled` | `true` | Bundled agentgateway tracing policy; requires the bundled Collector. |
+| `gateway.resources` | requests/limits | Bundled agentgateway resources. |
+
+### Telemetry
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `telemetry.allowUnscrubbed` | `false` | When true the Collector/control plane may export unscrubbed spans; rejected in production. |
+| `telemetry.otlpEndpoint` | `""` | Control-plane OTLP endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`); required in production when Collector disabled. When Collector enabled and empty, derives the Collector gRPC Service URL. |
+| `telemetry.agentOtlpEndpoint` | `""` | Run-pod OTLP/HTTP base (`AGENT_OTEL_EXPORTER_OTLP_ENDPOINT`). When empty with Collector disabled falls back to `otlpEndpoint`; with Collector enabled derives the Collector HTTP Service URL. |
+| `telemetry.debugExporter` | `false` | Allow the Collector `debug` trace exporter when no external/Tempo exporter is set. |
+| `telemetry.collector.serviceName` | `""` | Override the derived Collector Service/ConfigMap name; normally derived from the subchart fullname. |
+| `telemetry.collector.port` | `4317` | Collector OTLP/gRPC port. |
+| `telemetry.collector.httpPort` | `4318` | Collector OTLP/HTTP port. |
+| `telemetry.collector.externalExporter.endpoint` | `""` | External OTLP endpoint when the scrubbing Collector is enabled; required in production when Collector enabled. |
+| `telemetry.collector.externalExporter.protocol` | `http` | `http` (`otlphttp/external`) or `grpc` (`otlp/external`). |
+| `telemetry.collector.externalExporter.headers` | `{}` | Optional headers (for example authorization) for the external exporter. |
+| `telemetry.tempo.enabled` | `false` | Dev-only Tempo trace exporter; rejected in production. |
+| `telemetry.tempo.otlpEndpoint` | `""` | Optional Tempo OTLP endpoint override; defaults to the derived Tempo Service URL. |
+
+The bundled Collector keeps the scrubbing pipeline (`transform/scrub` and
+`redaction/keys`) and exports externally with `otlphttp/external` or
+`otlp/external`. A Collector enabled in production must have an external
+exporter; the chart refuses an unexported production trace pipeline. Use
+`telemetry.otlpEndpoint`/`agentOtlpEndpoint` directly for an external OTLP
+endpoint without the bundled Collector.
+
+### Runtime, CA bundle and probes
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `runtime.mode` | `sandbox` | Runtime mode; `kagent` is not implemented and fails validation. |
+| `runtime.runKeyTTL` | `24h` | Run key TTL rendered as `RUN_KEY_TTL`. |
+| `runtime.runStartupTimeout` | `15m` | Run startup timeout rendered as `RUN_STARTUP_TIMEOUT`. |
+| `caBundle.enabled` | `false` | Mount a CA bundle at `/etc/agentarch/ca/ca-bundle.crt` and set `SSL_CERT_FILE`/`SSL_CERT_DIR`. |
+| `caBundle.existingSecret` | `""` | Secret source; defaults to `existingSecret` when no ConfigMap is named. |
+| `caBundle.configMap` | `""` | ConfigMap source; mutually exclusive with `existingSecret`. |
+| `caBundle.key` | `caBundle` | Source data key. |
+| `control-plane.probes.readiness` | `/readyz` | Dependency-aware readiness probe; the path is fixed to `/readyz`. Supports `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`. |
+| `control-plane.probes.liveness` | `/healthz` | Local process liveness probe; path fixed to `/healthz`. Same timing fields. |
+
+### Egress proxy and NetworkPolicy
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `egressProxy.enabled` | `true` | Render the bundled CONNECT proxy, its Service, PDB, ConfigMap and proxy NetworkPolicy. Mutually exclusive with `egressProxy.external.enabled`. |
+| `egressProxy.url` | `""` | Run-pod proxy URL; when empty with bundled proxy derives `http://<release>-egress-proxy.<namespace>.svc:8080`. |
+| `egressProxy.noProxy` | `.svc` included | `NO_PROXY` for run pods; validation requires `.svc`. Add external gateway/collector hostnames. |
+| `egressProxy.image` | digest-pinned egress proxy | `repository`, digest, `pullPolicy`. Digest required when bundled proxy enabled. |
+| `egressProxy.replicas` | `2` | Bundled proxy replicas; at least 1. |
+| `egressProxy.service.port` | `8080` | Proxy Service/container port. |
+| `egressProxy.hosts` | GitHub/Go hosts | Closed exact-host allow-list (bare hostnames only, at most 32, non-empty). |
+| `egressProxy.resources` | requests/limits | Proxy resources. |
+| `egressProxy.podDisruptionBudget` | `enabled: true`, `minAvailable: 1` | Rendered when replicas > 1. |
+| `egressProxy.topologySpread` | `enabled: false` | Optional topology spread (`maxSkew`, `topologyKey`, `whenUnsatisfiable`). |
+| `egressProxy.nodeSelector` / `tolerations` / `affinity` | empty | Scheduling controls for the proxy. |
+| `egressProxy.external.enabled` | `false` | Use an operator-run CONNECT proxy instead; bundled proxy objects are not rendered. |
+| `egressProxy.external.url` | `""` | External proxy URL; required when external proxy enabled. |
+| `egressProxy.external.cidrs` | `[]` | NetworkPolicy peer CIDRs for the external proxy. |
+| `egressProxy.external.namespaceSelector` / `podSelector` | `{}` | Alternative/combined NetworkPolicy peer selectors. |
+| `egressProxy.external.ports` | `[3128]` | Ports allowed to the external proxy. |
+| `networkPolicy.enabled` | `true` | Render the run default-deny ingress/egress policy. |
+| `networkPolicy.dnsNamespace` | `kube-system` | Namespace allowed for DNS TCP/UDP 53. |
+| `networkPolicy.gatewayNamespace` | `""` | In-cluster gateway namespace egress rule; mutually exclusive with `networkPolicy.external.gateway`. |
+| `networkPolicy.gatewayPort` | `80` | Gateway port for the in-cluster rule. |
+| `networkPolicy.collectorPorts` | `[4317, 4318]` | Collector ports allowed when the bundled Collector is enabled. |
+| `networkPolicy.proxyPort` | `8080` | Bundled proxy port allowed from run pods. |
+| `networkPolicy.proxyPublicPorts` | `[80, 443]` | Public TCP ports the bundled proxy may reach. |
+| `networkPolicy.ipBlockExcept` | private/link-local CIDRs | Address ranges the proxy's internet egress policy must exclude (metadata, private, loopback, CGNAT). |
+| `networkPolicy.external.gateway` | empty | External gateway peer: `cidrs`, `namespaceSelector`, `podSelector`, `ports`. Required in production when no in-cluster gateway namespace is configured. |
+| `networkPolicy.external.collector` | empty | External collector peer; required in production when the bundled Collector is disabled. |
+
+NetworkPolicy cannot match DNS hostnames. For external gateways and collectors,
+resolve the actual address ranges or target namespaces and set them under
+`networkPolicy.external.gateway` / `networkPolicy.external.collector`; when
+`ports` is empty the component default is used (`gatewayPort`, `collectorPorts`).
+The external egress proxy peer is configured in one place, `egressProxy.external`
+(`cidrs`, `namespaceSelector`, `podSelector`, `ports`, default port `3128`), and
+is rendered into the run policy when `egressProxy.external.enabled=true`.
+`networkPolicy.external.proxy` is accepted only as a legacy alias when
+`egressProxy.external` has no peer fields. The bundled proxy's own
+policy reaches only public 80/443, with private, link-local, loopback and CGNAT
+ranges excluded. `SandboxTemplate` uses `networkPolicyManagement: Unmanaged` so
+the controller cannot add a permissive policy beside the chart's.
+
+### Ingress and webhook edge contract
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ingress.enabled` | `false` | Render an optional standard `networking.k8s.io/v1` Ingress for the API. |
+| `ingress.className` | `""` | Optional `ingressClassName`. |
+| `ingress.host` | `""` | Hostname; required when enabled. |
+| `ingress.annotations` | `{}` | Controller annotations, for example `nginx.ingress.kubernetes.io/proxy-body-size: "1m"`. |
+| `ingress.tls.enabled` | `false` | Enable TLS block. |
+| `ingress.tls.secretName` | `""` | TLS Secret; required when TLS enabled (bring your own certificate/Secret; cert-manager is not a dependency). |
+| `ingress.servicePort` | `http` | Must be the API Service port (`http` or numeric `control-plane.service.port`); the metrics port is rejected. |
+| `ingress.paths` | `/v1/hooks/github`, `/v1/hooks/github/pull`, `/v1` | Path/pathType entries routed to the API Service. |
+
+The chart's Ingress exposes only the API Service and never the metrics port.
+The webhook edge contract is controller-agnostic: preserve raw request bodies
+(no body rewriting), preserve `X-Hub-Signature-256` and `X-GitHub-Delivery`
+(and the other GitHub headers), enforce a **1 MiB** request body limit at the
+ingress or edge, and terminate TLS at the edge/Ingress. The production example
+sets the nginx body-size annotation; configure the equivalent for other
+controllers. Direct installs without the optional Ingress must provide the same
+raw-body, header and body-limit contract at their own edge.
+
+### Run SandboxTemplate, tests and control-plane workload
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `sandbox.enabled` | `true` | Render the namespaced `SandboxTemplate`. |
+| `sandbox.templateName` | `agent-run` | Template name. |
+| `sandbox.networkPolicyManagement` | `Unmanaged` | Must remain `Unmanaged`; `Managed` is rejected. |
+| `sandbox.image` | digest-pinned busybox | Stub runner image (`repository`, `tag`, `digest`, `pullPolicy`); digest required in production. |
+| `sandbox.initImage` | digest-pinned busybox | `SANDBOX_INIT_IMAGE` for the egress-settle init container; production requires an `@sha256:` digest. |
+| `sandbox.runSeconds` | `20` | Stub runner sleep after the sample completion/span. |
+| `tests.image` | digest-pinned busybox | `helm test` image; digest required in production. |
+| `tests.resources` | requests/limits | `helm test` pod resources. |
+| `control-plane.enabled` | `true` | Render the control-plane API/deployment objects. Dev host-run profile sets false. |
+| `control-plane.image` | control-plane repo; digest required in production | `repository`, `tag`, `digest`, `pullPolicy`. Digest takes precedence. |
+| `control-plane.replicaCount` | `1` | API Deployment replicas (production example uses 2). |
+| `control-plane.workflowWorker` | `true` | `WORKFLOW_WORKER` on API pods unless `control-plane.worker.enabled=true`, which forces API worker off. |
+| `control-plane.worker.enabled` | `false` | Render a separate worker Deployment with `WORKFLOW_WORKER=true`. Worker pods are not selected by the API Service. |
+| `control-plane.worker.replicaCount` | `1` | Worker replicas. |
+| `control-plane.worker.resources` | requests/limits | Worker resources; empty inherits `control-plane.resources`. |
+| `control-plane.service.type` / `port` | `ClusterIP` / `80` | API Service type and port; only the `http` and optional `metrics` ports exist. |
+| `control-plane.containerPort` | `8080` | API/worker HTTP port (`PORT`). |
+| `control-plane.metricsAddr` | `:9090` | `METRICS_ADDR`; empty disables the metrics port/Service entry. |
+| `control-plane.metricsPort` | `9090` | Metrics container/Service port. |
+| `control-plane.serviceAccount.create` / `name` / `annotations` | `true` / `""` / `{}` | Control-plane ServiceAccount (used by API, worker, migration and factory sync). |
+| `control-plane.resources` | requests/limits | API resource requests/limits. |
+| `control-plane.probes` | see above | Readiness `/readyz`, liveness `/healthz`. |
+| `control-plane.podDisruptionBudget.enabled` / `minAvailable` | `true` / `1` | API PDB when API replicas > 1; worker PDB when worker replicas > 1. |
+| `control-plane.topologySpread` | `enabled: false` | Derived topology spread for API and worker. |
+| `control-plane.topologySpreadConstraints` | `[]` | Explicit list; takes precedence over `topologySpread.enabled` for both API and worker. |
+| `control-plane.nodeSelector` / `tolerations` / `affinity` | empty | Scheduling controls for both API and worker. |
+| `control-plane.podAnnotations` | `{}` | Pod annotations for API and worker. |
+| `extraEnv` / `control-plane.extraEnv` | `[]` | Additional env entries for API and worker (both lists merged). |
+| `extraVolumes` / `extraVolumeMounts` (also under `control-plane.*`) | `[]` | Additional volumes/mounts for API and worker (both lists merged). |
+| `control-plane.factory.sourceDir` | `""` | Legacy in-process watcher directory. Leave empty when using `gitSync` or `syncJob`; if set, validation requires a single API replica and no separate worker because every control-plane process would publish. |
+| `control-plane.factory.syncInterval` | `30s` | `FACTORY_SYNC_INTERVAL`. |
+| `control-plane.factory.workspaces` | `[]` | Allowed factory workspace list (`FACTORY_WORKSPACES`); fail-closed publish allow-list. |
+| `control-plane.factory.allowedImageRegistries` | `[]` | `ALLOWED_IMAGE_REGISTRIES` allow-list; fail-closed. |
+| `control-plane.factory.mcpAllowedHosts` | `[]` | `MCP_ALLOWED_HOSTS` allow-list; fail-closed. |
+| `control-plane.factory.policyMaxTimeoutSeconds` | `86400` | `POLICY_MAX_TIMEOUT_SECONDS`. |
+| `control-plane.factory.policyMaxBudgetUSD` | `50` | `POLICY_MAX_BUDGET_USD`. |
+| `control-plane.factory.git.repositories` | `{}` | Map of workspace = `owner/repo`, rendered sorted as `GIT_REPOSITORIES`. |
+| `control-plane.factory.gitSync.enabled` | `false` | Render one dedicated `factory-sync` Deployment (`replicas: 1`, `strategy: Recreate`) running the control-plane watcher and git-sync sidecar. API/worker pods keep `FACTORY_SOURCE_DIR` empty and do not receive git credentials, so only one process publishes snapshots. |
+| `control-plane.factory.gitSync.image` | digest-pinned git-sync | `repository`, `tag`, `digest`, `pullPolicy`. |
+| `control-plane.factory.gitSync.repository` | `""` | Repository URL; required when gitSync or syncJob enabled. |
+| `control-plane.factory.gitSync.revision` | `""` | Revision/ref; required when gitSync or syncJob enabled. |
+| `control-plane.factory.gitSync.period` | `30s` | Git sync period. |
+| `control-plane.factory.gitSync.existingSecret` | `""` | Private Git credentials Secret; keys configurable below. |
+| `control-plane.factory.gitSync.usernameKey` / `passwordKey` | `username` / `password` | HTTPS credentials keys (both required when Secret is set without SSH key). |
+| `control-plane.factory.gitSync.sshKey` | `""` | SSH private key Secret key; switches git-sync to SSH. |
+| `control-plane.factory.gitSync.knownHostsKey` / `sshKnownHosts` | `""` / `true` | Optional known_hosts key and mount toggle. |
+| `control-plane.factory.syncJob.enabled` | `false` | Render a one-shot `factoryctl sync` Job with a git-sync init container (alternative to `gitSync`, mutually exclusive, for GitOps). |
+| `control-plane.factory.syncJob.backoffLimit` / `activeDeadlineSeconds` | `2` / `600` | Sync Job retry/deadline. |
+| `control-plane.factory.syncJob.image` | digest-pinned factoryctl | Factoryctl image with digest required in production. |
+| `control-plane.board.provider` / `apiURL` | `""` / `https://api.github.com` | Board provider settings (`BOARD_PROVIDER`, `BOARD_API_URL`). |
+| `control-plane.githubBoardLogins` | `""` | Comma-separated bot logins excluded from human review (`GITHUB_BOARD_LOGINS`). |
+| `control-plane.grafanaURL` | `""` | Optional dashboard link (`GRAFANA_URL`). |
+
+The worker Deployment shares the API pod template contract (probes, resources,
+CA/Temporal/claims mounts, extra env/volumes, git-sync, PDB/topology spread)
+but uses a separate selector (`component=worker`), sets `WORKFLOW_WORKER=true`,
+and is never selected by the API Service. When `worker.enabled=true`, API pods
+always get `WORKFLOW_WORKER=false`.
+
+### agent-sandbox and bundled add-ons
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `agent-sandbox.enabled` | `true` | Install the vendored agent-sandbox controller and their CRD-only dependency (`deploy/charts/agent-sandbox/crds/`). Disable when the cluster already provides the controller and CRDs (neither is rendered/installed when disabled). |
+| `agent-sandbox.namespace.create` / `name` | `true` / `agent-sandbox-system` | Runtime controller namespace. |
+| `agent-sandbox.image` | digest-pinned controller v1.0.14 | `repository`, `tag`, `digest`, `pullPolicy`; digest required in production. Follows global registry/prefix and pull secrets. |
+| `agent-sandbox.imagePullSecrets` | `[]` | Additional controller-specific pull secrets (additive with `images.pullSecrets`). |
+| `agent-sandbox.replicaCount` | `1` | Controller replicas. |
+| `agent-sandbox.controller` | `leaderElect: true`, `extensions: true`, `extraArgs: []` | Controller flags; see the vendored values comments for optional flags. |
+| `agent-sandbox.podSecurityContext` / `containerSecurityContext` | unset | Optional controller security contexts. |
+| `agent-sandbox.resources` | `{}` | Controller resources. |
+| `agent-sandbox.pdb.enabled` / `minAvailable` | `false` / `1` | Optional controller PDB. |
+| `agent-sandbox.service.name` | `agent-sandbox-controller` | Controller metrics Service. |
+| `agent-sandbox.metrics.serviceMonitor` / `prometheusRule` | disabled | Optional Prometheus Operator objects. |
+| `agentgateway-crds.enabled` | `false` | Dev/add-on Gateway API/agentgateway CRD chart; rejected in production. |
+| `agentgateway.enabled` | `false` | Dev/add-on agentgateway chart; rejected in production. |
+| `agentgateway.fullnameOverride` / `resources` | `""` / requests/limits | Add-on naming and resources. |
+| `tempo.enabled` | `false` | Dev/add-on Tempo chart; rejected in production. |
+| `tempo.fullnameOverride` | `""` | Add-on naming. |
+| `opentelemetry-collector.enabled` | `false` | Bundled scrubbing Collector. Allowed in production only with `telemetry.collector.externalExporter.endpoint`. |
+| `opentelemetry-collector.fullnameOverride` / `nameOverride` | `""` | Collector naming (must match `telemetry.collector.serviceName` if overridden). |
+| `opentelemetry-collector.mode` / `replicaCount` | `deployment` / `1` | Collector workload topology. |
+| `opentelemetry-collector.image` | upstream contrib image | Collector image override. |
+| `opentelemetry-collector.configMap` | existing ConfigMap from the chart | Collector config contract; the chart supplies the `relay` key. |
+| `opentelemetry-collector.serviceAccount.automountServiceAccountToken` | `false` | Collector ServiceAccount setting. |
+| `opentelemetry-collector.ports` | OTLP gRPC/HTTP + metrics | Collector service/container ports. |
+| `opentelemetry-collector.resources` | requests/limits | Collector resources. |
+
+Bundled add-on configuration for LiteLLM, Temporal, PostgreSQL, agentgateway,
+Tempo and the Collector lives in `values-local.yaml` for the dev profile. The
+production validation rejects bundled Temporal, LiteLLM/PostgreSQL,
+agentgateway/Gateway API, Tempo, and dev credentials/Secret generation.
+
+## Local development profile
+
+`deploy/values-local.yaml` preserves the local/acceptance path used by
+`make telemetry-install` and the acceptance script: release `agentarch` in
+namespace `control-plane`, in-cluster control-plane disabled by default
+(host-run), dev bearer auth, bundled LiteLLM/PostgreSQL/Temporal/Tempo/
+Collector/agentgateway, and two strict egress NetworkPolicies. `Makefile`
+targets `make egress-policy` and `scripts/check_egress_policy.py` assert the
+run policy/proxy shape from that profile. Do not use the local profile for real
+data or shared environments; its credentials are committed development values.
+
+## Validation
+
+Cluster-free checks (no `helm install`/`upgrade`; safe in a shared cluster
+checkout):
+
+```sh
+make helm-lint              # lint production example + local profile
+make helm-template          # render both profiles and assert the env/secret/probe contract
+make chart-render-matrix    # full render/feature/fail-fast matrix (requires PyYAML)
+make egress-policy          # strict local run/proxy NetworkPolicy + allow-list check
+make verify                 # gofmt/vet/test, OpenAPI, factory validation and chart checks
+```
+
+Bare `helm template agentarch deploy` intentionally fails fast with
+`existingSecret is required when environment=production`; it is not a valid
+production install input. The render matrix covers production external mode,
+custom release/namespace, CA bundle, Temporal mTLS, Collector external exporter
+scrubbing, registry/pull secrets, external proxy, migration hook modes, worker
+split, Ingress/TLS, helm test templates, the local profile and fail-fast
+missing/mutually-exclusive values.
+
+`helm test <release> -n <namespace>` runs two secret-free smoke pods: API
+`/readyz` through the in-cluster Service (when the control-plane workload is
+enabled) and the bundled egress proxy `/healthz`. Tests read no Secret and print
+no Secret material. They verify reachability, not external service health
+beyond what `/readyz` reports.
+
+## Registry and air-gap
+
+Platform-owned images are digest-pinned in `values.yaml` /
+`values-production.example.yaml`:
+
+| Image | Reference / source |
+| --- | --- |
+| control-plane | `ghcr.io/agentarchdev/agentarch/control-plane` — built by `.github/workflows/control-plane-image.yml`; replace the example placeholder digest with the published digest |
+| factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7` (v0.3.1, built by `publish-factoryctl.yml` from `df13140`; `/migrate` embeds migrations 0001–0004) |
+| egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d` — built by `egress-proxy-image.yml` |
+| git-sync | `registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0` |
+| agent-sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3` |
+| sandbox runner/init and helm tests | `busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662` |
+
+`images.registry` and `images.prefix` rewrite the leading registry path of every
+platform image, including the vendored agent-sandbox controller, migration Job,
+egress proxy, git-sync, SandboxTemplate runner and init image; they do not
+rewrite user-supplied references inside bundled third-party subcharts (which
+are dev/add-on only). `images.pullSecrets` is applied to every platform pod,
+Job, controller and the SandboxTemplate pod spec. `sandbox.initImage` is the
+`SANDBOX_INIT_IMAGE` passed to the adapter's egress-settle init container; it
+must be digest-pinned in production.
+
+Air-gap/mirror checklist:
+
+1. Mirror the images above (plus any runtime images in your `factory` catalogue,
+   and the bundled add-on images if you deliberately enable an add-on) into
+   your registry.
+2. Set `images.registry`, optional `images.prefix`, `images.pullSecrets`, and
+   `sandbox.initImage` to the mirrored references; keep digests for immutable
+   production installs. Update `agent-sandbox.image` if the controller mirror
+   path cannot be represented by registry/prefix substitution.
+3. Configure containerd/k3s mirror and TLS settings (`/etc/containerd/certs.d`
+   or `/etc/rancher/k3s/registries.yaml`). For a strict air gap, disable the
+   default registry endpoint and pre-load the `deploy/charts/agent-sandbox/crds/` YAML when CRDs
+   cannot be installed by Helm in your pipeline.
+4. Publish the chart itself to an internal OCI registry or install the packaged
+   `agentarch-<version>.tgz` offline; the packaged chart includes the CRD-only dependency.
+
+Image references use a digest when present, otherwise a tag. Tags are mutable;
+prefer digests for production.
+
+## Upgrade, backup and uninstall
+
+- **Upgrades:** `helm upgrade --install` runs the migration Job before the new
+  control-plane rollout in the default `helm` hook mode (or according to your
+  Argo CD/Flux hook mode). Back up external PostgreSQL first; migrations are
+  forward-only and the runtime role grants are applied by the Job. The chart
+  does not provide automatic database backup/restore. Verify compatibility and
+  roll the worker/API Deployments after the migration succeeds.
+- **Temporal settings:** Temporal namespace, task queue, TLS/mTLS/API key and
+  server configuration are external responsibilities. Changing Temporal
+  namespace or task queue is not a zero-downtime migration; drain old workers
+  or run the documented Temporal operations before switching values.
+- **Backups:** back up external Postgres (including the durable run/key store),
+  external Temporal persistence, any external OTLP storage, the existing
+  control-plane Secret (via your secret manager), factory Git repository and
+  any enabled add-on PVCs. The chart does not back up Secrets or PVCs.
+- **Pod rollout labels:** platform Deployments, Jobs and the SandboxTemplate do
+  not carry `helm.sh/chart` in pod templates, so a chart-only version bump does
+  not roll pods. Changing a Deployment's chart-managed env, image, template or
+  mounted Secret reference does roll the affected workload; Secret value
+  changes require a manual rollout.
+- **Uninstall:** `helm uninstall <release> -n <namespace>` removes the release's
+  namespaced resources (Deployments, Services, ConfigMap, NetworkPolicies,
+  Ingress, PDBs, Role/RoleBinding, SandboxTemplate, ServiceAccount, egress
+  proxy, and the migration/sync Jobs subject to hook/delete policy). It does
+  **not** delete the namespace, the pre-created Secret, external PostgreSQL/
+  Temporal/OTLP state, or CRDs installed from the agent-sandbox dependency (Helm never
+  deletes or upgrades CRDs). Bundled dev/add-on stateful workloads may retain
+  PVCs after uninstall; confirm their data is no longer needed before deleting
+  those PVCs manually. Delete `SandboxTemplate`/`Sandbox` objects and run pod
+  Secrets from your namespace cleanup before removing CRDs if you want a full
+  wipe. Do not delete the release namespace or external databases during an
+  ordinary upgrade.
+
+## Known limits and boundaries
+
+- The control-plane image publication workflow (`.github/workflows/control-plane-image.yml`)
+  builds and pushes the multi-arch image on a `control-plane-v*` tag or manual
+  dispatch, but no control-plane digest has been published yet. The production
+  example therefore uses a syntactically valid placeholder digest
+  (`sha256:0000...`) so it renders offline; replace it with the published digest
+  or your own registry build before installing. No production install should be
+  attempted with the placeholder.
+- Bundled LiteLLM/PostgreSQL, Temporal, agentgateway/Gateway API, Tempo and the
+  observability stack are dev/add-on profiles, not production SLO stores. Only
+  the scrubbing Collector with an external exporter is allowed in the
+  production profile. Gateway API/agentgateway CRDs are not production
+  prerequisites; install the separate observability chart if you need
+  Prometheus/Grafana/Loki/Tempo in production.
+- Temporal TLS is exercised at config/client-option level; interoperability
+  with a specific managed Temporal service is not guaranteed beyond the
+  documented CA/mTLS/API-key contract.
+- The agent-sandbox controller image is vendored with a v1.0.14 digest and its
+  CRDs live in the CRD-only dependency `deploy/charts/agent-sandbox/crds/`; Helm manages CRD installation but not CRD
+  schema upgrades or deletion. The agent-sandbox CRDs/RBAC are cluster-scoped,
+  so multiple releases cannot each own them; disable the bundled controller
+  when the cluster already has it.
+- NetworkPolicy cannot match DNS names; external endpoint CIDRs/ports are
+  operator-supplied and must be maintained as service addresses change.
+- Ingress controller behavior (raw body, header preservation, 1 MiB limit,
+  timeouts, WebSocket/streaming) is owned by the controller/edge; the chart
+  routes the default webhook and API paths and keeps metrics off the Ingress.
+- No automatic Secret hot reload, automatic rotation, HPA/autoscaling, backup
+  jobs or provider-neutral VCS/board support exists in this chart.

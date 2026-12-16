@@ -1,23 +1,14 @@
+# CRD-only companion for the vendored agent-sandbox v1.0.14 CRDs.
+#
+# The controller, ServiceAccount, RBAC, Service and Deployment templates are
+# owned by the parent chart in deploy/templates/agent-sandbox.yaml so the
+# global images.registry/prefix, pull secrets and digest pinning apply to the
+# controller pod. Keeping the CRDs in this vendored dependency directory lets
+# Helm install them before templates and honor the agent-sandbox.enabled
+# condition (disabled means neither controller nor CRDs).
 apiVersion: v2
 name: agent-sandbox
-description: Kubernetes controller for managing agent sandboxes
+description: Vendored agent-sandbox v1.0.14 CRDs (controller rendered by the parent chart)
 type: application
 version: 0.1.6
-# Vendored from release v1.0.14 of kubernetes-sigs/agent-sandbox (the chart
-# lives at helm/ in that tag; the published OCI path has no tags). Re-vendor
-# rather than editing: upstream owns every file below this Chart.yaml.
-appVersion: v1.0.14
-keywords:
-  - agent
-  - sandbox
-  - kubernetes
-home: https://github.com/kubernetes-sigs/agent-sandbox
-sources:
-  - https://github.com/kubernetes-sigs/agent-sandbox
-maintainers:
-  - name: Kubernetes SIGs
-    url: https://github.com/kubernetes-sigs
-annotations:
-  agentarch.dev/upstream-repository: https://github.com/kubernetes-sigs/agent-sandbox
-  agentarch.dev/upstream-tag: v1.0.14
-  agentarch.dev/upstream-path: helm/
+appVersion: "v1.0.14"

@@ -13,17 +13,28 @@ Scrubbing has two stages because they cover different shapes:
   - redaction/keys masks any whole attribute value that is only a key. It
     cannot see a key inside a longer string, which is why the transform stage
     exists.
-Any other attribute carrying an embedded key is not scrubbed; the evidence
-records that boundary.
+
+Traces go to Tempo when the dev profile enables it, and/or to the configured
+external OTLP endpoint when telemetry.collector.externalExporter.endpoint is
+set. Production requires one of those exporters; never an unexported pipeline.
 */ -}}
-{{- if (index .Values "opentelemetry-collector").enabled }}
+{{- $otel := index .Values "opentelemetry-collector" | default dict }}
+{{- if $otel.enabled }}
+{{- $telemetry := .Values.telemetry | default dict }}
+{{- $collector := $telemetry.collector | default dict }}
+{{- $externalExporter := $collector.externalExporter | default dict }}
+{{- $externalEndpoint := $externalExporter.endpoint | default "" }}
+{{- $externalProtocol := $externalExporter.protocol | default "http" }}
+{{- $tempoEnabled := ($telemetry.tempo | default dict).enabled | default false }}
+{{- $debugEnabled := $telemetry.debugExporter | default false }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: agentarch-otel-collector
+  name: {{ include "agentarch.collectorServiceName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentarch-otel-collector
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/part-of: agentarch
     agentarch.dev/component: telemetry
 data:
@@ -32,9 +43,9 @@ data:
       otlp:
         protocols:
           grpc:
-            endpoint: ${env:MY_POD_IP}:4317
+            endpoint: ${env:MY_POD_IP}:{{ $collector.port | default 4317 }}
           http:
-            endpoint: ${env:MY_POD_IP}:4318
+            endpoint: ${env:MY_POD_IP}:{{ $collector.httpPort | default 4318 }}
     processors:
       memory_limiter:
         check_interval: 5s
@@ -63,15 +74,32 @@ data:
       # Metrics leg: Prometheus scrapes this port through the chart Service.
       prometheus:
         endpoint: 0.0.0.0:8889
-      # Defined unconditionally so a config rendered without Tempo still has a
-      # valid traces pipeline; it joins the pipeline only on request.
+      # Defined unconditionally so a config rendered without another trace
+      # exporter still has a valid traces pipeline.
       debug:
         verbosity: detailed
-      {{- if .Values.telemetry.tempo.enabled }}
+      {{- if $tempoEnabled }}
       # Traces land in Tempo's OTLP/HTTP receiver. No credentials: Tempo is
-      # in-cluster and the Collector is the only process that talks to it.
+      # in-cluster/dev and the Collector is the only process that talks to it.
       otlphttp/tempo:
-        endpoint: {{ .Values.telemetry.tempo.otlpEndpoint | quote }}
+        endpoint: {{ include "agentarch.tempoOtlpEndpoint" . | quote }}
+      {{- end }}
+      {{- if $externalEndpoint }}
+      {{- if eq $externalProtocol "grpc" }}
+      otlp/external:
+        endpoint: {{ $externalEndpoint | quote }}
+        {{- with $externalExporter.headers }}
+        headers:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      {{- else }}
+      otlphttp/external:
+        endpoint: {{ $externalEndpoint | quote }}
+        {{- with $externalExporter.headers }}
+        headers:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      {{- end }}
       {{- end }}
     extensions:
       health_check:
@@ -83,13 +111,17 @@ data:
           receivers: [otlp]
           processors: [memory_limiter, transform/scrub, redaction/keys, batch]
           exporters:
-            {{- if .Values.telemetry.tempo.enabled }}
+            {{- if $tempoEnabled }}
             - otlphttp/tempo
             {{- end }}
-            {{- if .Values.telemetry.debugExporter }}
-            - debug
+            {{- if $externalEndpoint }}
+            {{- if eq $externalProtocol "grpc" }}
+            - otlp/external
+            {{- else }}
+            - otlphttp/external
             {{- end }}
-            {{- if not (or .Values.telemetry.tempo.enabled .Values.telemetry.debugExporter) }}
+            {{- end }}
+            {{- if or $debugEnabled (not (or $tempoEnabled $externalEndpoint)) }}
             - debug
             {{- end }}
         metrics:

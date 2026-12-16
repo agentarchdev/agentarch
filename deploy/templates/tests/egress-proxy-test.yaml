@@ -1,0 +1,44 @@
+{{- $proxy := .Values.egressProxy | default dict }}
+{{- if $proxy.enabled }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}-egress-proxy-test
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agentarch-egress-proxy
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/part-of: agentarch
+    app.kubernetes.io/component: test
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  {{- if include "agentarch.hasPullSecrets" . }}
+  imagePullSecrets:
+    {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+  {{- end }}
+  containers:
+    - name: proxy-health
+      image: {{ include "agentarch.testsImage" . | quote }}
+      imagePullPolicy: {{ ((.Values.tests | default dict).image | default dict).pullPolicy | default "IfNotPresent" }}
+      command:
+        - sh
+        - -c
+        - |
+          set -eu
+          wget -q -O - "http://{{ .Release.Name }}-egress-proxy.{{ .Release.Namespace }}.svc:{{ dig "service" "port" 8080 $proxy }}/healthz"
+      securityContext:
+        {{- include "agentarch.containerSecurity" . | nindent 12 }}
+      resources:
+        {{- toYaml ((.Values.tests | default dict).resources | default dict) | nindent 12 }}
+{{- end }}

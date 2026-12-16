@@ -1,0 +1,43 @@
+{{- if .Values.ingress.enabled }}
+{{- $ingress := .Values.ingress | default dict }}
+{{- $tls := $ingress.tls | default dict }}
+{{- $servicePort := $ingress.servicePort | default "http" }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "agentarch.controlPlaneName" . }}-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentarch.controlPlaneLabels" . | nindent 4 }}
+  {{- with $ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- if $tls.enabled }}
+  tls:
+    - hosts:
+        - {{ $ingress.host | quote }}
+      secretName: {{ $tls.secretName | quote }}
+  {{- end }}
+  rules:
+    - host: {{ $ingress.host | quote }}
+      http:
+        paths:
+          {{- range $path := $ingress.paths }}
+          - path: {{ $path.path | quote }}
+            pathType: {{ $path.pathType | default "Prefix" }}
+            backend:
+              service:
+                name: {{ include "agentarch.controlPlaneName" $ | quote }}
+                port:
+                  {{- if kindIs "string" $servicePort }}
+                  name: {{ $servicePort | quote }}
+                  {{- else }}
+                  number: {{ $servicePort }}
+                  {{- end }}
+          {{- end }}
+{{- end }}

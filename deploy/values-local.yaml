@@ -3,51 +3,91 @@
 #
 # Everything marked DEV ONLY is committed on purpose and must never be used on
 # a cluster that holds real data. No secret is inlined into a pod env var: the
-# control-plane subchart renders these into a Kubernetes Secret when it is
-# enabled, and scripts/dev/bootstrap-secrets.sh writes the same literals into
-# that Secret for the host-run control plane.
+# control plane renders these into a Kubernetes Secret when it is enabled in
+# this profile, and scripts/dev/bootstrap-secrets.sh writes the same literals
+# into that Secret for the host-run control plane.
+#
+# Render/install with the release namespace, for example:
+#   helm template agentarch deploy -f deploy/values-local.yaml -n control-plane
 # ==============================================================================
 
-global:
-  namespace: control-plane
-  environment: local
-  runtime:
-    mode: sandbox
-  telemetry:
-    allowUnscrubbed: false
-    otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
+environment: development
+# Empty in the dev profile so the chart can render devSecrets when the
+# control-plane workload is enabled; the local acceptance disables it and uses
+# scripts/dev/bootstrap-secrets.sh instead.
+existingSecret: ""
+
+devSecrets:
+  # DEV ONLY
+  litellmMasterKey: local-dev-litellm-master-key
+  # DEV ONLY
+  internalToken: local-dev-internal-token
+  # DEV ONLY
+  devAuthToken: local-dev-control-plane-token
+
+auth:
+  mode: dev
+  issuer: ""
+  audience: ""
+  jwksURL: ""
+
+images:
+  registry: ""
+  prefix: ""
+  pullSecrets: []
 
 runtime:
   mode: sandbox
+  runKeyTTL: 24h
+  runStartupTimeout: 15m
 
-telemetry:
-  allowUnscrubbed: false
-  otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
-  # The local install runs the whole Phase 6 path: the Collector scrubs, then
-  # forwards to Tempo. The trace store needs no credentials.
-  tempo:
+# Control-plane Postgres. The local cluster uses the bundled LiteLLM Postgres;
+# scripts/dev/bootstrap-secrets.sh creates the agentarch_runtime role and
+# writes databaseUrl/migrationDatabaseUrl into the agentarch-control-plane
+# Secret without printing either URL.
+database:
+  runtimeRole: agentarch_runtime
+  migrate:
     enabled: true
-  debugExporter: false
+    hookMode: helm
+    image:
+      repository: ghcr.io/agentarchdev/agentarch/factoryctl
+      tag: "0.3.1"
+      digest: sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7
+      pullPolicy: IfNotPresent
 
 control-plane:
   # The local path runs the control plane on the host: `make acceptance`
   # builds cmd/control-plane and starts it on :18080 against the in-cluster
-  # LiteLLM and Temporal. This repository publishes no control-plane image, so
-  # the subchart stays off here; `make telemetry-install` also passes
+  # LiteLLM and Temporal. `make telemetry-install` also passes
   # --set control-plane.enabled=false, and bootstrap-secrets.sh creates the
-  # Secret the subchart would otherwise render.
+  # Secret that would otherwise be rendered here.
   enabled: false
   image:
     repository: ghcr.io/agentarchdev/agentarch/control-plane
     tag: "0.1.0"
+    digest: ""
     pullPolicy: Never
   replicaCount: 1
-  # The local path runs the control plane on the host, so this subchart stays
-  # off; the list records the workspace this profile publishes through
-  # `make factory-sync` and the acceptance's host process.
+  workflowWorker: true
+  worker:
+    enabled: false
+    replicaCount: 1
+  # The local umbrella chart sets the board account excluded from human review.
+  githubBoardLogins: agentarch-board
+  # Team-owned factory definitions. The local host process publishes the
+  # workspace named here through the acceptance sync loop.
   factory:
     workspaces:
       - ws-acceptance
+    allowedImageRegistries: []
+    mcpAllowedHosts: []
+    git:
+      repositories: {}
+    gitSync:
+      enabled: false
+    syncJob:
+      enabled: false
   resources:
     requests:
       cpu: 100m
@@ -55,75 +95,336 @@ control-plane:
     limits:
       cpu: 500m
       memory: 256Mi
-  # Empty existingSecret makes the subchart render its own Secret from
-  # devSecrets below when it is enabled.
-  existingSecret: ""
-  # The compose proxy runs on the host, not in this cluster. Set this to a
-  # reachable LiteLLM URL when the control plane runs in-cluster; an empty
-  # value leaves the key client stubbed. See scripts/dev/key-lifecycle.sh.
-  litellmURL: ""
-  # Control-plane Postgres. The local cluster uses the bundled LiteLLM
-  # Postgres; scripts/dev/bootstrap-secrets.sh creates the agentarch_runtime
-  # role and writes databaseUrl/migrationDatabaseUrl into the
-  # agentarch-control-plane Secret without printing either URL. When running
-  # the control plane on the host, override with port-forwarded URLs, e.g.
-  # DATABASE_URL=postgresql://agentarch_runtime:<dev-password>@localhost:15432/litellm?sslmode=disable
-  # MIGRATION_DATABASE_URL=postgresql://litellm:<dev-password>@localhost:15432/litellm?sslmode=disable
-  database:
-    runtimeRole: agentarch_runtime
-    migrate:
-      enabled: true
-  # Used only when control-plane.enabled is true. The local flow creates the
-  # same literals imperatively; see scripts/dev/bootstrap-secrets.sh.
-  devSecrets:
-    # DEV ONLY
-    litellmMasterKey: local-dev-litellm-master-key
-    # DEV ONLY
-    internalToken: local-dev-internal-token
-    # DEV ONLY
-    devAuthToken: local-dev-control-plane-token
 
-# Phase 6 dev credentials. The dependencies themselves stay disabled in
-# values.yaml; these make a local install deterministic so re-rendering does
-# not roll a random Postgres password. DEV ONLY, never used on a cluster with
-# real data.
-litellm:
+telemetry:
+  allowUnscrubbed: false
+  # The local install runs the whole Phase 6 path: the Collector scrubs, then
+  # forwards to Tempo. The trace store needs no credentials.
+  otlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4317
+  agentOtlpEndpoint: http://agentarch-otel-collector.control-plane.svc:4318
+  debugExporter: false
+  tempo:
+    enabled: true
+    otlpEndpoint: http://tempo.control-plane.svc:4318
+  collector:
+    # Derived from opentelemetry-collector.fullnameOverride below when empty.
+    serviceName: ""
+    port: 4317
+    httpPort: 4318
+    externalExporter:
+      endpoint: ""
+      protocol: http
+      headers: {}
+
+caBundle:
+  enabled: false
+
+egressProxy:
   enabled: true
+  # Empty derives http://agentarch-egress-proxy.<release-namespace>.svc:8080.
+  url: ""
+  noProxy: >-
+    localhost,127.0.0.1,::1,.svc,.cluster.local,agentgateway.agentgateway-system.svc,agentarch-otel-collector.control-plane.svc
+  replicas: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  topologySpread:
+    enabled: false
+  external:
+    enabled: false
+
+networkPolicy:
+  enabled: true
+  dnsNamespace: kube-system
+  # The bundled agentgateway Service lives in its own namespace.
+  gatewayNamespace: agentgateway-system
+  gatewayPort: 80
+  collectorPorts:
+    - 4317
+    - 4318
+  proxyPort: 8080
+  proxyPublicPorts:
+    - 80
+    - 443
+  ipBlockExcept:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 169.254.0.0/16
+    - 127.0.0.0/8
+    - 100.64.0.0/10
+  external:
+    gateway:
+      cidrs: []
+      ports: []
+    collector:
+      cidrs: []
+      ports: []
+
+ingress:
+  enabled: false
+
+sandbox:
+  enabled: true
+  templateName: agent-run
+  networkPolicyManagement: Unmanaged
+  image:
+    repository: busybox
+    # Phase 1 already pulled 1.36 onto the local node, so runs start warm.
+    tag: "1.36"
+    digest: ""
+    pullPolicy: IfNotPresent
+  # Empty keeps the process default busybox:1.36 for the local cluster.
+  initImage: ""
+  runSeconds: 20
+
+tests:
+  image:
+    repository: busybox
+    tag: "1.36"
+    digest: ""
+    pullPolicy: IfNotPresent
+
+# --- Temporal client + bundled Temporal (dev wiring) ---------------------------
+temporal:
+  mode: bundled
+  enabled: true
+  hostPort: temporal-frontend:7233
+  namespace: default
+  taskQueue: agentarch-runs
+  tls:
+    enabled: false
+  apiKey:
+    existingSecret: ""
+  fullnameOverride: temporal
+  server:
+    config:
+      # The chart default is "debug,info"; debug is too chatty for a run trace.
+      logLevel: info
+      persistence:
+        defaultStore: default
+        visibilityStore: visibility
+        # Cannot change after the first install.
+        numHistoryShards: 512
+        datastores:
+          default:
+            sql:
+              createDatabase: true
+              manageSchema: true
+              defaultDb: postgres
+              pluginName: postgres12
+              driverName: postgres12
+              databaseName: temporal
+              connectAddr: agentarch-postgresql:5432
+              connectProtocol: tcp
+              user: litellm
+              # Secret rendered by the litellm subchart for its bundled
+              # Postgres. Same credentials, one database server.
+              existingSecret: litellm-dbcredentials
+              secretKey: password
+              maxConns: 10
+              maxIdleConns: 10
+          visibility:
+            sql:
+              createDatabase: true
+              manageSchema: true
+              defaultDb: postgres
+              pluginName: postgres12
+              driverName: postgres12
+              databaseName: temporal_visibility
+              connectAddr: agentarch-postgresql:5432
+              connectProtocol: tcp
+              user: litellm
+              existingSecret: litellm-dbcredentials
+              secretKey: password
+              maxConns: 10
+              maxIdleConns: 10
+      # The run workflow uses the default namespace; three-day retention is the
+      # documented limit of this slice.
+      namespaces:
+        create: true
+        namespace:
+          - name: default
+            retention: 72h
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  history:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+  # Neither the admin-tools Deployment nor the web UI is needed to run a
+  # workflow; the schema jobs still use the admin-tools image directly.
+  admintools:
+    enabled: false
+  web:
+    enabled: false
+  schema:
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+# --- Bundled LiteLLM/Postgres (dev wiring) ------------------------------------
+litellm:
+  mode: bundled
+  enabled: true
+  url: http://litellm.control-plane.svc:4000
+  fullnameOverride: litellm
+  # Reuse the control plane's master key instead of the chart generating a
+  # second one, so both halves administer the same proxy.
+  masterkeySecretName: agentarch-control-plane
+  masterkeySecretKey: litellmMasterKey
+  environmentSecrets:
+    - agentarch-litellm-upstream
+  # OTel v2 (LITELLM_OTEL_V2) emits one trace per proxy request with the
+  # canonical gen_ai.* attributes plus the virtual-key identity. Export goes to
+  # the Collector over OTLP/HTTP so the Collector's Tempo exporter stays the
+  # only process that talks to the trace store.
+  envVars:
+    LITELLM_OTEL_V2: "true"
+    OTEL_EXPORTER: otlp_http
+    OTEL_ENDPOINT: http://agentarch-otel-collector.control-plane.svc:4318
+    OTEL_SERVICE_NAME: litellm
+  proxy_config:
+    model_list:
+      - model_name: deepseek-flash
+        litellm_params:
+          model: deepseek/deepseek-v4.1-flash-1214
+          api_base: os.environ/OPENAI_COMPATIBLE_URL
+          api_key: os.environ/OPENAI_COMPATIBLE_KEY
+        model_info:
+          input_cost_per_token: 0.0000003
+          output_cost_per_token: 0.0000012
+      - model_name: deepseek-chat
+        litellm_params:
+          model: deepseek/deepseek-v4.1-flash-1214
+          api_base: os.environ/OPENAI_COMPATIBLE_URL
+          api_key: os.environ/OPENAI_COMPATIBLE_KEY
+        model_info:
+          input_cost_per_token: 0.0000003
+          output_cost_per_token: 0.0000012
+    general_settings:
+      master_key: os.environ/PROXY_MASTER_KEY
+    litellm_settings:
+      budget_exceeded_status_code: 429
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 2Gi
   postgresql:
     auth:
-      # Used by both the LiteLLM proxy and the Temporal datastore; Temporal
-      # reads it from the litellm-dbcredentials Secret.
+      username: litellm
+      database: litellm
+      # DEV ONLY. Used by both the LiteLLM proxy and the Temporal datastore.
       password: local-dev-litellm-db
       postgres-password: local-dev-litellm-db-admin
+    primary:
+      # The platform's run NetworkPolicy is the only NetworkPolicy the egress
+      # check asserts. The bundled dev Postgres subchart policy is wide open
+      # anyway and adds a third policy to the local render, so keep it off.
+      networkPolicy:
+        enabled: false
+      initdb:
+        scripts:
+          grant-createdb.sql: |
+            ALTER ROLE litellm CREATEDB;
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
 
-tempo:
-  enabled: true
-  tempo:
-    # The local profile keeps 72h of traces, which matches Loki and
-    # Prometheus, in a 4Gi volume.
-    retention: 72h
-    ingester:
-      # TraceQL search reads complete blocks, so Tempo's 30m default can hide
-      # a fresh run's trace while its trace-by-id read already works. Cut a
-      # block every minute in this profile so acceptance and dashboard
-      # searches see new runs promptly. This trades roughly 1,440 blocks a day
-      # for search freshness; the WAL still protects unflushed data.
-      max_block_duration: 1m
-  persistence:
+# --- Bundled model gateway (dev wiring) ----------------------------------------
+gateway:
+  url: http://agentgateway.agentgateway-system.svc/v1
+  runURL: http://agentgateway.agentgateway-system.svc/v1
+  lessonURL: ""
+  lessonModel: deepseek-flash
+  namespace: agentgateway-system
+  name: agentgateway
+  className: agentgateway
+  backend:
+    service: ""
+    port: 4000
+  tracing:
     enabled: true
-    size: 4Gi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
 
-# Remaining Phase 6 dependencies, enabled for the local install turn.
-# Prerequisites outside the umbrella: `make telemetry-prereqs` installs the
-# Gateway API CRDs and agentgateway CRDs.
 agentgateway-crds:
   enabled: true
 
 agentgateway:
   enabled: true
+  fullnameOverride: agentgateway
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  # Attach proxy resources to the default GatewayClass the controller manages.
+  gatewayClassParametersRefs:
+    agentgateway:
+      name: agentgateway
+      namespace: agentgateway-system
 
-temporal:
+# --- Bundled Tempo/Collector (dev wiring) -------------------------------------
+tempo:
   enabled: true
+  fullnameOverride: tempo
+  tempo:
+    # No anonymous usage reporting to Grafana Labs.
+    reportingEnabled: false
+    # The chart's default ballast is 1 GiB, which the local proof does not need.
+    memBallastSizeMbs: 0
+    retention: 72h
+    ingester:
+      # Cut blocks promptly so acceptance and dashboard searches see new runs.
+      max_block_duration: 1m
+    # Local filesystem storage: one workload, no Kafka and no object store.
+    storage:
+      trace:
+        backend: local
+        local:
+          path: /var/tempo/traces
+        wal:
+          path: /var/tempo/wal
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
+  persistence:
+    enabled: true
+    size: 4Gi
 
 opentelemetry-collector:
   enabled: true
+  fullnameOverride: agentarch-otel-collector

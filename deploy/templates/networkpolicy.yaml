@@ -1,55 +1,57 @@
 {{- /*
-Egress and ingress for one run pod.
+Default-deny egress and ingress for one run pod.
 
-A coding run holds a repository write token and runs model-generated
-commands, so it must not reach arbitrary cluster or internet destinations.
-This policy admits exactly four destinations and no public address:
+A coding run holds a repository write token and runs model-generated commands,
+so it may reach only:
+  - DNS in the cluster DNS namespace
+  - the model gateway (in-cluster namespace or configured external CIDR/selector)
+  - the OTLP telemetry destination (bundled Collector or configured external)
+  - the egress proxy (bundled proxy pods or configured external proxy)
 
-  - DNS in kube-system
-  - the model gateway in its namespace
-  - the OTLP Collector in this platform's namespace
-  - the egress proxy pods in this namespace
-
-A NetworkPolicy cannot match a hostname, so the proxy is the host allow-list
-and this object is the only network path to it. The proxy's own policy, which
-does reach the internet, lives in egress-proxy.yaml. The sandbox template sets
-networkPolicyManagement=Unmanaged so the controller does not add its own
-permissive policy beside this one (NetworkPolicy is additive).
-
-On by default: the platform promise is the installed state. A CNI that ignores
-NetworkPolicy makes this control ineffective, not harmful; the check script
-asserts the rendered shape either way.
+A NetworkPolicy cannot match a hostname, so external destinations are expressed
+as operator-supplied CIDRs/namespace selectors and ports under
+networkPolicy.external. The bundled proxy's own internet policy lives in
+egress-proxy.yaml. SandboxTemplate sets networkPolicyManagement=Unmanaged so
+the controller does not add a permissive policy beside this one.
 */ -}}
 {{- $np := .Values.networkPolicy | default dict }}
 {{- if $np.enabled }}
-{{- $namespace := .Values.global.namespace | default .Release.Namespace }}
 {{- $dnsNamespace := $np.dnsNamespace | default "kube-system" }}
-{{- $gatewayNamespace := $np.gatewayNamespace | default "agentgateway-system" }}
+{{- $gatewayNamespace := $np.gatewayNamespace | default "" }}
 {{- $gatewayPort := $np.gatewayPort | default 80 }}
 {{- $collectorPorts := $np.collectorPorts | default (list 4317 4318) }}
 {{- $proxyPort := $np.proxyPort | default 8080 }}
+{{- $external := $np.external | default dict }}
+{{- $extGateway := $external.gateway | default dict }}
+{{- $extCollector := $external.collector | default dict }}
+{{- $extProxy := $external.proxy | default dict }}
+{{- $egressProxy := .Values.egressProxy | default dict }}
+{{- $egressExternal := $egressProxy.external | default dict }}
+{{- $collectorEnabled := (index .Values "opentelemetry-collector").enabled }}
+{{- $proxyEnabled := $egressProxy.enabled }}
+{{- $externalProxy := $extProxy }}
+{{- if include "agentarch.hasDestination" $egressExternal }}
+{{- $externalProxy = $egressExternal }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ .Release.Name }}-agent-run
-  namespace: {{ $namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentarch-run
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/part-of: agentarch
 spec:
-  # The run pod is identified by the template's label, which the adapter keeps
-  # on every Sandbox it creates.
+  # A run pod is identified by the label the adapter keeps on every Sandbox.
   podSelector:
     matchLabels:
       app.kubernetes.io/name: agentarch-run
   policyTypes:
     - Ingress
     - Egress
-  # No inbound traffic: the pod is a client, and the control plane reads its
-  # log through the API server, not the network.
   ingress: []
   egress:
-    # DNS. Without this the pod cannot resolve the gateway or the proxy.
     - to:
         - namespaceSelector:
             matchLabels:
@@ -59,8 +61,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # The model gateway. The adapter's GATEWAY_URL names this namespace and
-    # port; agentgateway routes to LiteLLM.
+    {{- if $gatewayNamespace }}
     - to:
         - namespaceSelector:
             matchLabels:
@@ -68,18 +69,23 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $gatewayPort }}
-    # The OTLP Collector, in this platform's namespace.
+    {{- else if include "agentarch.hasDestination" $extGateway }}
+    {{- include "agentarch.npExternalRule" (dict "config" $extGateway "fallback" (list $gatewayPort)) | nindent 4 }}
+    {{- end }}
+    {{- if $collectorEnabled }}
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $namespace }}
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
       ports:
         {{- range $collectorPorts }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}
-    # The only internet path: the proxy pods. No rule here admits a public
-    # address, so a direct HTTPS connection fails even to github.com.
+    {{- else if include "agentarch.hasDestination" $extCollector }}
+    {{- include "agentarch.npExternalRule" (dict "config" $extCollector "fallback" $collectorPorts) | nindent 4 }}
+    {{- end }}
+    {{- if $proxyEnabled }}
     - to:
         - podSelector:
             matchLabels:
@@ -87,4 +93,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $proxyPort }}
+    {{- else if include "agentarch.hasDestination" $externalProxy }}
+    {{- include "agentarch.npExternalRule" (dict "config" $externalProxy "fallback" (list 3128)) | nindent 4 }}
+    {{- end }}
 {{- end }}

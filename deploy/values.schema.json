@@ -1,0 +1,541 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AgentArch platform chart values",
+  "type": "object",
+  "additionalProperties": true,
+  "definitions": {
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string" },
+        "tag": { "type": ["string", "number"] },
+        "digest": {
+          "type": "string",
+          "pattern": "^(sha256:[a-f0-9]{64})?$"
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        }
+      }
+    },
+    "resourceRequirements": {
+      "type": "object",
+      "properties": {
+        "requests": { "type": "object" },
+        "limits": { "type": "object" }
+      }
+    },
+    "pullSecrets": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "required": ["name"],
+            "properties": { "name": { "type": "string" } }
+          }
+        ]
+      }
+    },
+    "port": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 65535 },
+        {
+          "type": "object",
+          "required": ["port"],
+          "properties": {
+            "protocol": { "type": "string", "enum": ["TCP", "UDP", "SCTP"] },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        }
+      ]
+    },
+    "networkPolicyDestination": {
+      "type": "object",
+      "properties": {
+        "cidrs": { "type": "array", "items": { "type": "string" } },
+        "namespaceSelector": { "type": "object" },
+        "podSelector": { "type": "object" },
+        "ports": { "type": "array", "items": { "$ref": "#/definitions/port" } }
+      }
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minAvailable": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "topologySpread": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "maxSkew": { "type": "integer", "minimum": 1 },
+        "topologyKey": { "type": "string" },
+        "whenUnsatisfiable": { "type": "string", "enum": ["DoNotSchedule", "ScheduleAnyway"] }
+      }
+    },
+    "envVar": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string" },
+        "value": { "type": ["string", "number", "boolean"] },
+        "valueFrom": { "type": "object" }
+      }
+    },
+    "probe": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "initialDelaySeconds": { "type": "integer", "minimum": 0 },
+        "periodSeconds": { "type": "integer", "minimum": 1 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1 },
+        "failureThreshold": { "type": "integer", "minimum": 1 }
+      }
+    }
+  },
+  "properties": {
+    "environment": {
+      "type": "string",
+      "enum": ["production", "development", "local", "dev"]
+    },
+    "existingSecret": { "type": "string" },
+    "devSecrets": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "number", "boolean"] }
+    },
+    "images": {
+      "type": "object",
+      "properties": {
+        "registry": { "type": "string" },
+        "prefix": { "type": "string" },
+        "pullSecrets": { "$ref": "#/definitions/pullSecrets" }
+      }
+    },
+    "extraEnv": { "type": "array", "items": { "$ref": "#/definitions/envVar" } },
+    "extraVolumes": { "type": "array", "items": { "type": "object" } },
+    "extraVolumeMounts": { "type": "array", "items": { "type": "object" } },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["oidc", "dev"] },
+        "issuer": { "type": "string" },
+        "audience": { "type": "string" },
+        "jwksURL": { "type": "string" }
+      }
+    },
+    "database": {
+      "type": "object",
+      "properties": {
+        "runtimeRole": { "type": "string" },
+        "migrate": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "hookMode": { "type": "string", "enum": ["helm", "argocd", "flux"] },
+            "hookWeight": { "type": "integer" },
+            "hookDeletePolicy": { "type": "string" },
+            "backoffLimit": { "type": "integer", "minimum": 0 },
+            "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
+            "ttlSecondsAfterFinished": { "type": "integer", "minimum": 0 },
+            "image": { "$ref": "#/definitions/image" },
+            "command": { "type": "array", "items": { "type": "string" } },
+            "resources": { "$ref": "#/definitions/resourceRequirements" }
+          }
+        }
+      }
+    },
+    "temporal": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["external", "bundled"] },
+        "enabled": { "type": "boolean" },
+        "hostPort": { "type": "string" },
+        "namespace": { "type": "string" },
+        "taskQueue": { "type": "string" },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "serverName": { "type": "string" },
+            "mtls": { "type": "boolean" },
+            "systemRoots": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "caKey": { "type": "string" },
+            "certKey": { "type": "string" },
+            "keyKey": { "type": "string" }
+          }
+        },
+        "apiKey": {
+          "type": "object",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "key": { "type": "string" }
+          }
+        }
+      }
+    },
+    "litellm": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["external", "bundled"] },
+        "enabled": { "type": "boolean" },
+        "url": { "type": "string" }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "properties": {
+        "url": { "type": "string" },
+        "runURL": { "type": "string" },
+        "lessonURL": { "type": "string" },
+        "lessonModel": { "type": "string" },
+        "namespace": { "type": "string" },
+        "name": { "type": "string" },
+        "className": { "type": "string" },
+        "backend": {
+          "type": "object",
+          "properties": {
+            "service": { "type": "string" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        },
+        "tracing": {
+          "type": "object",
+          "properties": { "enabled": { "type": "boolean" } }
+        },
+        "resources": { "$ref": "#/definitions/resourceRequirements" }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "properties": {
+        "allowUnscrubbed": { "type": "boolean" },
+        "otlpEndpoint": { "type": "string" },
+        "agentOtlpEndpoint": { "type": "string" },
+        "debugExporter": { "type": "boolean" },
+        "collector": {
+          "type": "object",
+          "properties": {
+            "serviceName": { "type": "string" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "httpPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "externalExporter": {
+              "type": "object",
+              "properties": {
+                "endpoint": { "type": "string" },
+                "protocol": { "type": "string", "enum": ["http", "grpc"] },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "tempo": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "otlpEndpoint": { "type": "string" }
+          }
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["sandbox", "kagent"] },
+        "runKeyTTL": { "type": "string" },
+        "runStartupTimeout": { "type": "string" }
+      }
+    },
+    "caBundle": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "existingSecret": { "type": "string" },
+        "configMap": { "type": "string" },
+        "key": { "type": "string" }
+      }
+    },
+    "egressProxy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "url": { "type": "string" },
+        "noProxy": { "type": "string" },
+        "image": { "$ref": "#/definitions/image" },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "service": {
+          "type": "object",
+          "properties": {
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        },
+        "hosts": { "type": "array", "items": { "type": "string" } },
+        "resources": { "$ref": "#/definitions/resourceRequirements" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "topologySpread": { "$ref": "#/definitions/topologySpread" },
+        "external": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "url": { "type": "string" },
+            "cidrs": { "type": "array", "items": { "type": "string" } },
+            "namespaceSelector": { "type": "object" },
+            "podSelector": { "type": "object" },
+            "ports": { "type": "array", "items": { "$ref": "#/definitions/port" } }
+          }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "dnsNamespace": { "type": "string" },
+        "gatewayNamespace": { "type": "string" },
+        "gatewayPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "collectorPorts": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+        },
+        "proxyPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "proxyPublicPorts": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+        },
+        "ipBlockExcept": { "type": "array", "items": { "type": "string" } },
+        "external": {
+          "type": "object",
+          "properties": {
+            "gateway": { "$ref": "#/definitions/networkPolicyDestination" },
+            "collector": { "$ref": "#/definitions/networkPolicyDestination" }
+          }
+        }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "className": { "type": "string" },
+        "host": { "type": "string" },
+        "annotations": { "type": "object" },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "secretName": { "type": "string" }
+          }
+        },
+        "servicePort": { "oneOf": [{ "type": "string" }, { "type": "integer" }] },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+              "path": { "type": "string" },
+              "pathType": {
+                "type": "string",
+                "enum": ["Prefix", "Exact", "ImplementationSpecific"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "templateName": { "type": "string" },
+        "networkPolicyManagement": { "type": "string", "enum": ["Unmanaged", "Managed"] },
+        "image": { "$ref": "#/definitions/image" },
+        "initImage": { "type": "string" },
+        "runSeconds": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "tests": {
+      "type": "object",
+      "properties": {
+        "image": { "$ref": "#/definitions/image" },
+        "resources": { "$ref": "#/definitions/resourceRequirements" }
+      }
+    },
+    "control-plane": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "nameOverride": { "type": "string" },
+        "fullnameOverride": { "type": "string" },
+        "image": { "$ref": "#/definitions/image" },
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "workflowWorker": { "type": "boolean" },
+        "worker": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "replicaCount": { "type": "integer", "minimum": 1 },
+            "resources": { "$ref": "#/definitions/resourceRequirements" }
+          }
+        },
+        "service": {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        },
+        "containerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsAddr": { "type": "string" },
+        "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "serviceAccount": {
+          "type": "object",
+          "properties": {
+            "create": { "type": "boolean" },
+            "name": { "type": "string" },
+            "annotations": { "type": "object" }
+          }
+        },
+        "resources": { "$ref": "#/definitions/resourceRequirements" },
+        "probes": {
+          "type": "object",
+          "properties": {
+            "readiness": { "$ref": "#/definitions/probe" },
+            "liveness": { "$ref": "#/definitions/probe" }
+          }
+        },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "topologySpread": { "$ref": "#/definitions/topologySpread" },
+        "topologySpreadConstraints": { "type": "array", "items": { "type": "object" } },
+        "nodeSelector": { "type": "object" },
+        "tolerations": { "type": "array", "items": { "type": "object" } },
+        "affinity": { "type": "object" },
+        "podAnnotations": { "type": "object" },
+        "extraEnv": { "type": "array", "items": { "$ref": "#/definitions/envVar" } },
+        "extraVolumes": { "type": "array", "items": { "type": "object" } },
+        "extraVolumeMounts": { "type": "array", "items": { "type": "object" } },
+        "factory": {
+          "type": "object",
+          "properties": {
+            "sourceDir": { "type": "string" },
+            "syncInterval": { "type": "string" },
+            "workspaces": { "type": "array", "items": { "type": "string" } },
+            "allowedImageRegistries": { "type": "array", "items": { "type": "string" } },
+            "mcpAllowedHosts": { "type": "array", "items": { "type": "string" } },
+            "policyMaxTimeoutSeconds": { "type": "integer", "minimum": 1 },
+            "policyMaxBudgetUSD": { "type": "number", "minimum": 0 },
+            "git": {
+              "type": "object",
+              "properties": {
+                "repositories": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              }
+            },
+            "gitSync": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "image": { "$ref": "#/definitions/image" },
+                "repository": { "type": "string" },
+                "revision": { "type": "string" },
+                "period": { "type": "string" },
+                "existingSecret": { "type": "string" },
+                "usernameKey": { "type": "string" },
+                "passwordKey": { "type": "string" },
+                "sshKey": { "type": "string" },
+                "knownHostsKey": { "type": "string" },
+                "sshKnownHosts": { "type": "boolean" }
+              }
+            },
+            "syncJob": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "backoffLimit": { "type": "integer", "minimum": 0 },
+                "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
+                "image": { "$ref": "#/definitions/image" }
+              }
+            }
+          }
+        },
+        "board": {
+          "type": "object",
+          "properties": {
+            "provider": { "type": "string" },
+            "apiURL": { "type": "string" }
+          }
+        },
+        "githubBoardLogins": { "type": "string" },
+        "grafanaURL": { "type": "string" }
+      }
+    },
+    "agent-sandbox": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "nameOverride": { "type": "string" },
+        "namespace": {
+          "type": "object",
+          "properties": {
+            "create": { "type": "boolean" },
+            "name": { "type": "string" }
+          }
+        },
+        "image": { "$ref": "#/definitions/image" },
+        "imagePullSecrets": { "$ref": "#/definitions/pullSecrets" },
+        "replicaCount": { "type": "integer", "minimum": 0 },
+        "deploymentLabels": { "type": "object" },
+        "podAnnotations": { "type": "object" },
+        "podLabels": { "type": "object" },
+        "controller": { "type": "object" },
+        "resources": { "$ref": "#/definitions/resourceRequirements" },
+        "nodeSelector": { "type": "object" },
+        "tolerations": { "type": "array", "items": { "type": "object" } },
+        "affinity": { "type": "object" },
+        "priorityClassName": { "type": "string" },
+        "topologySpreadConstraints": { "type": "array", "items": { "type": "object" } },
+        "pdb": { "$ref": "#/definitions/podDisruptionBudget" },
+        "service": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" }
+          }
+        },
+        "metrics": { "type": "object" }
+      }
+    },
+    "agentgateway-crds": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "agentgateway": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "tempo": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "opentelemetry-collector": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    }
+  }
+}

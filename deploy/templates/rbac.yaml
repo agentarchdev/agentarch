@@ -1,31 +1,29 @@
 {{- /*
-RBAC for the control plane's run adapter.
+RBAC for the control-plane's run adapter and factory publisher.
 
-The adapter reads SandboxTemplate/agent-run, creates one Sandbox and one
-Secret per run, reads Sandbox conditions, suspends on cancel, and deletes both
-objects. It also reads a run's workspace board credential Secret
-(agentarch-board-<workspace_id>) and, for a pre-pinning run, the fallback
-ConfigMap of the same name. The controller
-(agent-sandbox-system) owns pod creation; the only pod access here is read-only
-pod-log access for the card's run-output block.
+The adapter reads the SandboxTemplate, creates one Sandbox and one Secret per
+run, reads Sandbox conditions, suspends on cancel, and deletes both objects. It
+also reads a run's workspace board credential Secret
+(agentarch-board-<workspace_id>) and workspace factory snapshots/pointers in
+this namespace. The controller (agent-sandbox-system) owns pod creation; the
+only pod access here is read-only pod-log access for the card's run-output
+block.
 
-The service account belongs to the control-plane subchart, which is disabled
-in the local profile where the binary runs on the host with a kubeconfig. The
-binding is still rendered so an in-cluster release works unchanged.
+The ServiceAccount belongs to the control-plane workload, which is disabled in
+the dev host-run profile. The binding is still rendered there so an in-cluster
+release works with the same object names.
 */ -}}
 {{- $sandbox := .Values.sandbox | default dict }}
-{{- $cp := index .Values "control-plane" | default dict }}
-{{- $cpSA := $cp.serviceAccount | default dict }}
-{{- $namespace := .Values.global.namespace | default .Release.Namespace }}
-{{- $serviceAccount := $cpSA.name | default (printf "%s-control-plane" .Release.Name) }}
-{{- if or (not (hasKey $sandbox "enabled")) $sandbox.enabled }}
+{{- $cp := (index .Values "control-plane") | default dict }}
+{{- if or (or (not (hasKey $sandbox "enabled")) $sandbox.enabled) $cp.enabled }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: agentarch-run-runtime
-  namespace: {{ $namespace }}
+  name: {{ .Release.Name }}-run-runtime
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentarch-run-runtime
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/part-of: agentarch
 rules:
   - apiGroups:
@@ -62,17 +60,10 @@ rules:
       - update
       - patch
       - delete
-  # A pre-pinning run falls back to one ConfigMap per workspace
-  # (agentarch-board-<workspace_id>); the mapping itself comes from factory.yaml
-  # and is pinned at create. The factory sync writes one immutable snapshot per
-  # version plus a pointer per workspace (agentarch-factory-<workspace>), and
-  # run creation reads them. No write access to a team's board mapping: the
-  # platform never provisions that.
-  #
-  # The write verbs are namespace-wide because a snapshot's name embeds the
-  # content digest, which is unknown until the sync computes it; resourceNames
-  # cannot scope objects that do not exist yet. Creation is bounded by the
-  # sync's own code: it only writes agentarch-factory-* objects and prunes those.
+  # Board fallback ConfigMaps and digest-versioned factory snapshots/pointers
+  # live in this namespace. Creation is bounded by the sync code, which only
+  # writes agentarch-factory-* objects and prunes those; resourceNames cannot
+  # scope content-digest names that do not exist yet.
   - apiGroups:
       - ""
     resources:
@@ -85,8 +76,7 @@ rules:
       - update
       - patch
       - delete
-  # Read-only pod access: the readiness watch inspects the run pod's container
-  # statuses so an image the runtime cannot pull fails at once, and the board
+  # Read-only pod access: readiness watches container statuses and the board
   # handoff reads the pod's tail for the card's run-output block.
   - apiGroups:
       - ""
@@ -99,17 +89,18 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: agentarch-run-runtime
-  namespace: {{ $namespace }}
+  name: {{ .Release.Name }}-run-runtime
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentarch-run-runtime
+    app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/part-of: agentarch
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: agentarch-run-runtime
+  name: {{ .Release.Name }}-run-runtime
 subjects:
   - kind: ServiceAccount
-    name: {{ $serviceAccount }}
-    namespace: {{ $namespace }}
+    name: {{ include "agentarch.controlPlaneServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
 {{- end }}

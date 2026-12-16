@@ -1,0 +1,29 @@
+{{- if (index .Values "control-plane").enabled }}
+{{- $cp := (index .Values "control-plane") | default dict }}
+{{- $service := $cp.service | default dict }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agentarch.controlPlaneName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentarch.controlPlaneLabels" . | nindent 4 }}
+spec:
+  type: {{ $service.type | default "ClusterIP" }}
+  ports:
+    - name: http
+      port: {{ $service.port | default 80 }}
+      targetPort: http
+      protocol: TCP
+    {{- if $cp.metricsAddr }}
+    - name: metrics
+      port: {{ $cp.metricsPort | default 9090 }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
+  # Only API pods serve this Service. Worker pods share the control-plane name
+  # label but carry component=worker and are never selected here.
+  selector:
+    {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+{{- end }}

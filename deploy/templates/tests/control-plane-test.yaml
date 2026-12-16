@@ -1,0 +1,45 @@
+{{- if (index .Values "control-plane").enabled }}
+{{- $cp := (index .Values "control-plane") | default dict }}
+{{- $service := $cp.service | default dict }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "agentarch.controlPlaneName" . }}-test-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentarch.labels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: test
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  {{- if include "agentarch.hasPullSecrets" . }}
+  imagePullSecrets:
+    {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+  {{- end }}
+  containers:
+    - name: api-ready
+      image: {{ include "agentarch.testsImage" . | quote }}
+      imagePullPolicy: {{ ((.Values.tests | default dict).image | default dict).pullPolicy | default "IfNotPresent" }}
+      command:
+        - sh
+        - -c
+        - |
+          set -eu
+          wget -q -O - "http://{{ include "agentarch.controlPlaneName" . }}.{{ .Release.Namespace }}.svc:{{ $service.port | default 80 }}/readyz"
+      securityContext:
+        {{- include "agentarch.containerSecurity" . | nindent 12 }}
+      resources:
+        {{- toYaml ((.Values.tests | default dict).resources | default dict) | nindent 12 }}
+{{- end }}
