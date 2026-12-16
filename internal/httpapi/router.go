@@ -181,17 +181,3 @@ func New(d Deps) *http.ServeMux {
 	))
 	return mux
 }
-
-func requireAuth(verifier auth.Verifier, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if verifier == nil {
-			writeProblem(w, r, http.StatusUnauthorized, "authentication is not configured")
-			return
-		}
-		if err := verifier.Verify(r); err != nil {
-			writeProblem(w, r, http.StatusUnauthorized, "missing or invalid bearer token")
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}

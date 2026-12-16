@@ -7,22 +7,28 @@ import (
 
 	sdkworkflow "go.temporal.io/sdk/workflow"
 
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
 // ApprovalSignal is the payload the approval endpoint sends. Workflow history
-// only holds plain values.
+// only holds plain values. ApprovedBy and Approver are populated when the user
+// verifier authenticated the caller (OIDC/JWT).
 type ApprovalSignal struct {
-	Decision runs.ApprovalDecision `json:"decision"`
-	Reason   string                `json:"reason,omitempty"`
+	Decision   runs.ApprovalDecision `json:"decision"`
+	Reason     string                `json:"reason,omitempty"`
+	ApprovedBy string                `json:"approved_by,omitempty"`
+	Approver   principal.Principal   `json:"approver,omitzero"`
 }
 
 // approvalOutcome is what the workflow learned while waiting.
 type approvalOutcome struct {
 	// Decided is true when a signal arrived; Decision and Reason describe it.
-	Decided  bool
-	Decision runs.ApprovalDecision
-	Reason   string
+	Decided    bool
+	Decision   runs.ApprovalDecision
+	Reason     string
+	ApprovedBy string
+	Approver   principal.Principal
 	// TimedOut is true when no signal arrived within the window.
 	TimedOut bool
 }
@@ -45,6 +51,8 @@ func awaitApproval(ctx sdkworkflow.Context, window time.Duration) approvalOutcom
 			outcome.Decided = true
 			outcome.Decision = signal.Decision
 			outcome.Reason = signal.Reason
+			outcome.ApprovedBy = signal.ApprovedBy
+			outcome.Approver = signal.Approver
 		})
 		selector.AddFuture(timer, func(sdkworkflow.Future) {
 			outcome.TimedOut = true

@@ -19,6 +19,7 @@ func TestRecordRoundTripsRequestedBy(t *testing.T) {
 	record.RequestedBy = principal.Principal{
 		Kind: principal.KindMember, ID: "alice", Login: "alice",
 		ActorType: "User", Resolution: principal.ResolutionMemberLogin,
+		Email: "alice@example.test", DisplayName: "Alice Example",
 	}
 	if _, err := recorder.Record(context.Background(), record); err != nil {
 		t.Fatalf("Record(): %v", err)

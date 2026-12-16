@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/ledger"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 	"go.temporal.io/sdk/testsuite"
@@ -74,6 +76,57 @@ func TestRunWorkflowApprovalApprove(t *testing.T) {
 	}
 	if got := handoff.revokes; len(got) != 1 || got[0] != 1 {
 		t.Fatalf("handoff saw %v revoked keys, want the key gone before the handoff", got)
+	}
+}
+
+// A verified approver carried by the approval signal is recorded on the run
+// by stable subject and in the decision ledger actor fields. A mismatched
+// display login in the signal cannot override the subject.
+func TestRunWorkflowApprovalRecordsVerifiedApprover(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+	withHandoff(env, nil)
+	decisions := &workflowDecisions{}
+	env.activities.Decisions = decisions
+	in := testInputWithRef()
+	in.ApprovalTimeout = time.Hour
+	approver := principal.Authenticated("subject-42", "alice", "alice@example.test", "Alice Example")
+
+	view, err := env.executeInput(t, in, func(env *testsuite.TestWorkflowEnvironment) {
+		signalApproval(env, ApprovalSignal{
+			Decision:   runs.ApprovalApprove,
+			ApprovedBy: "alice",
+			Approver:   approver,
+		})
+	})
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusSucceeded {
+		t.Fatalf("status = %q, want succeeded", view.Run.Status)
+	}
+	if view.Run.ApprovedBy != "subject-42" {
+		t.Fatalf("approved_by = %q, want stable subject subject-42", view.Run.ApprovedBy)
+	}
+	var approval *ledger.Entry
+	for i := range decisions.entries {
+		if decisions.entries[i].Kind == "approval_recorded" {
+			approval = &decisions.entries[i]
+			break
+		}
+	}
+	if approval == nil {
+		t.Fatalf("ledger entries = %+v, want approval_recorded", decisions.entries)
+	}
+	if approval.ID != "run:"+testRunID+":approval" || approval.RunID != testRunID {
+		t.Fatalf("approval entry id/run = %q/%q", approval.ID, approval.RunID)
+	}
+	if approval.ActorKind != principal.KindUser || approval.ActorID != "subject-42" ||
+		approval.ActorLogin != "alice" || approval.ActorType != principal.ActorUser ||
+		approval.ActorResolution != principal.ResolutionOIDC {
+		t.Fatalf("approval entry actor = %+v, want the verified approver", approval)
+	}
+	if outcome, ok := approval.Outcome.(map[string]any); !ok || outcome["decision"] != "approve" {
+		t.Fatalf("approval entry outcome = %+v, want decision approve", approval.Outcome)
 	}
 }
 

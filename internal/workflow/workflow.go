@@ -748,6 +748,24 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		if temporal.IsCanceledError(ctx.Err()) {
 			return view, nil
 		}
+		if outcome.Decided {
+			if outcome.Decision == runs.ApprovalApprove {
+				// The stable subject is the authoritative approver identity.
+				// Fall back to a supplied login only for principals with no
+				// stable id, such as older signals.
+				approvedBy := outcome.ApprovedBy
+				if !outcome.Approver.IsZero() {
+					approvedBy = outcome.Approver.ID
+					if approvedBy == "" {
+						approvedBy = outcome.Approver.Login
+					}
+				}
+				if approvedBy != "" {
+					view.Run.ApprovedBy = approvedBy
+				}
+			}
+			recordApprovalDecision(ctx, in, outcome)
+		}
 		switch {
 		case outcome.Decided && outcome.Decision == runs.ApprovalReject:
 			setStatus(runs.StatusCanceled)
@@ -1130,6 +1148,51 @@ func startupTimedOut(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded)
 }
 
+// recordApprovalDecision writes one append-only approval record with the
+// authenticated approver's actor fields. The deterministic id makes a retried
+// activity a no-op. A ledger failure is logged and does not undo the decision.
+func recordApprovalDecision(ctx sdkworkflow.Context, in Input, outcome approvalOutcome) {
+	if in.RunID == "" || !outcome.Decided {
+		return
+	}
+	decideCtx, cancel := sdkworkflow.NewDisconnectedContext(ctx)
+	defer cancel()
+	decideCtx = sdkworkflow.WithActivityOptions(decideCtx, sdkworkflow.ActivityOptions{
+		StartToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumAttempts:    3,
+		},
+	})
+	req := RecordDecisionRequest{
+		ID:              "run:" + in.RunID + ":approval",
+		Kind:            "approval_recorded",
+		OccurredAt:      sdkworkflow.Now(ctx),
+		CardKey:         in.CardKey,
+		ClaimID:         in.ClaimID,
+		FencingToken:    in.FencingToken,
+		RunID:           in.RunID,
+		Outcome:         map[string]any{"decision": string(outcome.Decision), "channel": "api"},
+		SourceRunID:     in.RunID,
+		ActorKind:       outcome.Approver.Kind,
+		ActorID:         outcome.Approver.ID,
+		ActorLogin:      outcome.Approver.Login,
+		ActorType:       outcome.Approver.ActorType,
+		ActorResolution: outcome.Approver.Resolution,
+	}
+	if in.ExternalRef != nil {
+		req.CardProject = in.ExternalRef.Board
+		req.CardItem = in.ExternalRef.Item
+	}
+	var ignored any
+	if err := sdkworkflow.ExecuteActivity(
+		decideCtx, (*Activities).RecordDecision, req,
+	).Get(decideCtx, &ignored); err != nil {
+		sdkworkflow.GetLogger(ctx).Warn("record approval decision", "error", err)
+	}
+}
+
 // Starter starts and cancels run workflows through Temporal.
 type Starter struct {
 	client         client.Client
@@ -1206,15 +1269,34 @@ func (s *Starter) Cancel(ctx context.Context, runID string) error {
 func (s *Starter) Approve(
 	ctx context.Context, runID string, decision runs.ApprovalDecision, reason string,
 ) error {
+	return s.ApproveAs(ctx, runID, decision, reason, principal.Principal{})
+}
+
+// ApproveAs is Approve with the verified approver identity attached, so the
+// run's approved_by and the decision ledger name the authenticated caller.
+func (s *Starter) ApproveAs(
+	ctx context.Context, runID string, decision runs.ApprovalDecision, reason string,
+	approver principal.Principal,
+) error {
 	if s == nil || s.client == nil {
 		return errors.New("workflow: starter has no Temporal client")
 	}
 	if !decision.Valid() {
 		return fmt.Errorf("workflow: invalid approval decision %q", decision)
 	}
+	approvedBy := ""
+	if !approver.IsZero() {
+		// Prefer the stable subject over provider-asserted display claims.
+		approvedBy = approver.ID
+		if approvedBy == "" {
+			approvedBy = approver.Login
+		}
+	}
 	err := s.client.SignalWorkflow(ctx, runID, "", runs.ApprovalSignalName, ApprovalSignal{
-		Decision: decision,
-		Reason:   reason,
+		Decision:   decision,
+		Reason:     reason,
+		ApprovedBy: approvedBy,
+		Approver:   approver,
 	})
 	if err == nil {
 		return nil

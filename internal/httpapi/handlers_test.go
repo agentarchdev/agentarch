@@ -22,6 +22,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -115,6 +116,7 @@ type approvalCall struct {
 	RunID    string
 	Decision runs.ApprovalDecision
 	Reason   string
+	Approver principal.Principal
 }
 
 func (f *fakeWorkflow) Start(_ context.Context, req runs.StartRequest) error {
@@ -164,7 +166,14 @@ func (f *fakeWorkflow) canceled() []string {
 }
 
 func (f *fakeWorkflow) Approve(
+	ctx context.Context, runID string, decision runs.ApprovalDecision, reason string,
+) error {
+	return f.ApproveAs(ctx, runID, decision, reason, principal.Principal{})
+}
+
+func (f *fakeWorkflow) ApproveAs(
 	_ context.Context, runID string, decision runs.ApprovalDecision, reason string,
+	approver principal.Principal,
 ) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -172,7 +181,7 @@ func (f *fakeWorkflow) Approve(
 		return f.approveErr
 	}
 	f.approvals = append(f.approvals, approvalCall{
-		RunID: runID, Decision: decision, Reason: reason,
+		RunID: runID, Decision: decision, Reason: reason, Approver: approver,
 	})
 	return nil
 }

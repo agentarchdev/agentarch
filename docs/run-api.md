@@ -113,13 +113,14 @@ the run's current state, `404` for an unknown run, `409` when the run is
 terminal or already running, and `422` for a malformed body. The workflow
 ignores the signal when the workspace has no gate.
 
-A run approved through this endpoint records no approver: the user verifier is
-a static bearer token with no subject, so any holder of the user token can
-approve and the platform cannot name them. The audit claim is only "someone
-holding the user token"; Keycloak is the prerequisite for the run API's own
-approval to mean a person. This is separate from a card gate, which reads the
-account from the board's delivery and records it (see "Card attempt and
-approval").
+When the caller authenticated with OIDC/JWT, the approval signal carries the
+verified principal: the run records `approved_by` from the identity's stable
+subject (`sub`) and the decision ledger appends an `approval_recorded` entry
+with the approver's actor fields. Provider-asserted login, email, and display
+claims do not override the stable subject for `approved_by`. The dev bearer
+token has no subject, so in the dev profile any holder can approve and the run
+records no approver. This is separate from a card gate, which reads the account
+from the board's delivery and records it (see "Card attempt and approval").
 
 The key's lifetime includes the approval window because the key is minted
 before the run waits: `approval.timeout_seconds + RUN_STARTUP_TIMEOUT +
@@ -141,9 +142,18 @@ The same read carries the run's ownership and execution facts:
 - `requested_by` is the resolved principal that asked for the work: a workspace
   member (`kind: member`, stable member id from `members.yaml`, login and
   `resolution: member_login`), the workspace itself (`kind: workspace`,
-  `resolution: unknown_user`, `missing_actor` or `api_request`), or a
-  non-user actor (`kind: service`, id `<lower actor type>:<login>`,
-  `resolution: non_user_actor`).
+  `resolution: unknown_user`, `missing_actor` or `api_request`), a non-user
+  actor (`kind: service`, id `<lower actor type>:<login>`,
+  `resolution: non_user_actor`), or an OIDC-authenticated API caller
+  (`kind: user`, the stable `sub` as `id`, the display/login `login`,
+  `actor_type: user`, `resolution: oidc`, and the optional `email` and
+  `display_name` claims). `login` trusts the provider's `preferred_username`
+  claim when present; otherwise it uses the `email` claim only when
+  `email_verified` is `true`, and otherwise the stable `sub`. An unverified
+  email is retained in `email` but never becomes `login`, ledger `actor_login`,
+  or `approved_by`. The stable `sub` in `id` / ledger `actor_id` is the
+  authoritative audit identity; operators must trust their provider's
+  ownership of `preferred_username` and display claims.
 - `parent`, `stage`, `role`, `claim_id` and `attempt` identify the card and
   position a card-started run serves; they are empty on a direct API create.
 - `compute` is the resolved `runtime.yaml` compute mode pinned at create. It is
@@ -166,14 +176,16 @@ card's life it sits:
 - `attempt` is the card attempt the run serves. The first round of work is 1 and
   every accepted rework adds one, so two runs of the same stage are told apart by
   their attempt rather than by their start time.
-- `approved_by` is the login the board reported for the move that took the card
-  out of a human gate, when a gate unlocked the run. It is the board's answer,
-  not a verified platform identity, and a gate whose `approvers` list is empty
-  records whoever the provider called a `User`. A run no gate unlocked omits it,
-  and so does a run created directly through the API.
+- `approved_by` on a card-started run is the login the board reported for the
+  move that took the card out of a human gate, when a gate unlocked the run. It
+  is the board's answer, not a verified platform identity, and a gate whose
+  `approvers` list is empty records whoever the provider called a `User`. A
+  card run no gate unlocked omits it.
 
 Both fields come from the card's own delivery and are never accepted on the
-create body. A run created directly through the API has neither.
+create body. A run created directly through the API has no card attempt; an
+OIDC-authenticated API approval records the stable subject in `approved_by`
+(see "Approval"), and a direct run that crossed no approval has neither.
 
 ## Card claims, questions, and verification
 
@@ -502,7 +514,10 @@ Decision entries are immutable and append-only. The control plane appends an
 point. Entry ids are deterministic, so a retried activity is a no-op, and the
 digest ignores the server-assigned `recorded_at`. Every entry that came from a
 person or bot carries the resolved actor fields: member id, workspace fallback,
-or service actor, with the resolution reason.
+service actor, or an OIDC-authenticated caller's stable subject and login with
+resolution `oidc`. A run created through the API records the authenticated
+caller as its `run_started` actor, and an API approval records an
+`approval_recorded` entry whose actor fields are the verified approver.
 
 `GET /v1/decisions` is read-only and requires the user bearer. Exactly one
 filter is required: `card=<card-key>`, `run=<run-id>`, or
@@ -1140,13 +1155,33 @@ stays live in LiteLLM until its TTL expires.
 
 ## Configuration
 
+Authentication is selected by `AUTH_MODE`. The `dev` mode accepts a single
+static bearer token for local development only. The `oidc` mode verifies
+bearer JWTs: it fetches the provider's JWKS from `OIDC_JWKS_URL` or discovers
+it at `<OIDC_ISSUER>/.well-known/openid-configuration`, validates the
+signature (RS256/384/512, PS256/384/512, ES256/384/512, EdDSA), `exp`, `nbf`,
+issuer, audience, and non-empty `sub`, caches keys, and refreshes on an unknown
+`kid` with a bounded minimum refresh interval. Discovery/JWKS fetches serve
+cached keys while a refresh is in flight, coalesce concurrent unknown-key
+refreshes, and follow only a few same-origin redirects. The issuer is compared
+exactly against the configured value; discovery must report that exact issuer.
+In production `OIDC_ISSUER`, `OIDC_JWKS_URL`, and the discovered `jwks_uri`
+must use `https`. Verified identity maps to `requested_by`, API approval
+`approved_by`, and ledger actor fields; the stable `sub` is the authoritative
+id/actor_id and API approval `approved_by`, and an unverified `email` claim is
+never used for `login`, `actor_login`, or `approved_by`. A token that is
+missing, malformed, expired, not yet valid, has the wrong issuer, audience, or
+signature, or names an unknown key answers `401`. Tokens are never logged. A
+client-supplied identity field on a create or approval body is an unknown field
+and is rejected (`422`), so it cannot override the verified subject.
+
 The control plane reads:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP listen port. Acceptance starts its own process on `:18080`. |
 | `METRICS_ADDR` | empty | Second listener for the Prometheus registry, for example `:9090`. Empty turns it off. The chart key is `control-plane.metricsAddr`; the observability stack's ServiceMonitor scrapes it. |
-| `AGENTARCH_ENV` | `development` | One of `development`, `staging`, `production`, case-insensitive. `production` turns on the guards: it refuses to start without a claims signing key or with a dev auth token set. |
+| `AGENTARCH_ENV` | `development` | One of `development`, `staging`, `production`, case-insensitive. `production` turns on the guards: it requires `AUTH_MODE=oidc` with complete OIDC settings, refuses `AUTH_MODE=dev`, refuses a configured `CONTROL_PLANE_DEV_AUTH_TOKEN`, and refuses to start without a claims signing key. |
 | `LITELLM_URL` | empty | LiteLLM base URL. Empty keeps the key client stubbed. The chart leaves it empty; an in-cluster operator sets `http://litellm:4000`, the Service the chart's LiteLLM subchart renders. |
 | `LITELLM_MASTER_KEY` | empty | Admin credential for `/key/*`, read from Secret key `litellmMasterKey`. Empty leaves the key client stubbed. |
 | `RUN_KEY_TTL` | `24h` | Default execution window when a run sets no `timeout_seconds` and the workspace policy declares no default; the window starts at `running`. The key is minted at create, before the pod exists, so its lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m`: a 3m create-and-scheduling margin plus 1m so the revoke still authenticates. An approval gate adds its window (`internal/runs/lifetime.go`). |
@@ -1185,7 +1220,11 @@ The control plane reads:
 | `DATABASE_URL` | required | Runtime-role Postgres URL for claims, claim runs, card issues, pull-request links, and the decision ledger, read from Secret key `databaseUrl`. Missing or unreachable fails startup fast. |
 | `MIGRATION_DATABASE_URL` | empty | Owner/admin Postgres URL used by `cmd/migrate` and the Helm migrate hook, read from Secret key `migrationDatabaseUrl`. The control plane itself does not run migrations. |
 | `DATABASE_RUNTIME_ROLE` | `agentarch_runtime` | Runtime role the migrator grants `SELECT`/`INSERT` on `decisions` and claim-table privileges. Chart key `control-plane.database.runtimeRole`. |
-| `CONTROL_PLANE_DEV_AUTH_TOKEN` | empty | Dev-only bearer for user-facing routes, read from Secret key `devAuthToken`. Empty rejects every user-facing request. |
+| `AUTH_MODE` | `dev` outside production | User authentication mode: `dev` or `oidc`. Optional outside production; `AGENTARCH_ENV=production` requires `oidc` and fails startup when missing or `dev`. |
+| `OIDC_ISSUER` | empty | OIDC issuer URL, required when `AUTH_MODE=oidc`. The token's `iss` must match it exactly and discovery must report the same exact issuer. Must use `https` in production. Validation errors never echo the value. |
+| `OIDC_AUDIENCE` | empty | OIDC audience, required when `AUTH_MODE=oidc`. The token's `aud` must include it. Validation errors never echo the value. |
+| `OIDC_JWKS_URL` | empty | Optional explicit JWKS URL. Empty discovers `jwks_uri` from `<OIDC_ISSUER>/.well-known/openid-configuration`. Must use `https` in production; validation errors never echo the value. |
+| `CONTROL_PLANE_DEV_AUTH_TOKEN` | empty | Dev-only bearer for user-facing routes, read from Secret key `devAuthToken`. Empty rejects every user-facing request. Refused in production and when `AUTH_MODE=oidc`. |
 | `INTERNAL_SERVICE_TOKEN` | empty | Bearer for the internal revoke route, read from Secret key `internalToken`. |
 
 The chart also sets `OTEL_EXPORTER_OTLP_ENDPOINT` and
