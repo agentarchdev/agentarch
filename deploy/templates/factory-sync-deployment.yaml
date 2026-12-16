@@ -43,10 +43,14 @@ spec:
       automountServiceAccountToken: true
       enableServiceLinks: false
       securityContext:
-        {{- include "agentarch.controlPlanePodSecurity" . | nindent 8 }}
+        {{- include "agentarch.factorySyncPodSecurity" . | nindent 8 }}
       {{- if include "agentarch.hasPullSecrets" . }}
       imagePullSecrets:
         {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+      {{- end }}
+      {{- if include "agentarch.gitSyncNeedsSSH" . }}
+      initContainers:
+        {{- include "agentarch.gitSyncPasswdInitContainer" . | nindent 8 }}
       {{- end }}
       containers:
         - name: factory-sync
@@ -75,7 +79,7 @@ spec:
           volumeMounts:
             {{- include "agentarch.controlPlaneVolumeMounts" . | nindent 12 }}
             - name: factory
-              mountPath: /factory/source
+              mountPath: /factory
               readOnly: true
           {{- include "agentarch.probes" . | nindent 10 }}
           resources:
@@ -95,6 +99,7 @@ spec:
         {{- include "agentarch.controlPlaneVolumes" . | nindent 8 }}
         - name: factory
           emptyDir: {}
+        {{- include "agentarch.gitSyncVolumes" . | nindent 8 }}
         {{- if $gitSync.existingSecret }}
         - name: factory-git-secret
           secret:
@@ -103,16 +108,16 @@ spec:
               {{- if $gitSync.sshKey }}
               - key: {{ $gitSync.sshKey | quote }}
                 path: ssh
-                mode: 0400
+                mode: 0440
               {{- if and $gitSync.sshKnownHosts $gitSync.knownHostsKey }}
               - key: {{ $gitSync.knownHostsKey | quote }}
                 path: known_hosts
-                mode: 0400
+                mode: 0440
               {{- end }}
               {{- else }}
               - key: {{ $gitSync.passwordKey | default "password" | quote }}
                 path: password
-                mode: 0400
+                mode: 0440
               {{- end }}
         {{- end }}
       {{- with $cp.nodeSelector }}

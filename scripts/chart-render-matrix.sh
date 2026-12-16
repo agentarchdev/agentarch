@@ -212,14 +212,47 @@ for d in (api, worker):
 assert {e["name"]: e.get("value") for e in api["spec"]["template"]["spec"]["containers"][0]["env"]}["WORKFLOW_WORKER"] == "false"
 assert {e["name"]: e.get("value") for e in worker["spec"]["template"]["spec"]["containers"][0]["env"]}["WORKFLOW_WORKER"] == "true"
 sync_pod = sync["spec"]["template"]["spec"]
+assert sync_pod["securityContext"].get("fsGroup") == 65532, (
+    "factory-sync pods need fsGroup 65532 so the 0440 credential Secret files "
+    "are readable by the UID 65532 git-sync container"
+)
+assert sync_pod["securityContext"].get("runAsUser") == 65532
+assert sync_pod["securityContext"].get("runAsGroup") == 65532
+assert "initContainers" not in sync_pod, "HTTPS git-sync should not need the SSH passwd init container"
 sync_container = sync_pod["containers"][0]
 sync_env = {e["name"]: e for e in sync_container["env"]}
 assert sync_env["FACTORY_SOURCE_DIR"]["value"] == "/factory/source"
 assert sync_env["WORKFLOW_WORKER"]["value"] == "false"
-assert {m["name"]: m["mountPath"] for m in sync_container["volumeMounts"]}["factory"] == "/factory/source"
+assert sync_container["securityContext"]["readOnlyRootFilesystem"] is True
+sync_mounts = {m["name"]: m for m in sync_container["volumeMounts"]}
+assert sync_mounts["factory"]["mountPath"] == "/factory", (
+    "factory-sync reader must mount the factory volume at /factory so the "
+    "synced /factory/source link is visible"
+)
+assert sync_mounts["factory"].get("readOnly") is True, "factory-sync reader mount must stay read-only"
 sync_sidecar = [c for c in sync_pod["containers"] if c["name"] == "factory-git-sync"]
 assert len(sync_sidecar) == 1 and "@sha256:" in sync_sidecar[0]["image"], "factory-sync Deployment lacks the git-sync sidecar"
-assert any(v["name"] == "factory-git-secret" for v in sync_pod.get("volumes", [])), "factory-sync Deployment lacks git credentials"
+sidecar = sync_sidecar[0]
+sidecar_mounts = {m["name"]: m for m in sidecar["volumeMounts"]}
+assert sidecar_mounts["factory"]["mountPath"] == "/factory"
+assert not sidecar_mounts["factory"].get("readOnly", False), "git-sync must write into the factory volume"
+assert sidecar_mounts["git-sync-tmp"]["mountPath"] == "/tmp", "git-sync needs a writable /tmp under readOnlyRootFilesystem"
+assert not sidecar_mounts["git-sync-tmp"].get("readOnly", False)
+assert sidecar["securityContext"]["readOnlyRootFilesystem"] is True, "git-sync root filesystem must stay read-only"
+sidecar_args = sidecar["args"]
+assert "--root=/factory" in sidecar_args, sidecar_args
+assert "--link=source" in sidecar_args, sidecar_args
+assert not any(a.startswith("--dest") for a in sidecar_args), "git-sync v4 uses --link, not deprecated --dest"
+linked_name = next(a.split("=", 1)[1] for a in sidecar_args if a.startswith("--link="))
+assert sync_env["FACTORY_SOURCE_DIR"]["value"] == sync_mounts["factory"]["mountPath"].rstrip("/") + "/" + linked_name
+sync_volumes = {v["name"]: v for v in sync_pod.get("volumes", [])}
+assert sync_volumes.get("factory", {}).get("emptyDir") == {}, "factory-sync Deployment lacks the shared factory emptyDir"
+assert sync_volumes.get("git-sync-tmp", {}).get("emptyDir") == {}, "factory-sync Deployment lacks the git-sync tmp emptyDir"
+assert "factory-git-secret" in sync_volumes, "factory-sync Deployment lacks git credentials"
+secret_items = sync_volumes["factory-git-secret"]["secret"]["items"]
+assert secret_items and all(i["mode"] == 0o440 for i in secret_items), (
+    f"factory-sync credential items must be group-readable 0440 for fsGroup 65532: {secret_items}"
+)
 # Across the whole render only the single sync pod carries the git-sync sidecar.
 sync_writers = []
 for d in docs:
@@ -390,11 +423,48 @@ docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
 assert not any(d.get("kind") == "Deployment" and d["metadata"]["name"] == "prod-control-plane-factory-sync" for d in docs), "gitSync sync Deployment rendered while disabled"
 job = next(d for d in docs if d.get("kind") == "Job" and d["metadata"]["name"] == "prod-control-plane-factory-sync")
 pod = job["spec"]["template"]["spec"]
+assert pod["securityContext"].get("fsGroup") == 65532, "syncJob needs fsGroup 65532 for readable credential Secrets"
+assert pod["securityContext"].get("runAsUser") == 65532
+assert pod["securityContext"].get("runAsGroup") == 65532
+assert [c.get("name") for c in pod.get("initContainers", [])] == ["factory-git-sync"], (
+    "HTTPS syncJob should not need the SSH passwd init container"
+)
 factoryctl = [c for c in pod.get("containers", []) if c.get("name") == "factory-sync"]
 assert len(factoryctl) == 1
 assert factoryctl[0]["image"].endswith("@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"), f"syncJob factoryctl image is stale: {factoryctl[0]['image']}"
-assert any(c.get("name") == "factory-git-sync" for c in pod.get("initContainers", [])), "syncJob lacks git-sync init container"
-assert any(v["name"] == "factory-git-secret" for v in pod.get("volumes", [])), "syncJob lacks git credentials"
+assert factoryctl[0]["securityContext"]["readOnlyRootFilesystem"] is True
+factoryctl_mounts = {m["name"]: m for m in factoryctl[0]["volumeMounts"]}
+assert factoryctl_mounts["factory"]["mountPath"] == "/factory", (
+    "syncJob reader must mount the factory volume at /factory so the "
+    "synced /factory/source link is visible"
+)
+assert factoryctl_mounts["factory"].get("readOnly") is True, "syncJob reader mount must stay read-only"
+factoryctl_args = factoryctl[0]["args"]
+assert factoryctl_args[factoryctl_args.index("--source") + 1] == "/factory/source"
+git_sync_init = [c for c in pod.get("initContainers", []) if c.get("name") == "factory-git-sync"]
+assert len(git_sync_init) == 1, "syncJob lacks git-sync init container"
+git_sync = git_sync_init[0]
+assert git_sync["securityContext"]["readOnlyRootFilesystem"] is True, "git-sync root filesystem must stay read-only"
+git_sync_mounts = {m["name"]: m for m in git_sync["volumeMounts"]}
+assert git_sync_mounts["factory"]["mountPath"] == "/factory"
+assert not git_sync_mounts["factory"].get("readOnly", False), "git-sync must write into the factory volume"
+assert git_sync_mounts["git-sync-tmp"]["mountPath"] == "/tmp", "git-sync needs a writable /tmp under readOnlyRootFilesystem"
+assert not git_sync_mounts["git-sync-tmp"].get("readOnly", False)
+git_sync_args = git_sync["args"]
+assert "--one-time" in git_sync_args, git_sync_args
+assert "--root=/factory" in git_sync_args, git_sync_args
+assert "--link=source" in git_sync_args, git_sync_args
+assert not any(a.startswith("--dest") for a in git_sync_args), "git-sync v4 uses --link, not deprecated --dest"
+linked_name = next(a.split("=", 1)[1] for a in git_sync_args if a.startswith("--link="))
+assert factoryctl_args[factoryctl_args.index("--source") + 1] == factoryctl_mounts["factory"]["mountPath"].rstrip("/") + "/" + linked_name
+job_volumes = {v["name"]: v for v in pod.get("volumes", [])}
+assert job_volumes.get("factory", {}).get("emptyDir") == {}, "syncJob lacks the shared factory emptyDir"
+assert job_volumes.get("git-sync-tmp", {}).get("emptyDir") == {}, "syncJob lacks the git-sync tmp emptyDir"
+assert "factory-git-secret" in job_volumes, "syncJob lacks git credentials"
+job_secret_items = job_volumes["factory-git-secret"]["secret"]["items"]
+assert job_secret_items and all(i["mode"] == 0o440 for i in job_secret_items), (
+    f"syncJob credential items must be group-readable 0440 for fsGroup 65532: {job_secret_items}"
+)
 cm = next(d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "prod-control-plane")
 assert cm["data"]["FACTORY_SOURCE_DIR"] == "", "syncJob must not set FACTORY_SOURCE_DIR on API/worker pods"
 for name in ("prod-control-plane", "prod-control-plane-worker"):
@@ -413,6 +483,90 @@ for d in docs:
 assert writers == ["prod-control-plane-factory-sync"], f"syncJob should be the only sync writer, got {writers}"
 PY
 pass "factory syncJob is the single one-shot writer"
+
+# SSH git-sync credentials: Mutable passwd copy for UID 65532, --add-user,
+# readable 0440 Secret items, and fsGroup 65532 for both Deployment and Job.
+render "$tmp/gitssh-deploy.yaml" prod deploy -n platform -f "$prod" \
+  --set control-plane.factory.gitSync.repository=git@github.com:acme/agentarch-config.git \
+  --set control-plane.factory.gitSync.sshKey=ssh \
+  --set control-plane.factory.gitSync.knownHostsKey=known_hosts
+python3 - "$tmp/gitssh-deploy.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+sync = next(d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "prod-control-plane-factory-sync")
+pod = sync["spec"]["template"]["spec"]
+assert pod["securityContext"].get("fsGroup") == 65532
+assert pod["securityContext"].get("runAsUser") == 65532
+assert pod["securityContext"].get("runAsGroup") == 65532
+init = pod.get("initContainers", [])
+assert [c.get("name") for c in init] == ["factory-git-sync-passwd"], init
+passwd_init = init[0]
+assert "@sha256:" in passwd_init["image"], passwd_init["image"]
+assert passwd_init["securityContext"]["readOnlyRootFilesystem"] is True
+passwd_mounts = {m["name"]: m for m in passwd_init["volumeMounts"]}
+assert passwd_mounts["git-sync-passwd"]["mountPath"] == "/etc-git-sync-passwd"
+sidecar = next(c for c in pod["containers"] if c["name"] == "factory-git-sync")
+assert "--add-user" in sidecar["args"], sidecar["args"]
+sidecar_mounts = {m["name"]: m for m in sidecar["volumeMounts"]}
+passwd_mount = sidecar_mounts["git-sync-passwd"]
+assert passwd_mount["mountPath"] == "/etc/passwd"
+assert passwd_mount.get("subPath") == "passwd", passwd_mount
+assert not passwd_mount.get("readOnly", False), "git-sync should be able to append with --add-user"
+assert sidecar_mounts["factory"]["mountPath"] == "/factory"
+assert sidecar_mounts["git-sync-tmp"]["mountPath"] == "/tmp"
+assert sidecar_mounts["factory-git-secret"]["readOnly"] is True
+volumes = {v["name"]: v for v in pod.get("volumes", [])}
+assert volumes["git-sync-passwd"].get("emptyDir") == {}, "SSH Deployment lacks the passwd emptyDir"
+secret_items = volumes["factory-git-secret"]["secret"]["items"]
+modes = {i["path"]: i["mode"] for i in secret_items}
+assert modes == {"ssh": 0o440, "known_hosts": 0o440}, modes
+reader = next(c for c in pod["containers"] if c["name"] == "factory-sync")
+reader_mounts = {m["name"]: m for m in reader["volumeMounts"]}
+assert reader_mounts["factory"]["mountPath"] == "/factory"
+assert reader_mounts["factory"].get("readOnly") is True
+assert {e["name"]: e for e in reader["env"]}["FACTORY_SOURCE_DIR"]["value"] == "/factory/source"
+PY
+pass "factory gitSync SSH credentials use passwd init, --add-user, fsGroup 65532 and 0440 items"
+
+render "$tmp/gitssh-job.yaml" prod deploy -n platform -f "$prod" \
+  --set control-plane.factory.gitSync.enabled=false \
+  --set control-plane.factory.syncJob.enabled=true \
+  --set control-plane.factory.gitSync.repository=git@github.com:acme/agentarch-config.git \
+  --set control-plane.factory.gitSync.sshKey=ssh \
+  --set control-plane.factory.gitSync.knownHostsKey=known_hosts
+python3 - "$tmp/gitssh-job.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+job = next(d for d in docs if d.get("kind") == "Job" and d["metadata"]["name"] == "prod-control-plane-factory-sync")
+pod = job["spec"]["template"]["spec"]
+assert pod["securityContext"].get("fsGroup") == 65532
+assert [c.get("name") for c in pod.get("initContainers", [])] == [
+    "factory-git-sync-passwd", "factory-git-sync"
+], [c.get("name") for c in pod.get("initContainers", [])]
+passwd_init, git_sync = pod["initContainers"]
+assert passwd_init["securityContext"]["readOnlyRootFilesystem"] is True
+assert "@sha256:" in passwd_init["image"]
+assert {m["name"]: m for m in passwd_init["volumeMounts"]}["git-sync-passwd"]["mountPath"] == "/etc-git-sync-passwd"
+assert "--add-user" in git_sync["args"], git_sync["args"]
+assert "--one-time" in git_sync["args"], git_sync["args"]
+git_sync_mounts = {m["name"]: m for m in git_sync["volumeMounts"]}
+passwd_mount = git_sync_mounts["git-sync-passwd"]
+assert passwd_mount["mountPath"] == "/etc/passwd"
+assert passwd_mount.get("subPath") == "passwd"
+assert not passwd_mount.get("readOnly", False)
+assert git_sync_mounts["factory-git-secret"]["readOnly"] is True
+volumes = {v["name"]: v for v in pod.get("volumes", [])}
+assert volumes["git-sync-passwd"].get("emptyDir") == {}, "SSH syncJob lacks the passwd emptyDir"
+modes = {i["path"]: i["mode"] for i in volumes["factory-git-secret"]["secret"]["items"]}
+assert modes == {"ssh": 0o440, "known_hosts": 0o440}, modes
+factoryctl = next(c for c in pod["containers"] if c["name"] == "factory-sync")
+factoryctl_mounts = {m["name"]: m for m in factoryctl["volumeMounts"]}
+assert factoryctl_mounts["factory"]["mountPath"] == "/factory"
+assert factoryctl_mounts["factory"].get("readOnly") is True
+args = factoryctl["args"]
+assert args[args.index("--source") + 1] == "/factory/source"
+PY
+pass "factory syncJob SSH credentials use passwd init, --add-user, fsGroup 65532 and 0440 items"
 
 # Extra env/volumes/mounts are accepted both at the top level and under
 # control-plane, and apply to both API and worker Deployments.
@@ -477,6 +631,13 @@ assert mounts["temporal-tls"] == "/etc/agentarch/temporal"
 envs = {e["name"]: e for e in pod["containers"][0]["env"]}
 assert envs["SSL_CERT_FILE"]["value"] == "/etc/agentarch/ca/ca-bundle.crt"
 assert envs["SSL_CERT_DIR"]["value"] == "/etc/agentarch/ca"
+sync = named("Deployment", "agentarch-control-plane-factory-sync")
+sync_sidecar = next(c for c in sync["spec"]["template"]["spec"]["containers"] if c["name"] == "factory-git-sync")
+sync_sidecar_mounts = {m["name"]: m for m in sync_sidecar["volumeMounts"]}
+assert sync_sidecar_mounts["ca-bundle"]["mountPath"] == "/etc/agentarch/ca"
+assert sync_sidecar_mounts["ca-bundle"]["readOnly"] is True
+assert sync_sidecar_mounts["git-sync-tmp"]["mountPath"] == "/tmp"
+assert not sync_sidecar_mounts["git-sync-tmp"].get("readOnly", False)
 tls_items = [v for v in pod["volumes"] if v["name"] == "temporal-tls"][0]["secret"]["items"]
 assert {i["path"] for i in tls_items} == {"ca.crt", "tls.crt", "tls.key"}
 ca_items = [v for v in pod["volumes"] if v["name"] == "ca-bundle"][0]["secret"]["items"]

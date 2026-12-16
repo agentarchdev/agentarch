@@ -122,7 +122,13 @@ names (`caKey`, `certKey`, `keyKey`, `apiKey.key`). CA bundle can use a
 dedicated Secret or ConfigMap through `caBundle.existingSecret` /
 `caBundle.configMap` and `caBundle.key`. Private factory Git credentials use
 `control-plane.factory.gitSync.existingSecret` with configurable username,
-password, SSH key and known-hosts keys; only configured keys are mounted.
+password, SSH key and known-hosts keys; only configured keys are mounted. The
+factory-sync Deployment and Job both set pod `fsGroup: 65532` and mount those
+Secret items with mode `0440` so the UID 65532 git-sync container can read them
+without world-readable files. SSH repositories (a `git@`/`ssh://` URL or a
+configured `sshKey`) also get a writable `/etc/passwd` copy with a UID 65532
+entry from an init container plus `--add-user`, because OpenSSH needs a
+passwd entry and cannot append to the read-only root filesystem.
 
 Secret rotation is a rollout operation: update the Secret and restart/roll the
 control-plane and worker Deployments. There is no automatic secret hot reload
@@ -424,7 +430,7 @@ raw-body, header and body-limit contract at their own edge.
 | `control-plane.factory.policyMaxTimeoutSeconds` | `86400` | `POLICY_MAX_TIMEOUT_SECONDS`. |
 | `control-plane.factory.policyMaxBudgetUSD` | `50` | `POLICY_MAX_BUDGET_USD`. |
 | `control-plane.factory.git.repositories` | `{}` | Map of workspace = `owner/repo`, rendered sorted as `GIT_REPOSITORIES`. |
-| `control-plane.factory.gitSync.enabled` | `false` | Render one dedicated `factory-sync` Deployment (`replicas: 1`, `strategy: Recreate`) running the control-plane watcher and git-sync sidecar. API/worker pods keep `FACTORY_SOURCE_DIR` empty and do not receive git credentials, so only one process publishes snapshots. |
+| `control-plane.factory.gitSync.enabled` | `false` | Render one dedicated `factory-sync` Deployment (`replicas: 1`, `strategy: Recreate`) running the control-plane watcher and git-sync sidecar. The sidecar gets a writable `/tmp` emptyDir for its temporary gitconfig and publishes `/factory/source` via `--link=source`; the watcher mounts `factory` read-only at `/factory` so the symlink resolves. API/worker pods keep `FACTORY_SOURCE_DIR` empty and do not receive git credentials, so only one process publishes snapshots. |
 | `control-plane.factory.gitSync.image` | digest-pinned git-sync | `repository`, `tag`, `digest`, `pullPolicy`. |
 | `control-plane.factory.gitSync.repository` | `""` | Repository URL; required when gitSync or syncJob enabled. |
 | `control-plane.factory.gitSync.revision` | `""` | Revision/ref; required when gitSync or syncJob enabled. |
