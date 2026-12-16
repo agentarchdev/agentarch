@@ -98,7 +98,9 @@ Upgrading an existing install or runtime image from the old name? The
   workflow-error updates consume the head and stop with one marked card
   comment and one marked PR comment and no queue; ledger entries
   `pr_feedback_recorded`, `pr_fix_started`, `pr_fix_skipped`, and
-  `pr_fix_stopped` carry deterministic delivery- or run-scoped ids. The coding
+  `pr_fix_stopped` carry deterministic delivery-scoped trigger/start/skip ids
+  and a deterministic per-linked-PR/head stop ledger id, while stop comment
+  markers are run-scoped. The coding
   wrapper receives the linked branch as `AGENTARCH_BRANCH` and bounded
   feedback as an untrusted `AGENTARCH_FEEDBACK` task section, keeps its guards,
   commits on top, pushes fast-forward only, reuses the open PR, and frames its

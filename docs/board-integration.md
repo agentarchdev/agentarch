@@ -474,8 +474,10 @@ this repository:
   durably consume the `(repository, pull request, head SHA)` key; transient
   skips (`coding_busy`, unavailable state, refused start) leave it retryable so
   a later delivery for the same head can try again. Trigger, start, and skip
-  ledger ids are delivery-token scoped; stop ids are scoped to the follow-up
-  run. Platform comments are never human senders and cannot retrigger. The
+  ledger ids are delivery-token scoped; the stop ledger id is deterministic per
+  linked pull request and head (`pr-fix:<key>:stopped`), while the stop comment
+  marker is scoped to the follow-up run (`pr-fix-stop:<key>:run:<run-token>`).
+  Platform comments are never human senders and cannot retrigger. The
   coding wrapper receives only the linked `AGENTARCH_BRANCH` and bounded
   untrusted `AGENTARCH_FEEDBACK`, keeps its guards and token, commits on top,
   fast-forward pushes, and reuses the open PR; its marker block is framed with

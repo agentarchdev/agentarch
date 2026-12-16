@@ -6366,8 +6366,9 @@ PY
 # sender from an allowed external CI App is accepted and reaches the busy skip;
 # canceled follow-ups record canceled stops; a third follow-up that makes no
 # changes ends in a recorded no-change stop; the ledger records the facts with
-# delivery-scoped ids; and the run metadata and Sandbox environment carry only
-# the linked card-owned branch and bounded untrusted feedback.
+# delivery-scoped trigger/start/skip ids and deterministic per-PR/head stop ids;
+# and the run metadata and Sandbox environment carry only the linked card-owned
+# branch and bounded untrusted feedback.
 check_pr_feedback() {
   section "Check 26 — signed check_run and changes-requested review trigger bounded PR follow-ups without changing card workflow fields"
   ensure_forward temporal control-plane temporal-frontend "$TEMPORAL_PORT:7233" || true
@@ -6989,7 +6990,7 @@ sleep 10"
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_start1:started:$token_start1" '[.entries[] | select(.id == $id)] | length')" 1 "started ledger id is delivery-scoped and deterministic"
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_busy:skipped:$token_busy" '[.entries[] | select(.id == $id)] | length')" 1 "skipped ledger id is delivery-scoped and deterministic"
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_busy:skipped:$token_busy2" '[.entries[] | select(.id == $id)] | length')" 1 "second skipped ledger id is delivery-scoped and deterministic"
-  assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_start3:stopped" '[.entries[] | select(.id == $id)] | length')" 1 "stopped ledger id is run-scoped and deterministic"
+  assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_start3:stopped" '[.entries[] | select(.id == $id)] | length')" 1 "stopped ledger id is deterministic per linked PR/head"
 
   entry=$(printf '%s' "$decisions" | jq -c --arg r "$followup1" '[.entries[] | select(.kind == "pr_fix_started" and .run_id == $r)][0]')
   if [ "$entry" = "null" ] || [ -z "$entry" ]; then
