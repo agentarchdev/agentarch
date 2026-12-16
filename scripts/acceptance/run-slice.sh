@@ -283,6 +283,17 @@ BOARD_VERIFY_PASS_ITEM="PVTI_verify_pass_${ACCEPT_STAMP}"
 BOARD_VERIFY_FAIL_ITEM="PVTI_verify_fail_${ACCEPT_STAMP}"
 # Check 26 drives pull-request feedback auto-fix on a card of its own.
 BOARD_FEEDBACK_ITEM="PVTI_feedback_${ACCEPT_STAMP}"
+# Check 26's synthetic harness ConfigMap must be a DNS-1123 name. The default
+# stamp contains uppercase T/Z, and a custom stamp may contain other invalid
+# characters, so lowercase it, map any non-[a-z0-9-] run to '-', trim hyphens,
+# and keep the whole single-label name within 63 characters.
+CHECK26_HARNESS_STAMP=$(printf '%s' "$ACCEPT_STAMP" |
+  LC_ALL=C tr '[:upper:]' '[:lower:]' |
+  LC_ALL=C sed -e 's/[^a-z0-9-]/-/g' -e 's/-\{2,\}/-/g' -e 's/^-//' -e 's/-$//')
+CHECK26_HARNESS_STAMP=${CHECK26_HARNESS_STAMP:0:32}
+CHECK26_HARNESS_STAMP=${CHECK26_HARNESS_STAMP%-}
+[ -n "$CHECK26_HARNESS_STAMP" ] || CHECK26_HARNESS_STAMP="run"
+CHECK26_HARNESS_CONFIGMAP="agentarch-check26-harness-$CHECK26_HARNESS_STAMP"
 # The approver the generated squad names on its human stage. The gate accepts
 # this login, refuses every other login, and refuses a bot that is not named.
 BOARD_APPROVER="octocat"
@@ -415,7 +426,7 @@ cleanup() {
   if [ -n "${SANDBOX_TEMPLATE_BACKUP:-}" ]; then
     restore_sandbox_template || true
   fi
-  kubectl -n control-plane delete configmap "agentarch-check26-harness-$ACCEPT_STAMP" \
+  kubectl -n control-plane delete configmap "$CHECK26_HARNESS_CONFIGMAP" \
     --ignore-not-found >/dev/null 2>&1 || true
   if [ "${KEEP_RESOURCES:-0}" != "1" ] && [ -n "${POSTGRES_PORT:-}" ]; then
     cleanup_acceptance_db
@@ -5973,7 +5984,7 @@ PY
 # so a template command cannot replace the harness; a ConfigMap file mounted at
 # /usr/local/bin/agentarch-harness is unaffected by that deletion.
 patch_sandbox_template_harness() {
-  local script_file="$1" configmap="agentarch-check26-harness-$ACCEPT_STAMP" patch
+  local script_file="$1" configmap="$CHECK26_HARNESS_CONFIGMAP" patch
   sandbox_template_backup || return 1
   kubectl -n control-plane create configmap "$configmap" \
     --from-file=agentarch-harness="$script_file" \
