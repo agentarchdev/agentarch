@@ -6313,6 +6313,7 @@ PY
 # changing the card's column, gate, approvals or attempt; duplicates, stale
 # heads, bots, self-App checks, closed/merged pull requests, a busy coding slot
 # and the per-card cap start no run and post one marked card and PR comment;
+# a third follow-up that makes no changes ends in a recorded no-change stop;
 # the ledger records the facts; and the run metadata and Sandbox environment
 # carry only the linked branch and bounded untrusted feedback.
 check_pr_feedback() {
@@ -6323,7 +6324,7 @@ check_pr_feedback() {
   local orig_run branch pr_number holder_line holder_run followup1 followup2 followup3
   local head_busy head_stale head_current head_closed head_merged head_start1 head_start2 head_start3 head_cap
   local key_busy key_stale key_closed key_merged key_start1 key_start2 key_start3 key_cap
-  local did1 rev_id rid record feedback_env decisions entry entry2 reason marker count
+  local did1 rev_id rid record feedback_env decisions entry entry2 reason marker count nochange_script
 
   retire_card "$item"
   start_card_stub "$item" feedback "Please fix the failing checks and review comments." || return 1
@@ -6738,8 +6739,27 @@ PY
   cancel_and_await "$followup2" || true
   feedback_save_pr_comments "$pr_number" "$comments_file"
 
-  # --- Third follow-up reaches the durable per-card cap of three. ---
-  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start3" open false "$comments_file" || return 1
+  # --- Third follow-up: no-change stop, then the durable cap of three. ---
+  # Replace the SandboxTemplate command for this one follow-up pod so it
+  # prints the wrapper's no-change markers without touching GitHub. The run
+  # still creates its Sandbox with the branch and feedback environment and
+  # reaches succeeded; the workflow's stop path records the ledger entry and
+  # the marked card and PR comments.
+  nochange_script="set -eu
+echo 'agentarch-run: result acceptance check 26 synthetic no-change follow-up'
+echo 'agentarch-run: stopped no_change'
+echo 'agentarch-run: branch $branch'
+echo 'agentarch-run: base-commit $head_start3'
+echo 'agentarch-run: head-commit $head_start3'
+sleep 10"
+  if ! patch_sandbox_template_command "$nochange_script"; then
+    fail "third follow-up: could not patch SandboxTemplate for the synthetic no-change pod"
+    return 1
+  fi
+  seed_feedback_pr "$seed_file" "$pr_number" "$branch" "$head_start3" open false "$comments_file" || {
+    restore_sandbox_template || true
+    return 1
+  }
   payload="$ACCEPT_TMP/check26-start3.json"
   make_check_run_payload "$payload" pr_number="$pr_number" branch="$branch" \
     head_sha="$head_start3" conclusion=timed_out sender=acceptance sender_type=User \
@@ -6747,12 +6767,14 @@ PY
   code=$(post_feedback_delivery "$payload" check_run feedback-start3 "$ACCEPT_TMP/hook-26-start3.json")
   assert_eq "$code" 202 "third follow-up check_run delivery HTTP"
   if ! wait_card_state "$item" 'select((.pr_fix_count // 0) == 3 and (((.pr_fixes // [])[-1].outcome // "") == "started")) | .pr_fix_count' 120; then
+    restore_sandbox_template || true
     fail "signed check_run did not start the third follow-up"
     return 1
   fi
   state=$CARD_STATE
   followup3=$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].run_id // empty')
   if [ -z "$followup3" ]; then
+    restore_sandbox_template || true
     fail "third follow-up has no run id"
     return 1
   fi
@@ -6762,22 +6784,42 @@ PY
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].source // ""')" check_run "third follow-up source"
   assert_eq "$(printf '%s' "$state" | jq -r '(.pr_fixes // [])[-1].head_sha // ""')" "$head_start3" "third follow-up head"
   if ! wait_feedback_marker "$pr_number" "pr-fix:$key_start3" 60; then
+    restore_sandbox_template || true
     fail "third follow-up posted no marked card and PR update comment"
     return 1
   fi
   record=$(feedback_runmeta "$followup3")
   if [ -z "$record" ]; then
+    restore_sandbox_template || true
     fail "third follow-up has no run metadata record"
     return 1
   fi
   assert_eq "$(printf '%s' "$record" | jq -r '.branch // ""')" "$branch" "third follow-up runmeta branch"
   assert_eq "$(printf '%s' "$record" | jq -r '.pr_update // false')" true "third follow-up runmeta pr_update"
   if ! wait_sandbox "run-$followup3" 60; then
+    restore_sandbox_template || true
     fail "third follow-up created no Sandbox"
     return 1
   fi
   assert_eq "$(sandbox_env_value "run-$followup3" AGENTARCH_BRANCH)" "$branch" "third follow-up Sandbox branch env"
-  cancel_and_await "$followup3" || true
+  feedback_env=$(sandbox_env_value "run-$followup3" AGENTARCH_FEEDBACK)
+  assert_contains "$feedback_env" "A second failing check exhausted its timeout." "third follow-up feedback env details"
+  if ! await_run "$followup3"; then
+    restore_sandbox_template || true
+    return 1
+  fi
+  if ! restore_sandbox_template; then
+    fail "third follow-up: could not restore SandboxTemplate after the no-change pod"
+    return 1
+  fi
+  assert_eq "$LAST_STATUS" succeeded "third follow-up no-change run status"
+  assert_eq "$(jq -r '.pull_request // empty' "$LAST_BODY")" "" "third follow-up no-change opened no new pull request"
+  if ! wait_feedback_marker "$pr_number" "pr-fix-stop:$key_start3" 60; then
+    fail "third follow-up no-change stop posted no marked card and PR stop comment"
+    return 1
+  fi
+  assert_eq "$(board_state | jq -r --arg m "<!-- pr-fix-stop:$key_start3 -->" '[.comments[]? | select(contains($m))] | length')" 1 "third follow-up no-change card stop comment marker"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- pr-fix-stop:$key_start3 -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "third follow-up no-change PR stop comment marker"
   feedback_save_pr_comments "$pr_number" "$comments_file"
 
   # --- Capped card: a fourth head is skipped with one comment and no run. ---
@@ -6816,10 +6858,10 @@ PY
   assert_eq "$(printf '%s' "$state" | jq -r '[.pr_fixes[]? | select(.outcome == "skipped")] | length')" 5 "five feedback updates skipped"
   assert_eq "$(board_field '.column')" "$BOARD_SUCCESS_COLUMN" "final feedback board column"
   assert_eq "$(board_state | jq -r '.github.forbidden | length')" 0 "PR feedback made no forbidden GitHub call"
-  assert_eq "$(board_state | jq -r --arg n "$pr_number" '.github.pulls[$n].issue_comments | length')" 8 "PR feedback posted one comment per decision"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" '.github.pulls[$n].issue_comments | length')" 9 "PR feedback posted one start or stop comment per decision"
 
-  # Ledger facts: recorded, started and skipped entries name the source, PR,
-  # head, branch and check/review facts with retry-idempotent ids.
+  # Ledger facts: recorded, started, skipped and stopped entries name the
+  # source, PR, head, branch and check/review facts with retry-idempotent ids.
   code=$(curl -sS -G -o "$ACCEPT_TMP/check26-decisions.json" -w '%{http_code}' \
     "$API/v1/decisions" -H "Authorization: Bearer $DEV_TOKEN" \
     --data-urlencode "card=$card_key" --data-urlencode "limit=200" || true)
@@ -6828,7 +6870,7 @@ PY
   assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_feedback_recorded")] | length')" 8 "PR feedback recorded entries"
   assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_started")] | length')" 3 "PR feedback started entries"
   assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_skipped")] | length')" 5 "PR feedback skipped entries"
-  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_stopped")] | length')" 0 "PR feedback stopped entries"
+  assert_eq "$(printf '%s' "$decisions" | jq -r '[.entries[] | select(.kind == "pr_fix_stopped")] | length')" 1 "PR feedback stopped entries"
   for reason in coding_busy stale_head closed merged cap; do
     count=$(printf '%s' "$decisions" | jq -r --arg reason "$reason" \
       '[.entries[] | select(.kind == "pr_fix_skipped" and (.outcome.stop_reason // "") == $reason)] | length')
@@ -6837,6 +6879,7 @@ PY
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-feedback:$key_start1" '[.entries[] | select(.id == $id)] | length')" 1 "feedback ledger id is deterministic"
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_start1:started" '[.entries[] | select(.id == $id)] | length')" 1 "started ledger id is deterministic"
   assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_busy:skipped" '[.entries[] | select(.id == $id)] | length')" 1 "skipped ledger id is deterministic"
+  assert_eq "$(printf '%s' "$decisions" | jq -r --arg id "pr-fix:$key_start3:stopped" '[.entries[] | select(.id == $id)] | length')" 1 "stopped ledger id is deterministic"
 
   entry=$(printf '%s' "$decisions" | jq -c --arg r "$followup1" '[.entries[] | select(.kind == "pr_fix_started" and .run_id == $r)][0]')
   if [ "$entry" = "null" ] || [ -z "$entry" ]; then
@@ -6873,12 +6916,23 @@ PY
   assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.source // ""')" check_run "third follow-up ledger source"
   assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.check.conclusion // ""')" timed_out "third follow-up ledger check conclusion"
 
+  entry=$(printf '%s' "$decisions" | jq -c --arg r "$followup3" '[.entries[] | select(.kind == "pr_fix_stopped" and .run_id == $r)][0]')
+  if [ "$entry" = "null" ] || [ -z "$entry" ]; then
+    fail "third follow-up has no pr_fix_stopped ledger entry"
+    return 1
+  fi
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.stop_reason // ""')" no_change "third follow-up ledger stop reason"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.source // ""')" check_run "third follow-up stop ledger source"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.head_sha // ""')" "$head_start3" "third follow-up stop ledger head"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.outcome.branch // ""')" "$branch" "third follow-up stop ledger branch"
+  assert_eq "$(printf '%s' "$entry" | jq -r '.pull_request_number // 0')" "$pr_number" "third follow-up stop ledger PR number"
+
   # One marked card comment and one marked PR comment for every update or stop.
-  assert_eq "$(board_state | jq -r '[.comments[]? | select(contains("<!-- pr-fix"))] | length')" 8 "card feedback comment markers"
-  assert_eq "$(board_state | jq -r --arg n "$pr_number" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains("<!-- pr-fix"))] | length')" 8 "PR feedback comment markers"
+  assert_eq "$(board_state | jq -r '[.comments[]? | select(contains("<!-- pr-fix"))] | length')" 9 "card feedback comment markers"
+  assert_eq "$(board_state | jq -r --arg n "$pr_number" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains("<!-- pr-fix"))] | length')" 9 "PR feedback comment markers"
   for marker in "pr-fix:$key_start1" "pr-fix:$key_start2" "pr-fix:$key_start3" \
     "pr-fix-stop:$key_busy" "pr-fix-stop:$key_stale" "pr-fix-stop:$key_closed" \
-    "pr-fix-stop:$key_merged" "pr-fix-stop:$key_cap"; do
+    "pr-fix-stop:$key_merged" "pr-fix-stop:$key_start3" "pr-fix-stop:$key_cap"; do
     assert_eq "$(board_state | jq -r --arg m "<!-- $marker -->" '[.comments[]? | select(contains($m))] | length')" 1 "card marker $marker"
     assert_eq "$(board_state | jq -r --arg n "$pr_number" --arg m "<!-- $marker -->" '[.github.pulls[$n].issue_comments[]? | select((.body // "") | contains($m))] | length')" 1 "PR marker $marker"
   done
