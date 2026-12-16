@@ -197,14 +197,33 @@ Secret.
 {{- end }}
 
 {{/*
+SSH transports need a passwd entry for the container UID: OpenSSH fails with
+"No user exists for uid 65532" otherwise, and git-sync's --add-user cannot
+append to /etc/passwd on a read-only root filesystem. Detect SSH from the
+credential setting or the repository URL so HTTPS-only installs stay unchanged.
+*/}}
+{{- define "agentarch.gitSyncNeedsSSH" -}}
+{{- $factory := ((index .Values "control-plane").factory) | default dict }}
+{{- $gitSync := $factory.gitSync | default dict }}
+{{- $repo := toString ($gitSync.repository | default "") }}
+{{- if or $gitSync.sshKey (hasPrefix "git@" $repo) (hasPrefix "ssh://" $repo) -}}true{{- end }}
+{{- end }}
+
+{{/*
 Writable scratch space for git-sync. The image defaults HOME and os.TempDir to
 /tmp and creates a private global gitconfig with os.CreateTemp at startup, so
 readOnlyRootFilesystem requires a writable /tmp. --root=/factory overrides the
-image's GITSYNC_ROOT=/git, so /git is not used.
+image's GITSYNC_ROOT=/git, so /git is not used. SSH transports also get a
+writable copy of /etc/passwd created by an init container and mounted over the
+read-only one so ssh can resolve UID 65532 and --add-user can append if needed.
 */}}
 {{- define "agentarch.gitSyncVolumes" -}}
 - name: git-sync-tmp
   emptyDir: {}
+{{- if include "agentarch.gitSyncNeedsSSH" . }}
+- name: git-sync-passwd
+  emptyDir: {}
+{{- end }}
 {{- end }}
 
 {{- define "agentarch.gitSyncMounts" -}}
@@ -215,6 +234,11 @@ image's GITSYNC_ROOT=/git, so /git is not used.
   mountPath: /factory
 - name: git-sync-tmp
   mountPath: /tmp
+{{- if include "agentarch.gitSyncNeedsSSH" . }}
+- name: git-sync-passwd
+  mountPath: /etc/passwd
+  subPath: passwd
+{{- end }}
 {{- if and $gitSync.existingSecret }}
 - name: factory-git-secret
   mountPath: /etc/git-secret
@@ -225,6 +249,30 @@ image's GITSYNC_ROOT=/git, so /git is not used.
   mountPath: /etc/agentarch/ca
   readOnly: true
 {{- end }}
+{{- end }}
+
+{{- define "agentarch.gitSyncPasswdInitContainer" -}}
+{{- $cp := (index .Values "control-plane") | default dict }}
+{{- $factory := $cp.factory | default dict }}
+{{- $gitSync := $factory.gitSync | default dict }}
+- name: factory-git-sync-passwd
+  image: {{ include "agentarch.gitSyncImage" . | quote }}
+  imagePullPolicy: {{ ($gitSync.image | default dict).pullPolicy | default "IfNotPresent" }}
+  command:
+    - /bin/sh
+    - -c
+  args:
+    - |
+      set -eu
+      cp /etc/passwd /etc-git-sync-passwd/passwd
+      if ! grep -q '^[^:]*:[^:]*:65532:' /etc-git-sync-passwd/passwd; then
+        echo 'agentarch-git-sync:x:65532:65532::/tmp:/sbin/nologin' >> /etc-git-sync-passwd/passwd
+      fi
+  securityContext:
+    {{- include "agentarch.containerSecurity" . | nindent 4 }}
+  volumeMounts:
+    - name: git-sync-passwd
+      mountPath: /etc-git-sync-passwd
 {{- end }}
 
 {{/*
@@ -242,6 +290,9 @@ symlink lives at /factory/source and points to a worktree under
 - --root=/factory
 - --link=source
 - --period={{ $gitSync.period | default "30s" }}
+{{- if include "agentarch.gitSyncNeedsSSH" . }}
+- --add-user
+{{- end }}
 {{- end }}
 
 {{- define "agentarch.gitSyncContainerSecurity" -}}
@@ -258,6 +309,16 @@ runAsUser: 65532
 runAsGroup: 65532
 seccompProfile:
   type: RuntimeDefault
+{{- end }}
+
+{{/*
+Factory-sync pods mount private git credential Secrets. fsGroup 65532 gives
+the mounted files group ownership 65532 so the mode 0440 items are readable by
+the non-root git-sync container without making them world-readable.
+*/}}
+{{- define "agentarch.factorySyncPodSecurity" -}}
+{{ include "agentarch.controlPlanePodSecurity" . }}
+fsGroup: 65532
 {{- end }}
 
 {{- define "agentarch.containerSecurity" -}}

@@ -843,7 +843,13 @@ checkout (see
 chart passes `--link=source`, and the watcher mounts the shared `factory`
 volume read-only at `/factory` so `/factory/source` resolves to the synced
 worktree. git-sync also receives a writable `/tmp` emptyDir because v4.4.0
-creates its temporary gitconfig there under `readOnlyRootFilesystem`.
+creates its temporary gitconfig there under `readOnlyRootFilesystem`. The
+factory-sync Deployment and Job set pod `fsGroup: 65532` and mount private Git
+credential Secret items with mode `0440`, so UID 65532 can read the password
+or SSH material without world-readable permissions. SSH repositories also get
+a writable `/etc/passwd` copy with a UID 65532 entry from an init container and
+`--add-user`, since OpenSSH requires a passwd entry under the read-only root
+filesystem.
 
 ## Version and size limits
 

@@ -122,7 +122,13 @@ names (`caKey`, `certKey`, `keyKey`, `apiKey.key`). CA bundle can use a
 dedicated Secret or ConfigMap through `caBundle.existingSecret` /
 `caBundle.configMap` and `caBundle.key`. Private factory Git credentials use
 `control-plane.factory.gitSync.existingSecret` with configurable username,
-password, SSH key and known-hosts keys; only configured keys are mounted.
+password, SSH key and known-hosts keys; only configured keys are mounted. The
+factory-sync Deployment and Job both set pod `fsGroup: 65532` and mount those
+Secret items with mode `0440` so the UID 65532 git-sync container can read them
+without world-readable files. SSH repositories (a `git@`/`ssh://` URL or a
+configured `sshKey`) also get a writable `/etc/passwd` copy with a UID 65532
+entry from an init container plus `--add-user`, because OpenSSH needs a
+passwd entry and cannot append to the read-only root filesystem.
 
 Secret rotation is a rollout operation: update the Secret and restart/roll the
 control-plane and worker Deployments. There is no automatic secret hot reload

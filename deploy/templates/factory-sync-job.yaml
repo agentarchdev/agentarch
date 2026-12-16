@@ -29,12 +29,15 @@ spec:
       restartPolicy: Never
       enableServiceLinks: false
       securityContext:
-        {{- include "agentarch.controlPlanePodSecurity" . | nindent 8 }}
+        {{- include "agentarch.factorySyncPodSecurity" . | nindent 8 }}
       {{- if include "agentarch.hasPullSecrets" . }}
       imagePullSecrets:
         {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
       {{- end }}
       initContainers:
+        {{- if include "agentarch.gitSyncNeedsSSH" . }}
+        {{- include "agentarch.gitSyncPasswdInitContainer" . | nindent 8 }}
+        {{- end }}
         - name: factory-git-sync
           image: {{ include "agentarch.gitSyncImage" . | quote }}
           imagePullPolicy: {{ ($gitSync.image | default dict).pullPolicy | default "IfNotPresent" }}
@@ -88,16 +91,16 @@ spec:
               {{- if $gitSync.sshKey }}
               - key: {{ $gitSync.sshKey | quote }}
                 path: ssh
-                mode: 0400
+                mode: 0440
               {{- if and $gitSync.sshKnownHosts $gitSync.knownHostsKey }}
               - key: {{ $gitSync.knownHostsKey | quote }}
                 path: known_hosts
-                mode: 0400
+                mode: 0440
               {{- end }}
               {{- else }}
               - key: {{ $gitSync.passwordKey | default "password" | quote }}
                 path: password
-                mode: 0400
+                mode: 0440
               {{- end }}
         {{- end }}
         {{- if .Values.caBundle.enabled }}
