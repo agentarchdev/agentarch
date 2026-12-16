@@ -1,0 +1,112 @@
+name: publish-chart
+
+# Publish the single runnable agentarch chart as an OCI artifact. A chart-v*
+# tag must match deploy/Chart.yaml's version; a manual dispatch publishes the
+# Chart.yaml version from the checked-out ref. Before pushing, the same
+# cluster-free lint/render/egress checks run as CI so a broken chart is never
+# published. The OCI digest in the summary is the immutable install reference.
+on:
+  push:
+    tags:
+      - 'chart-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-chart-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.22.0
+
+      - name: Install YAML parser
+        run: python3 -m pip install --disable-pip-version-check pyyaml
+
+      - name: Resolve and check the chart version
+        id: version
+        run: |
+          set -euo pipefail
+          chart_version="$(python3 -c 'import yaml; print(yaml.safe_load(open("deploy/Chart.yaml"))["version"])')"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            version="${GITHUB_REF_NAME#chart-v}"
+            if [ "$version" != "$chart_version" ]; then
+              echo "tag ${GITHUB_REF_NAME} does not match deploy/Chart.yaml version ${chart_version}" >&2
+              exit 1
+            fi
+          else
+            version="$chart_version"
+          fi
+          case "$version" in
+            ''|*[!0-9A-Za-z._-]*) echo "invalid chart version: $version" >&2; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "chart_version=$chart_version" >> "$GITHUB_OUTPUT"
+
+      - name: Verify and package the chart
+        run: |
+          set -euo pipefail
+          make helm-deps
+          make helm-lint
+          make chart-render-matrix
+          make egress-policy
+          mkdir -p dist
+          helm package deploy --destination dist
+          test -f "dist/agentarch-${{ steps.version.outputs.version }}.tgz"
+          helm show chart "dist/agentarch-${{ steps.version.outputs.version }}.tgz" >/dev/null
+
+      - name: Log in to GHCR
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ secrets.GITHUB_TOKEN }}" \
+            | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+
+      - name: Push the OCI chart
+        id: push
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          output="$(helm push "dist/agentarch-${version}.tgz" oci://ghcr.io/agentarchdev/charts 2>&1)"
+          printf '%s\n' "$output"
+          digest="$(printf '%s\n' "$output" | awk '/^Digest:/ {print $2}' | tail -1)"
+          case "$digest" in
+            sha256:[0-9a-f]*) ;;
+            *) echo "could not read the pushed OCI digest from helm push output" >&2; exit 1 ;;
+          esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        run: |
+          {
+            echo "### agentarch chart ${{ steps.version.outputs.version }}"
+            echo
+            echo '```'
+            echo "oci://ghcr.io/agentarchdev/charts/agentarch:${{ steps.version.outputs.version }}"
+            echo "oci://ghcr.io/agentarchdev/charts/agentarch@${{ steps.push.outputs.digest }}"
+            echo '```'
+            echo
+            echo "Install by digest:"
+            echo
+            echo '```sh'
+            echo "helm upgrade --install agentarch oci://ghcr.io/agentarchdev/charts/agentarch@${{ steps.push.outputs.digest }} \\"
+            echo "  --namespace agentarch --create-namespace -f values-production.yaml"
+            echo '```'
+            echo
+            echo "Chart version: ${{ steps.version.outputs.chart_version }}."
+            echo "See deploy/README.md for values, Secret contract and installation."
+          } >> "$GITHUB_STEP_SUMMARY"
