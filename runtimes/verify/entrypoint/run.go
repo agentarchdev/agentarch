@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // Verification markers parsed by the platform from the pod log.
@@ -23,6 +24,12 @@ const (
 	ResultPrefix               = "agentarch-run: result "
 	maxFindingsBytes           = 4096
 	maxOutputExcerpt           = 600
+	// Review prompt bounds. The task and change summary are short; the diff
+	// tries to carry the whole patch, and every truncated section carries an
+	// explicit marker so the model knows context is missing.
+	maxPromptTaskBytes    = 4000
+	maxPromptSummaryBytes = 4000
+	maxPromptDiffBytes    = 16000
 )
 
 // CheckResult is one configured check's bounded outcome.
@@ -121,7 +128,10 @@ func writeGitIdentity(cfg Config) error {
 
 // checkoutExact fetches and checks out exactly cfg.TargetCommit. It performs
 // only local read-only history operations: init, remote add, fetch, checkout
-// --detach and rev-parse. No branch, commit, tag or push is issued.
+// --detach, rev-parse, rev-list, diff and show. The fetch includes the target
+// commit's direct parent(s) so the change summary and diff are computed
+// against the real base instead of treating a shallow commit as a root. No
+// branch, commit, tag or push is issued.
 func checkoutExact(ctx context.Context, cfg Config) (string, error) {
 	if err := os.MkdirAll(cfg.RepoDir, 0o755); err != nil {
 		return "", fmt.Errorf("create checkout dir %s: %w", cfg.RepoDir, err)
@@ -133,7 +143,7 @@ func checkoutExact(ctx context.Context, cfg Config) (string, error) {
 	steps := [][]string{
 		{"init", "-q"},
 		{"remote", "add", "origin", url},
-		{"fetch", "--depth=1", "origin", cfg.TargetCommit},
+		{"fetch", "--depth=2", "origin", cfg.TargetCommit},
 		{"checkout", "--detach", "-q", "FETCH_HEAD"},
 	}
 	for _, args := range steps {
@@ -150,6 +160,93 @@ func checkoutExact(ctx context.Context, cfg Config) (string, error) {
 		return "", errors.New("git rev-parse HEAD returned no commit")
 	}
 	return head, nil
+}
+
+// resolveChangeBase returns the parent commit the target is compared against.
+// A root commit has no base (root is true). A merge commit is compared with
+// its first parent, which is the base branch side of a PR merge. If the
+// shallow fetch did not deliver the parent object, it is fetched explicitly;
+// that is still a read-only fetch and does not move HEAD or any branch.
+func resolveChangeBase(ctx context.Context, cfg Config, head string) (base string, root, merge bool, err error) {
+	out, err := runGit(ctx, cfg, "rev-list", "--parents", "-n", "1", head)
+	if err != nil {
+		return "", false, false, fmt.Errorf("git rev-list parents: %w", err)
+	}
+	fields := strings.Fields(out)
+	if len(fields) == 0 {
+		return "", false, false, errors.New("git rev-list returned no commit")
+	}
+	if len(fields) == 1 {
+		return "", true, false, nil
+	}
+	base = fields[1]
+	merge = len(fields) > 2
+	if err := ensureGitCommit(ctx, cfg, base); err != nil {
+		return "", false, false, err
+	}
+	return base, false, merge, nil
+}
+
+// ensureGitCommit makes sure a commit object needed for the diff is present
+// locally, fetching only that parent when the shallow fetch did not include it.
+func ensureGitCommit(ctx context.Context, cfg Config, commit string) error {
+	if out, err := runGit(ctx, cfg, "rev-parse", "--verify", "--quiet", commit+"^{commit}"); err == nil &&
+		strings.TrimSpace(out) != "" {
+		return nil
+	}
+	if _, err := runGit(ctx, cfg, "fetch", "--depth=1", "origin", commit); err != nil {
+		return fmt.Errorf("fetch base commit %s: %w", commit, err)
+	}
+	return nil
+}
+
+// changeContext computes the commit's real stat summary and unified diff. A
+// root commit is diffed against the empty tree with --root; every other
+// commit, including a merge, is diffed against the base returned by
+// resolveChangeBase.
+func changeContext(ctx context.Context, cfg Config, head string) (summary, diff, basis string, err error) {
+	base, root, merge, err := resolveChangeBase(ctx, cfg, head)
+	if err != nil {
+		return "", "", "", err
+	}
+	if root {
+		summaryOut, err := runGit(ctx, cfg, "show", "--stat", "--oneline", "--no-renames", "--root", head)
+		if err != nil {
+			return "", "", "", fmt.Errorf("git show root summary: %w", err)
+		}
+		diffOut, err := runGit(ctx, cfg, "show", "--format=", "--no-renames", "--patch", "--root", head)
+		if err != nil {
+			return "", "", "", fmt.Errorf("git show root diff: %w", err)
+		}
+		return strings.TrimSpace(summaryOut), strings.TrimSpace(diffOut),
+			fmt.Sprintf("root commit %s; diff against the empty tree", shortCommit(head)), nil
+	}
+	subjectOut, err := runGit(ctx, cfg, "log", "-1", "--format=%h %s", head)
+	if err != nil {
+		return "", "", "", fmt.Errorf("git log subject: %w", err)
+	}
+	statOut, err := runGit(ctx, cfg, "diff", "--stat", "--no-renames", base, head)
+	if err != nil {
+		return "", "", "", fmt.Errorf("git diff summary: %w", err)
+	}
+	patchOut, err := runGit(ctx, cfg, "diff", "--no-renames", "--patch", base, head)
+	if err != nil {
+		return "", "", "", fmt.Errorf("git diff patch: %w", err)
+	}
+	label := "parent"
+	if merge {
+		label = "first parent of merge"
+	}
+	basis = fmt.Sprintf("%s %s -> head %s", label, shortCommit(base), shortCommit(head))
+	summary = strings.TrimSpace(strings.TrimSpace(subjectOut) + "\n" + statOut)
+	return summary, strings.TrimSpace(patchOut), basis, nil
+}
+
+func shortCommit(commit string) string {
+	if len(commit) > 12 {
+		return commit[:12]
+	}
+	return commit
 }
 
 func runGit(ctx context.Context, cfg Config, args ...string) (string, error) {
@@ -231,15 +328,28 @@ func excerpt(text string) string {
 }
 
 // reviewWithModel asks the verifier's configured model for an independent
-// review of the exact commit through the model gateway.
+// review of the exact commit through the model gateway. The prompt carries
+// the task, a bounded change summary, a bounded unified diff (against the
+// real parent/base, or the empty tree for a root commit), and the check
+// outcomes. Any truncated section ends with an explicit marker.
 func reviewWithModel(ctx context.Context, cfg Config, head string, findings Findings) (string, error) {
-	diff, _ := runGit(ctx, cfg, "show", "--stat", "--oneline", "--no-renames", head)
+	summary, diff, basis, err := changeContext(ctx, cfg, head)
+	if err != nil {
+		return "", err
+	}
+	if diff == "" {
+		diff = "(no diff)"
+	}
 	prompt := fmt.Sprintf(
 		"You are an independent verifier. Review repository %s at exact commit %s "+
 			"(target run %s, pull request %s, card %q). Do not modify anything. "+
-			"Report correctness or security issues, or say no issues found.\n\nTask:\n%s\n\nChange summary:\n%s\n\nChecks:\n%s",
+			"Report correctness or security issues, or say no issues found.\n\nTask:\n%s\n\nChange summary (%s):\n%s\n\nDiff:\n%s\n\nChecks:\n%s",
 		cfg.Repository, head, cfg.TargetRunID, cfg.TargetPRURL, cfg.CardTitle,
-		truncate(cfg.Task, 4000), truncate(diff, 4000), summarizeChecks(findings.Checks),
+		boundedPromptText(cfg.Task, maxPromptTaskBytes, "task"),
+		basis,
+		boundedPromptText(summary, maxPromptSummaryBytes, "change summary"),
+		boundedPromptText(diff, maxPromptDiffBytes, "diff"),
+		summarizeChecks(findings.Checks),
 	)
 	body := map[string]any{
 		"model": cfg.Model,
@@ -306,6 +416,38 @@ func truncate(text string, max int) string {
 		return text
 	}
 	return text[:max]
+}
+
+// boundedPromptText keeps at most max bytes of text and appends an explicit
+// marker naming the omitted byte count when it truncates. It cuts on a UTF-8
+// rune boundary and counts the marker in the max bound.
+func boundedPromptText(text string, max int, label string) string {
+	if len(text) <= max {
+		return text
+	}
+	for cut := max; cut > 0; cut-- {
+		cut = runeStart(text, cut)
+		marker := fmt.Sprintf("\n... [%s truncated: %d of %d bytes omitted] ...\n", label, len(text)-cut, len(text))
+		if cut+len(marker) <= max {
+			return text[:cut] + marker
+		}
+	}
+	return ""
+}
+
+// runeStart backs a byte offset up to the start of the UTF-8 rune containing
+// it, so a truncated prompt never ends in a partial character.
+func runeStart(text string, offset int) int {
+	if offset <= 0 {
+		return 0
+	}
+	if offset >= len(text) {
+		return len(text)
+	}
+	for offset > 0 && !utf8.RuneStart(text[offset]) {
+		offset--
+	}
+	return offset
 }
 
 // WriteMarkers prints the structured markers the platform parses.

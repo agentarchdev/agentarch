@@ -220,15 +220,20 @@ and a gate move never clears a pending question or records an answer.
 A verify stage (`action: verify`) starts a verifier run for the stage's role.
 The target is the card's latest implementing run with a linked pull request and
 a non-empty head commit; a missing target posts a fenced refusal comment and
-starts no pod. The verify runner checks out the exact pinned commit read-only,
-runs the configured checks and an independent model review, and emits
+starts no pod. The verify runner checks out the exact pinned commit read-only
+together with its direct parent(s), runs the configured checks and an
+independent model review, and emits
 `agentarch-run: verification-pass` or `verification-fail`,
 `verification-findings <bounded JSON>`, and `agentarch-run: head-commit <sha>`.
 The workflow records `verification_recorded` with the implementer and verifier
 identities, models and images, target run, pull request and exact commit, and
 routes pass to the stage's `on_success` destination and failure to
-`on_failure`. A coding-run `head-commit` marker still parses with no
-verification marker, and non-verify stages keep the workspace success column.
+`on_failure`. The review prompt's change summary and unified diff are computed
+against the target commit's real parent (its first parent for a merge, or the
+empty tree for a root commit); task, summary and diff are bounded, and any
+truncated section carries an explicit omitted-byte marker. A coding-run
+`head-commit` marker still parses with no verification marker, and non-verify
+stages keep the workspace success column.
 
 ## Workflow
 

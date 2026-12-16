@@ -136,8 +136,18 @@ policy does not admit Helm repositories. A change that edits `Chart.lock`
 needs a rebuilt image; the pull request still gets full CI either way.
 
 The Go module cache for the committed `go.sum` is baked at
-`/opt/agentarch/gomodcache`. A change that adds a dependency downloads it
-through `proxy.golang.org`, which the egress policy admits.
+`/opt/agentarch/gomodcache` as a read-only module-proxy seed. The pod's root
+filesystem is read-only and runs as uid 65534, so `GOMODCACHE` points at the
+writable per-run emptyDir under `/home/agent`; Go restores AgentArch
+dependencies from the seed through
+`file:///opt/agentarch/gomodcache/cache/download` and downloads any other
+repository's dependencies into that per-run cache. `GOPROXY` then falls
+through to `https://proxy.golang.org` and, on any proxy error such as a
+download redirect to `storage.googleapis.com` that the egress allow-list does
+not admit, to a direct VCS fetch over the already-allowed GitHub hosts. The
+pipe fallback does not widen `egressProxy.hosts`; `GOSUMDB` stays enabled, so
+every module is still checked against `go.sum` and `sum.golang.org`, and a
+dependency hosted only on a host outside the allow-list still fails closed.
 
 ## Build and publish
 
