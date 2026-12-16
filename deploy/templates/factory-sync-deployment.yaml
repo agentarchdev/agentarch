@@ -1,0 +1,131 @@
+{{- /*
+Single-writer factory publication. The API and worker Deployments never mount
+the factory source tree or start the in-process watcher; only this one-replica
+Deployment does. strategy: Recreate guarantees a rolling update does not run
+two watchers at once and regress a snapshot pointer.
+*/ -}}
+{{- if (index .Values "control-plane").enabled }}
+{{- $cp := (index .Values "control-plane") | default dict }}
+{{- $factory := $cp.factory | default dict }}
+{{- $gitSync := $factory.gitSync | default dict }}
+{{- if $gitSync.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agentarch.controlPlaneName" . }}-factory-sync
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentarch.labels" . | nindent 4 }}
+    app.kubernetes.io/name: control-plane
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: factory-sync
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: factory-sync
+  template:
+    metadata:
+      labels:
+        {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: factory-sync
+        app.kubernetes.io/part-of: agentarch
+      {{- with $cp.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "agentarch.controlPlaneServiceAccountName" . }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      securityContext:
+        {{- include "agentarch.controlPlanePodSecurity" . | nindent 8 }}
+      {{- if include "agentarch.hasPullSecrets" . }}
+      imagePullSecrets:
+        {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: factory-sync
+          image: {{ include "agentarch.controlPlaneImage" . | quote }}
+          imagePullPolicy: {{ ($cp.image | default dict).pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- include "agentarch.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ $cp.containerPort | default 8080 }}
+              protocol: TCP
+            {{- if $cp.metricsAddr }}
+            - name: metrics
+              containerPort: {{ $cp.metricsPort | default 9090 }}
+              protocol: TCP
+            {{- end }}
+          env:
+            {{- include "agentarch.controlPlaneEnv" . | nindent 12 }}
+            - name: WORKFLOW_WORKER
+              value: "false"
+            - name: FACTORY_SOURCE_DIR
+              value: /factory/source
+          envFrom:
+            - configMapRef:
+                name: {{ include "agentarch.controlPlaneName" . }}
+          volumeMounts:
+            {{- include "agentarch.controlPlaneVolumeMounts" . | nindent 12 }}
+            - name: factory
+              mountPath: /factory/source
+              readOnly: true
+          {{- include "agentarch.probes" . | nindent 10 }}
+          resources:
+            {{- toYaml ($cp.resources | default dict) | nindent 12 }}
+        - name: factory-git-sync
+          image: {{ include "agentarch.gitSyncImage" . | quote }}
+          imagePullPolicy: {{ ($gitSync.image | default dict).pullPolicy | default "IfNotPresent" }}
+          args:
+            {{- include "agentarch.gitSyncArgs" . | nindent 12 }}
+          env:
+            {{- include "agentarch.gitSyncEnv" . | nindent 12 }}
+          securityContext:
+            {{- include "agentarch.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            {{- include "agentarch.gitSyncMounts" . | nindent 12 }}
+      volumes:
+        {{- include "agentarch.controlPlaneVolumes" . | nindent 8 }}
+        - name: factory
+          emptyDir: {}
+        {{- if $gitSync.existingSecret }}
+        - name: factory-git-secret
+          secret:
+            secretName: {{ $gitSync.existingSecret | quote }}
+            items:
+              {{- if $gitSync.sshKey }}
+              - key: {{ $gitSync.sshKey | quote }}
+                path: ssh
+                mode: 0400
+              {{- if and $gitSync.sshKnownHosts $gitSync.knownHostsKey }}
+              - key: {{ $gitSync.knownHostsKey | quote }}
+                path: known_hosts
+                mode: 0400
+              {{- end }}
+              {{- else }}
+              - key: {{ $gitSync.passwordKey | default "password" | quote }}
+                path: password
+                mode: 0400
+              {{- end }}
+        {{- end }}
+      {{- with $cp.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cp.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cp.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}

@@ -81,11 +81,12 @@ database:
     backoffLimit: 4
     activeDeadlineSeconds: 600
     ttlSecondsAfterFinished: 3600
-    # The published factoryctl image contains /migrate alongside /factoryctl.
+    # The published factoryctl v0.3.1 image contains /migrate alongside
+    # /factoryctl and embeds migrations 0001-0004 (including 0004_runs_store).
     image:
       repository: ghcr.io/agentarchdev/agentarch/factoryctl
       tag: ""
-      digest: sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd
+      digest: sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7
       pullPolicy: IfNotPresent
     command:
       - /migrate
@@ -296,11 +297,6 @@ networkPolicy:
       namespaceSelector: {}
       podSelector: {}
       ports: []
-    proxy:
-      cidrs: []
-      namespaceSelector: {}
-      podSelector: {}
-      ports: []
 
 # Optional Ingress for the control-plane API and GitHub webhook paths. The
 # webhook contract (raw body, X-Hub-Signature-256/X-GitHub-Delivery headers,
@@ -464,7 +460,7 @@ control-plane:
       image:
         repository: ghcr.io/agentarchdev/agentarch/factoryctl
         tag: ""
-        digest: sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd
+        digest: sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7
         pullPolicy: IfNotPresent
   board:
     provider: ""

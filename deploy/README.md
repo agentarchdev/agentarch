@@ -306,12 +306,16 @@ endpoint without the bundled Collector.
 | `networkPolicy.ipBlockExcept` | private/link-local CIDRs | Address ranges the proxy's internet egress policy must exclude (metadata, private, loopback, CGNAT). |
 | `networkPolicy.external.gateway` | empty | External gateway peer: `cidrs`, `namespaceSelector`, `podSelector`, `ports`. Required in production when no in-cluster gateway namespace is configured. |
 | `networkPolicy.external.collector` | empty | External collector peer; required in production when the bundled Collector is disabled. |
-| `networkPolicy.external.proxy` | empty | External proxy peer; required in production when external proxy is enabled. |
 
-NetworkPolicy cannot match DNS hostnames. For external endpoints, resolve the
-actual address ranges or target namespaces and set them under
-`networkPolicy.external.*`; when `ports` is empty the component's default port
-is used (`gatewayPort`, `collectorPorts`, `proxyPort`). The bundled proxy's own
+NetworkPolicy cannot match DNS hostnames. For external gateways and collectors,
+resolve the actual address ranges or target namespaces and set them under
+`networkPolicy.external.gateway` / `networkPolicy.external.collector`; when
+`ports` is empty the component default is used (`gatewayPort`, `collectorPorts`).
+The external egress proxy peer is configured in one place, `egressProxy.external`
+(`cidrs`, `namespaceSelector`, `podSelector`, `ports`, default port `3128`), and
+is rendered into the run policy when `egressProxy.external.enabled=true`.
+`networkPolicy.external.proxy` is accepted only as a legacy alias when
+`egressProxy.external` has no peer fields. The bundled proxy's own
 policy reaches only public 80/443, with private, link-local, loopback and CGNAT
 ranges excluded. `SandboxTemplate` uses `networkPolicyManagement: Unmanaged` so
 the controller cannot add a permissive policy beside the chart's.
@@ -371,7 +375,7 @@ raw-body, header and body-limit contract at their own edge.
 | `control-plane.podAnnotations` | `{}` | Pod annotations for API and worker. |
 | `extraEnv` / `control-plane.extraEnv` | `[]` | Additional env entries for API and worker (both lists merged). |
 | `extraVolumes` / `extraVolumeMounts` (also under `control-plane.*`) | `[]` | Additional volumes/mounts for API and worker (both lists merged). |
-| `control-plane.factory.sourceDir` | `""` | Factory source directory; empty uses `/factory/source` when git sync/sync Job is enabled and `/factory` is mounted there. |
+| `control-plane.factory.sourceDir` | `""` | Legacy in-process watcher directory. Leave empty when using `gitSync` or `syncJob`; if set, validation requires a single API replica and no separate worker because every control-plane process would publish. |
 | `control-plane.factory.syncInterval` | `30s` | `FACTORY_SYNC_INTERVAL`. |
 | `control-plane.factory.workspaces` | `[]` | Allowed factory workspace list (`FACTORY_WORKSPACES`); fail-closed publish allow-list. |
 | `control-plane.factory.allowedImageRegistries` | `[]` | `ALLOWED_IMAGE_REGISTRIES` allow-list; fail-closed. |
@@ -379,7 +383,7 @@ raw-body, header and body-limit contract at their own edge.
 | `control-plane.factory.policyMaxTimeoutSeconds` | `86400` | `POLICY_MAX_TIMEOUT_SECONDS`. |
 | `control-plane.factory.policyMaxBudgetUSD` | `50` | `POLICY_MAX_BUDGET_USD`. |
 | `control-plane.factory.git.repositories` | `{}` | Map of workspace = `owner/repo`, rendered sorted as `GIT_REPOSITORIES`. |
-| `control-plane.factory.gitSync.enabled` | `false` | Run git-sync as a sidecar in API and worker pods. |
+| `control-plane.factory.gitSync.enabled` | `false` | Render one dedicated `factory-sync` Deployment (`replicas: 1`, `strategy: Recreate`) running the control-plane watcher and git-sync sidecar. API/worker pods keep `FACTORY_SOURCE_DIR` empty and do not receive git credentials, so only one process publishes snapshots. |
 | `control-plane.factory.gitSync.image` | digest-pinned git-sync | `repository`, `tag`, `digest`, `pullPolicy`. |
 | `control-plane.factory.gitSync.repository` | `""` | Repository URL; required when gitSync or syncJob enabled. |
 | `control-plane.factory.gitSync.revision` | `""` | Revision/ref; required when gitSync or syncJob enabled. |
@@ -388,7 +392,7 @@ raw-body, header and body-limit contract at their own edge.
 | `control-plane.factory.gitSync.usernameKey` / `passwordKey` | `username` / `password` | HTTPS credentials keys (both required when Secret is set without SSH key). |
 | `control-plane.factory.gitSync.sshKey` | `""` | SSH private key Secret key; switches git-sync to SSH. |
 | `control-plane.factory.gitSync.knownHostsKey` / `sshKnownHosts` | `""` / `true` | Optional known_hosts key and mount toggle. |
-| `control-plane.factory.syncJob.enabled` | `false` | Render a one-shot `factoryctl sync` Job with a git-sync init container (alternative to sidecar for GitOps). |
+| `control-plane.factory.syncJob.enabled` | `false` | Render a one-shot `factoryctl sync` Job with a git-sync init container (alternative to `gitSync`, mutually exclusive, for GitOps). |
 | `control-plane.factory.syncJob.backoffLimit` / `activeDeadlineSeconds` | `2` / `600` | Sync Job retry/deadline. |
 | `control-plane.factory.syncJob.image` | digest-pinned factoryctl | Factoryctl image with digest required in production. |
 | `control-plane.board.provider` / `apiURL` | `""` / `https://api.github.com` | Board provider settings (`BOARD_PROVIDER`, `BOARD_API_URL`). |
@@ -481,7 +485,7 @@ Platform-owned images are digest-pinned in `values.yaml` /
 | Image | Reference / source |
 | --- | --- |
 | control-plane | `ghcr.io/agentarchdev/agentarch/control-plane` — built by `.github/workflows/control-plane-image.yml`; replace the example placeholder digest with the published digest |
-| factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd` — built by `publish-factoryctl.yml` |
+| factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7` (v0.3.1, built by `publish-factoryctl.yml` from `df13140`; `/migrate` embeds migrations 0001–0004) |
 | egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d` — built by `egress-proxy-image.yml` |
 | git-sync | `registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0` |
 | agent-sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3` |
@@ -551,11 +555,12 @@ prefer digests for production.
 
 ## Known limits and boundaries
 
-- The control-plane image is not yet published by this repository and the
-  production example uses a syntactically valid placeholder digest
-  (`sha256:0000...`). The `control-plane-image.yml` workflow builds the
-  multi-arch image on a `control-plane-v*` tag; replace the placeholder with
-  the digest it publishes before installing. No production install should be
+- The control-plane image publication workflow (`.github/workflows/control-plane-image.yml`)
+  builds and pushes the multi-arch image on a `control-plane-v*` tag or manual
+  dispatch, but no control-plane digest has been published yet. The production
+  example therefore uses a syntactically valid placeholder digest
+  (`sha256:0000...`) so it renders offline; replace it with the published digest
+  or your own registry build before installing. No production install should be
   attempted with the placeholder.
 - Bundled LiteLLM/PostgreSQL, Temporal, agentgateway/Gateway API, Tempo and the
   observability stack are dev/add-on profiles, not production SLO stores. Only

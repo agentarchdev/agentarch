@@ -6,23 +6,24 @@
 
 - marked `# DEV ONLY` in the file,
 - prefixed `local-dev`,
-- rendered into a Kubernetes `Secret` by the control-plane subchart when it is
-  enabled, and
+- rendered into a Kubernetes `Secret` by the chart's control-plane workload
+  when it is enabled, and
 - referenced from the Deployment with `secretKeyRef`, never inlined as an
   `env` value.
 
-The local profile disables the control-plane subchart, so
-`scripts/dev/bootstrap-secrets.sh` (called by `make telemetry-install`) writes
-the same literals into the `agentarch-control-plane` Secret by hand. Enabling the
-subchart renders them from `control-plane.devSecrets` instead.
+The local profile disables the control-plane workload (`control-plane.enabled=false`),
+so `scripts/dev/bootstrap-secrets.sh` (called by `make telemetry-install`)
+writes the same literals into the `agentarch-control-plane` Secret by hand.
+Enabling the control-plane workload renders them from the top-level
+`devSecrets` values instead.
 
 CI enforces the convention: the `guard` job fails if the `local-dev` marker
-appears anywhere outside `deploy/values-local.yaml`, the root design-document
-`values-local.yaml`, `scripts/dev/bootstrap-secrets.sh`, and `docs/`. The
-script is the local profile in shell form: it writes the same DEV ONLY
-literals into the cluster's Secrets because the local install disables the
-subchart that would render them, and it is never part of a shared-environment
-install.
+appears anywhere outside `deploy/values-local.yaml`, `scripts/dev/bootstrap-secrets.sh`,
+and `docs/` (which includes the archived illustrative values under
+`docs/design/illustrative-chart/`). The script is the local profile in shell
+form: it writes the same DEV ONLY literals into the cluster's Secrets because
+the local install disables the workload that would render them, and it is
+never part of a shared-environment install.
 
 These values are committed on purpose so a fresh clone can render a working local chart. They must never be used on a cluster that holds real data. Production values set `existingSecret` to a pre-created Secret and leave `devSecrets` empty.
 
@@ -72,10 +73,12 @@ link and issue-mapping tables. The runtime role has no `UPDATE` or `DELETE` on
 `MIGRATION_DATABASE_URL` (`migrationDatabaseUrl` Secret key) is the owner/admin
 URL. It is never mounted into the control plane container except as the
 migration hook's own environment: the Helm pre-install/pre-upgrade `migrate-job`
-runs `cmd/migrate --runtime-role agentarch_runtime` with it, applies the
-embedded schema migrations idempotently, and grants the runtime role its
-privileges. On a host process such as the acceptance, run the same command
-before starting the control plane:
+runs `/migrate --runtime-role agentarch_runtime` from the pinned
+`factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7`
+(v0.3.1, whose embedded migrations are `0001`–`0004` including
+`0004_runs_store.sql`), applies the schema migrations idempotently, and grants
+the runtime role its privileges. On a host process such as the acceptance, run
+the same command before starting the control plane:
 
 ```sh
 MIGRATION_DATABASE_URL="$OWNER_URL" go run ./cmd/migrate --runtime-role agentarch_runtime
@@ -187,10 +190,10 @@ are named `agentarch-board-<workspace_id>` in the platform namespace. The
 | `POLICY_MAX_TIMEOUT_SECONDS` | ConfigMap `POLICY_MAX_TIMEOUT_SECONDS` | Platform ceiling on a workspace's timeout maximum; default `86400`. |
 | `POLICY_MAX_BUDGET_USD` | ConfigMap `POLICY_MAX_BUDGET_USD` | Platform ceiling on a workspace's budget maximum; default `50`. |
 | `RUN_KEY_TTL` | ConfigMap `RUN_KEY_TTL` | Default `24h` execution window when a run sets no `timeout_seconds` and the workspace policy declares no default. The key's lifetime is `RUN_STARTUP_TIMEOUT` + the execution window + `4m` (a 3m create-and-scheduling margin plus 1m for the revoke), plus the workspace's approval window when its policy requires approval, because the key is minted before the pod exists (`internal/runs/lifetime.go`). |
-| `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `control-plane.runStartupTimeout`. |
+| `RUN_STARTUP_TIMEOUT` | ConfigMap `RUN_STARTUP_TIMEOUT` | Readiness budget for the Sandbox; default `15m`, chart key `runtime.runStartupTimeout`. |
 | `DATABASE_URL` | Secret key `databaseUrl` | Runtime-role Postgres URL for the durable run/key store, claims, issue mappings, pull-request links, and the decision ledger. Required; missing or unreachable fails startup fast. The run key value is stored in `run_keys` for revoke; protect database access and backups. |
 | `MIGRATION_DATABASE_URL` | Secret key `migrationDatabaseUrl` | Owner/admin Postgres URL used by `cmd/migrate` and the Helm pre-install/pre-upgrade hook, never by the serving control-plane process. |
-| `DATABASE_RUNTIME_ROLE` | ConfigMap/flag, default `agentarch_runtime` | Runtime role the migrator grants privileges to; chart key `control-plane.database.runtimeRole`. |
+| `DATABASE_RUNTIME_ROLE` | ConfigMap/flag, default `agentarch_runtime` | Runtime role the migrator grants privileges to; chart key `database.runtimeRole`. |
 | `AUTH_MODE` | ConfigMap/values, default `dev` outside production | `dev` or `oidc`. `AGENTARCH_ENV=production` requires `oidc`, refuses `dev`, and fails startup when missing. |
 | `OIDC_ISSUER` | ConfigMap/values | OIDC issuer URL, required for `AUTH_MODE=oidc`. Token `iss` and discovery `issuer` must match it exactly. Discovery is read from `<issuer>/.well-known/openid-configuration` unless `OIDC_JWKS_URL` is set. Must be `https` in production; validation errors never echo the value. |
 | `OIDC_AUDIENCE` | ConfigMap/values | Expected token audience, required for `AUTH_MODE=oidc`. Validation errors never echo the value. |
@@ -306,7 +309,7 @@ that ConfigMap, using chart defaults when the ConfigMap is absent.
 
 ## Local LiteLLM proxy
 
-`dev/compose.yaml` runs LiteLLM with Postgres. It reads `dev/.env.local` through compose `env_file`; that file is git-ignored and must define `OPENAI_COMPATIBLE_KEY`, `OPENAI_COMPATIBLE_URL`, `LITELLM_MASTER_KEY`, and `LITELLM_SALT_KEY` (see `dev/.env.example`). `LITELLM_MASTER_KEY` must match `control-plane.devSecrets.litellmMasterKey` in `deploy/values-local.yaml`.
+`dev/compose.yaml` runs LiteLLM with Postgres. It reads `dev/.env.local` through compose `env_file`; that file is git-ignored and must define `OPENAI_COMPATIBLE_KEY`, `OPENAI_COMPATIBLE_URL`, `LITELLM_MASTER_KEY`, and `LITELLM_SALT_KEY` (see `dev/.env.example`). `LITELLM_MASTER_KEY` must match `devSecrets.litellmMasterKey` in `deploy/values-local.yaml`.
 
 The lifecycle check reads the same file, prints the alias and key shape, and never prints the key value:
 
@@ -326,7 +329,7 @@ bash scripts/dev/key-lifecycle.sh
 
 Phase 1 keeps chart-managed Secrets for local development and a pre-created Secret for shared environments. As the platform moves toward production, adopt one of:
 
-1. **External Secrets Operator.** Sync a Vault (or cloud secret manager) path into a Kubernetes Secret named by `control-plane.existingSecret`. The chart does not change; only the `ExternalSecret` resource is added alongside it.
+1. **External Secrets Operator.** Sync a Vault (or cloud secret manager) path into the Kubernetes Secret named by top-level `existingSecret`. The chart does not change; only the `ExternalSecret` resource is added alongside it.
 2. **Vault Agent Injector.** Annotate the pod to render secrets into a memory volume and read them as files. This requires changing the Deployment to mount the volume, but keeps secrets out of the Kubernetes API.
 3. **Sealed Secrets or SOPS.** Encrypt the Secret manifest in Git and decrypt it in-cluster. This is the smallest change and suits a small team, but rotation remains manual.
 

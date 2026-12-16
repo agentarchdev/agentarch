@@ -142,6 +142,7 @@ expected_env = {
     "TEMPORAL_TLS_CA_FILE": "/etc/agentarch/temporal/ca.crt",
     "SANDBOX_NAMESPACE": "platform",
     "SANDBOX_TEMPLATE": "agent-run",
+    "FACTORY_SOURCE_DIR": "",
     "GIT_REPOSITORIES": "platform=acme/platform",
     "GITHUB_BOARD_LOGINS": "",
 }
@@ -155,8 +156,12 @@ assert "AGENTARCH_CLAIMS_PRIVATE_KEY" not in env_names(named("Deployment", "prod
 
 api = named("Deployment", "prod-control-plane")
 worker = named("Deployment", "prod-control-plane-worker")
+sync = named("Deployment", "prod-control-plane-factory-sync")
 assert api["spec"]["replicas"] == 2
 assert worker["spec"]["replicas"] == 2
+# Factory sync is a dedicated single-writer Deployment with Recreate strategy.
+assert sync["spec"]["replicas"] == 1, "factory-sync must be a single-replica writer"
+assert sync["spec"].get("strategy", {}).get("type") == "Recreate", "factory-sync must use Recreate to avoid overlapping writers"
 for d in (api, worker):
     pod = d["spec"]["template"]["spec"]
     assert "helm.sh/chart" not in d["spec"]["template"]["metadata"].get("labels", {}), "chart label in pod template"
@@ -165,14 +170,35 @@ for d in (api, worker):
     assert env["LITELLM_MASTER_KEY"]["valueFrom"]["secretKeyRef"]["key"] == "litellmMasterKey"
     assert env["TEMPORAL_API_KEY"]["valueFrom"]["secretKeyRef"]["key"] == "temporalApiKey"
     assert env["AGENTARCH_CLAIMS_PRIVATE_KEY_FILE"]["value"] == "/etc/agentarch/claims/claims-private-key.pem"
+    assert "FACTORY_SOURCE_DIR" not in env, f"{d['metadata']['name']} API/worker must not start the factory watcher"
     mounts = {m["name"]: m["mountPath"] for m in pod["containers"][0]["volumeMounts"]}
     assert mounts["claims-private-key"] == "/etc/agentarch/claims"
     assert mounts["temporal-tls"] == "/etc/agentarch/temporal"
+    assert "factory" not in mounts, f"{d['metadata']['name']} API/worker must not mount the factory source"
+    assert not any(c["name"] == "factory-git-sync" for c in pod["containers"]), f"{d['metadata']['name']} must not run a git-sync sidecar"
+    assert not any(v["name"] in ("factory", "factory-git-secret") for v in pod.get("volumes", [])), f"{d['metadata']['name']} must not mount factory credentials/source"
     probes = pod["containers"][0]
     assert probes["readinessProbe"]["httpGet"]["path"] == "/readyz"
     assert probes["livenessProbe"]["httpGet"]["path"] == "/healthz"
 assert {e["name"]: e.get("value") for e in api["spec"]["template"]["spec"]["containers"][0]["env"]}["WORKFLOW_WORKER"] == "false"
 assert {e["name"]: e.get("value") for e in worker["spec"]["template"]["spec"]["containers"][0]["env"]}["WORKFLOW_WORKER"] == "true"
+sync_pod = sync["spec"]["template"]["spec"]
+sync_container = sync_pod["containers"][0]
+sync_env = {e["name"]: e for e in sync_container["env"]}
+assert sync_env["FACTORY_SOURCE_DIR"]["value"] == "/factory/source"
+assert sync_env["WORKFLOW_WORKER"]["value"] == "false"
+assert {m["name"]: m["mountPath"] for m in sync_container["volumeMounts"]}["factory"] == "/factory/source"
+sync_sidecar = [c for c in sync_pod["containers"] if c["name"] == "factory-git-sync"]
+assert len(sync_sidecar) == 1 and "@sha256:" in sync_sidecar[0]["image"], "factory-sync Deployment lacks the git-sync sidecar"
+assert any(v["name"] == "factory-git-secret" for v in sync_pod.get("volumes", [])), "factory-sync Deployment lacks git credentials"
+# Across the whole render only the single sync pod carries the git-sync sidecar.
+sync_writers = []
+for d in docs:
+    if d.get("kind") in ("Deployment", "StatefulSet", "Job"):
+        pod_spec = d.get("spec", {}).get("template", {}).get("spec", {})
+        if any(c.get("name") == "factory-git-sync" for c in pod_spec.get("containers", []) + pod_spec.get("initContainers", []) or []):
+            sync_writers.append(d["metadata"]["name"])
+assert sync_writers == ["prod-control-plane-factory-sync"], f"expected one factory sync writer, got {sync_writers}"
 # Worker pods are not selected by the API Service.
 svc = named("Service", "prod-control-plane")
 assert svc["spec"]["selector"].get("app.kubernetes.io/component") == "api"
@@ -234,13 +260,9 @@ named("Role", "prod-run-runtime")
 migrate = named("Job", "prod-control-plane-migrate")
 assert migrate["metadata"]["annotations"]["helm.sh/hook"] == "pre-install,pre-upgrade"
 migrate_container = migrate["spec"]["template"]["spec"]["containers"][0]
-assert "@sha256:" in migrate_container["image"]
+assert migrate_container["image"].endswith("@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"), f"migrate image is not the verified v0.3.1 digest with migrations 0001-0004: {migrate_container['image']}"
 assert migrate_container["env"][0]["name"] == "MIGRATION_DATABASE_URL"
 assert migrate_container["env"][0]["valueFrom"]["secretKeyRef"]["key"] == "migrationDatabaseUrl"
-assert any(c["name"] == "factory-git-sync" for c in api["spec"]["template"]["spec"]["containers"])
-git_sync = [c for c in api["spec"]["template"]["spec"]["containers"] if c["name"] == "factory-git-sync"][0]
-assert "@sha256:" in git_sync["image"]
-assert any(vol["name"] == "factory-git-secret" for vol in api["spec"]["template"]["spec"]["volumes"])
 
 # Ingress/TLS: webhook paths and API on the http port only; metrics not routed.
 ingress = [d for d in docs if d.get("kind") == "Ingress"][0]
@@ -271,6 +293,41 @@ assert not any("agent-sandbox" in str(d.get("metadata", {}).get("name", "")) for
 assert any(d.get("kind") == "SandboxTemplate" for d in docs), "SandboxTemplate should remain independent of the controller toggle"
 PY
 pass "agent-sandbox controller and CRDs can be disabled"
+
+# The one-shot syncJob is the mutually exclusive alternative to gitSync and
+# also runs outside the API/worker pods with no watcher env on them.
+render "$tmp/syncjob.yaml" prod deploy -n platform -f "$prod" \
+  --set control-plane.factory.gitSync.enabled=false \
+  --set control-plane.factory.syncJob.enabled=true
+python3 - "$tmp/syncjob.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+assert not any(d.get("kind") == "Deployment" and d["metadata"]["name"] == "prod-control-plane-factory-sync" for d in docs), "gitSync sync Deployment rendered while disabled"
+job = next(d for d in docs if d.get("kind") == "Job" and d["metadata"]["name"] == "prod-control-plane-factory-sync")
+pod = job["spec"]["template"]["spec"]
+factoryctl = [c for c in pod.get("containers", []) if c.get("name") == "factory-sync"]
+assert len(factoryctl) == 1
+assert factoryctl[0]["image"].endswith("@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"), f"syncJob factoryctl image is stale: {factoryctl[0]['image']}"
+assert any(c.get("name") == "factory-git-sync" for c in pod.get("initContainers", [])), "syncJob lacks git-sync init container"
+assert any(v["name"] == "factory-git-secret" for v in pod.get("volumes", [])), "syncJob lacks git credentials"
+cm = next(d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "prod-control-plane")
+assert cm["data"]["FACTORY_SOURCE_DIR"] == "", "syncJob must not set FACTORY_SOURCE_DIR on API/worker pods"
+for name in ("prod-control-plane", "prod-control-plane-worker"):
+    dep = next(d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == name)
+    dep_pod = dep["spec"]["template"]["spec"]
+    env_names = {e["name"] for e in dep_pod["containers"][0].get("env", [])}
+    assert "FACTORY_SOURCE_DIR" not in env_names
+    assert not any(c.get("name") == "factory-git-sync" for c in dep_pod.get("containers", []))
+    assert not any(v["name"] in ("factory", "factory-git-secret") for v in dep_pod.get("volumes", []))
+writers = []
+for d in docs:
+    if d.get("kind") in ("Deployment", "StatefulSet", "Job"):
+        ps = d.get("spec", {}).get("template", {}).get("spec", {})
+        if any(c.get("name") == "factory-git-sync" for c in ps.get("containers", []) + ps.get("initContainers", []) or []):
+            writers.append(d["metadata"]["name"])
+assert writers == ["prod-control-plane-factory-sync"], f"syncJob should be the only sync writer, got {writers}"
+PY
+pass "factory syncJob is the single one-shot writer"
 
 # Extra env/volumes/mounts are accepted both at the top level and under
 # control-plane, and apply to both API and worker Deployments.
@@ -358,8 +415,8 @@ render "$tmp/registry.yaml" demo deploy -n team -f "$prod" \
   --set egressProxy.enabled=false \
   --set egressProxy.external.enabled=true \
   --set egressProxy.external.url=http://proxy.example.com:3128 \
-  --set-json 'networkPolicy.external.proxy.cidrs=["198.51.100.0/24"]' \
-  --set-json 'networkPolicy.external.proxy.ports=[3128]'
+  --set egressProxy.external.cidrs[0]=198.51.100.0/24 \
+  --set egressProxy.external.ports[0]=3128
 
 python3 - "$tmp/registry.yaml" <<'PY'
 import sys, yaml
@@ -369,10 +426,11 @@ def named(kind, name):
 prefix = "registry.example.com/mirror/agentarch/"
 api = named("Deployment", "demo-control-plane")
 worker = named("Deployment", "demo-control-plane-worker")
+sync = named("Deployment", "demo-control-plane-factory-sync")
 migrate = named("Job", "demo-control-plane-migrate")
 proxy = named("Deployment", "demo-egress-proxy") if any(d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "demo-egress-proxy" for d in docs) else None
 sandbox = named("SandboxTemplate", "agent-run")
-for doc in (api, worker, migrate):
+for doc in (api, worker, sync, migrate):
     pod = doc["spec"]["template"]["spec"]
     for c in pod["containers"] + pod.get("initContainers", []):
         assert c["image"].startswith(prefix), f"{doc['metadata']['name']}/{c['name']} image {c['image']} is not mirrored"
@@ -389,14 +447,87 @@ sandbox_pod = sandbox["spec"]["podTemplate"]["spec"]
 assert sandbox_pod["containers"][0]["image"].startswith(prefix)
 assert sandbox_pod.get("imagePullSecrets") == [{"name": "registry-creds"}]
 cm = named("ConfigMap", "demo-control-plane")
-assert cm["data"]["SANDBOX_INIT_IMAGE"].startswith(prefix)
+assert cm["data"]["SANDBOX_INIT_IMAGE"] == prefix + "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 assert cm["data"]["EGRESS_PROXY_URL"] == "http://proxy.example.com:3128"
 run_np = named("NetworkPolicy", "demo-agent-run")
 assert not any(d.get("kind") == "NetworkPolicy" and d.get("metadata", {}).get("name") == "demo-egress-proxy" for d in docs)
 rules = run_np["spec"]["egress"]
-assert any(peer.get("ipBlock", {}).get("cidr") == "198.51.100.0/24" for rule in rules for peer in rule.get("to", []))
+proxy_rules = [rule for rule in rules if any(peer.get("ipBlock", {}).get("cidr") == "198.51.100.0/24" for peer in rule.get("to", []))]
+assert proxy_rules, "egressProxy.external.cidrs did not render a NetworkPolicy rule"
+assert proxy_rules[0]["ports"] == [{"protocol": "TCP", "port": 3128}], f"unexpected external proxy ports: {proxy_rules[0]['ports']}"
 PY
 pass "registry mirror/pull secrets and external egress proxy"
+
+# The external proxy NetworkPolicy peer comes from egressProxy.external and
+# falls back to port 3128 when ports is omitted.
+render "$tmp/extproxy-default.yaml" prod deploy -n platform -f "$prod" \
+  --set egressProxy.enabled=false \
+  --set egressProxy.external.enabled=true \
+  --set egressProxy.external.url=http://proxy.example.com:3128 \
+  --set egressProxy.external.cidrs[0]=198.51.100.0/24
+python3 - "$tmp/extproxy-default.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+np = next(d for d in docs if d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == "prod-agent-run")
+proxy_rules = [rule for rule in np["spec"]["egress"] if any(peer.get("ipBlock", {}).get("cidr") == "198.51.100.0/24" for peer in rule.get("to", []))]
+assert proxy_rules, "external proxy rule missing"
+assert proxy_rules[0]["ports"] == [{"protocol": "TCP", "port": 3128}], f"default external proxy port is not 3128: {proxy_rules[0]['ports']}"
+PY
+pass "external proxy default port 3128"
+
+# sandbox.initImage rewriting: repository + tag + digest survives registry and
+# prefix mirroring in every form, and malformed references fail fast.
+init_digest="sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+for form in tag_digest digest_only; do
+  if [ "$form" = tag_digest ]; then init_value="busybox:1.36@$init_digest"; else init_value="busybox@$init_digest"; fi
+  render "$tmp/init-$form.yaml" prod deploy -n platform -f "$prod" \
+    --set images.registry=registry.example.com \
+    --set images.prefix=mirror/agentarch \
+    --set "sandbox.initImage=$init_value"
+  python3 - "$tmp/init-$form.yaml" "$form" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+cm = next(d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "prod-control-plane")
+want = "registry.example.com/mirror/agentarch/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+assert cm["data"]["SANDBOX_INIT_IMAGE"] == want, f"{sys.argv[2]}: got {cm['data']['SANDBOX_INIT_IMAGE']!r}, want {want!r}"
+PY
+done
+pass "sandbox.initImage registry+prefix with tag+digest and digest-only"
+
+render "$tmp/init-registry-only.yaml" prod deploy -n platform -f "$prod" \
+  --set images.registry=registry.example.com \
+  --set "sandbox.initImage=busybox@$init_digest"
+render "$tmp/init-prefix-only.yaml" prod deploy -n platform -f "$prod" \
+  --set images.prefix=mirror/agentarch \
+  --set "sandbox.initImage=busybox@$init_digest"
+render "$tmp/init-full-ref.yaml" prod deploy -n platform -f "$prod" \
+  --set images.registry=registry.example.com \
+  --set images.prefix=mirror/agentarch \
+  --set "sandbox.initImage=ghcr.io/library/busybox:1.36@$init_digest"
+python3 - "$tmp/init-registry-only.yaml" "$tmp/init-prefix-only.yaml" "$tmp/init-full-ref.yaml" <<'PY'
+import sys, yaml
+def init_image(path):
+    docs = [d for d in yaml.safe_load_all(open(path)) if isinstance(d, dict)]
+    return next(d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "prod-control-plane")["data"]["SANDBOX_INIT_IMAGE"]
+digest = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+assert init_image(sys.argv[1]) == f"registry.example.com/busybox@{digest}", init_image(sys.argv[1])
+assert init_image(sys.argv[2]) == f"mirror/agentarch/busybox@{digest}", init_image(sys.argv[2])
+assert init_image(sys.argv[3]) == f"registry.example.com/mirror/agentarch/library/busybox@{digest}", init_image(sys.argv[3])
+PY
+pass "sandbox.initImage registry-only, prefix-only and full-reference forms"
+
+render "$tmp/init-tag-local.yaml" agentarch deploy -n control-plane -f "$local" \
+  --set control-plane.enabled=true \
+  --set images.registry=registry.example.com \
+  --set images.prefix=mirror/agentarch \
+  --set sandbox.initImage=busybox:1.36
+python3 - "$tmp/init-tag-local.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+cm = next(d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "agentarch-control-plane")
+assert cm["data"]["SANDBOX_INIT_IMAGE"] == "registry.example.com/mirror/agentarch/busybox:1.36", cm["data"]["SANDBOX_INIT_IMAGE"]
+PY
+pass "sandbox.initImage tag-only with registry+prefix in local profile"
 
 for mode in helm argocd flux; do
   render "$tmp/hook-$mode.yaml" agentarch deploy -n agentarch -f "$prod" --set database.migrate.hookMode="$mode"
@@ -460,5 +591,14 @@ expect_fail "missing gateway NetworkPolicy destination" --set networkPolicy.gate
 expect_fail "bundled and external egress proxy" --set egressProxy.external.enabled=true
 expect_fail "Temporal mTLS without CA" --set temporal.tls.mtls=true --set temporal.tls.caKey=
 expect_fail "factory sync Job without repository" --set control-plane.factory.gitSync.enabled=false --set control-plane.factory.syncJob.enabled=true --set control-plane.factory.gitSync.repository=
+expect_fail "factory gitSync and syncJob together" --set control-plane.factory.syncJob.enabled=true
+expect_fail "multi-replica legacy factory.sourceDir" --set control-plane.factory.gitSync.enabled=false --set control-plane.factory.sourceDir=/factory/source
+expect_fail "legacy factory.sourceDir with separate worker" --set control-plane.factory.gitSync.enabled=false --set control-plane.factory.sourceDir=/factory/source --set control-plane.replicaCount=1 --set control-plane.worker.enabled=true
+expect_fail "external egress proxy without NetworkPolicy peers" --set egressProxy.enabled=false --set egressProxy.external.enabled=true --set egressProxy.external.url=http://proxy.example.com:3128
+expect_fail "external proxy peers with external proxy disabled" --set egressProxy.external.cidrs[0]=198.51.100.0/24
+expect_fail "duplicate external proxy peer locations" --set egressProxy.enabled=false --set egressProxy.external.enabled=true --set egressProxy.external.url=http://proxy.example.com:3128 --set egressProxy.external.cidrs[0]=198.51.100.0/24 --set networkPolicy.external.proxy.cidrs[0]=198.51.100.0/24
+expect_fail "sandbox.initImage malformed tag and digest" --set 'sandbox.initImage=busybox:1.36:2@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662'
+expect_fail "sandbox.initImage without repository" --set 'sandbox.initImage=@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662'
+expect_fail "sandbox.initImage malformed digest" --set 'sandbox.initImage=busybox@sha256:xyz'
 
 echo "chart-render-matrix: all checks passed"

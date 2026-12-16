@@ -156,10 +156,15 @@ in the same `DATABASE_URL` database as the claim and decision stores:
 
 Existing migrations and data are untouched. Run `cmd/migrate --runtime-role
 <role>` (or the chart migrate hook) before rolling the new control-plane
-image. `GrantRuntime` now grants the runtime role `SELECT, INSERT, UPDATE,
-DELETE` on the four run-store tables; claim-table grants and the append-only
-`decisions` grants are unchanged. The serving control plane never runs
-migrations itself.
+image. The chart's pre-install/pre-upgrade hook pins
+`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7`
+(v0.3.1, built from `df13140`); its `/migrate` embeds migrations `0001`–`0004`,
+including `0004_runs_store.sql`, and applies them idempotently before granting
+the runtime role. If you run the migration yourself, use that image or build
+`cmd/migrate` from a commit that contains `0004_runs_store.sql`. `GrantRuntime`
+now grants the runtime role `SELECT, INSERT, UPDATE, DELETE` on the four
+run-store tables; claim-table grants and the append-only `decisions` grants are
+unchanged. The serving control plane never runs migrations itself.
 
 ### Schema and behavior notes
 

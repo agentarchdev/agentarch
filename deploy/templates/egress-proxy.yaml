@@ -12,7 +12,7 @@ path except through the proxy's host check.
 
 Set egressProxy.enabled=false and egressProxy.external.enabled=true to use an
 operator-run CONNECT proxy instead; then this proxy's objects are not rendered
-and the run NetworkPolicy uses networkPolicy.external.proxy.
+and the run NetworkPolicy uses the egressProxy.external peer fields.
 */ -}}
 {{- $proxy := .Values.egressProxy | default dict }}
 {{- if $proxy.enabled }}

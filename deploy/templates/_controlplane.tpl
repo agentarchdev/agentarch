@@ -139,29 +139,6 @@ Shared pieces for the control-plane API and worker Deployments.
 - name: factory
   emptyDir: {}
 {{- end }}
-{{- $cp := (index .Values "control-plane") | default dict }}
-{{- $factory := $cp.factory | default dict }}
-{{- $gitSync := $factory.gitSync | default dict }}
-{{- if and $gitSync.enabled $gitSync.existingSecret }}
-- name: factory-git-secret
-  secret:
-    secretName: {{ $gitSync.existingSecret | quote }}
-    items:
-      {{- if $gitSync.sshKey }}
-      - key: {{ $gitSync.sshKey | quote }}
-        path: ssh
-        mode: 0400
-      {{- if and $gitSync.sshKnownHosts $gitSync.knownHostsKey }}
-      - key: {{ $gitSync.knownHostsKey | quote }}
-        path: known_hosts
-        mode: 0400
-      {{- end }}
-      {{- else }}
-      - key: {{ $gitSync.passwordKey | default "password" | quote }}
-        path: password
-        mode: 0400
-      {{- end }}
-{{- end }}
 {{- end }}
 
 {{- define "agentarch.factoryUsesGitSource" -}}

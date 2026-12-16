@@ -314,8 +314,7 @@
           "type": "object",
           "properties": {
             "gateway": { "$ref": "#/definitions/networkPolicyDestination" },
-            "collector": { "$ref": "#/definitions/networkPolicyDestination" },
-            "proxy": { "$ref": "#/definitions/networkPolicyDestination" }
+            "collector": { "$ref": "#/definitions/networkPolicyDestination" }
           }
         }
       }

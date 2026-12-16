@@ -2,11 +2,9 @@
 {{- $cp := (index .Values "control-plane") | default dict }}
 {{- $worker := $cp.worker | default dict }}
 {{- if $worker.enabled }}
-{{- $factory := $cp.factory | default dict }}
-{{- $gitSync := $factory.gitSync | default dict }}
 {{- $tls := .Values.temporal.tls | default dict }}
 {{- $sourceDir := include "agentarch.factorySourceDir" . }}
-{{- $hasVolumes := or .Values.extraVolumes $cp.extraVolumes .Values.caBundle.enabled $sourceDir (eq (.Values.environment | default "") "production") (and $tls.enabled (or (and (not $tls.systemRoots) $tls.caKey) $tls.mtls)) (and $gitSync.enabled $gitSync.existingSecret) }}
+{{- $hasVolumes := or .Values.extraVolumes $cp.extraVolumes .Values.caBundle.enabled $sourceDir (eq (.Values.environment | default "") "production") (and $tls.enabled (or (and (not $tls.systemRoots) $tls.caKey) $tls.mtls)) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -82,19 +80,6 @@ spec:
           {{- include "agentarch.probes" . | nindent 10 }}
           resources:
             {{- toYaml (($worker.resources | default dict) | default $cp.resources | default dict) | nindent 12 }}
-        {{- if $gitSync.enabled }}
-        - name: factory-git-sync
-          image: {{ include "agentarch.gitSyncImage" . | quote }}
-          imagePullPolicy: {{ ($gitSync.image | default dict).pullPolicy | default "IfNotPresent" }}
-          args:
-            {{- include "agentarch.gitSyncArgs" . | nindent 12 }}
-          env:
-            {{- include "agentarch.gitSyncEnv" . | nindent 12 }}
-          securityContext:
-            {{- include "agentarch.containerSecurity" . | nindent 12 }}
-          volumeMounts:
-            {{- include "agentarch.gitSyncMounts" . | nindent 12 }}
-        {{- end }}
       {{- if $hasVolumes }}
       volumes:
         {{- include "agentarch.controlPlaneVolumes" . | nindent 8 }}

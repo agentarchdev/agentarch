@@ -515,7 +515,7 @@ jobs:
     uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7
 ```
 
 **A private platform repository** uses the workflow's source fallback
@@ -811,7 +811,6 @@ Or with the chart:
 ```yaml
 control-plane:
   factory:
-    sourceDir: /factory/source
     syncInterval: 30s
     workspaces:
       - ws-acceptance
@@ -830,8 +829,12 @@ control-plane:
       period: 30s
 ```
 
-With `gitSync.enabled`, the sidecar writes `/factory/source`; the control
-plane's watcher publishes it. `gitSync.image` defaults to
+With `gitSync.enabled`, the chart renders one dedicated single-replica
+`factory-sync` Deployment (`strategy: Recreate`) whose git-sync sidecar writes
+`/factory/source` and whose watcher publishes it. Leave `factory.sourceDir`
+empty: it is only the legacy in-process watch path and is rejected together
+with `gitSync` or `syncJob`. The API and worker pods get no source mount or git
+credentials. `gitSync.image` defaults to
 `registry.k8s.io/git-sync/git-sync:v4.4.0`. That version keeps the repository
 at `/factory/.git`, checks the ref out into `.worktrees/<commit>`, and makes
 `/factory/source` a symlink to it; the sync reads the commit from that

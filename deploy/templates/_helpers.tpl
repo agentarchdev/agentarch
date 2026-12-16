@@ -121,41 +121,33 @@ images.prefix is inserted after the registry.
 
 {{- define "agentarch.image.ref" -}}
 {{- $root := .root -}}
-{{- $ref := .ref -}}
-{{- $parts := splitList "@" $ref -}}
-{{- $base := index $parts 0 -}}
-{{- $suffix := "" -}}
-{{- if gt (len $parts) 1 -}}
-{{- $suffix = printf "@%s" (index $parts 1) -}}
+{{- $ref := toString .ref -}}
+{{- $digestParts := splitList "@" $ref -}}
+{{- $base := index $digestParts 0 -}}
+{{- $digest := "" -}}
+{{- if gt (len $digestParts) 1 -}}
+{{- $digest = index $digestParts 1 -}}
 {{- end -}}
-{{- $images := $root.Values.images | default dict -}}
-{{- $registry := $images.registry | default "" -}}
-{{- $prefix := $images.prefix | default "" -}}
-{{- if $registry -}}
-{{- $pathParts := splitList "/" $base -}}
-{{- $first := index $pathParts 0 -}}
-{{- if or (contains "." $first) (contains ":" $first) (eq $first "localhost") -}}
-{{- $rest := join "/" (rest $pathParts) -}}
-{{- $base = printf "%s/%s" $registry $rest -}}
+{{- /* A tag is only present in the last path segment, so a registry port
+(registry.example.com:5000/name) is not mistaken for a tag. */ -}}
+{{- $segments := splitList "/" $base -}}
+{{- $lastSegment := index $segments (sub (len $segments) 1) -}}
+{{- $repository := $base -}}
+{{- $tag := "" -}}
+{{- if contains ":" $lastSegment -}}
+{{- $tagParts := splitList ":" $lastSegment -}}
+{{- $tag = join ":" (rest $tagParts) -}}
+{{- $repository = trimSuffix (printf ":%s" $tag) $base -}}
+{{- end -}}
+{{- $rewritten := include "agentarch.image.repository" (dict "root" $root "repository" $repository) -}}
+{{- /* A digest takes precedence over a tag, matching agentarch.image. */ -}}
+{{- if $digest -}}
+{{- printf "%s@%s" $rewritten $digest -}}
+{{- else if $tag -}}
+{{- printf "%s:%s" $rewritten $tag -}}
 {{- else -}}
-{{- $base = printf "%s/%s" $registry $base -}}
+{{- $rewritten -}}
 {{- end -}}
-{{- end -}}
-{{- if $prefix -}}
-{{- $pathParts := splitList "/" $base -}}
-{{- $first := index $pathParts 0 -}}
-{{- if or (contains "." $first) (contains ":" $first) (eq $first "localhost") -}}
-{{- $rest := join "/" (rest $pathParts) -}}
-{{- if not (hasPrefix (printf "%s/" $prefix) $rest) -}}
-{{- $base = printf "%s/%s/%s" $first $prefix $rest -}}
-{{- end -}}
-{{- else -}}
-{{- if not (hasPrefix (printf "%s/" $prefix) $base) -}}
-{{- $base = printf "%s/%s" $prefix $base -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
-{{- printf "%s%s" $base $suffix -}}
 {{- end }}
 
 {{- define "agentarch.imagePullSecrets" -}}
@@ -443,16 +435,15 @@ explicit here so templates do not repeat environment comparisons.
 {{- $gateway.runURL | default $gateway.url | default "" -}}
 {{- end }}
 
+{{- /*
+The legacy in-process watcher source directory. Factory git sync no longer
+sets this implicitly on API/worker pods: it runs in the dedicated
+single-replica factory-sync Deployment so only one process publishes snapshots.
+*/ -}}
 {{- define "agentarch.factorySourceDir" -}}
 {{- $cp := (index .Values "control-plane") | default dict -}}
 {{- $factory := $cp.factory | default dict -}}
-{{- $gitSync := $factory.gitSync | default dict -}}
-{{- $syncJob := $factory.syncJob | default dict -}}
-{{- $source := $factory.sourceDir | default "" -}}
-{{- if or $gitSync.enabled $syncJob.enabled -}}
-{{- $source = $source | default "/factory/source" -}}
-{{- end -}}
-{{- $source -}}
+{{- $factory.sourceDir | default "" -}}
 {{- end }}
 
 {{- define "agentarch.workflowWorkerApi" -}}

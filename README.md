@@ -207,13 +207,19 @@ Upgrading an existing install or runtime image from the old name? The
 
 **Chart and tooling**
 
-- `deploy/` is the runnable umbrella chart. It vendors agent-sandbox and pulls
-  agentgateway, LiteLLM, Temporal, Tempo, and the OpenTelemetry Collector.
-  `deploy/values-local.yaml` is the local profile. Gateway API and agentgateway
-  CRDs are installed separately by `make telemetry-prereqs`.
-- The control-plane subchart exists, but this repository publishes no
-  control-plane image. The local profile disables it and runs the control plane
-  as a host process instead.
+- `deploy/` is the single runnable `agentarch` chart. Its production defaults
+  are external-only and fail fast; `deploy/values-local.yaml` is the local
+  development/acceptance profile and `deploy/values-production.example.yaml` is
+  the documented production example. It vendors the agent-sandbox controller
+  and CRDs, and pulls agentgateway, LiteLLM, Temporal, Tempo, and the
+  OpenTelemetry Collector only for explicit dev/add-on profiles. Gateway API
+  and agentgateway CRDs are installed separately by `make telemetry-prereqs`.
+- The control-plane API and worker are parent-chart workloads. The
+  `control-plane-image.yml` workflow builds and publishes the multi-arch
+  control-plane image on `control-plane-v*` tags or manual dispatch; the
+  production example carries a placeholder digest until a published digest is
+  pinned. The local profile disables the control-plane workload
+  (`control-plane.enabled=false`) and runs the control plane as a host process.
 - `cmd/meta-agent` is a liveness and version stub. The meta-agent
   self-improvement loop described in the root design documents is design, not
   implementation; the shipped lesson loop is separate and described above.
@@ -222,12 +228,13 @@ Upgrading an existing install or runtime image from the old name? The
 
 **Design only**
 
-The root-level `*_*.md`, `Chart.yaml`, and `values-local.yaml` describe the
-target platform. They name components such as Keycloak, Paperclip, Kueue, KEDA,
-Willow, kagent, Promptfoo, and ArgoCD. Those components are not deployed by
-`deploy/` and are not exercised by `make verify` or `make acceptance`. The root
-`values-local.yaml` is target design, not the profile the Makefile installs;
-that profile is `deploy/values-local.yaml`.
+The root-level `*_*.md` describe the target platform. They name components such
+as Keycloak, Paperclip, Kueue, KEDA, Willow, kagent, Promptfoo, and ArgoCD.
+Those components are not deployed by `deploy/` and are not exercised by
+`make verify` or `make acceptance`. The former root `Chart.yaml` and
+`values-local.yaml` are archived as non-installable examples under
+[docs/design/illustrative-chart](docs/design/illustrative-chart/README.md);
+the local profile the Makefile installs is `deploy/values-local.yaml`.
 
 Board ingress, the squad card workflow (including durable card claims and
 fencing), the question/answer loop, the decision ledger, workspace member
@@ -255,17 +262,18 @@ and exercised by check 25 against the live cluster.
 │                                    # factory, cardclaim, ledger, postgres,
 │                                    # principal, members, metrics
 ├── runtimes/verify/                 # Verify runner Dockerfile and Go entrypoint
-├── deploy/                          # Runnable umbrella chart and local values
-│   ├── charts/control-plane/        # Control-plane subchart
-│   └── values-local.yaml            # Profile used by the local install
+├── deploy/                          # Single runnable chart
+│   ├── charts/agent-sandbox/        # CRD-only dependency (4 CRDs)
+│   ├── templates/                   # Parent control-plane, runtime, policies
+│   ├── values-local.yaml            # Profile used by the local install
+│   └── values-production.example.yaml
 ├── dev/                             # Compose LiteLLM and .env.example
 ├── docs/                            # Run API, dev environment, secrets, board
+│   └── design/illustrative-chart/   # Archived root Chart/values examples
 ├── factory/                         # Team-owned agent definitions and catalogue
-├── scripts/                         # Acceptance, OpenAPI check, dev helpers
+├── scripts/                         # Acceptance, render matrix, OpenAPI checks
 ├── ledger/                          # Local evidence records (not committed)
 ├── Makefile
-├── Chart.yaml                       # Target design, not the runnable chart
-├── values-local.yaml                # Target design, not the runnable profile
 └── *_*.md                           # Target design documents
 ```
 
@@ -290,8 +298,9 @@ and exercised by check 25 against the live cluster.
 ## Run it locally
 
 The local flow installs the telemetry stack, LiteLLM, Temporal, and the
-agent-sandbox runtime into Colima's k3s cluster. The control-plane subchart
-stays disabled because no image is published.
+agent-sandbox runtime into Colima's k3s cluster. The control-plane workload
+stays disabled in the local profile because `make acceptance` runs the host
+process instead.
 
 ```sh
 make dev-up
@@ -319,8 +328,8 @@ existing cluster, run the script directly:
 bash scripts/dev/bootstrap-secrets.sh
 ```
 
-The chart's control-plane subchart is disabled by `deploy/values-local.yaml`,
-and no control-plane image is published. `make acceptance` is the maintained
+The chart's control-plane workload is disabled by `deploy/values-local.yaml`
+(`control-plane.enabled=false`). `make acceptance` is the maintained
 way to run the control plane locally: it builds `cmd/control-plane` and starts
 it on `:18080` with the in-cluster LiteLLM, Temporal, Tempo, and Postgres
 port-forwarded after running `cmd/migrate`. For a manual process, build
@@ -423,7 +432,12 @@ make verify
 - YAML parsing and the contract invariants in `scripts/check_openapi.py`
 - team definition validation (`factoryctl validate --source factory`, the
   `make factory-validate` target)
-- `helm lint deploy` and `helm template agentarch deploy`
+- chart lint, render matrix and egress checks using the documented profiles:
+  `helm lint deploy -f deploy/values-production.example.yaml`,
+  `helm lint deploy -f deploy/values-local.yaml`, and
+  `./scripts/chart-render-matrix.sh` (`make chart-render-matrix`). Bare
+  `helm template agentarch deploy` intentionally fails fast because production
+  defaults require an existing Secret and external endpoints.
 
 The first `helm` step may resolve the dependencies under `deploy/charts`; it
 does not contact a cluster.
@@ -505,8 +519,9 @@ make build          # go build ./...
 make test           # go test ./...
 make lint           # gofmt check and go vet
 make openapi        # contract parse and invariants
-make helm-lint      # helm lint deploy
-make helm-template  # helm template agentarch deploy
+make helm-lint      # helm lint deploy -f values-production.example.yaml and -f values-local.yaml
+make helm-template  # render both documented profiles and assert the contract
+make chart-render-matrix  # production/local/override/fail-fast render checks
 make observability-verify     # observability chart lint, render, dashboards, RBAC, redaction
 make observability-log-check  # needs the observability release: fixture key through Loki
 make dev-litellm-logs         # tail the compose LiteLLM proxy logs
@@ -542,5 +557,5 @@ These documents describe the wider platform. They are not the runnable chart.
 - [Virtual keys, OTel schema, and analytics specification](virtual_keys_otel_schema_analytics_specification.md)
 - [Meta-agent evaluation and upgrade handoff specification](meta_agent_evaluation_upgrade_handoff_specification.md)
 - [Implementation guide for coding agents](agent_implementation_guide.md)
-- [Target umbrella chart](Chart.yaml)
-- [Target local values](values-local.yaml)
+- [Archived illustrative chart](docs/design/illustrative-chart/Chart.yaml.example)
+- [Archived illustrative values](docs/design/illustrative-chart/values-local.yaml.example)

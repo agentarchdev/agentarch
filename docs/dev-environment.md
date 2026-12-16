@@ -3,7 +3,7 @@
 AgentArch development runs on a single-node k3s cluster inside Colima.
 `make telemetry-prereqs` and `make telemetry-install` install the platform
 stack; `make acceptance` starts a host control plane on `:18080` and proves the
-run API slice end to end. The control-plane subchart stays disabled locally
+run API slice end to end. The control-plane workload stays disabled locally
 (`control-plane.enabled=false`); the host process is the accepted local path.
 
 ## Prerequisites
@@ -79,7 +79,7 @@ Agent Substrate requires Kubernetes 1.37+.
 | OpenTelemetry Collector | `deployment/agentarch-otel-collector` | Scrubs `sk-` values and exports traces to Tempo. |
 | Cluster prerequisites | Gateway API and agentgateway CRDs | Installed by `make telemetry-prereqs`; not part of the umbrella. |
 
-The control-plane subchart is intentionally disabled in `deploy/values-local.yaml`.
+The control-plane workload is intentionally disabled in `deploy/values-local.yaml`.
 `make acceptance` builds and runs the control plane on the host instead.
 Local development talks to the in-cluster Temporal frontend in plaintext
 (`TEMPORAL_TLS=false`). External deployments enable `TEMPORAL_TLS` with
@@ -130,6 +130,14 @@ The chart still renders as:
 
 ```sh
 helm template agentarch deploy -f deploy/values-local.yaml
+```
+
+Production validation uses the documented production example rather than bare
+defaults, which fail fast until an existing Secret and external endpoints are
+supplied:
+
+```sh
+helm lint deploy -f deploy/values-production.example.yaml
 ```
 
 Do not install `deploy/` into a shared cluster: its local values create
@@ -309,11 +317,13 @@ them for the run's lifetime.
 The deployed control plane does the same on an interval: with
 `FACTORY_SOURCE_DIR` set, it re-reads that directory every
 `FACTORY_SYNC_INTERVAL` (default 30s) and moves the pointer when the tree
-validates and the workspace is in `FACTORY_WORKSPACES`. The chart's optional
-`control-plane.factory.gitSync` sidecar refreshes the directory from a Git
-remote, so a merged change reaches the next run without a deploy.
-`make acceptance` uses a host directory and sets the list for the same code
-path.
+validates and the workspace is in `FACTORY_WORKSPACES`. In the chart,
+`control-plane.factory.gitSync` renders one dedicated single-replica
+`factory-sync` Deployment (`strategy: Recreate`) with a git-sync sidecar and
+the watcher, so only one pod publishes; API and worker pods keep
+`FACTORY_SOURCE_DIR` empty. `control-plane.factory.syncJob` is the mutually
+exclusive one-shot `factoryctl sync` alternative. `make acceptance` uses a host
+directory and sets the list for the same code path.
 
 ## Optional compose LiteLLM
 

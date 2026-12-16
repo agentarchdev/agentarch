@@ -108,13 +108,13 @@ helm-template: helm-deps
 	grep -q 'AGENTARCH_CLAIMS_PRIVATE_KEY_FILE' "$$prod"; \
 	! grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$prod"; \
 	grep -q 'helm.sh/hook": pre-install,pre-upgrade' "$$prod"; \
-	grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl@sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd' "$$prod"; \
+	grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7' "$$prod"; \
 	grep -q 'readinessProbe' "$$prod"; \
 	grep -q 'path: /readyz' "$$prod"; \
 	grep -q 'path: /healthz' "$$prod"; \
 	grep -q 'GITHUB_BOARD_LOGINS: "agentarch-board"' "$$local"; \
 	grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$local"; \
-	grep -q 'image: "ghcr.io/agentarchdev/agentarch/factoryctl:0.3.0"' "$$local"; \
+	grep -q 'image: "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"' "$$local"; \
 	grep -q 'name: agentarch-otel-collector' "$$local"; \
 	grep -q 'kind: SandboxTemplate' "$$local"
 

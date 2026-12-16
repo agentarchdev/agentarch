@@ -82,6 +82,7 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- end -}}
 
 {{- $cp := (index .Values "control-plane") | default dict -}}
+{{- $imageRefPattern := "^([a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:[0-9]+)?/)?[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$" -}}
 {{- $sandbox := .Values.sandbox | default dict -}}
 {{- $temporal := .Values.temporal | default dict -}}
 {{- $litellm := .Values.litellm | default dict -}}
@@ -362,6 +363,18 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- if not (or $egressExternal.url $egress.url) -}}
 {{- fail "egressProxy.external.url (or egressProxy.url) is required when egressProxy.external.enabled=true" -}}
 {{- end -}}
+{{- else if include "agentarch.hasDestination" $egressExternal -}}
+{{- fail "egressProxy.external.cidrs/namespaceSelector/podSelector require egressProxy.external.enabled=true" -}}
+{{- end -}}
+{{- $externalProxyPorts := $egressExternal.ports | default list -}}
+{{- range $port := $externalProxyPorts -}}
+{{- if kindIs "map" $port -}}
+{{- if or (not (hasKey $port "port")) (and (hasKey $port "protocol") (not (has $port.protocol (list "TCP" "UDP" "SCTP")))) -}}
+{{- fail "egressProxy.external.ports entries must be integers or {protocol: TCP|UDP|SCTP, port: N}" -}}
+{{- end -}}
+{{- else if not (regexMatch "^[0-9]+$" (toString $port)) -}}
+{{- fail (printf "egressProxy.external.ports entry %q must be a port number" (toString $port)) -}}
+{{- end -}}
 {{- end -}}
 {{- if $egress.url -}}
 {{- if not (regexMatch "^https?://[^/]+" (toString $egress.url)) -}}
@@ -411,6 +424,9 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- if and $egressEnabled (include "agentarch.hasDestination" $extProxy) -}}
 {{- fail "networkPolicy.external.proxy cannot be combined with the bundled egress proxy; it already uses the pod-selector rule" -}}
 {{- end -}}
+{{- if and (include "agentarch.hasDestination" $egressExternal) (include "agentarch.hasDestination" $extProxy) -}}
+{{- fail "set external proxy NetworkPolicy peers only under egressProxy.external (clear networkPolicy.external.proxy)" -}}
+{{- end -}}
 {{- range $name := list "gateway" "collector" "proxy" -}}
 {{- $rule := index $external $name | default dict -}}
 {{- $ports := index $rule "ports" | default list -}}
@@ -434,8 +450,8 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- fail "networkPolicy needs a telemetry destination in production: enable the bundled Collector or set networkPolicy.external.collector" -}}
 {{- end -}}
 {{- if $egressExternal.enabled -}}
-{{- if not (include "agentarch.hasDestination" $extProxy) -}}
-{{- fail "networkPolicy.external.proxy is required when egressProxy.external.enabled=true and networkPolicy.enabled=true" -}}
+{{- if not (or (include "agentarch.hasDestination" $egressExternal) (include "agentarch.hasDestination" $extProxy)) -}}
+{{- fail "egressProxy.external.cidrs/namespaceSelector/podSelector (or legacy networkPolicy.external.proxy) is required when egressProxy.external.enabled=true and networkPolicy.enabled=true" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -478,11 +494,21 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- if not $runner.repository -}}
 {{- fail "sandbox.image.repository is required when sandbox.enabled=true" -}}
 {{- end -}}
+{{- $sandboxInitImage := toString ($sandbox.initImage | default "") -}}
+{{- if $sandboxInitImage -}}
+{{- if not (regexMatch $imageRefPattern $sandboxInitImage) -}}
+{{- fail (printf "sandbox.initImage %q is not a valid image reference (expected [registry/]repository[:tag][@sha256:<64 hex>])" $sandboxInitImage) -}}
+{{- end -}}
+{{- end -}}
+{{- $sandboxInitRendered := include "agentarch.sandboxInitImage" . -}}
+{{- if not (regexMatch $imageRefPattern $sandboxInitRendered) -}}
+{{- fail (printf "sandbox.initImage renders to invalid image reference %q with the current images.registry/images.prefix; check that the repository is not dropped" $sandboxInitRendered) -}}
+{{- end -}}
 {{- if $isProd -}}
 {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" (toString ($runner.digest | default ""))) -}}
 {{- fail "sandbox.image.digest must be a sha256 digest when environment=production" -}}
 {{- end -}}
-{{- if not (regexMatch "@sha256:[a-f0-9]{64}$" (toString ($sandbox.initImage | default ""))) -}}
+{{- if not (regexMatch "@sha256:[a-f0-9]{64}$" $sandboxInitRendered) -}}
 {{- fail "sandbox.initImage must be a digest-pinned image reference (@sha256:...) when environment=production; SANDBOX_INIT_IMAGE is passed to the run init container" -}}
 {{- end -}}
 {{- else if and (not $runner.digest) (not $runner.tag) -}}
@@ -505,16 +531,33 @@ in the release is rendered (000-validate.yaml calls this template).
 
 {{- $cpFactory := $cp.factory | default dict -}}
 {{- $gitSync := $cpFactory.gitSync | default dict -}}
+{{- $syncJob := $cpFactory.syncJob | default dict -}}
+{{- if and $gitSync.enabled $syncJob.enabled -}}
+{{- fail "control-plane.factory.gitSync.enabled and control-plane.factory.syncJob.enabled are mutually exclusive; configure one single writer" -}}
+{{- end -}}
+{{- $factorySourceDir := $cpFactory.sourceDir | default "" -}}
+{{- if $factorySourceDir -}}
+{{- if $gitSync.enabled -}}
+{{- fail "control-plane.factory.sourceDir must be empty when gitSync.enabled=true; the dedicated factory-sync Deployment sets FACTORY_SOURCE_DIR" -}}
+{{- end -}}
+{{- if $syncJob.enabled -}}
+{{- fail "control-plane.factory.sourceDir must be empty when syncJob.enabled=true; factoryctl sync runs in the Job" -}}
+{{- end -}}
+{{- $apiReplicas := int ($cp.replicaCount | default 1) -}}
+{{- $workerFactory := $cp.worker | default dict -}}
+{{- if gt $apiReplicas 1 -}}
+{{- fail "control-plane.factory.sourceDir starts the in-process watcher in every API replica; leave sourceDir empty and use control-plane.factory.gitSync (single-replica factory-sync Deployment) or syncJob" -}}
+{{- end -}}
+{{- if $workerFactory.enabled -}}
+{{- fail "control-plane.factory.sourceDir starts the in-process watcher in API and worker pods; leave sourceDir empty and use control-plane.factory.gitSync (single-replica factory-sync Deployment) or syncJob" -}}
+{{- end -}}
+{{- end -}}
 {{- if $gitSync.enabled -}}
 {{- if not $gitSync.repository -}}
 {{- fail "control-plane.factory.gitSync.repository is required when gitSync is enabled" -}}
 {{- end -}}
 {{- if not $gitSync.revision -}}
 {{- fail "control-plane.factory.gitSync.revision is required when gitSync is enabled" -}}
-{{- end -}}
-{{- $sourceDir := $cpFactory.sourceDir | default "/factory/source" -}}
-{{- if ne $sourceDir "/factory/source" -}}
-{{- fail "control-plane.factory.sourceDir must be empty or /factory/source when gitSync is enabled" -}}
 {{- end -}}
 {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" (toString ((($gitSync.image | default dict).digest) | default ""))) -}}
 {{- if $isProd -}}
@@ -529,7 +572,6 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- $syncJob := $cpFactory.syncJob | default dict -}}
 {{- if $syncJob.enabled -}}
 {{- if not $gitSync.repository -}}
 {{- fail "control-plane.factory.gitSync.repository is required when control-plane.factory.syncJob.enabled=true (the Job checks out the factory repository with git-sync before running factoryctl sync)" -}}

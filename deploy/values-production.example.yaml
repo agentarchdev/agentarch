@@ -48,7 +48,7 @@ database:
     image:
       repository: ghcr.io/agentarchdev/agentarch/factoryctl
       tag: ""
-      digest: sha256:a55bf79f9322d8c2cbf7e2f336b15c7ff0caa21ab5465eef7f57f5ec0d180bfd
+      digest: sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7
       pullPolicy: IfNotPresent
 
 temporal:
@@ -121,16 +121,21 @@ egressProxy:
     topologyKey: kubernetes.io/hostname
     whenUnsatisfiable: ScheduleAnyway
   # To use an operator-run CONNECT proxy instead of the bundled proxy, set
-  # egressProxy.enabled=false, external.enabled=true and the URL/CIDR below.
+  # egressProxy.enabled=false, external.enabled=true, external.url and the
+  # NetworkPolicy peer fields below (cidrs and/or namespaceSelector/podSelector).
   external:
     enabled: false
     url: ""
     cidrs: []
-    ports: []
+    namespaceSelector: {}
+    podSelector: {}
+    ports:
+      - 3128
 
 # Default-deny for run pods with explicit external endpoint rules. NetworkPolicy
 # cannot match DNS names: list the resolved address ranges/namespace selectors
-# for the external model gateway, OTLP endpoint and (if external) egress proxy.
+# for the external model gateway and OTLP endpoint. The external egress proxy
+# peer comes from egressProxy.external above.
 networkPolicy:
   enabled: true
   gatewayNamespace: ""
@@ -145,9 +150,6 @@ networkPolicy:
         - 203.0.113.20/32
       ports:
         - 4318
-    proxy:
-      cidrs: []
-      ports: []
 
 ingress:
   enabled: true
