@@ -89,16 +89,24 @@ Upgrading an existing install or runtime image from the old name? The
   column, gate, approvals, and rework attempt, deduplicates per repository,
   pull request, and head commit, and starts at most three follow-up coding runs
   per card (independent of `max_attempts`) on the linked `agentarch/run-*`
-  branch and existing open pull request. Closed, merged, stale, unavailable,
-  capped, busy, refused, and no-change updates stop with one marked card
+  branch and existing open pull request, after verifying a same-repository head
+  and a card-owned pull-request link whose branch and original run match. A
+  started follow-up and terminal skips consume the head; transient busy,
+  unavailable, or refused skips post their marked stop comment but leave the
+  head retryable so a later delivery can try again. Closed, merged, stale,
+  capped, no-change, failed, canceled, timed-out, budget-exhausted, and
+  workflow-error updates consume the head and stop with one marked card
   comment and one marked PR comment and no queue; ledger entries
   `pr_feedback_recorded`, `pr_fix_started`, `pr_fix_skipped`, and
-  `pr_fix_stopped` carry deterministic ids. The coding wrapper receives the
-  linked branch as `AGENTARCH_BRANCH` and bounded feedback as an untrusted
-  `AGENTARCH_FEEDBACK` task section, keeps its guards, commits on top, pushes
-  fast-forward only, and reuses the open PR. The App must subscribe to
-  `check_run` with `Checks: read` and `Issues: write` is needed for the marked
-  PR comments; platform comments never retrigger. See
+  `pr_fix_stopped` carry deterministic delivery- or run-scoped ids. The coding
+  wrapper receives the linked branch as `AGENTARCH_BRANCH` and bounded
+  feedback as an untrusted `AGENTARCH_FEEDBACK` task section, keeps its guards,
+  commits on top, pushes fast-forward only, reuses the open PR, and frames its
+  markers with a fresh nonce. The App must subscribe to `check_run` with
+  `Checks: read` and `Issues: write` is needed for the marked PR comments;
+  platform comments never retrigger. The pinned coding-harness image still
+  predates follow-up mode and must be published and digest-pinned before
+  relying on it. See
   [docs/run-api.md](docs/run-api.md#pull-request-feedback-auto-fix) and
   [docs/coding-harness.md](docs/coding-harness.md).
 - Card and workflow ledger reads are served by

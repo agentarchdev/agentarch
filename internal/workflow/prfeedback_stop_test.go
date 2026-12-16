@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -78,5 +79,102 @@ func TestRecordPRFeedbackStopRecordsLedgerAndMarkedComments(t *testing.T) {
 	}
 	if !strings.Contains(stops.cardBodies[0], stops.markers[0]) {
 		t.Fatalf("card body lacks marker: %q marker %q", stops.cardBodies[0], stops.markers[0])
+	}
+}
+
+func TestPRFollowUpStopReasonClassifiesTerminalOutcomes(t *testing.T) {
+	errText := func(s string) *string { return &s }
+	cases := []struct {
+		name          string
+		status        runs.Status
+		run           runs.Run
+		artifact      handoff.Artifact
+		workflowError bool
+		wantReason    string
+		wantDetail    string
+	}{
+		{name: "running is not classified", status: runs.StatusRunning, wantReason: ""},
+		{name: "succeeded with PR", status: runs.StatusSucceeded, run: runs.Run{PullRequest: &runs.PullRequest{URL: "https://github.com/o/r/pull/7"}}, wantReason: ""},
+		{name: "succeeded without marker", status: runs.StatusSucceeded, wantReason: "failed", wantDetail: "the follow-up succeeded without a pull request or a no-change stop"},
+		{name: "succeeded wrong marker", status: runs.StatusSucceeded, artifact: handoff.Artifact{Stopped: "failed"}, wantReason: "failed", wantDetail: "the follow-up succeeded without a pull request or a no-change stop"},
+		{name: "succeeded no_change", status: runs.StatusSucceeded, artifact: handoff.Artifact{Stopped: "no_change"}, wantReason: "no_change"},
+		{name: "succeeded no_change same commits", status: runs.StatusSucceeded,
+			artifact: handoff.Artifact{Stopped: "no_change", BaseCommit: "abc", HeadCommit: "ABC"}, wantReason: "no_change"},
+		{name: "succeeded no_change new head", status: runs.StatusSucceeded,
+			artifact:   handoff.Artifact{Stopped: "no_change", BaseCommit: "abc", HeadCommit: "def"},
+			wantReason: "failed", wantDetail: "the follow-up reported no_change after a new head commit"},
+		{name: "canceled", status: runs.StatusCanceled, run: runs.Run{Error: errText("card moved")}, wantReason: "canceled", wantDetail: "card moved"},
+		{name: "budget exhausted", status: runs.StatusBudgetExhausted, wantReason: "budget_exhausted"},
+		{name: "failed timed out", status: runs.StatusFailed, run: runs.Run{Error: errText("agent sandbox timed out after 20m")}, wantReason: "timed_out", wantDetail: "agent sandbox timed out after 20m"},
+		{name: "failed generic", status: runs.StatusFailed, run: runs.Run{Error: errText("pod exited 1")}, wantReason: "failed", wantDetail: "pod exited 1"},
+		{name: "workflow error", status: runs.StatusFailed, run: runs.Run{Error: errText("boom")}, workflowError: true, wantReason: "workflow_error", wantDetail: "boom"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, detail := prFollowUpStopReason(tc.status, tc.run, tc.artifact, tc.workflowError)
+			if reason != tc.wantReason || detail != tc.wantDetail {
+				t.Fatalf("reason=%q detail=%q, want %q %q", reason, detail, tc.wantReason, tc.wantDetail)
+			}
+		})
+	}
+}
+
+func TestRecordPRFeedbackStopCarriesReasonDetailAndAppFacts(t *testing.T) {
+	decisions := &captureDecisions{}
+	stops := &captureStops{}
+	acts := &Activities{Decisions: decisions, PRStops: stops}
+	longDetail := strings.Repeat("x", 350)
+	key := "o/r#7#" + strings.Repeat("a", 40)
+	err := acts.RecordPRFeedbackStop(context.Background(), PRFeedbackStopRequest{
+		RunID: "run-followup", CardKey: "card-key", ClaimID: "card-key",
+		Workspace: "ws", Project: "7", Item: "PVTI_1",
+		Reason: "canceled", Detail: longDetail,
+		Feedback: runs.PRFeedback{
+			Source: runs.FeedbackSourceCheckRun, Repository: "o/r", PullRequestNumber: 7,
+			HeadSHA: strings.Repeat("a", 40), Branch: "agentarch/run-run-1",
+			Actor: "dependabot[bot]", ActorType: "Bot",
+			CheckName: "verify", CheckConclusion: "failure", CheckApp: "external-ci",
+			CheckAppID: 42, CheckAppSlug: "external-ci", CheckAppName: "External CI",
+			CheckSuiteAppID: 43, CheckSuiteAppSlug: "external-suite", CheckSuiteAppName: "External Suite",
+			ReviewID: 9, ReviewState: "changes_requested", Reviewer: "alice",
+		},
+		RequestedBy: principal.Principal{
+			Kind: principal.KindMember, ID: "alice", Login: "alice",
+			ActorType: "User", Resolution: principal.ResolutionMemberLogin,
+		},
+		OccurredAt: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("RecordPRFeedbackStop: %v", err)
+	}
+	if len(decisions.entries) != 1 || len(stops.cardBodies) != 1 || len(stops.prBodies) != 1 {
+		t.Fatalf("entries=%d card=%d pr=%d, want one each", len(decisions.entries), len(stops.cardBodies), len(stops.prBodies))
+	}
+	outcome := decisions.entries[0].Outcome.(map[string]any)
+	if outcome["stop_reason"] != "canceled" {
+		t.Fatalf("stop_reason = %#v, want canceled", outcome["stop_reason"])
+	}
+	if detail, _ := outcome["detail"].(string); len([]rune(detail)) != 300 || !strings.HasSuffix(detail, "…") {
+		t.Fatalf("detail = %q (len %d), want 300-rune truncated detail", detail, len([]rune(detail)))
+	}
+	if sender, _ := outcome["sender"].(map[string]any); sender["login"] != "dependabot[bot]" || sender["type"] != "Bot" {
+		t.Fatalf("sender = %#v", outcome["sender"])
+	}
+	check, _ := outcome["check"].(map[string]any)
+	if check["app_id"] != int64(42) || check["app_slug"] != "external-ci" || check["app_name"] != "External CI" ||
+		check["suite_app_id"] != int64(43) || check["suite_app_slug"] != "external-suite" || check["suite_app_name"] != "External Suite" {
+		t.Fatalf("check = %#v", check)
+	}
+	if review, _ := outcome["review"].(map[string]any); review["id"] != int64(9) || review["reviewer"] != "alice" {
+		t.Fatalf("review = %#v", outcome["review"])
+	}
+	if !strings.Contains(stops.cardBodies[0], "canceled before it completed") || !strings.Contains(stops.cardBodies[0], "run detail:") {
+		t.Fatalf("card body = %q, want canceled wording and detail", stops.cardBodies[0])
+	}
+	if !strings.Contains(stops.cardBodies[0], "<!-- pr-fix-stop:"+key+" -->") {
+		t.Fatalf("card body lacks marker %q: %s", "pr-fix-stop:"+key, stops.cardBodies[0])
+	}
+	if !strings.Contains(stops.prBodies[0], "canceled before it completed") {
+		t.Fatalf("PR body = %q, want canceled wording", stops.prBodies[0])
 	}
 }

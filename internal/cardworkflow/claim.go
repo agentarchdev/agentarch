@@ -537,7 +537,7 @@ func stageRunsLive(ctx workflow.Context, state *CardState) bool {
 	// follow-up like a live stage run so a card parked at a gate keeps the
 	// lease until the follow-up ends.
 	for _, fix := range state.PRFixes {
-		if fix.RunID == "" || seen[fix.RunID] {
+		if fix.Outcome != "started" || fix.RunID == "" || seen[fix.RunID] {
 			continue
 		}
 		seen[fix.RunID] = true
@@ -596,6 +596,9 @@ func cardAtRest(ctx workflow.Context, state CardState, in Input) bool {
 // releaseAtRest releases the lease when the card has nothing live to fence.
 // It reports whether a release ran.
 func releaseAtRest(ctx workflow.Context, state *CardState, in Input) (bool, error) {
+	if state != nil && prFixesLive(*state) {
+		settlePRFixes(ctx, state)
+	}
 	if state == nil || state.Lease == nil || !cardAtRest(ctx, *state, in) {
 		return false, nil
 	}

@@ -62,6 +62,11 @@ than creating a new one; a follow-up branch with no open PR fails. When the
 feedback needs no changes, the wrapper makes no push or GitHub call, prints
 `agentarch-run: stopped no_change`, and exits successfully; the run workflow
 records a `pr_fix_stopped` no-change entry and one marked card and PR comment.
+The wrapper surrounds every marker block with
+`agentarch-run: markers-begin <nonce>` and `agentarch-run: markers-end <nonce>`,
+using a fresh random nonce generated after the harness and gate exit, so
+harness stdout sharing the pod log cannot forge result, pull-request, or stop
+markers. The platform reads only the last complete frame when a frame exists.
 The platform's marked PR comments use a workspace App token narrowed to one
 repository with `issues: write`, `pull_requests: read`, and `metadata: read`.
 
@@ -109,13 +114,16 @@ If that answers `unauthorized`, the run pod cannot pull it either.
 
 The repository catalogue currently pins the `runtime-v0.3.0` coding-harness
 digest above. That published image predates `AGENTARCH_BRANCH`,
-`AGENTARCH_FEEDBACK`, and the `no_change` stop marker. To activate follow-up
-mode, publish a new coding-harness runtime image (the `runtime-image.yml`
-`coding-harness` job on a `runtime-v*` tag), update `factory/catalog.yaml`'s
-coding image digest to the new multi-arch digest, verify the manifest, and run
-`go run ./cmd/factoryctl validate --source factory` (and `make factory-sync`
+`AGENTARCH_FEEDBACK`, the `no_change` stop marker, and the wrapper's marker
+nonce frame. To activate follow-up mode and marker authenticity, publish a new
+coding-harness runtime image (the `runtime-image.yml` `coding-harness` job on a
+`runtime-v*` tag), replace the digest on the coding bundle's `image:` line in
+`factory/catalog.yaml` with the new multi-arch digest, verify the manifest, and
+run `go run ./cmd/factoryctl validate --source factory` (and `make factory-sync`
 for the local profile). Until that release and pin, follow-up runs execute the
-older wrapper, which ignores the two variables and clones the default branch.
+older wrapper, which ignores the two variables and clones the default branch,
+and wrapper markers remain unframed. The pending pin is the only catalogue
+change; no bundle settings, models, or resources change.
 
 
 ## The GitHub App
@@ -292,10 +300,12 @@ What that does **not** prove:
   issue, so no live run has exercised the refusal.
 - **Follow-up mode is source-tested, not live and not yet in the pinned image.**
   The wrapper's branch validation, bounded feedback, same-branch fast-forward
-  push, PR reuse, and `no_change` stop are covered by Go tests; the acceptance
-  check 26 drives the platform path against `cmd/board-stub`. No live run has
-  exercised follow-up mode, and the pinned `runtime-v0.3.0` image predates it;
-  publish and pin a new image before relying on it.
+  push, PR reuse, `no_change` stop, and marker nonce frame are covered by Go
+  tests; the acceptance check 26 drives the platform path against
+  `cmd/board-stub`. No live run has exercised follow-up mode, and the pinned
+  `runtime-v0.3.0` image predates it; publish a new image, replace the digest
+  on `factory/catalog.yaml`'s coding `image:` line, and validate the factory
+  before relying on it.
 - The run token has `contents: write`, so it can technically target `main`.
   The controls are the repository ruleset, the wrapper's
   `HEAD:refs/heads/agentarch/run-<id>` refspec, and the wrapper's pre-push

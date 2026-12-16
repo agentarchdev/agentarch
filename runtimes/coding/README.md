@@ -98,15 +98,21 @@ calling GitHub.
     not a descendant of the clone's base commit, pushes fast-forward only to
     the linked branch, and requires and reuses its existing open pull request;
     a no-change follow-up skips this step and prints the stopped marker below.
-11. Prints the markers the platform parses:
+11. Prints the markers the platform parses inside a fresh nonce frame:
 
 ```text
+agentarch-run: markers-begin <nonce>
 agentarch-run: result <one line>
 agentarch-run: pull-request https://github.com/owner/repo/pull/123
 agentarch-run: branch agentarch/run-<id>
 agentarch-run: base-commit <sha>
 agentarch-run: stopped no_change
+agentarch-run: markers-end <nonce>
 ```
+
+The nonce is generated after the harness and gate exit; it keeps untrusted
+harness output in the same pod log from forging a result, pull-request, or stop
+marker. The platform reads the last complete frame when a frame is present.
 
 Exit `0` means the branch was pushed and the pull request exists (or, for a
 follow-up, that the stop was recorded with nothing pushed). A gate failure, a
@@ -160,7 +166,8 @@ records the stop and comments on the card and pull request.
 
 The behaviour lives in the image's wrapper source, so a deployment using the
 published digest predating this change keeps the first-run wrapper until a new
-coding-harness image is published and the catalogue digest is updated.
+coding-harness image is published and the digest on `factory/catalog.yaml`'s
+coding `image:` line is replaced and validated.
 
 ## Limits
 

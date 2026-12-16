@@ -76,8 +76,11 @@ func TestLinkPullRequestVerifiesBeforeInsertAndCarriesHeadCommit(t *testing.T) {
 	err := acts.LinkPullRequest(context.Background(), LinkPullRequestRequest{
 		RunID: "run-1", CardKey: "card-ws-1-7-PVTI_1", ClaimID: "card-ws-1-7-PVTI_1",
 		FencingToken: 5, Repo: "agentarchdev/agentarch", Number: 42,
-		URL:        "https://github.com/agentarchdev/agentarch/pull/42",
-		HeadCommit: "abcdef0123456789abcdef0123456789abcdef01",
+		URL:           "https://github.com/agentarchdev/agentarch/pull/42",
+		HeadCommit:    "abcdef0123456789abcdef0123456789abcdef01",
+		Branch:        "agentarch/run-run-1",
+		OriginalRunID: "run-1",
+		FollowUp:      true,
 	})
 	if err != nil {
 		t.Fatalf("LinkPullRequest() unexpected error: %v", err)
@@ -85,8 +88,10 @@ func TestLinkPullRequestVerifiesBeforeInsertAndCarriesHeadCommit(t *testing.T) {
 	if len(order) < 2 || order[0] != "verify" || order[1] != "link" {
 		t.Fatalf("order = %v, want verify before insert", order)
 	}
-	if len(claims.links) != 1 || claims.links[0].HeadCommit != "abcdef0123456789abcdef0123456789abcdef01" {
-		t.Fatalf("links = %+v, want head commit carried", claims.links)
+	if len(claims.links) != 1 || claims.links[0].HeadCommit != "abcdef0123456789abcdef0123456789abcdef01" ||
+		claims.links[0].Branch != "agentarch/run-run-1" || claims.links[0].OriginalRunID != "run-1" ||
+		!claims.links[0].FollowUp {
+		t.Fatalf("links = %+v, want head commit, branch, original run and follow-up carried", claims.links)
 	}
 }
 

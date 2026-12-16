@@ -478,3 +478,75 @@ func TestResetClearsGitHubState(t *testing.T) {
 		t.Fatalf("after reset config files=%v pulls=%v, want empty", files, pulls)
 	}
 }
+
+func TestBoardStubPullListFiltersHeadAndEmitsHeadRepository(t *testing.T) {
+	server, _ := newRESTTestServer(t)
+	seedStub(t, server, map[string]any{
+		"pulls": []map[string]any{
+			{
+				"number": 12, "state": "open",
+				"head": map[string]any{"ref": "agentarch/run-abc", "sha": "head123"},
+				"base": map[string]any{"ref": "main", "sha": "base123", "repo": map[string]any{"full_name": "agentarchdev/agentarch"}},
+			},
+			{
+				"number": 13, "state": "closed",
+				"head": map[string]any{"ref": "agentarch/run-abc", "sha": "head123"},
+				"base": map[string]any{"ref": "main", "sha": "base123", "repo": map[string]any{"full_name": "agentarchdev/agentarch"}},
+			},
+			{
+				"number": 14, "state": "open",
+				"head": map[string]any{"ref": "agentarch/run-abc", "sha": "forkhead", "repo": map[string]any{"full_name": "fork/agentarch"}},
+				"base": map[string]any{"ref": "main", "sha": "base123", "repo": map[string]any{"full_name": "agentarchdev/agentarch"}},
+			},
+			{
+				"number": 15, "state": "open",
+				"head": map[string]any{"ref": "agentarch/run-other", "sha": "other"},
+				"base": map[string]any{"ref": "main", "sha": "base123", "repo": map[string]any{"full_name": "agentarchdev/agentarch"}},
+			},
+		},
+	})
+	response, err := server.Client().Get(server.URL + "/repos/agentarchdev/agentarch/pulls?state=open&head=agentarchdev:agentarch/run-abc&per_page=100")
+	if err != nil {
+		t.Fatalf("GET pulls: %v", err)
+	}
+	defer response.Body.Close()
+	var pulls []map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&pulls); err != nil {
+		t.Fatalf("decode pulls: %v", err)
+	}
+	if response.StatusCode != http.StatusOK || len(pulls) != 2 {
+		t.Fatalf("GET pulls = %d %+v, want open same-branch PRs 12 and 14", response.StatusCode, pulls)
+	}
+	for _, pull := range pulls {
+		number := int(pull["number"].(float64))
+		head := pull["head"].(map[string]any)
+		repo := head["repo"].(map[string]any)["full_name"]
+		switch number {
+		case 12:
+			if repo != "agentarchdev/agentarch" {
+				t.Fatalf("PR 12 head repo = %#v, want base repository default", repo)
+			}
+		case 14:
+			if repo != "fork/agentarch" {
+				t.Fatalf("PR 14 head repo = %#v, want the fixture fork", repo)
+			}
+		default:
+			t.Fatalf("unexpected pull %d in filtered list", number)
+		}
+	}
+
+	client := prread.NewWithEndpoint(server.URL, prread.TokenSourceFunc(func(context.Context, string, string) (string, error) {
+		return "stub-token", nil
+	}), server.Client())
+	pull, found, err := client.PullRequestByHead(context.Background(), "ws", "agentarchdev/agentarch", "agentarch/run-abc", "head123")
+	if err != nil || !found {
+		t.Fatalf("PullRequestByHead = found %v err %v, want PR 12", found, err)
+	}
+	if pull.Number != 12 || pull.Head.Repo.FullName != "agentarchdev/agentarch" ||
+		pull.Base.Repo.FullName != "agentarchdev/agentarch" {
+		t.Fatalf("PullRequestByHead = %+v, want PR 12 with head repo defaulted", pull)
+	}
+	if _, found, err := client.PullRequestByHead(context.Background(), "ws", "agentarchdev/agentarch", "agentarch/run-abc", "forkhead"); err != nil || found {
+		t.Fatalf("PullRequestByHead fork = found %v err %v, want fork ignored", found, err)
+	}
+}

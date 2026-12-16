@@ -2,6 +2,8 @@ package cardworkflow
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -18,13 +20,17 @@ type RunMetaReader interface {
 	Get(ctx context.Context, runID string) (runmeta.Record, error)
 }
 
-// PRState is the bounded pull-request state a feedback activity reads.
+// PRState is the bounded pull-request state a feedback activity reads. The
+// head and base repository identities are required to keep a fork pull request
+// whose branch name collides with a managed run branch from joining a card.
 type PRState struct {
-	State   string
-	Merged  bool
-	HeadSHA string
-	HeadRef string
-	URL     string
+	State    string
+	Merged   bool
+	HeadSHA  string
+	HeadRef  string
+	HeadRepo string
+	BaseRepo string
+	URL      string
 }
 
 // PRReader resolves a linked pull request's open state and current head. The
@@ -68,36 +74,59 @@ type ResolvePRFeedbackResult struct {
 }
 
 const (
-	PRStatusOpen        = "open"
-	PRStatusClosed      = "closed"
-	PRStatusMerged      = "merged"
-	PRStatusStale       = "stale_head"
-	PRStatusForeignCard = "foreign_card"
-	PRStatusUnavailable = "unavailable"
+	PRStatusOpen             = "open"
+	PRStatusClosed           = "closed"
+	PRStatusMerged           = "merged"
+	PRStatusStale            = "stale_head"
+	PRStatusForeignCard      = "foreign_card"
+	PRStatusUnlinked         = "unlinked"
+	PRStatusBranchMismatch   = "branch_mismatch"
+	PRStatusHeadRepoMismatch = "head_repo_mismatch"
+	PRStatusUnavailable      = "unavailable"
 )
 
 // ResolvePRFeedback reads the PR link, the PR's open state and current head,
 // and the linked run's implementation identity. A PR linked to another card is
-// refused rather than updated.
+// refused rather than updated. A PR without a card-owned link whose branch and
+// original run match the feedback is also refused: an open pull request whose
+// head merely parses as agentarch/run-<id> is not proof it belongs to this run.
 func (a *Activities) ResolvePRFeedback(ctx context.Context, req ResolvePRFeedbackRequest) (ResolvePRFeedbackResult, error) {
 	if err := a.verifyFence(ctx, req.Card.Key(), req.ClaimID, req.FencingToken); err != nil {
 		return ResolvePRFeedbackResult{}, err
 	}
 	runID := strings.TrimSpace(req.OriginalRunID)
-	if lookup, ok := a.Claims.(cardclaim.PullRequestLookup); ok {
-		record, found, err := lookup.LookupPullRequest(ctx, req.Repository, int64(req.Number))
-		if err != nil {
-			return ResolvePRFeedbackResult{}, err
-		}
-		if found {
-			if record.CardKey != req.Card.Key() {
-				return ResolvePRFeedbackResult{Status: PRStatusForeignCard, Reason: "pull request is linked to another card"}, nil
-			}
-			if strings.TrimSpace(record.RunID) != "" {
-				runID = record.RunID
-			}
-		}
+	lookup, ok := a.Claims.(cardclaim.PullRequestLookup)
+	if !ok {
+		return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "pull request link proof is not available"}, nil
 	}
+	record, found, err := lookup.LookupPullRequest(ctx, req.Repository, int64(req.Number))
+	if err != nil {
+		return ResolvePRFeedbackResult{}, err
+	}
+	if !found {
+		return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "pull request is not linked to a card"}, nil
+	}
+	if record.CardKey != req.Card.Key() {
+		return ResolvePRFeedbackResult{Status: PRStatusForeignCard, Reason: "pull request is linked to another card"}, nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(record.Repo), strings.TrimSpace(req.Repository)) ||
+		record.Number != int64(req.Number) {
+		return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "pull request link does not match the repository and number"}, nil
+	}
+	linkedBranch := strings.TrimSpace(record.Branch)
+	linkedOriginal := strings.TrimSpace(record.OriginalRunID)
+	if linkedBranch == "" || linkedOriginal == "" ||
+		linkedBranch != runs.RunBranchPrefix+linkedOriginal ||
+		linkedBranch != strings.TrimSpace(req.Branch) {
+		return ResolvePRFeedbackResult{Status: PRStatusBranchMismatch, Reason: "pull request link branch does not match the feedback branch"}, nil
+	}
+	if requested := strings.TrimSpace(req.OriginalRunID); requested != "" && !strings.EqualFold(linkedOriginal, requested) {
+		return ResolvePRFeedbackResult{Status: PRStatusBranchMismatch, Reason: "pull request link original run does not match the feedback run"}, nil
+	}
+	if strings.TrimSpace(record.RunID) == "" {
+		return ResolvePRFeedbackResult{Status: PRStatusUnlinked, Reason: "pull request link names no run"}, nil
+	}
+	runID = strings.TrimSpace(record.RunID)
 	result := ResolvePRFeedbackResult{RunID: runID}
 	if a.Runs != nil && runID != "" {
 		if run, err := a.Runs.Get(ctx, runID); err == nil {
@@ -144,6 +173,14 @@ func (a *Activities) ResolvePRFeedback(ctx context.Context, req ResolvePRFeedbac
 		// An unconfirmed open state is a refusal to update, never a guess: a
 		// closed, merged or moved PR must not receive a follow-up push.
 		return ResolvePRFeedbackResult{Status: PRStatusUnavailable, Reason: "pull request state could not be resolved: " + err.Error()}, nil
+	}
+	headRepo := strings.TrimSpace(pr.HeadRepo)
+	baseRepo := strings.TrimSpace(pr.BaseRepo)
+	if headRepo == "" || baseRepo == "" ||
+		!strings.EqualFold(headRepo, req.Repository) || !strings.EqualFold(baseRepo, req.Repository) {
+		result.Status = PRStatusHeadRepoMismatch
+		result.Reason = fmt.Sprintf("pull request head repository %q or base repository %q is not %s", headRepo, baseRepo, req.Repository)
+		return result, nil
 	}
 	result.HeadSHA = strings.TrimSpace(pr.HeadSHA)
 	result.HeadRef = strings.TrimSpace(pr.HeadRef)
@@ -202,6 +239,31 @@ func (a *Activities) CommentPRFeedback(ctx context.Context, req PRCommentRequest
 
 func prFeedbackKey(repo string, number int, head string) string {
 	return strings.ToLower(strings.TrimSpace(repo)) + "#" + fmt.Sprintf("%d", number) + "#" + strings.ToLower(strings.TrimSpace(head))
+}
+
+// prDeliveryToken scopes ledger ids to one delivery. A transient skip for a
+// head does not consume the feedback, so a later delivery for the same head
+// must be able to record its own attempt without colliding with the earlier
+// entry; a redelivery of the same delivery produces the same id and digest.
+func prDeliveryToken(deliveryID string) string {
+	deliveryID = strings.TrimSpace(deliveryID)
+	if deliveryID == "" {
+		return "manual"
+	}
+	sum := sha256.Sum256([]byte(deliveryID))
+	return hex.EncodeToString(sum[:6])
+}
+
+// prStopIsTerminal reports whether a skip permanently suppresses retries for
+// the same repository, pull request and head. Transient refusals (busy,
+// unavailable state, no starts) keep the feedback retryable.
+func prStopIsTerminal(reason string) bool {
+	switch reason {
+	case "closed", "merged", "stale_head", "cap":
+		return true
+	default:
+		return false
+	}
 }
 
 func prFeedbackSeen(state CardState, key string) bool {
@@ -269,8 +331,11 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 	}).Get(actx, &resolved); err != nil {
 		return err
 	}
-	if resolved.Status == PRStatusForeignCard {
-		// A PR linked to another card is ignored rather than commented on.
+	switch resolved.Status {
+	case PRStatusForeignCard, PRStatusUnlinked, PRStatusBranchMismatch, PRStatusHeadRepoMismatch:
+		// A PR linked to another card, an unlinked branch-collision PR, a
+		// mismatched branch/original run, or a fork head is ignored without
+		// touching the card, the dedupe state or the PR.
 		return nil
 	}
 
@@ -279,11 +344,11 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 	if at.IsZero() {
 		at = workflow.Now(ctx)
 	}
-	rememberPRFeedback(state, key)
+	deliveryToken := prDeliveryToken(event.DeliveryID)
 
 	facts := prFeedbackOutcome(feedback, p)
 	recorded := RecordDecisionRequest{
-		ID:                "pr-feedback:" + key,
+		ID:                "pr-feedback:" + key + ":" + deliveryToken,
 		Kind:              "pr_feedback_recorded",
 		OccurredAt:        at,
 		Card:              in.Card,
@@ -310,7 +375,7 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 			idSuffix = "stopped"
 		}
 		decision := RecordDecisionRequest{
-			ID:                "pr-fix:" + key + ":" + idSuffix,
+			ID:                "pr-fix:" + key + ":" + idSuffix + ":" + deliveryToken,
 			Kind:              ledgerKind,
 			OccurredAt:        at,
 			Card:              in.Card,
@@ -335,11 +400,17 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 		if err := commentCard(ctx, state, in.Card, marker, body); err != nil {
 			return err
 		}
-		return commentPR(ctx, state, in, PRCommentRequest{
+		if err := commentPR(ctx, state, in, PRCommentRequest{
 			Card: in.Card, ClaimID: claimID, FencingToken: token,
 			Workspace: in.Card.Workspace, Repository: repo, Number: number,
 			Marker: marker, Body: body,
-		})
+		}); err != nil {
+			return err
+		}
+		if prStopIsTerminal(reason) {
+			rememberPRFeedback(state, key)
+		}
+		return nil
 	}
 
 	if resolved.HeadRef != "" && !strings.EqualFold(resolved.HeadRef, branch) {
@@ -436,8 +507,9 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 		Repository: repo, PullRequestNumber: number, HeadSHA: head, Branch: branch,
 		RunID: started.RunID, Outcome: "started", At: at,
 	})
+	rememberPRFeedback(state, key)
 	decision := RecordDecisionRequest{
-		ID:                "pr-fix:" + key + ":started",
+		ID:                "pr-fix:" + key + ":started:" + deliveryToken,
 		Kind:              "pr_fix_started",
 		OccurredAt:        at,
 		Card:              in.Card,
@@ -492,11 +564,33 @@ func prFeedbackOutcome(feedback *runs.PRFeedback, p principal.Principal) map[str
 	if p.Login != "" {
 		outcome["actor"] = p.Login
 	}
-	if feedback.CheckName != "" || feedback.CheckConclusion != "" || feedback.CheckApp != "" {
-		outcome["check"] = map[string]any{
+	if feedback.CheckName != "" || feedback.CheckConclusion != "" || feedback.CheckApp != "" || feedback.CheckAppID != 0 {
+		check := map[string]any{
 			"name":       feedback.CheckName,
 			"conclusion": feedback.CheckConclusion,
 			"app":        feedback.CheckApp,
+		}
+		if feedback.CheckAppID != 0 {
+			check["app_id"] = feedback.CheckAppID
+		}
+		if feedback.CheckAppSlug != "" {
+			check["app_slug"] = feedback.CheckAppSlug
+		}
+		if feedback.CheckAppName != "" {
+			check["app_name"] = feedback.CheckAppName
+		}
+		if feedback.CheckSuiteAppID != 0 {
+			check["suite_app_id"] = feedback.CheckSuiteAppID
+		}
+		if feedback.CheckSuiteAppSlug != "" {
+			check["suite_app_slug"] = feedback.CheckSuiteAppSlug
+		}
+		if feedback.CheckSuiteAppName != "" {
+			check["suite_app_name"] = feedback.CheckSuiteAppName
+		}
+		outcome["check"] = check
+		if feedback.Actor != "" || feedback.ActorType != "" {
+			outcome["sender"] = map[string]any{"login": feedback.Actor, "type": feedback.ActorType}
 		}
 	}
 	if feedback.ReviewID != 0 || feedback.ReviewState != "" || feedback.Reviewer != "" {

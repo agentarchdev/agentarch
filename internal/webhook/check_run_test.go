@@ -45,12 +45,16 @@ func TestDecodeCheckRunAcceptsFailingCompletedHumanCheck(t *testing.T) {
 
 func TestDecodeCheckRunIgnoresNonFailingOrUntrusted(t *testing.T) {
 	cases := map[string]string{
-		"action":     checkRunBody("requested", "completed", "failure", "alice", "User"),
-		"status":     checkRunBody("completed", "in_progress", "failure", "alice", "User"),
-		"success":    checkRunBody("completed", "completed", "success", "alice", "User"),
-		"neutral":    checkRunBody("completed", "completed", "neutral", "alice", "User"),
-		"bot sender": checkRunBody("completed", "completed", "failure", "dependabot[bot]", "Bot"),
-		"app sender": checkRunBody("completed", "completed", "failure", "agentarch[bot]", "Bot"),
+		"action":  checkRunBody("requested", "completed", "failure", "alice", "User"),
+		"status":  checkRunBody("completed", "in_progress", "failure", "alice", "User"),
+		"success": checkRunBody("completed", "completed", "success", "alice", "User"),
+		"neutral": checkRunBody("completed", "completed", "neutral", "alice", "User"),
+		"fork head": strings.Replace(checkRunBody("completed", "completed", "failure", "alice", "User"),
+			`"head": {"ref": "agentarch/run-run-1", "sha": "`+strings.Repeat("a", 40)+`", "repo": {"full_name": "o/r"}}`,
+			`"head": {"ref": "agentarch/run-run-1", "sha": "`+strings.Repeat("a", 40)+`", "repo": {"full_name": "fork/r"}}`, 1),
+		"missing head repo": strings.Replace(checkRunBody("completed", "completed", "failure", "alice", "User"),
+			`"head": {"ref": "agentarch/run-run-1", "sha": "`+strings.Repeat("a", 40)+`", "repo": {"full_name": "o/r"}}`,
+			`"head": {"ref": "agentarch/run-run-1", "sha": "`+strings.Repeat("a", 40)+`"}`, 1),
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -59,6 +63,90 @@ func TestDecodeCheckRunIgnoresNonFailingOrUntrusted(t *testing.T) {
 				t.Fatalf("err = %v, want ErrCheckRunIgnored", err)
 			}
 		})
+	}
+}
+
+func TestDecodeCheckRunAcceptsBotSenderAndRecordsAppIdentity(t *testing.T) {
+	body := `{
+		"action": "completed",
+		"check_run": {
+			"id": 11, "name": "verify", "head_sha": "` + strings.Repeat("a", 40) + `",
+			"status": "completed", "conclusion": "failure",
+			"completed_at": "2026-12-15T10:00:00Z",
+			"app": {"id": 15368, "slug": "github-actions", "name": "GitHub Actions"},
+			"pull_requests": [{
+				"number": 7,
+				"head": {"ref": "agentarch/run-run-1", "sha": "` + strings.Repeat("a", 40) + `", "repo": {"full_name": "o/r"}},
+				"base": {"repo": {"full_name": "o/r"}}
+			}]
+		},
+		"check_suite": {"id": 22, "head_branch": "agentarch/run-run-1", "app": {"id": 15368, "slug": "github-actions", "name": "GitHub Actions"}},
+		"repository": {"full_name": "o/r"},
+		"sender": {"id": 49699333, "login": "dependabot[bot]", "type": "Bot"}
+	}`
+	result, err := DecodeCheckRun(EventCheckRun, "delivery-bot", []byte(body), time.Now())
+	if err != nil {
+		t.Fatalf("DecodeCheckRun: %v", err)
+	}
+	if result.Sender.Login != "dependabot[bot]" || result.Sender.Type != "Bot" || result.Sender.ID != 49699333 {
+		t.Fatalf("sender = %+v, want bot login/type/id recorded", result.Sender)
+	}
+	if result.CheckAppID != 15368 || result.CheckAppSlug != "github-actions" || result.CheckAppName != "GitHub Actions" {
+		t.Fatalf("check app facts = id %d slug %q name %q", result.CheckAppID, result.CheckAppSlug, result.CheckAppName)
+	}
+	if result.CheckSuiteAppID != 15368 || result.CheckSuiteAppSlug != "github-actions" || result.CheckSuiteAppName != "GitHub Actions" {
+		t.Fatalf("suite app facts = id %d slug %q name %q", result.CheckSuiteAppID, result.CheckSuiteAppSlug, result.CheckSuiteAppName)
+	}
+}
+
+func TestDecodeCheckRunAcceptsSeparateAgentArchPrefixedCIApp(t *testing.T) {
+	body := strings.Replace(checkRunBody("completed", "completed", "failure", "dependabot[bot]", "Bot"),
+		`"slug": "ci-app"`, `"slug": "agentarch-ci-external"`, 1)
+	if _, err := DecodeCheckRun(EventCheckRun, "delivery-1", []byte(body), time.Now()); err != nil {
+		t.Fatalf("separate CI app err = %v, want accepted; only exact platform/board Apps are self", err)
+	}
+}
+
+func TestDecodeCheckRunMarksMissingPullRequestsForReadOnlyFallback(t *testing.T) {
+	body := `{
+		"action": "completed",
+		"check_run": {
+			"id": 11, "name": "verify", "head_sha": "` + strings.Repeat("a", 40) + `",
+			"status": "completed", "conclusion": "failure",
+			"app": {"slug": "ci-app", "name": "CI App"},
+			"pull_requests": []
+		},
+		"check_suite": {
+			"id": 22, "head_branch": "agentarch/run-run-1", "head_sha": "` + strings.Repeat("a", 40) + `",
+			"app": {"id": 9, "slug": "external-ci", "name": "External CI"},
+			"pull_requests": []
+		},
+		"repository": {"full_name": "o/r"},
+		"sender": {"login": "agentarch-coding[bot]", "type": "Bot"}
+	}`
+	result, err := DecodeCheckRun(EventCheckRun, "delivery-empty", []byte(body), time.Now())
+	if err != nil {
+		t.Fatalf("DecodeCheckRun: %v", err)
+	}
+	if !result.PullRequestMissing || result.PullRequestNumber != 0 || result.PullRequestURL != "" {
+		t.Fatalf("result = %+v, want missing pull request marked for fallback", result)
+	}
+	if result.Repository != "o/r" || result.HeadRef != "agentarch/run-run-1" || result.RunID != "run-1" ||
+		result.HeadSHA != strings.Repeat("a", 40) {
+		t.Fatalf("fallback facts = %+v", result)
+	}
+	if result.CheckSuiteAppSlug != "external-ci" || result.CheckSuiteAppID != 9 {
+		t.Fatalf("suite app = %+v", result)
+	}
+	empty := `{
+		"action": "completed",
+		"check_run": {"id": 11, "name": "verify", "head_sha": "` + strings.Repeat("a", 40) + `", "status": "completed", "conclusion": "failure", "app": {"slug": "ci-app"}, "pull_requests": []},
+		"check_suite": {"id": 22, "head_branch": "agentarch/run-run-1", "pull_requests": []},
+		"repository": {"full_name": "o/r"},
+		"sender": {"login": "alice", "type": "User"}
+	}`
+	if r, err := DecodeCheckRun(EventCheckRun, "delivery-empty-2", []byte(empty), time.Now()); err != nil || !r.PullRequestMissing || r.RunID != "run-1" {
+		t.Fatalf("empty arrays with top-level check_suite = %+v err=%v", r, err)
 	}
 }
 

@@ -296,10 +296,16 @@ children:
   non-coding result is refused with `422` and recorded as a skip/stop, never
   queued. The durable per-card cap is three automatic follow-ups, independent
   of `limits.max_attempts`; feedback is deduplicated durably per `(repository,
-  pull request, head SHA)`. Closed or merged pull requests, stale or changed
-  heads, unavailable state, the cap, a busy workspace coding slot, a refused
-  start, or a no-change wrapper result stop the update with one marked card
-  comment and one marked PR comment; no follow-up is queued or polled.
+  pull request, head SHA)`. A started follow-up and terminal skips (closed,
+  merged, stale, cap) consume the head; transient skips (busy slot, unavailable
+  PR state, refused start) leave it retryable for a later delivery. A
+  same-repository head and a card-owned pull-request link whose branch and
+  original run match are required. Closed or merged pull requests, stale or
+  changed heads, unavailable state, the cap, a busy workspace coding slot, a
+  refused start, a no-change wrapper result, or a failed, canceled, timed-out,
+  budget-exhausted, or workflow-error follow-up record a skip or stop with one
+  marked card comment and one marked PR comment; no follow-up is queued or
+  polled, and the card settles each follow-up to `succeeded` or `stopped`.
 
 `members.yaml` maps stable member ids to display names and GitHub logins:
 
@@ -724,7 +730,7 @@ the version it started with.
 | `on_success`/`on_failure` names a missing, self, non-work failure, or cyclic edge | Validation fails naming the stage field and the column or cycle; the tree publishes nothing. |
 | `members.yaml` repeats an id or login | Validation fails naming the file and field; no snapshot is published. |
 | Pull-request follow-up names a branch outside `agentarch/run-*`, mismatched feedback, or a non-coding agent | The follow-up is refused with `422` (invalid); the card records a skip/stop and posts one marked comment, and no run is queued. |
-| Workspace coding slot is busy during a PR feedback update | The card records `coding_busy` skip and posts one marked comment; nothing queues or retries automatically. |
+| Workspace coding slot is busy during a PR feedback update | The card records a `coding_busy` skip and posts one marked comment; nothing queues or retries automatically, but the skip does not consume the head, so a later delivery for the same head can retry. |
 | Definition changes while a run is in flight | The run keeps its recorded `config_version`; the next create uses the new one. |
 | Source is not a Git checkout | Published normally; no repository or commit is recorded, and the sync prints `source unknown@unknown`. |
 | More than five versions for one workspace | The sync retains five, ordered by creation time then object name, and never deletes the current pointer's target. |

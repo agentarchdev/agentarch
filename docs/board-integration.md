@@ -439,38 +439,57 @@ this repository:
   [run-api.md](run-api.md#durable-run-metadata-and-pull-request-ingress).
 - **Pull-request feedback auto-fix.** A verified completed failing `check_run`
   (conclusion `failure`, `timed_out`, `cancelled`, `action_required`, or
-  `startup_failure`; human sender; not the platform's own App; PR head matches
-  the check head; head branch `agentarch/run-<run id>`; run metadata repo and
-  card match) and a human `CHANGES_REQUESTED` review on the unified route
-  signal the linked card workflow with a non-column `pr_feedback` event. The
-  dedicated `POST /v1/hooks/github/pull` route keeps its rejection/lesson
-  behavior and does not signal auto-fix. The webhook request makes no GitHub,
-  model, or pod call; the card activity reads the pull request's open state
-  and current head with the read-only `prread` token. The card preserves its
-  stage, gate, approvals, and human rework attempt, deduplicates durably per
-  `(repository, pull request, head SHA)`, and starts at most one follow-up per
-  update and three per card (independent of `max_attempts`) on the same linked
-  branch and open pull request. Closed or merged pull requests, stale heads,
-  unavailable state, the cap, a busy coding slot, a refused start, or a
-  no-change wrapper result record a skip or stop and post one marked card
-  comment and one marked PR comment; nothing is queued or polled. Ledger entries
-  `pr_feedback_recorded`, `pr_fix_started`, `pr_fix_skipped`, and
-  `pr_fix_stopped` have deterministic retry-idempotent ids; platform comments
-  are never human senders and cannot retrigger. The coding wrapper receives
-  only the linked `AGENTARCH_BRANCH` and bounded untrusted
-  `AGENTARCH_FEEDBACK`, keeps its guards and token, commits on top,
-  fast-forward pushes, and reuses the open PR. The pinned `runtime-v0.3.0`
-  coding-harness image predates this wrapper; publishing a new image and
-  updating the catalogue digest is required before the deployed wrapper honors
-  follow-up mode.
-produced without opening the platform: a collapsed `<details>` block with the
-final answer from the run pod's log, capped at 4,000 characters, plus a Grafana
-trace link when `GRAFANA_URL` is set. The reads are bounded: up to 64 KiB from
-the head for the trace line, and up to 1 MiB from the tail for the answer. A
-longer answer is cut with a truncation note; a log older than the 1 MiB tail is
-reported as exceeding the read bound, not as missing output. A missing, empty,
-or unreadable log still posts the existing comment facts and records why the
-output is absent; the handoff never fails because of the artifact.
+  `startup_failure`; not a platform or configured board App; PR head
+  repository equals the base repository; PR head matches the check head; head
+  branch `agentarch/run-<run id>`; run metadata repo and card match) and a human
+  `CHANGES_REQUESTED` review on the unified route signal the linked card
+  workflow with a non-column `pr_feedback` event. A `check_run` sender may be a
+  GitHub App bot (GitHub Actions on an App-pushed PR): the sender is recorded,
+  not treated as a human gate, while the check and suite App slugs/names are
+  matched exactly against the platform Apps and configured board logins. When
+  both `pull_requests` arrays are empty, the handler does one bounded read-only
+  lookup for the single open same-repository PR at that branch and head commit
+  before accepting it. A fork PR is ignored at ingress and again by the card
+  activity. The dedicated `POST /v1/hooks/github/pull` route keeps its
+  rejection/lesson behavior and does not signal auto-fix. The webhook request
+  makes no GitHub, model, or pod call on the normal path; the card activity
+  reads the pull request's open state, head/base repositories, and current head
+  with the read-only `prread` token. Positive proof is required: an existing
+  card-owned `claim_pull_requests` link whose branch and original run match the
+  feedback branch and run. Unlinked, fork, foreign-card, and mismatched links
+  are ignored without a comment. The card preserves its stage, gate, approvals,
+  and human rework attempt, starts at most one follow-up per update and three
+  per card (independent of `max_attempts`) on the same linked branch and open
+  pull request, and settles each started follow-up to `succeeded` or `stopped`
+  when its run ends. Closed or merged pull requests, stale heads, unavailable
+  state, the cap, a busy coding slot, a refused start, a wrapper no-change
+  result, and every failed, canceled, timed-out, budget-exhausted, or
+  workflow-error follow-up record a skip or stop and post one marked card
+  comment and one marked PR comment; nothing is queued or polled. A started
+  follow-up and terminal skips (`closed`, `merged`, `stale_head`, `cap`)
+  durably consume the `(repository, pull request, head SHA)` key; transient
+  skips (`coding_busy`, unavailable state, refused start) leave it retryable so
+  a later delivery for the same head can try again. Trigger, start, and skip
+  ledger ids are delivery-token scoped; stop ids are scoped to the follow-up
+  run. Platform comments are never human senders and cannot retrigger. The
+  coding wrapper receives only the linked `AGENTARCH_BRANCH` and bounded
+  untrusted `AGENTARCH_FEEDBACK`, keeps its guards and token, commits on top,
+  fast-forward pushes, and reuses the open PR; its marker block is framed with
+  a fresh nonce so harness output cannot forge a result, pull-request, or stop
+  marker. The pinned `runtime-v0.3.0` coding-harness image predates this
+  wrapper and marker frame; publishing a new image and replacing the digest on
+  `factory/catalog.yaml`'s coding `image:` line is required before the deployed
+  wrapper honors follow-up mode.
+- **Run output on the card.** The handoff comment also carries the run's own
+  output, so a reader sees what the agent produced without opening the
+  platform: a collapsed `<details>` block with the final answer from the run
+  pod's log, capped at 4,000 characters, plus a Grafana trace link when
+  `GRAFANA_URL` is set. The reads are bounded: up to 64 KiB from the head for
+  the trace line, and up to 1 MiB from the tail for the answer. A longer answer
+  is cut with a truncation note; a log older than the 1 MiB tail is reported as
+  exceeding the read bound, not as missing output. A missing, empty, or
+  unreadable log still posts the existing comment facts and records why the
+  output is absent; the handoff never fails because of the artifact.
 
 | Half | State |
 | --- | --- |
@@ -481,7 +500,7 @@ output is absent; the handoff never fails because of the artifact.
 | Ledger and attribution | Implemented: card/run/pull ledger reads with cursor paging and `factoryctl ledger`; stable member or workspace/service actors from `members.yaml`; checks 21-22 |
 | Independent verification stage | Implemented: catalogue `verify` bundle pinned to the published runner digest; check 25 runs live pass/fail verify pods, proves read-only checkout, checks, model review, `verification_recorded`, and `on_success`/`on_failure` board landing |
 | Inbound pull hook and lesson loop | Implemented: unified App route dispatches `pull_request` and `pull_request_review` to the pull handler, and the dedicated `/v1/hooks/github/pull` route keeps its own secret; check 16 also posts a signed pull delivery to the unified route; rejection signal, lesson turn, draft lesson PR and dismissal retirement exercised in checks 16-19 against stub GitHub and a local lesson gateway stub; live signed ping/installation/unlinked closed-PR deliveries verified 2026-12-14; live App-signed `pull_request.opened` and unlinked `COMMENTED` `pull_request_review.submitted` accepted and ignored as `review_state` on 2026-12-15; no live linked-run rejection or lesson publication turn captured |
-| Pull-request feedback auto-fix | Implemented: unified route dispatches `check_run` and human changes-requested review feedback to a non-column card event; card preserves stage/gate/approvals/attempt, caps at three follow-ups per card, dedupes per repo/PR/head, and stops closed/merged/stale/unavailable/capped/busy/refused/no-change with one marked card and PR comment; follow-up run uses the same branch/PR with `AGENTARCH_BRANCH` and bounded untrusted `AGENTARCH_FEEDBACK`; check 26 drives it against `cmd/board-stub` with signed deliveries; no live PR-feedback delivery or follow-up run captured, and the pinned coding-harness image needs a new publish and digest update |
+| Pull-request feedback auto-fix | Implemented: unified route dispatches `check_run` (bot sender accepted, exact self-App/board-login exclusion, same-repo head, bounded PR fallback lookup) and human changes-requested review feedback to a non-column card event; card requires a card-owned pull-request link whose branch and original run match, preserves stage/gate/approvals/attempt, caps at three follow-ups per card, leaves transient skips retryable while terminal skips/started consume the head, settles follow-up outcomes, and stops closed/merged/stale/unavailable/capped/busy/refused/no-change/failed/canceled/timed-out/budget-exhausted/workflow-error with one marked card and PR comment; follow-up run uses the same branch/PR with `AGENTARCH_BRANCH` and bounded untrusted `AGENTARCH_FEEDBACK`; check 26 drives it against `cmd/board-stub` with signed deliveries; no live PR-feedback delivery or follow-up run captured, and the pinned coding-harness image needs a new publish and digest update |
 | Live GitHub semantics | Outbound proven with a static token on 2026-12-11 and with App fields in `agentarch-board-agentarch-live` in the 2026-12-15 credential pilot and live App-path capture. Real `projects_v2_item` and `issue_comment` payload shapes were captured on 2026-12-15 through a temporary organization webhook; the `agentarch-coding` App then delivered signed `projects_v2_item`, `issue_comment`, `pull_request`, and unlinked `COMMENTED` `pull_request_review` events through the stable `https://hooks.agentarch.dev/v1/hooks/github` edge, with App-authored board comments and verified scratch cleanup. The helper edge is manual-start and stopped when not running; GitHub does not retry while it is stopped |
 | Claim or lease on a card | Implemented in Postgres: a card claim has a holder, expiry, and fencing token; a second create for a live card returns `409 card_claimed`, and a stale holder cannot move or comment |
 | Card-body startup | Not built; board and pull-request webhooks never read a card body to start work. The comment route reads only the delivery's comment payload and does not mutate GitHub |
@@ -607,14 +626,16 @@ until a create-time board check exists.
   `role_unresolved` and starts no lesson.
 - **PR feedback has no queue, automatic redelivery, or approval path.** A busy
   workspace coding slot stops the update with a `coding_busy` skip; nothing
-  queues it or retries when the slot frees, so a later delivery is needed. A
-  workspace whose edge is stopped receives no GitHub automatic redelivery, and
-  a manual redelivery with the same delivery id is acknowledged without side
-  effects. Follow-ups never mark a PR ready, approve, merge, or dismiss a
-  review, and the App must subscribe to `check_run` and hold `Issues: write`
-  for the marked PR comments. The wrapper changes need a new published
-  coding-harness image and catalogue digest before the deployed pod honors the
-  follow-up branch and no-change stop.
+  queues it or retries when the slot frees, but the skip does not consume the
+  head, so a later delivery for the same head can try again. Unavailable PR
+  state and a refused start behave the same way. A workspace whose edge is
+  stopped receives no GitHub automatic redelivery, and a manual redelivery
+  with the same delivery id is acknowledged without side effects. Follow-ups
+  never mark a PR ready, approve, merge, or dismiss a review, and the App must
+  subscribe to `check_run` and hold `Issues: write` for the marked PR comments.
+  The wrapper changes, marker nonce frame, and catalogue pin need a new
+  published coding-harness image and digest update before the deployed pod
+  honors the follow-up branch, no-change stop, and framed markers.
 - **A reused connection to GitHub can fail once.** The adapter uses Go's
   default transport, which keeps an idle connection for 90 seconds while
   GitHub's edge closes its own earlier, so a mutation can find the socket

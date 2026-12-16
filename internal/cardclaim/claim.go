@@ -158,7 +158,12 @@ type PullRequestLink struct {
 	Number       int64
 	URL          string
 	HeadCommit   string
-	Now          time.Time
+	// Branch is the server-generated run branch the pull request was opened
+	// from. OriginalRunID is the run that opened it; a follow-up updates RunID
+	// and HeadCommit but keeps the original run and branch identity.
+	Branch        string
+	OriginalRunID string
+	Now           time.Time
 	// FollowUp marks a link written by a same-card follow-up run. It may move
 	// the linked run and head commit forward, while cross-card, stale-token and
 	// same-run head conflicts are still refused.
@@ -166,15 +171,17 @@ type PullRequestLink struct {
 }
 
 // PullRequestRecord is the durable link between a linked pull request and the
-// card claim that owns it. It is read by the PR feedback path to refuse a
-// delivery for a PR linked to another card.
+// card claim that owns it. It is read by the PR feedback path as positive
+// proof that the pull request, branch and original run belong to this card.
 type PullRequestRecord struct {
-	CardKey    string
-	RunID      string
-	Repo       string
-	Number     int64
-	URL        string
-	HeadCommit string
+	CardKey       string
+	RunID         string
+	Repo          string
+	Number        int64
+	URL           string
+	HeadCommit    string
+	Branch        string
+	OriginalRunID string
 }
 
 // PullRequestLookup reads pull-request links. It is an optional extension of

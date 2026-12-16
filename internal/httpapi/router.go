@@ -30,6 +30,26 @@ type IssueLookup interface {
 	LookupIssue(ctx context.Context, issueNodeID string) (cardclaim.IssueLink, bool, error)
 }
 
+// PRHead is the bounded pull-request identity a check_run fallback lookup
+// returns when the payload names no pull_request. The lookup is read-only and
+// scoped to one workspace repository.
+type PRHead struct {
+	Number   int
+	HTMLURL  string
+	State    string
+	HeadRef  string
+	HeadSHA  string
+	HeadRepo string
+	BaseRepo string
+}
+
+// PRHeadLookup resolves the one open pull request for a managed run branch.
+// Implementations must only issue read-only requests bounded to the workspace
+// repository and return found=false for a fork head or a different head.
+type PRHeadLookup interface {
+	PullRequestByHead(ctx context.Context, workspace, repository, branch, headSHA string) (PRHead, bool, error)
+}
+
 // Deps are the handlers' collaborators. Every field except Logger is
 // required.
 type Deps struct {
@@ -124,6 +144,10 @@ type Deps struct {
 	// Decisions is the append-only decision ledger. Nil disables the read
 	// route and drops decision writes.
 	Decisions DecisionStore
+	// PRHeads resolves a check_run whose payload names no pull request by
+	// reading the one open pull request for the managed run branch. Nil makes
+	// such a delivery accept-and-ignore rather than guess a PR number.
+	PRHeads PRHeadLookup
 }
 
 // New builds the run API router. Register /healthz and /version on the

@@ -86,9 +86,13 @@ type CheckSuite struct {
 }
 
 // CheckRunPayload is the subset of a check_run delivery the platform reads.
+// The top-level check_suite is present in GitHub's delivery payload even when
+// check_run.check_suite is absent, and is the fallback source of the linked
+// branch and pull requests when check_run.pull_requests is empty.
 type CheckRunPayload struct {
 	Action     string         `json:"action"`
 	CheckRun   *CheckRun      `json:"check_run,omitempty"`
+	CheckSuite *CheckSuite    `json:"check_suite,omitempty"`
 	Repository PullRepository `json:"repository,omitempty"`
 	Sender     Actor          `json:"sender"`
 }
@@ -109,11 +113,24 @@ type CheckRunResult struct {
 	CheckName         string
 	CheckConclusion   string
 	CheckApp          string
+	CheckAppID        int64
+	CheckAppSlug      string
+	CheckAppName      string
+	CheckSuiteApp     string
+	CheckSuiteAppID   int64
+	CheckSuiteAppSlug string
+	CheckSuiteAppName string
 	Text              string
 	Sender            Actor
 	ReceivedAt        time.Time
 	CompletedAt       string
 	StartedAt         string
+	// PullRequestMissing is set when neither check_run.pull_requests nor
+	// check_suite.pull_requests named a pull request. Repository, HeadSHA,
+	// HeadRef and RunID are already validated; the handler resolves the one
+	// open pull request for that managed branch with a bounded read-only
+	// lookup before accepting the feedback.
+	PullRequestMissing bool
 }
 
 // DecisionTime is the check run's own completion timestamp, falling back to
@@ -180,105 +197,184 @@ func DecodeCheckRun(event, deliveryID string, body []byte, now time.Time, exclud
 	if !FailingCheckConclusion(run.Conclusion) {
 		return CheckRunResult{}, fmt.Errorf("%w: conclusion %q", ErrCheckRunIgnored, run.Conclusion)
 	}
-	// A bot, platform-owned account or App can never trigger a coding update.
-	// The same exclusion a human review gate uses applies here.
-	if !IsHumanExcluding(payload.Sender, excludedLogins...) {
-		return CheckRunResult{}, fmt.Errorf("%w: sender %q is not a human", ErrCheckRunIgnored, payload.Sender.Login)
-	}
-	if selfCheckApp(run.App, excludedLogins) || selfCheckApp(suiteApp(run), excludedLogins) {
+	suite := effectiveSuite(run, payload.CheckSuite)
+	if selfCheckApp(run.App, excludedLogins) || (suite != nil && selfCheckApp(suite.App, excludedLogins)) {
 		return CheckRunResult{}, fmt.Errorf("%w: check run belongs to a platform or self App", ErrCheckRunIgnored)
 	}
+	// A check_run is not a human review: GitHub's own Actions checks report
+	// sender agentarch-coding[bot] (or github-actions[bot]), and quality CI
+	// systems report another Bot. The trusted boundary is the platform's own
+	// check Apps above; the sender identity is recorded, not treated as a
+	// human-only gate.
 
-	candidate, ok := checkPullRequest(run)
-	if !ok {
-		return CheckRunResult{}, fmt.Errorf("%w: check_run names no linked pull request", ErrCheckRunIgnored)
-	}
+	candidate, hasCandidate := checkPullRequest(run, suite)
 	repository := strings.TrimSpace(payload.Repository.FullName)
-	if repository == "" {
-		repository = strings.TrimSpace(candidate.Base.Repo.FullName)
-	}
-	if repository == "" {
-		repository = strings.TrimSpace(candidate.Head.Repo.FullName)
+	if hasCandidate {
+		baseRepo := strings.TrimSpace(candidate.Base.Repo.FullName)
+		headRepo := strings.TrimSpace(candidate.Head.Repo.FullName)
+		if repository == "" {
+			repository = baseRepo
+		}
+		if repository == "" {
+			repository = headRepo
+		}
+		if repository == "" {
+			return CheckRunResult{}, fmt.Errorf("%w: check_run names no repository", ErrCheckRunIgnored)
+		}
+		if baseRepo != "" && !strings.EqualFold(baseRepo, repository) {
+			return CheckRunResult{}, fmt.Errorf("%w: pull request base repository %s differs from %s", ErrCheckRunIgnored, baseRepo, repository)
+		}
+		if headRepo == "" || !strings.EqualFold(headRepo, repository) {
+			return CheckRunResult{}, fmt.Errorf("%w: pull request head repository %s is not %s", ErrCheckRunIgnored, headRepo, repository)
+		}
 	}
 	if repository == "" {
 		return CheckRunResult{}, fmt.Errorf("%w: check_run names no repository", ErrCheckRunIgnored)
 	}
 	headSHA := strings.TrimSpace(run.HeadSHA)
-	if headSHA == "" && run.CheckSuite != nil {
-		headSHA = strings.TrimSpace(run.CheckSuite.HeadSHA)
+	if headSHA == "" && suite != nil {
+		headSHA = strings.TrimSpace(suite.HeadSHA)
 	}
-	if headSHA == "" {
+	if hasCandidate && headSHA == "" {
 		headSHA = strings.TrimSpace(candidate.Head.SHA)
 	}
-	// A check run for an old commit is stale: a newer push already exists and
-	// auto-fixing the old failure would race the current head.
-	if candidateHead := strings.TrimSpace(candidate.Head.SHA); candidateHead != "" && headSHA != "" && candidateHead != headSHA {
-		return CheckRunResult{}, fmt.Errorf("%w: check head %s differs from pull request head %s", ErrCheckRunIgnored, headSHA, candidateHead)
+	headRef := ""
+	if hasCandidate {
+		headRef = strings.TrimSpace(candidate.Head.Ref)
 	}
-	headRef := strings.TrimSpace(candidate.Head.Ref)
-	if headRef == "" && run.CheckSuite != nil {
-		headRef = strings.TrimSpace(run.CheckSuite.HeadBranch)
+	if headRef == "" && suite != nil {
+		headRef = strings.TrimSpace(suite.HeadBranch)
+	}
+	if !hasCandidate {
+		// check_run.pull_requests and check_suite.pull_requests are both
+		// allowed to be empty on App-token branch and draft pull requests.
+		// The managed branch and head commit still identify the linked run;
+		// the handler resolves the open pull request with a bounded read-only
+		// lookup before trusting the delivery.
+		if headSHA == "" || headRef == "" {
+			return CheckRunResult{}, fmt.Errorf("%w: check_run names no linked pull request and no managed head branch", ErrCheckRunIgnored)
+		}
+	}
+	if hasCandidate {
+		// A check run for an old commit is stale: a newer push already exists
+		// and auto-fixing the old failure would race the current head.
+		if candidateHead := strings.TrimSpace(candidate.Head.SHA); candidateHead != "" && headSHA != "" && candidateHead != headSHA {
+			return CheckRunResult{}, fmt.Errorf("%w: check head %s differs from pull request head %s", ErrCheckRunIgnored, headSHA, candidateHead)
+		}
+	}
+	if headSHA == "" {
+		return CheckRunResult{}, fmt.Errorf("%w: check_run names no head commit", ErrCheckRunIgnored)
 	}
 	runID := RunIDFromBranch(headRef)
 	if runID == "" {
 		return CheckRunResult{}, fmt.Errorf("%w: head branch %q is not a linked run branch", ErrCheckRunIgnored, headRef)
 	}
-	appName := ""
+	result := CheckRunResult{
+		Provider:           ProviderGitHub,
+		Event:              event,
+		Action:             action,
+		DeliveryID:         delivery,
+		Repository:         repository,
+		HeadSHA:            headSHA,
+		HeadRef:            headRef,
+		RunID:              runID,
+		CheckName:          boundRunes(run.Name, 300),
+		CheckConclusion:    strings.ToLower(strings.TrimSpace(run.Conclusion)),
+		Sender:             payload.Sender,
+		ReceivedAt:         now.UTC(),
+		CompletedAt:        strings.TrimSpace(run.CompletedAt),
+		StartedAt:          strings.TrimSpace(run.StartedAt),
+		PullRequestMissing: !hasCandidate,
+	}
 	if run.App != nil {
-		appName = firstNonEmpty(run.App.Slug, run.App.Name)
+		result.CheckAppID = run.App.ID
+		result.CheckAppSlug = boundRunes(run.App.Slug, 200)
+		result.CheckAppName = boundRunes(run.App.Name, 200)
+		result.CheckApp = boundRunes(firstNonEmpty(run.App.Slug, run.App.Name), 200)
+	} else if app := firstApp(run.App, suiteAppValue(suite)); app != nil {
+		result.CheckAppID = app.ID
+		result.CheckAppSlug = boundRunes(app.Slug, 200)
+		result.CheckAppName = boundRunes(app.Name, 200)
+		result.CheckApp = boundRunes(firstNonEmpty(app.Slug, app.Name), 200)
 	}
-	text := ""
+	if suite != nil && suite.App != nil {
+		result.CheckSuiteAppID = suite.App.ID
+		result.CheckSuiteAppSlug = boundRunes(suite.App.Slug, 200)
+		result.CheckSuiteAppName = boundRunes(suite.App.Name, 200)
+		result.CheckSuiteApp = boundRunes(firstNonEmpty(suite.App.Slug, suite.App.Name), 200)
+	}
 	if run.Output != nil {
-		text = strings.TrimSpace(strings.Join(nonEmpty(run.Output.Title, run.Output.Summary, run.Output.Text), "\n\n"))
-		text = boundRunes(text, 2000)
+		text := strings.TrimSpace(strings.Join(nonEmpty(run.Output.Title, run.Output.Summary, run.Output.Text), "\n\n"))
+		result.Text = boundRunes(text, 2000)
 	}
-	pullURL := strings.TrimSpace(candidate.HTMLURL)
-	if pullURL == "" {
-		pullURL = fmt.Sprintf("https://github.com/%s/pull/%d", repository, candidate.Number)
+	if hasCandidate {
+		result.PullRequestNumber = candidate.Number
+		pullURL := strings.TrimSpace(candidate.HTMLURL)
+		if pullURL == "" {
+			pullURL = fmt.Sprintf("https://github.com/%s/pull/%d", repository, candidate.Number)
+		}
+		result.PullRequestURL = pullURL
 	}
-	return CheckRunResult{
-		Provider:          ProviderGitHub,
-		Event:             event,
-		Action:            action,
-		DeliveryID:        delivery,
-		Repository:        repository,
-		PullRequestNumber: candidate.Number,
-		PullRequestURL:    pullURL,
-		HeadSHA:           headSHA,
-		HeadRef:           headRef,
-		RunID:             runID,
-		CheckName:         boundRunes(run.Name, 300),
-		CheckConclusion:   strings.ToLower(strings.TrimSpace(run.Conclusion)),
-		CheckApp:          boundRunes(appName, 200),
-		Text:              text,
-		Sender:            payload.Sender,
-		ReceivedAt:        now.UTC(),
-		CompletedAt:       strings.TrimSpace(run.CompletedAt),
-		StartedAt:         strings.TrimSpace(run.StartedAt),
-	}, nil
+	return result, nil
 }
 
-func checkPullRequest(run *CheckRun) (CheckPullRequest, bool) {
+func effectiveSuite(run *CheckRun, top *CheckSuite) *CheckSuite {
+	if run == nil {
+		return top
+	}
+	nested := run.CheckSuite
+	if nested == nil {
+		return top
+	}
+	if top == nil {
+		return nested
+	}
+	merged := *nested
+	if merged.HeadSHA == "" {
+		merged.HeadSHA = top.HeadSHA
+	}
+	if merged.HeadBranch == "" {
+		merged.HeadBranch = top.HeadBranch
+	}
+	if merged.App == nil {
+		merged.App = top.App
+	}
+	if len(merged.PullRequests) == 0 {
+		merged.PullRequests = top.PullRequests
+	}
+	return &merged
+}
+
+func firstApp(apps ...*CheckApp) *CheckApp {
+	for _, app := range apps {
+		if app != nil {
+			return app
+		}
+	}
+	return nil
+}
+
+func suiteAppValue(suite *CheckSuite) *CheckApp {
+	if suite == nil {
+		return nil
+	}
+	return suite.App
+}
+
+func checkPullRequest(run *CheckRun, suite *CheckSuite) (CheckPullRequest, bool) {
 	for _, candidate := range run.PullRequests {
 		if candidate.Number > 0 {
 			return candidate, true
 		}
 	}
-	if run.CheckSuite != nil {
-		for _, candidate := range run.CheckSuite.PullRequests {
+	if suite != nil {
+		for _, candidate := range suite.PullRequests {
 			if candidate.Number > 0 {
 				return candidate, true
 			}
 		}
 	}
 	return CheckPullRequest{}, false
-}
-
-func suiteApp(run *CheckRun) *CheckApp {
-	if run == nil || run.CheckSuite == nil {
-		return nil
-	}
-	return run.CheckSuite.App
 }
 
 func selfCheckApp(app *CheckApp, excludedLogins []string) bool {
@@ -290,10 +386,11 @@ func selfCheckApp(app *CheckApp, excludedLogins []string) bool {
 		if lower == "" {
 			continue
 		}
-		// The platform's own App names start with agentarch (for example
-		// agentarch-coding and agentarch-board). None of them may trigger a
-		// follow-up from their own checks.
-		if strings.HasPrefix(lower, "agentarch") {
+		// Match the platform's known Apps exactly. A broad prefix match would
+		// also drop a separate CI App whose slug happened to start with
+		// agentarch.
+		switch lower {
+		case "agentarch", "agentarch-coding", "agentarch-board":
 			return true
 		}
 		for _, login := range excludedLogins {

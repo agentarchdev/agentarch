@@ -24,6 +24,12 @@ const (
 	// MaxArtifactAnswerRunes caps the answer posted to a card. A card comment
 	// is a notification, not a transcript; the run itself holds the rest.
 	MaxArtifactAnswerRunes = 4000
+	// markerBeginPrefix and markerEndPrefix frame the coding wrapper's
+	// result markers with a fresh nonce generated after the harness exits.
+	// Only the last complete frame is trusted; unframed harness stdout in the
+	// same pod log cannot forge a result or a no-change stop.
+	markerBeginPrefix = "agentarch-run: markers-begin "
+	markerEndPrefix   = "agentarch-run: markers-end "
 	// completionPrefix is the line the runner writes before the raw model
 	// response. Keeping the marker lets the parser ignore ordinary log lines.
 	completionPrefix = "agentarch-run: completion "
@@ -87,6 +93,8 @@ type Artifact struct {
 	Absent   string
 	// HeadCommit is the last head-commit marker, independent of a PR marker.
 	HeadCommit string
+	// BaseCommit is the last base-commit marker, independent of a PR marker.
+	BaseCommit string
 	// PullRequest is the draft pull request a coding run opened. It is nil
 	// for a shell run and for a coding run that produced none.
 	PullRequest *PullRequest
@@ -124,19 +132,32 @@ func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Art
 	if url := traceURL(head, tail, grafanaURL); url != "" {
 		artifact.TraceURL = url
 	}
+	markerHead, headFramed := markerScope(head)
+	markerTail, tailFramed := markerScope(tail)
+	// Once a log carries a marker frame, only a complete frame is trusted for
+	// wrapper markers. Unframed text is accepted only for logs that have no
+	// frame at all (the shell stub and older wrapper images); an unframed head
+	// must never leak markers into a framed tail.
+	var markerLog string
+	if tailFramed {
+		markerLog = markerTail
+	} else if headFramed {
+		markerLog = markerHead
+	} else {
+		markerLog = markerHead + "\n" + markerTail
+	}
+	textScope := markerLog
+	if !tailFramed && !headFramed {
+		textScope = tail
+	}
 	// The pull-request marker is the durable link back to GitHub. It can be
 	// present on a failed run whose checks went red, so it is read before any
 	// answer handling.
-	artifact.PullRequest = pullRequestFromLog(head, tail)
-	artifact.Lessons = lessonsFromLog(head, tail)
-	artifact.Stopped = lastMarker(tail, stoppedPrefix)
-	if artifact.Stopped == "" {
-		artifact.Stopped = lastMarker(head, stoppedPrefix)
-	}
-	artifact.HeadCommit = lastMarker(tail, headCommitPrefix)
-	if artifact.HeadCommit == "" {
-		artifact.HeadCommit = lastMarker(head, headCommitPrefix)
-	}
+	artifact.PullRequest = pullRequestFromLog(markerLog, markerLog)
+	artifact.Lessons = lessonsFromLog(markerLog, "")
+	artifact.Stopped = lastMarker(markerLog, stoppedPrefix)
+	artifact.HeadCommit = lastMarker(markerLog, headCommitPrefix)
+	artifact.BaseCommit = lastMarker(markerLog, baseCommitPrefix)
 	artifact.Verification = verificationFromLog(head, tail)
 	if strings.TrimSpace(tail) == "" {
 		artifact.Absent = "the run pod's log is empty"
@@ -145,9 +166,9 @@ func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Art
 	// A coding harness prints one result line; the shell stub prints a raw
 	// completion. The result marker wins so a log carrying both is read as
 	// the newer harness wrote it.
-	answer, found := resultContent(tail)
+	answer, found := resultContent(textScope)
 	if !found {
-		answer, found = completionContent(tail)
+		answer, found = completionContent(textScope)
 	}
 	if !found {
 		if tailTruncated {
@@ -267,6 +288,60 @@ func lessonsFromLog(head, tail string) []string {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+// markerScope returns the body of the last complete wrapper marker frame. It
+// reports framed=false only when no marker frame appears at all, which keeps
+// shell-stub and older coding logs readable. Any frame begin without a
+// matching end returns an empty scope, so an incomplete newer frame never
+// falls back to untrusted harness output.
+func markerScope(log string) (string, bool) {
+	if log == "" {
+		return log, false
+	}
+	lines := strings.Split(log, "\n")
+	seen := false
+	complete := false
+	lastBody := ""
+	begin := -1
+	beginNonce := ""
+	for i, line := range lines {
+		if nonce, ok := strings.CutPrefix(line, markerBeginPrefix); ok {
+			seen = true
+			begin = i
+			beginNonce = strings.TrimSpace(nonce)
+			continue
+		}
+		nonce, ok := strings.CutPrefix(line, markerEndPrefix)
+		if !ok {
+			continue
+		}
+		seen = true
+		if begin >= 0 && strings.TrimSpace(nonce) == beginNonce {
+			lastBody = strings.Join(lines[begin+1:i], "\n")
+			complete = true
+			begin = -1
+			beginNonce = ""
+			continue
+		}
+		if begin >= 0 && strings.TrimSpace(nonce) != beginNonce {
+			// A mismatched end leaves the frame unclosed until a matching
+			// frame begins again.
+			continue
+		}
+	}
+	if begin >= 0 {
+		// A newer frame began without a matching end: never fall back to an
+		// older frame's markers.
+		return "", true
+	}
+	if complete {
+		return lastBody, true
+	}
+	if seen {
+		return "", true
+	}
+	return log, false
 }
 
 // lastMarker returns the last non-empty value of a `prefix value` line.

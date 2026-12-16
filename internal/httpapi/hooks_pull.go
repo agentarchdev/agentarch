@@ -149,6 +149,11 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 		writeAccepted(w)
 		return
 	}
+	if !webhook.SameRepositoryHead(result.Repository, result.PullRequest.Head.Repo.FullName) {
+		h.logPRNotLinked(result, deliveryID, "pull request head repository is not the base repository")
+		writeAccepted(w)
+		return
+	}
 	if deps.RunMeta == nil {
 		h.hookError(r, "no run metadata recorder configured", errors.New("runmeta recorder is nil"))
 		writeProblem(w, r, http.StatusInternalServerError, "the run metadata store is not configured")

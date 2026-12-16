@@ -91,6 +91,16 @@ func IsHumanExcluding(actor Actor, excluded ...string) bool {
 // Human is an alias for IsHuman kept for callers that read it as a predicate.
 func Human(actor Actor) bool { return IsHuman(actor) }
 
+// SameRepositoryHead reports whether a pull request head repository is the
+// same repository as its base. A fork head, or a payload that omits the head
+// repository, is never the linked run's branch: the same branch name in a fork
+// must not join the run or trigger a follow-up.
+func SameRepositoryHead(baseRepository, headRepository string) bool {
+	base := strings.TrimSpace(baseRepository)
+	head := strings.TrimSpace(headRepository)
+	return base != "" && head != "" && strings.EqualFold(base, head)
+}
+
 // PullRepository is the subset of a repository object the join reads.
 type PullRepository struct {
 	FullName string `json:"full_name"`

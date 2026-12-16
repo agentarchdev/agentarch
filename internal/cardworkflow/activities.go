@@ -554,6 +554,11 @@ type ChildStatusResult struct {
 	// WindowSeconds is the execution window the run was created with. Only the
 	// pre-slice settlement reads it, to replay the deadline it recorded.
 	WindowSeconds int
+	// Error is the run's terminal error message, bounded for the card record.
+	Error string
+	// HasPullRequest reports whether the terminal run recorded a pull request.
+	// A succeeded follow-up without one is a no-change stop.
+	HasPullRequest bool
 }
 
 // ChildRunStatus reads one child run's status. It is the same projection the
@@ -569,12 +574,20 @@ func (a *Activities) ChildRunStatus(ctx context.Context, req ChildStatusRequest)
 	if err != nil {
 		return ChildStatusResult{}, err
 	}
-	return ChildStatusResult{
-		Found:         true,
-		Status:        string(run.Status),
-		Terminal:      run.Status.Terminal(),
-		WindowSeconds: run.TimeoutSeconds,
-	}, nil
+	out := ChildStatusResult{
+		Found:          true,
+		Status:         string(run.Status),
+		Terminal:       run.Status.Terminal(),
+		WindowSeconds:  run.TimeoutSeconds,
+		HasPullRequest: run.PullRequest != nil,
+	}
+	if run.Error != nil {
+		out.Error = strings.TrimSpace(*run.Error)
+		if len([]rune(out.Error)) > 300 {
+			out.Error = string([]rune(out.Error)[:299]) + "…"
+		}
+	}
+	return out, nil
 }
 
 // PriceTurnRequest names the call one turn made, so the proxy's priced row for

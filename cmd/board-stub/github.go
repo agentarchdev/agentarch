@@ -47,8 +47,11 @@ type pullFixture struct {
 	HTMLURL  string       `json:"html_url,omitempty"`
 	User     actorFixture `json:"user,omitempty"`
 	Head     struct {
-		Ref string `json:"ref"`
-		SHA string `json:"sha"`
+		Ref  string `json:"ref"`
+		SHA  string `json:"sha"`
+		Repo struct {
+			FullName string `json:"full_name"`
+		} `json:"repo"`
 	} `json:"head"`
 	Base struct {
 		Ref  string `json:"ref"`
@@ -399,12 +402,58 @@ func servePullRequestReadAPI(st *state, w http.ResponseWriter, r *http.Request, 
 	}
 	switch segments[0] {
 	case "pulls":
+		if len(segments) == 1 {
+			servePullList(st, w, r)
+			return
+		}
 		servePullRead(st, w, r, segments[1:])
 	case "issues":
 		serveIssueComments(st, w, r, segments[1:])
 	default:
 		writeJSONResponse(w, http.StatusNotFound, map[string]string{"message": "not found"})
 	}
+}
+
+func servePullList(st *state, w http.ResponseWriter, r *http.Request) {
+	stateFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("state")))
+	if stateFilter == "" {
+		stateFilter = "open"
+	}
+	headFilter := strings.TrimSpace(r.URL.Query().Get("head"))
+	headBranch := ""
+	if headFilter != "" {
+		if _, branch, ok := strings.Cut(headFilter, ":"); ok {
+			headBranch = branch
+		} else {
+			headBranch = headFilter
+		}
+	}
+	st.mu.Lock()
+	numbers := make([]int, 0, len(st.github.pulls))
+	for number := range st.github.pulls {
+		numbers = append(numbers, number)
+	}
+	sort.Ints(numbers)
+	items := make([]map[string]any, 0, len(numbers))
+	for _, number := range numbers {
+		pull := st.github.pulls[number]
+		if pull == nil {
+			continue
+		}
+		state := strings.ToLower(strings.TrimSpace(pull.State))
+		if state == "" {
+			state = "open"
+		}
+		if stateFilter != "all" && state != stateFilter {
+			continue
+		}
+		if headBranch != "" && pull.Head.Ref != headBranch {
+			continue
+		}
+		items = append(items, pullJSON(pull))
+	}
+	st.mu.Unlock()
+	writePaginatedJSON(w, r, items)
 }
 
 func servePullRead(st *state, w http.ResponseWriter, r *http.Request, rest []string) {
@@ -492,11 +541,18 @@ func pullJSON(pull *pullFixture) map[string]any {
 	if baseRepo == "" {
 		baseRepo = DefaultGitHubRepository
 	}
+	headRepo := pull.Head.Repo.FullName
+	if headRepo == "" {
+		headRepo = baseRepo
+	}
 	return map[string]any{
 		"number": pull.Number, "title": pull.Title, "body": pull.Body,
 		"state": state, "merged": pull.Merged, "merged_at": pull.MergedAt,
 		"html_url": htmlURL, "user": pull.User,
-		"head": map[string]any{"ref": pull.Head.Ref, "sha": pull.Head.SHA},
+		"head": map[string]any{
+			"ref": pull.Head.Ref, "sha": pull.Head.SHA,
+			"repo": map[string]any{"full_name": headRepo},
+		},
 		"base": map[string]any{
 			"ref": pull.Base.Ref, "sha": pull.Base.SHA,
 			"repo": map[string]any{"full_name": baseRepo},

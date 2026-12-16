@@ -313,14 +313,20 @@ A verified failing `check_run` or a human changes-requested review on the
 unified App route signals the card as a non-column `pr_feedback` event. It is
 handled before the column and gate logic, never changes the card's stage, gate,
 approvals, or human rework attempt, and never adds a run to the stage-run map.
-The card validates the linked open pull request and current head with a
-read-only client, deduplicates durably per `(repository, pull request, head
-SHA)`, and starts at most one follow-up coding run per update on the same
-`agentarch/run-*` branch and pull request. A separate durable per-card cap of
-three automatic follow-ups applies regardless of `limits.max_attempts`; closed,
-merged, stale, unavailable, capped, busy, refused, and no-change updates are
-recorded as skips or stops with one marked card comment and one marked PR
-comment, and nothing is queued or polled. The follow-up reuses the linked
+The card validates the linked open pull request, its same-repository head/base
+repositories, current head, and card-owned `claim_pull_requests` link (branch
+and original run must match) with a read-only client, deduplicates durably per
+`(repository, pull request, head SHA)`, and starts at most one follow-up
+coding run per update on the same `agentarch/run-*` branch and pull request.
+A started follow-up and terminal skips (closed, merged, stale, cap) consume the
+head; transient skips (busy, unavailable, refused start) leave it retryable. A
+separate durable per-card cap of three automatic follow-ups applies regardless
+of `limits.max_attempts`; closed, merged, stale, unavailable, capped, busy,
+refused, no-change, failed, canceled, timed-out, budget-exhausted, and
+workflow-error updates are recorded as skips or stops with one marked card
+comment and one marked PR comment, and nothing is queued or polled. The card
+settles each started follow-up record to `succeeded` or `stopped` when its run
+ends. The follow-up reuses the linked
 original run's role and agent (falling back to the current stage policy, then
 the first squad member), must resolve to a `kind: coding` agent, and preserves
 the card's attempt while leaving its own `stage` empty. Feedback is untrusted

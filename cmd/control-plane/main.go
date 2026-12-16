@@ -317,12 +317,36 @@ func (r prFeedbackReader) PullRequestState(
 		return cardworkflow.PRState{}, err
 	}
 	return cardworkflow.PRState{
-		State:   pr.State,
-		Merged:  pr.Merged || pr.MergedAt != nil,
-		HeadSHA: pr.Head.SHA,
-		HeadRef: pr.Head.Ref,
-		URL:     pr.HTMLURL,
+		State:    pr.State,
+		Merged:   pr.Merged || pr.MergedAt != nil,
+		HeadSHA:  pr.Head.SHA,
+		HeadRef:  pr.Head.Ref,
+		HeadRepo: pr.Head.Repo.FullName,
+		BaseRepo: pr.Base.Repo.FullName,
+		URL:      pr.HTMLURL,
 	}, nil
+}
+
+// prHeadLookup adapts the same read-only PR client to the check_run fallback
+// for payloads whose pull_requests arrays are empty.
+type prHeadLookup struct{ client *prread.Client }
+
+func (l prHeadLookup) PullRequestByHead(
+	ctx context.Context, workspace, repository, branch, headSHA string,
+) (httpapi.PRHead, bool, error) {
+	pr, found, err := l.client.PullRequestByHead(ctx, workspace, repository, branch, headSHA)
+	if err != nil || !found {
+		return httpapi.PRHead{}, false, err
+	}
+	return httpapi.PRHead{
+		Number:   pr.Number,
+		HTMLURL:  pr.HTMLURL,
+		State:    pr.State,
+		HeadRef:  pr.Head.Ref,
+		HeadSHA:  pr.Head.SHA,
+		HeadRepo: pr.Head.Repo.FullName,
+		BaseRepo: pr.Base.Repo.FullName,
+	}, true, nil
 }
 
 // prFeedbackComments adapts the bounded PR comment writer.
@@ -890,6 +914,7 @@ func run(logger *slog.Logger) error {
 		Claims:                  claimStore,
 		IssueCards:              claimStore,
 		Decisions:               decisions,
+		PRHeads:                 prHeadLookup{client: lessonPRRead},
 	})
 
 	// The public half of the claims key, for any workload that verifies a

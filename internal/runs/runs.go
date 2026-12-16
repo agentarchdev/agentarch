@@ -216,6 +216,13 @@ type PRFeedback struct {
 	CheckName         string `json:"check_name,omitempty"`
 	CheckConclusion   string `json:"check_conclusion,omitempty"`
 	CheckApp          string `json:"check_app,omitempty"`
+	CheckAppID        int64  `json:"check_app_id,omitempty"`
+	CheckAppSlug      string `json:"check_app_slug,omitempty"`
+	CheckAppName      string `json:"check_app_name,omitempty"`
+	CheckSuiteApp     string `json:"check_suite_app,omitempty"`
+	CheckSuiteAppID   int64  `json:"check_suite_app_id,omitempty"`
+	CheckSuiteAppSlug string `json:"check_suite_app_slug,omitempty"`
+	CheckSuiteAppName string `json:"check_suite_app_name,omitempty"`
 	ReviewID          int64  `json:"review_id,omitempty"`
 	ReviewState       string `json:"review_state,omitempty"`
 	Reviewer          string `json:"reviewer,omitempty"`

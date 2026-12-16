@@ -35,8 +35,8 @@ func TestApplyIsIdempotentAndSerializesUnderAdvisoryLock(t *testing.T) {
 	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if applied != 2 {
-		t.Fatalf("schema_migrations rows = %d, want 2", applied)
+	if applied != 3 {
+		t.Fatalf("schema_migrations rows = %d, want 3", applied)
 	}
 
 	// Concurrent migrators serialize on the advisory lock and all succeed.
@@ -63,8 +63,8 @@ func TestMigrationsAreEmbeddedAndNumbered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrations: %v", err)
 	}
-	if len(migrations) < 2 {
-		t.Fatalf("migrations = %d, want at least 2", len(migrations))
+	if len(migrations) < 3 {
+		t.Fatalf("migrations = %d, want at least 3", len(migrations))
 	}
 	prev := -1
 	for _, migration := range migrations {
