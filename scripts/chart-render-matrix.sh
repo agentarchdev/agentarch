@@ -164,6 +164,10 @@ assert sync["spec"]["replicas"] == 1, "factory-sync must be a single-replica wri
 assert sync["spec"].get("strategy", {}).get("type") == "Recreate", "factory-sync must use Recreate to avoid overlapping writers"
 for d in (api, worker):
     pod = d["spec"]["template"]["spec"]
+    assert pod["containers"][0]["image"] == (
+        "ghcr.io/agentarchdev/agentarch/control-plane@"
+        "sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c"
+    ), f"{d['metadata']['name']} is not pinned to the published control-plane digest: {pod['containers'][0]['image']}"
     assert "helm.sh/chart" not in d["spec"]["template"]["metadata"].get("labels", {}), "chart label in pod template"
     env = {e["name"]: e for e in pod["containers"][0]["env"]}
     assert env["DATABASE_URL"]["valueFrom"]["secretKeyRef"]["key"] == "databaseUrl"

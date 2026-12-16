@@ -216,10 +216,25 @@ Upgrading an existing install or runtime image from the old name? The
   and agentgateway CRDs are installed separately by `make telemetry-prereqs`.
 - The control-plane API and worker are parent-chart workloads. The
   `control-plane-image.yml` workflow builds and publishes the multi-arch
-  control-plane image on `control-plane-v*` tags or manual dispatch; the
-  production example carries a placeholder digest until a published digest is
-  pinned. The local profile disables the control-plane workload
-  (`control-plane.enabled=false`) and runs the control plane as a host process.
+  control-plane image on `control-plane-v*` tags or manual dispatch. Release
+  `0.2.0` is published from main `dda4e17`: the control-plane image digest is
+  `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`
+  (workflow run `49830086757`), pinned in `deploy/values-production.example.yaml`,
+  and the chart is published as
+  `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154`
+  (version `0.2.0`, workflow run `49830093857`). Install the chart by digest:
+
+  ```sh
+  helm upgrade --install agentarch \
+    oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154 \
+    --namespace agentarch --create-namespace \
+    -f values-production.yaml
+  ```
+
+  See [deploy/README.md](deploy/README.md#published-artifacts) for what is
+  pinned and what remains instance-specific. The local profile disables the
+  control-plane workload (`control-plane.enabled=false`) and runs the control
+  plane as a host process.
 - `cmd/meta-agent` is a liveness and version stub. The meta-agent
   self-improvement loop described in the root design documents is design, not
   implementation; the shipped lesson loop is separate and described above.

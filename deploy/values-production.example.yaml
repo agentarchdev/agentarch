@@ -2,12 +2,17 @@
 # AgentArch production-core values example
 # ==============================================================================
 # Copy this file to values-production.yaml, replace every example endpoint,
-# Secret name, host, CIDR and digest with your environment's values, then run:
+# Secret name, host and CIDR with your environment's values, then install the
+# published chart by its immutable OCI digest (or --version 0.2.0):
 #
-#   helm upgrade --install agentarch oci://ghcr.io/agentarchdev/charts/agentarch \
-#     --version <chart-version> \
+#   helm upgrade --install agentarch \
+#     oci://ghcr.io/agentarchdev/charts/agentarch@sha256:ac8de20e8b33d5319f49cb52edc410da43a07afee8c8a6eaf82352e88a26f154 \
 #     --namespace agentarch --create-namespace \
 #     -f values-production.yaml
+#
+# The control-plane image below is digest-pinned to the published multi-arch
+# release built from main dda4e17. Keep the digest unless you build or mirror
+# your own image; if you mirror it, replace both repository and digest.
 #
 # Pre-create the Secret named by existingSecret (or sync it with External
 # Secrets) in the same namespace. Required keys:
@@ -190,9 +195,10 @@ control-plane:
     replicaCount: 1
   image:
     repository: ghcr.io/agentarchdev/agentarch/control-plane
-    tag: "0.1.0"
-    # Replace with the digest published by the control-plane-image workflow.
-    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    tag: "0.2.0"
+    # Published multi-arch (linux/amd64, linux/arm64) from main dda4e17 by
+    # control-plane-image workflow run 49830086757.
+    digest: sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c
     pullPolicy: IfNotPresent
   resources:
     requests:
