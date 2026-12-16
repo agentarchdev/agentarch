@@ -4017,7 +4017,8 @@ feedback_runmeta() {
 # its delivery id for cleanup, and prints the HTTP status. A fifth argument
 # replays an exact existing delivery id.
 post_feedback_delivery() {
-  local payload="$1" event="$2" tag="$3" out="$4" delivery="${5:-delivery-$ACCEPT_STAMP-$tag}"
+  local payload="$1" event="$2" tag="$3" out="$4" delivery="${5:-}"
+  [ -n "$delivery" ] || delivery="delivery-$ACCEPT_STAMP-$tag"
   track_delivery_id "$delivery"
   post_unified_pull_delivery "$payload" "$event" "$delivery" \
     "$(sign_with_secret "$WEBHOOK_SECRET" "$payload")" "$out"
