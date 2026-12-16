@@ -846,6 +846,13 @@ type RecordDecisionRequest struct {
 	Outcome           any
 	Why               string
 	SourceRunID       string
+	// Actor fields identify the authenticated caller behind the decision when
+	// one is known (for example an OIDC approver).
+	ActorKind       string
+	ActorID         string
+	ActorLogin      string
+	ActorType       string
+	ActorResolution string
 }
 
 // RecordDecision appends one immutable decision. The deterministic id makes a
@@ -886,6 +893,11 @@ func (a *Activities) RecordDecision(ctx context.Context, req RecordDecisionReque
 		PullRequestRepo:   req.PullRequestRepo,
 		PullRequestNumber: req.PullRequestNumber,
 		PullRequestURL:    req.PullRequestURL,
+		ActorKind:         req.ActorKind,
+		ActorID:           req.ActorID,
+		ActorLogin:        req.ActorLogin,
+		ActorType:         req.ActorType,
+		ActorResolution:   req.ActorResolution,
 		Outcome:           outcome,
 		Why:               req.Why,
 		SourceRunID:       req.SourceRunID,

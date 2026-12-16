@@ -190,6 +190,8 @@ func (r Record) Validate() error {
 		{"requested_by.login", r.RequestedBy.Login, 128},
 		{"requested_by.actor_type", r.RequestedBy.ActorType, 64},
 		{"requested_by.resolution", r.RequestedBy.Resolution, 64},
+		{"requested_by.email", r.RequestedBy.Email, 254},
+		{"requested_by.display_name", r.RequestedBy.DisplayName, 128},
 	} {
 		if err := checkText(field.name, field.value, field.max); err != nil {
 			return err

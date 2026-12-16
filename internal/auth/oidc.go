@@ -1,0 +1,775 @@
+package auth
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"math/big"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/agentarchdev/agentarch/internal/principal"
+)
+
+// OIDC verification limits.
+const (
+	// DefaultOIDCKeyCacheTTL is how long a fetched JWKS is used before it is
+	// refreshed.
+	DefaultOIDCKeyCacheTTL = 5 * time.Minute
+	// DefaultOIDCRefreshInterval bounds how often a forced JWKS refresh, such
+	// as one triggered by an unknown key id, may reach the provider.
+	DefaultOIDCRefreshInterval = 10 * time.Second
+	// DefaultOIDCClockSkew is the leeway applied to exp and nbf checks.
+	DefaultOIDCClockSkew = 30 * time.Second
+
+	maxTokenBytes      = 64 * 1024
+	maxJWKSBytes       = 1 << 20
+	maxDiscoveryBytes  = 256 * 1024
+	maxPrincipalIDRune = 128
+	maxLoginRunes      = 128
+	maxDisplayRunes    = 128
+	maxEmailRunes      = 254
+	minRSABits         = 2048
+)
+
+// OIDCConfig configures an OIDC/JWT verifier.
+type OIDCConfig struct {
+	// Issuer is the exact OIDC issuer URL; tokens must carry it as iss.
+	Issuer string
+	// Audience is the audience every token must include.
+	Audience string
+	// JWKSURL is an optional explicit JWKS endpoint. When empty the verifier
+	// discovers jwks_uri from <Issuer>/.well-known/openid-configuration.
+	JWKSURL string
+
+	// HTTPClient fetches discovery and JWKS documents. Nil uses a client with
+	// a 10 second timeout.
+	HTTPClient *http.Client
+	// Now returns the current time. Nil uses time.Now.
+	Now func() time.Time
+	// KeyCacheTTL is how long fetched signing keys stay current. Values below
+	// or equal to zero use DefaultOIDCKeyCacheTTL.
+	KeyCacheTTL time.Duration
+	// RefreshInterval is the minimum time between two JWKS fetches, including
+	// a refresh forced by an unknown key id. Values below or equal to zero
+	// use DefaultOIDCRefreshInterval.
+	RefreshInterval time.Duration
+	// ClockSkew is the leeway allowed for exp and nbf. Values below zero
+	// disable leeway; zero uses DefaultOIDCClockSkew.
+	ClockSkew time.Duration
+}
+
+// OIDCVerifier verifies bearer JWTs issued by an OIDC provider. It validates
+// the signature against the provider's JWKS, then expiry, nbf, issuer,
+// audience, and a stable subject, and maps the identity to a platform
+// principal. It never logs or includes the token in an error.
+type OIDCVerifier struct {
+	issuer          string
+	audience        string
+	explicitJWKSURL string
+	client          *http.Client
+	now             func() time.Time
+	cacheTTL        time.Duration
+	refreshInterval time.Duration
+	clockSkew       time.Duration
+
+	mu                sync.Mutex
+	discoveredJWKSURI string
+	discoveryAt       time.Time
+	keys              []jwkKey
+	keysAt            time.Time
+	lastRefresh       time.Time
+}
+
+var (
+	_ Verifier         = (*OIDCVerifier)(nil)
+	_ IdentityVerifier = (*OIDCVerifier)(nil)
+)
+
+// IdentityVerifier is a Verifier that also returns the authenticated principal.
+// requireAuth attaches the returned principal to the request context.
+type IdentityVerifier interface {
+	Verifier
+	VerifyIdentity(r *http.Request) (principal.Principal, error)
+}
+
+// NewOIDC builds a verifier from validated configuration. Construction does
+// not contact the provider; discovery and JWKS are fetched lazily on the first
+// request and refreshed when the cache expires or an unknown key id arrives.
+func NewOIDC(cfg OIDCConfig) (*OIDCVerifier, error) {
+	issuer, err := normalizeIssuerURL(cfg.Issuer)
+	if err != nil {
+		return nil, fmt.Errorf("auth: invalid OIDC issuer: %w", err)
+	}
+	audience := strings.TrimSpace(cfg.Audience)
+	if audience == "" {
+		return nil, errors.New("auth: OIDC audience is required")
+	}
+	if strings.ContainsAny(audience, "\r\n\x00") {
+		return nil, errors.New("auth: OIDC audience contains a control character")
+	}
+	jwksURL := strings.TrimSpace(cfg.JWKSURL)
+	if jwksURL != "" {
+		if err := validateHTTPURL(jwksURL); err != nil {
+			return nil, fmt.Errorf("auth: invalid OIDC JWKS URL: %w", err)
+		}
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	cacheTTL := cfg.KeyCacheTTL
+	if cacheTTL <= 0 {
+		cacheTTL = DefaultOIDCKeyCacheTTL
+	}
+	refreshInterval := cfg.RefreshInterval
+	if refreshInterval <= 0 {
+		refreshInterval = DefaultOIDCRefreshInterval
+	}
+	skew := cfg.ClockSkew
+	if skew == 0 {
+		skew = DefaultOIDCClockSkew
+	}
+	if skew < 0 {
+		skew = 0
+	}
+	return &OIDCVerifier{
+		issuer:          issuer,
+		audience:        audience,
+		explicitJWKSURL: jwksURL,
+		client:          client,
+		now:             now,
+		cacheTTL:        cacheTTL,
+		refreshInterval: refreshInterval,
+		clockSkew:       skew,
+	}, nil
+}
+
+// Verify implements Verifier.
+func (v *OIDCVerifier) Verify(r *http.Request) error {
+	_, err := v.VerifyIdentity(r)
+	return err
+}
+
+// VerifyIdentity implements IdentityVerifier. Every missing, malformed,
+// expired, wrong-issuer, wrong-audience, wrong-signature, or unknown-key
+// token is reported as ErrUnauthorized without echoing token material.
+func (v *OIDCVerifier) VerifyIdentity(r *http.Request) (principal.Principal, error) {
+	if v == nil || r == nil {
+		return principal.Principal{}, ErrUnauthorized
+	}
+	token, ok := bearerToken(r.Header.Get("Authorization"))
+	if !ok {
+		return principal.Principal{}, ErrUnauthorized
+	}
+	if len(token) > maxTokenBytes {
+		return principal.Principal{}, unauthorized("token too large")
+	}
+	return v.verifyToken(r.Context(), token)
+}
+
+func (v *OIDCVerifier) verifyToken(ctx context.Context, token string) (principal.Principal, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return principal.Principal{}, unauthorized("malformed token")
+	}
+	headerBytes, err := decodeBase64URL(parts[0])
+	if err != nil {
+		return principal.Principal{}, unauthorized("malformed token header")
+	}
+	var header struct {
+		Alg  string          `json:"alg"`
+		Kid  string          `json:"kid"`
+		Crit json.RawMessage `json:"crit"`
+	}
+	if err := json.Unmarshal(headerBytes, &header); err != nil {
+		return principal.Principal{}, unauthorized("malformed token header")
+	}
+	if len(bytes.TrimSpace(header.Crit)) > 0 && string(bytes.TrimSpace(header.Crit)) != "null" {
+		return principal.Principal{}, unauthorized("unsupported critical header")
+	}
+	alg, ok := lookupAlg(header.Alg)
+	if !ok {
+		return principal.Principal{}, unauthorized("unsupported signing algorithm")
+	}
+	payload, err := decodeBase64URL(parts[1])
+	if err != nil {
+		return principal.Principal{}, unauthorized("malformed token payload")
+	}
+	signature, err := decodeBase64URL(parts[2])
+	if err != nil || len(signature) == 0 {
+		return principal.Principal{}, unauthorized("malformed token signature")
+	}
+	signingInput := []byte(parts[0] + "." + parts[1])
+
+	keys, err := v.keysFor(ctx, false)
+	if err != nil {
+		return principal.Principal{}, unauthorized("signing keys unavailable")
+	}
+	if !hasKey(keys, header.Kid) {
+		// A key rotation can introduce a kid this cache has never seen. Force a
+		// refresh, bounded by the refresh interval, then try once more.
+		if refreshed, refreshErr := v.keysFor(ctx, true); refreshErr == nil {
+			keys = refreshed
+		}
+	}
+	if !verifyWithAnyKey(keys, header.Kid, alg, signingInput, signature) {
+		return principal.Principal{}, unauthorized("invalid signature or unknown key")
+	}
+
+	return v.principalFromClaims(payload)
+}
+
+func hasKey(keys []jwkKey, kid string) bool {
+	if kid == "" {
+		return len(keys) > 0
+	}
+	for _, key := range keys {
+		if key.kid == kid {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyWithAnyKey(keys []jwkKey, kid string, alg algSpec, input, signature []byte) bool {
+	for _, key := range keys {
+		if kid != "" && key.kid != kid {
+			continue
+		}
+		if !key.matchesAlg(alg) {
+			continue
+		}
+		if key.verify(alg, input, signature) {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *OIDCVerifier) principalFromClaims(payload []byte) (principal.Principal, error) {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.UseNumber()
+	var claims map[string]any
+	if err := decoder.Decode(&claims); err != nil || claims == nil {
+		return principal.Principal{}, unauthorized("malformed token claims")
+	}
+	if decoder.More() {
+		return principal.Principal{}, unauthorized("malformed token claims")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return principal.Principal{}, unauthorized("malformed token claims")
+	}
+
+	iss, ok := claims["iss"].(string)
+	if !ok || normalizeIssuerString(iss) != v.issuer {
+		return principal.Principal{}, unauthorized("issuer mismatch")
+	}
+	if !audienceMatches(claims["aud"], v.audience) {
+		return principal.Principal{}, unauthorized("audience mismatch")
+	}
+	now := v.now()
+	exp, ok := numericClaim(claims["exp"])
+	if !ok {
+		return principal.Principal{}, unauthorized("missing or invalid exp")
+	}
+	if now.After(time.Unix(exp, 0).Add(v.clockSkew)) {
+		return principal.Principal{}, unauthorized("token expired")
+	}
+	if raw, present := claims["nbf"]; present {
+		nbf, ok := numericClaim(raw)
+		if !ok {
+			return principal.Principal{}, unauthorized("invalid nbf")
+		}
+		if now.Add(v.clockSkew).Before(time.Unix(nbf, 0)) {
+			return principal.Principal{}, unauthorized("token not yet valid")
+		}
+	}
+	sub, ok := claims["sub"].(string)
+	sub = strings.TrimSpace(sub)
+	if !ok || sub == "" || utf8.RuneCountInString(sub) > maxPrincipalIDRune || containsControl(sub) {
+		return principal.Principal{}, unauthorized("missing or invalid subject")
+	}
+
+	email := cleanClaimString(claims["email"], maxEmailRunes)
+	preferred := cleanClaimString(claims["preferred_username"], maxLoginRunes)
+	display := cleanClaimString(claims["name"], maxDisplayRunes)
+	if display == "" {
+		given := cleanClaimString(claims["given_name"], maxDisplayRunes)
+		family := cleanClaimString(claims["family_name"], maxDisplayRunes)
+		display = strings.TrimSpace(given + " " + family)
+		if utf8.RuneCountInString(display) > maxDisplayRunes {
+			display = truncateRunes(display, maxDisplayRunes)
+		}
+	}
+	login := preferred
+	if login == "" {
+		login = email
+	}
+	if login == "" {
+		login = display
+	}
+	if login == "" {
+		login = sub
+	}
+	if display == "" {
+		display = login
+	}
+	return principal.Authenticated(sub, login, email, display), nil
+}
+
+func (v *OIDCVerifier) keysFor(ctx context.Context, forceRefresh bool) ([]jwkKey, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now := v.now()
+	if !forceRefresh && len(v.keys) > 0 && now.Sub(v.keysAt) < v.cacheTTL {
+		return v.keys, nil
+	}
+	if !v.lastRefresh.IsZero() && now.Sub(v.lastRefresh) < v.refreshInterval {
+		if len(v.keys) > 0 {
+			return v.keys, nil
+		}
+		return nil, errors.New("auth: JWKS refresh rate limited")
+	}
+	v.lastRefresh = now
+
+	uri := v.explicitJWKSURL
+	if uri == "" {
+		if v.discoveredJWKSURI == "" || now.Sub(v.discoveryAt) >= v.cacheTTL {
+			discovered, err := v.discover(ctx)
+			if err != nil {
+				return nil, err
+			}
+			v.discoveredJWKSURI = discovered
+			v.discoveryAt = now
+		}
+		uri = v.discoveredJWKSURI
+	}
+	keys, err := v.fetchKeys(ctx, uri)
+	if err != nil {
+		return nil, err
+	}
+	v.keys = keys
+	v.keysAt = now
+	return keys, nil
+}
+
+func (v *OIDCVerifier) discover(ctx context.Context) (string, error) {
+	endpoint := v.issuer + "/.well-known/openid-configuration"
+	body, err := v.getJSON(ctx, endpoint, maxDiscoveryBytes, "application/json")
+	if err != nil {
+		return "", err
+	}
+	var document struct {
+		Issuer  string `json:"issuer"`
+		JWKSURI string `json:"jwks_uri"`
+	}
+	if err := json.Unmarshal(body, &document); err != nil {
+		return "", fmt.Errorf("auth: decode OIDC discovery: %w", err)
+	}
+	if normalizeIssuerString(document.Issuer) != v.issuer {
+		return "", errors.New("auth: OIDC discovery issuer does not match configured issuer")
+	}
+	jwksURI := strings.TrimSpace(document.JWKSURI)
+	if err := validateHTTPURL(jwksURI); err != nil {
+		return "", fmt.Errorf("auth: invalid OIDC discovery jwks_uri: %w", err)
+	}
+	return jwksURI, nil
+}
+
+func (v *OIDCVerifier) fetchKeys(ctx context.Context, uri string) ([]jwkKey, error) {
+	body, err := v.getJSON(ctx, uri, maxJWKSBytes, "application/json")
+	if err != nil {
+		return nil, err
+	}
+	var document struct {
+		Keys []rawJWK `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &document); err != nil {
+		return nil, fmt.Errorf("auth: decode JWKS: %w", err)
+	}
+	keys := make([]jwkKey, 0, len(document.Keys))
+	for _, raw := range document.Keys {
+		key, ok := parseJWK(raw)
+		if ok {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("auth: JWKS contains no usable signing keys")
+	}
+	return keys, nil
+}
+
+func (v *OIDCVerifier) getJSON(ctx context.Context, endpoint string, limit int64, accept string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("auth: build provider request: %w", err)
+	}
+	req.Header.Set("Accept", accept)
+	resp, err := v.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("auth: provider request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("auth: provider answered status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("auth: read provider response: %w", err)
+	}
+	if int64(len(body)) > limit {
+		return nil, errors.New("auth: provider response too large")
+	}
+	return body, nil
+}
+
+// rawJWK is the subset of RFC 7517 the verifier consumes.
+type rawJWK struct {
+	Kty    string   `json:"kty"`
+	Kid    string   `json:"kid"`
+	Use    string   `json:"use"`
+	Alg    string   `json:"alg"`
+	KeyOps []string `json:"key_ops"`
+	N      string   `json:"n"`
+	E      string   `json:"e"`
+	Crv    string   `json:"crv"`
+	X      string   `json:"x"`
+	Y      string   `json:"y"`
+}
+
+type jwkKey struct {
+	kid string
+	alg string
+	rsa *rsa.PublicKey
+	ec  *ecdsa.PublicKey
+	ed  ed25519.PublicKey
+}
+
+func parseJWK(raw rawJWK) (jwkKey, bool) {
+	if raw.Use != "" && raw.Use != "sig" {
+		return jwkKey{}, false
+	}
+	if len(raw.KeyOps) > 0 && !containsString(raw.KeyOps, "verify") {
+		return jwkKey{}, false
+	}
+	key := jwkKey{kid: raw.Kid, alg: raw.Alg}
+	if raw.Alg != "" {
+		if _, ok := lookupAlg(raw.Alg); !ok {
+			return jwkKey{}, false
+		}
+	}
+	switch raw.Kty {
+	case "RSA":
+		nBytes, err := decodeBase64URL(raw.N)
+		if err != nil || len(nBytes) == 0 {
+			return jwkKey{}, false
+		}
+		eBytes, err := decodeBase64URL(raw.E)
+		if err != nil || len(eBytes) == 0 || len(eBytes) > 4 {
+			return jwkKey{}, false
+		}
+		n := new(big.Int).SetBytes(nBytes)
+		e := new(big.Int).SetBytes(eBytes)
+		if n.BitLen() < minRSABits || !e.IsInt64() || e.Int64() < 3 || e.Int64() > 1<<31-1 || e.Bit(0) == 0 {
+			return jwkKey{}, false
+		}
+		key.rsa = &rsa.PublicKey{N: n, E: int(e.Int64())}
+	case "EC":
+		var curve elliptic.Curve
+		switch raw.Crv {
+		case "P-256":
+			curve = elliptic.P256()
+		case "P-384":
+			curve = elliptic.P384()
+		case "P-521":
+			curve = elliptic.P521()
+		default:
+			return jwkKey{}, false
+		}
+		xBytes, err := decodeBase64URL(raw.X)
+		if err != nil {
+			return jwkKey{}, false
+		}
+		yBytes, err := decodeBase64URL(raw.Y)
+		if err != nil {
+			return jwkKey{}, false
+		}
+		size := (curve.Params().BitSize + 7) / 8
+		if len(xBytes) != size || len(yBytes) != size {
+			return jwkKey{}, false
+		}
+		x := new(big.Int).SetBytes(xBytes)
+		y := new(big.Int).SetBytes(yBytes)
+		if !curve.IsOnCurve(x, y) {
+			return jwkKey{}, false
+		}
+		key.ec = &ecdsa.PublicKey{Curve: curve, X: x, Y: y}
+	case "OKP":
+		if raw.Crv != "Ed25519" {
+			return jwkKey{}, false
+		}
+		xBytes, err := decodeBase64URL(raw.X)
+		if err != nil || len(xBytes) != ed25519.PublicKeySize {
+			return jwkKey{}, false
+		}
+		key.ed = ed25519.PublicKey(xBytes)
+	default:
+		return jwkKey{}, false
+	}
+	// If the JWK declares an algorithm, it must agree with the key material.
+	if key.alg != "" {
+		alg, _ := lookupAlg(key.alg)
+		if !key.matchesAlg(alg) {
+			return jwkKey{}, false
+		}
+	}
+	return key, true
+}
+
+type algFamily int
+
+const (
+	algRSA algFamily = iota + 1
+	algEC
+	algEdDSA
+)
+
+type algSpec struct {
+	name   string
+	family algFamily
+	pkcs1  bool // RSA PKCS#1 v1.5 when true, PSS when false
+	hash   crypto.Hash
+	curve  elliptic.Curve
+}
+
+func lookupAlg(name string) (algSpec, bool) {
+	switch name {
+	case "RS256":
+		return algSpec{name: name, family: algRSA, pkcs1: true, hash: crypto.SHA256}, true
+	case "RS384":
+		return algSpec{name: name, family: algRSA, pkcs1: true, hash: crypto.SHA384}, true
+	case "RS512":
+		return algSpec{name: name, family: algRSA, pkcs1: true, hash: crypto.SHA512}, true
+	case "PS256":
+		return algSpec{name: name, family: algRSA, pkcs1: false, hash: crypto.SHA256}, true
+	case "PS384":
+		return algSpec{name: name, family: algRSA, pkcs1: false, hash: crypto.SHA384}, true
+	case "PS512":
+		return algSpec{name: name, family: algRSA, pkcs1: false, hash: crypto.SHA512}, true
+	case "ES256":
+		return algSpec{name: name, family: algEC, hash: crypto.SHA256, curve: elliptic.P256()}, true
+	case "ES384":
+		return algSpec{name: name, family: algEC, hash: crypto.SHA384, curve: elliptic.P384()}, true
+	case "ES512":
+		return algSpec{name: name, family: algEC, hash: crypto.SHA512, curve: elliptic.P521()}, true
+	case "EdDSA":
+		return algSpec{name: name, family: algEdDSA}, true
+	default:
+		return algSpec{}, false
+	}
+}
+
+func (k jwkKey) matchesAlg(alg algSpec) bool {
+	if k.alg != "" && k.alg != alg.name {
+		return false
+	}
+	switch alg.family {
+	case algRSA:
+		return k.rsa != nil
+	case algEC:
+		return k.ec != nil && k.ec.Curve == alg.curve
+	case algEdDSA:
+		return len(k.ed) == ed25519.PublicKeySize
+	default:
+		return false
+	}
+}
+
+func (k jwkKey) verify(alg algSpec, input, signature []byte) bool {
+	if !k.matchesAlg(alg) {
+		return false
+	}
+	switch alg.family {
+	case algEdDSA:
+		return ed25519.Verify(k.ed, input, signature)
+	case algRSA:
+		digest, _ := hashInput(alg.hash, input)
+		if alg.pkcs1 {
+			return rsa.VerifyPKCS1v15(k.rsa, alg.hash, digest, signature) == nil
+		}
+		return rsa.VerifyPSS(k.rsa, alg.hash, digest, signature, &rsa.PSSOptions{
+			SaltLength: rsa.PSSSaltLengthEqualsHash,
+			Hash:       alg.hash,
+		}) == nil
+	case algEC:
+		digest, _ := hashInput(alg.hash, input)
+		size := (k.ec.Curve.Params().BitSize + 7) / 8
+		if len(signature) != 2*size {
+			return false
+		}
+		r := new(big.Int).SetBytes(signature[:size])
+		s := new(big.Int).SetBytes(signature[size:])
+		return ecdsa.Verify(k.ec, digest, r, s)
+	default:
+		return false
+	}
+}
+
+func hashInput(h crypto.Hash, input []byte) ([]byte, hash.Hash) {
+	var fn hash.Hash
+	switch h {
+	case crypto.SHA256:
+		fn = sha256.New()
+	case crypto.SHA384:
+		fn = sha512.New384()
+	case crypto.SHA512:
+		fn = sha512.New()
+	default:
+		return nil, nil
+	}
+	_, _ = fn.Write(input)
+	return fn.Sum(nil), fn
+}
+
+func decodeBase64URL(value string) ([]byte, error) {
+	value = strings.TrimRight(strings.TrimSpace(value), "=")
+	if value == "" {
+		return nil, errors.New("empty base64url value")
+	}
+	return base64.RawURLEncoding.DecodeString(value)
+}
+
+func numericClaim(raw any) (int64, bool) {
+	switch value := raw.(type) {
+	case json.Number:
+		n, err := value.Int64()
+		if err != nil {
+			f, ferr := value.Float64()
+			if ferr != nil {
+				return 0, false
+			}
+			return int64(f), true
+		}
+		return n, true
+	case float64:
+		return int64(value), true
+	default:
+		return 0, false
+	}
+}
+
+func audienceMatches(raw any, want string) bool {
+	switch value := raw.(type) {
+	case string:
+		return value == want
+	case []any:
+		for _, entry := range value {
+			if s, ok := entry.(string); ok && s == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cleanClaimString(raw any, limit int) string {
+	value, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	value = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, value))
+	if utf8.RuneCountInString(value) > limit {
+		value = truncateRunes(value, limit)
+	}
+	return value
+}
+
+func truncateRunes(value string, limit int) string {
+	if limit <= 0 || utf8.RuneCountInString(value) <= limit {
+		return value
+	}
+	runes := []rune(value)
+	return string(runes[:limit])
+}
+
+func containsControl(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func unauthorized(reason string) error {
+	return fmt.Errorf("%w: %s", ErrUnauthorized, reason)
+}
+
+func normalizeIssuerURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("issuer is required")
+	}
+	if err := validateHTTPURL(raw); err != nil {
+		return "", err
+	}
+	parsed, _ := url.Parse(raw)
+	if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
+		return "", errors.New("issuer must not contain credentials, query, or fragment")
+	}
+	return normalizeIssuerString(raw), nil
+}
+
+func normalizeIssuerString(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func validateHTTPURL(raw string) error {
+	if raw == "" {
+		return errors.New("URL is required")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("must be an absolute http or https URL")
+	}
+	return nil
+}

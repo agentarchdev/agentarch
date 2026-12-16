@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -73,8 +74,9 @@ func (req createRequest) validate() error {
 
 // runCreateRequest carries the validated body into the creation service. The
 // public contract has eight fields; the service's internal request may grow
-// without widening this one.
-func (req createRequest) runCreateRequest() runcreate.Request {
+// without widening this one. The requested_by principal comes only from the
+// verified request context, never from the body.
+func (req createRequest) runCreateRequest(caller principal.Principal) runcreate.Request {
 	return runcreate.Request{
 		WorkspaceID:    req.WorkspaceID,
 		ProjectID:      req.ProjectID,
@@ -84,6 +86,7 @@ func (req createRequest) runCreateRequest() runcreate.Request {
 		BudgetUSD:      req.BudgetUSD,
 		TimeoutSeconds: req.TimeoutSeconds,
 		ExternalRef:    req.ExternalRef,
+		RequestedBy:    caller,
 	}
 }
 
@@ -137,7 +140,7 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 	// with a different body is a conflict rather than a replay.
 	requestHash := hashRequest(body)
 
-	result, err := h.create.Create(r.Context(), req.runCreateRequest(), idempotencyKey, requestHash)
+	result, err := h.create.Create(r.Context(), req.runCreateRequest(requestPrincipal(r)), idempotencyKey, requestHash)
 	if err != nil {
 		var failure *runcreate.Failure
 		if errors.As(err, &failure) {
@@ -220,12 +223,10 @@ func (req approvalRequest) validate() error {
 	}
 }
 
-// approveRun signals an approval decision to a run waiting for one.
-//
-// The user verifier is a static bearer token with no subject, so the platform
-// cannot say who approved: any holder of the user token can answer, and the
-// run records approved_by as empty. The endpoint is the platform's; the tree
-// only decides whether a gate exists and how long it waits.
+// approveRun signals an approval decision to a run waiting for one. When the
+// user verifier knows an identity (OIDC/JWT), the verified principal is
+// carried into the workflow signal so approved_by and the decision ledger name
+// the approver. The dev bearer has no subject, so it records no approver.
 func (h *handlers) approveRun(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
@@ -280,8 +281,19 @@ func (h *handlers) approveRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The workflow is the only writer of the terminal state; this endpoint
-	// only delivers the decision.
-	if err := h.deps.Workflow.Approve(r.Context(), run.ID, req.Decision, req.Reason); errors.Is(err, runs.ErrNotFound) {
+	// only delivers the decision. A verified caller identity travels with the
+	// signal so the run and decision ledger attribute the approval.
+	approver := requestPrincipal(r)
+	if !approver.IsZero() {
+		if as, ok := h.deps.Workflow.(principalApprover); ok {
+			err = as.ApproveAs(r.Context(), run.ID, req.Decision, req.Reason, approver)
+		} else {
+			err = h.deps.Workflow.Approve(r.Context(), run.ID, req.Decision, req.Reason)
+		}
+	} else {
+		err = h.deps.Workflow.Approve(r.Context(), run.ID, req.Decision, req.Reason)
+	}
+	if errors.Is(err, runs.ErrNotFound) {
 		writeProblem(w, r, http.StatusNotFound, "run not found")
 		return
 	} else if err != nil {

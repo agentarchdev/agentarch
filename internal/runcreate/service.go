@@ -783,21 +783,25 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				}
 			}
 		}
-		if !creation.Replayed {
-			if err := s.recordRunStarted(ctx, req, creation.Run, cardKey, resolved.kind); err != nil {
-				kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
-				s.endFailedClaimRun(context.WithoutCancel(ctx), creation.Run.ID)
-				releaseDirectClaim(context.WithoutCancel(ctx))
-				s.logErrorArgs("record run start decision failed", err, "run_id", creation.Run.ID)
-				return Result{}, &Failure{
-					Status:   500,
-					Problem:  "could not record the run start decision",
-					Outcome:  "start_failed",
-					Err:      err,
-					RunID:    creation.Run.ID,
-					Recorded: true,
-					Kept:     kept,
-				}
+	}
+
+	// Every newly created run records its started decision, including a
+	// direct API run with no card. The entry carries the authenticated
+	// caller's actor fields when the create supplied a verified principal.
+	if !creation.Replayed {
+		if err := s.recordRunStarted(ctx, req, creation.Run, cardKey, resolved.kind); err != nil {
+			kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+			s.endFailedClaimRun(context.WithoutCancel(ctx), creation.Run.ID)
+			releaseDirectClaim(context.WithoutCancel(ctx))
+			s.logErrorArgs("record run start decision failed", err, "run_id", creation.Run.ID)
+			return Result{}, &Failure{
+				Status:   500,
+				Problem:  "could not record the run start decision",
+				Outcome:  "start_failed",
+				Err:      err,
+				RunID:    creation.Run.ID,
+				Recorded: true,
+				Kept:     kept,
 			}
 		}
 	}

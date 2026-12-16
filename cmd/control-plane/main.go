@@ -520,7 +520,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	devToken, err := config.DevAuthToken()
+	authConfig, err := config.LoadAuthConfig(environment)
 	if err != nil {
 		return err
 	}
@@ -528,9 +528,26 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	userAuth, err := auth.NewDev(devToken, environment)
-	if err != nil {
-		return err
+	var userAuth auth.Verifier
+	switch authConfig.Mode {
+	case config.AuthModeOIDC:
+		userAuth, err = auth.NewOIDC(auth.OIDCConfig{
+			Issuer:   authConfig.OIDC.Issuer,
+			Audience: authConfig.OIDC.Audience,
+			JWKSURL:  authConfig.OIDC.JWKSURL,
+		})
+		if err != nil {
+			return err
+		}
+	default:
+		devToken, devErr := config.DevAuthToken()
+		if devErr != nil {
+			return devErr
+		}
+		userAuth, err = auth.NewDev(devToken, environment)
+		if err != nil {
+			return err
+		}
 	}
 
 	keyTTL, err := config.RunKeyTTL()

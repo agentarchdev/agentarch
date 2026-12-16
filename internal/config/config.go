@@ -62,6 +62,141 @@ const (
 	EnvProduction  = "production"
 )
 
+// Authentication modes understood by AUTH_MODE.
+const (
+	AuthModeDev  = "dev"
+	AuthModeOIDC = "oidc"
+)
+
+// OIDCSettings is the OIDC/JWT verifier configuration.
+type OIDCSettings struct {
+	Issuer   string
+	Audience string
+	JWKSURL  string
+}
+
+// AuthConfig is the resolved authentication configuration.
+type AuthConfig struct {
+	Mode string
+	OIDC OIDCSettings
+}
+
+// LoadAuthConfig resolves and validates the authentication configuration. In
+// AGENTARCH_ENV=production it requires AUTH_MODE=oidc with a complete issuer
+// and audience, refuses AUTH_MODE=dev, and refuses a configured dev bearer
+// token. The dev bearer is available only in the dev profile, and a dev token
+// configured alongside AUTH_MODE=oidc is also refused.
+func LoadAuthConfig(environment string) (AuthConfig, error) {
+	mode, err := AuthMode(environment)
+	if err != nil {
+		return AuthConfig{}, err
+	}
+	devToken, err := DevAuthToken()
+	if err != nil {
+		return AuthConfig{}, err
+	}
+	env := strings.ToLower(strings.TrimSpace(environment))
+	if env == EnvProduction && devToken != "" {
+		return AuthConfig{}, fmt.Errorf("CONTROL_PLANE_DEV_AUTH_TOKEN must not be set when AGENTARCH_ENV=%s", EnvProduction)
+	}
+	if mode != AuthModeOIDC {
+		return AuthConfig{Mode: AuthModeDev}, nil
+	}
+	if devToken != "" {
+		return AuthConfig{}, fmt.Errorf("CONTROL_PLANE_DEV_AUTH_TOKEN must not be set when AUTH_MODE=%s", AuthModeOIDC)
+	}
+	issuer, err := OIDCIssuer()
+	if err != nil {
+		return AuthConfig{}, err
+	}
+	if issuer == "" {
+		return AuthConfig{}, fmt.Errorf("OIDC_ISSUER is required when AUTH_MODE=%s", AuthModeOIDC)
+	}
+	audience, err := OIDCAudience()
+	if err != nil {
+		return AuthConfig{}, err
+	}
+	if audience == "" {
+		return AuthConfig{}, fmt.Errorf("OIDC_AUDIENCE is required when AUTH_MODE=%s", AuthModeOIDC)
+	}
+	jwksURL, err := OIDCJWKSURL()
+	if err != nil {
+		return AuthConfig{}, err
+	}
+	return AuthConfig{
+		Mode: AuthModeOIDC,
+		OIDC: OIDCSettings{Issuer: issuer, Audience: audience, JWKSURL: jwksURL},
+	}, nil
+}
+
+// AuthMode returns AUTH_MODE, defaulting to dev outside production. In
+// production it requires oidc and refuses dev.
+func AuthMode(environment string) (string, error) {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("AUTH_MODE")))
+	env := strings.ToLower(strings.TrimSpace(environment))
+	if raw == "" {
+		if env == EnvProduction {
+			return "", fmt.Errorf("AUTH_MODE must be %q when AGENTARCH_ENV=%s", AuthModeOIDC, EnvProduction)
+		}
+		return AuthModeDev, nil
+	}
+	switch raw {
+	case AuthModeDev, AuthModeOIDC:
+	default:
+		return "", fmt.Errorf("invalid AUTH_MODE %q: must be %q or %q", raw, AuthModeDev, AuthModeOIDC)
+	}
+	if env == EnvProduction && raw != AuthModeOIDC {
+		return "", fmt.Errorf("AUTH_MODE=%q is not allowed when AGENTARCH_ENV=%s; use %q", raw, EnvProduction, AuthModeOIDC)
+	}
+	return raw, nil
+}
+
+// OIDCIssuer returns OIDC_ISSUER, trimmed. An empty value is returned as
+// empty; LoadAuthConfig requires it when AUTH_MODE=oidc.
+func OIDCIssuer() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("OIDC_ISSUER"))
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("invalid OIDC_ISSUER %q: must be an absolute http or https URL", raw)
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
+		return "", fmt.Errorf("invalid OIDC_ISSUER %q: must not contain credentials, query, or fragment", raw)
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
+// OIDCAudience returns OIDC_AUDIENCE, trimmed. LoadAuthConfig requires a
+// non-empty value when AUTH_MODE=oidc.
+func OIDCAudience() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("OIDC_AUDIENCE"))
+	if raw == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("invalid OIDC_AUDIENCE %q: must not contain whitespace", raw)
+	}
+	return raw, nil
+}
+
+// OIDCJWKSURL returns OIDC_JWKS_URL, trimmed. Empty means discovery from the
+// issuer. A configured value must be an absolute http or https URL.
+func OIDCJWKSURL() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("OIDC_JWKS_URL"))
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("invalid OIDC_JWKS_URL %q: must be an absolute http or https URL", raw)
+	}
+	return raw, nil
+}
+
 // Port returns the HTTP port from PORT, or def when PORT is unset or empty.
 // It rejects values that are not a usable TCP port.
 func Port(def int) (int, error) {

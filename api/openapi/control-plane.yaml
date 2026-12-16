@@ -134,10 +134,10 @@ paths:
         Signals an approval decision to a run waiting for one. The run workflow
         is the only writer of run state: approve lets it create the agent
         Sandbox, reject ends the run canceled. A run whose workspace policy has
-        no approval gate ignores the signal. `approved_by` stays empty: the
-        user verifier is a static bearer token with no subject, so any holder
-        of the user token can approve and the platform cannot name the approver
-        until Keycloak supplies a subject.
+        no approval gate ignores the signal. When the caller authenticated with
+        OIDC/JWT, the run records `approved_by` from the verified identity and
+        the decision ledger carries the approver's actor fields. The dev bearer
+        token has no subject, so the dev profile records no approver.
       tags:
         - runs
       parameters:
@@ -449,20 +449,22 @@ components:
           type: string
           readOnly: true
           description: |
-            The account whose move let a card through a human gate and started
-            this run, as the board reported it. Omitted for a run that crossed
-            no gate. Empty is not a claim that nobody approved: a workspace
-            gate that accepts any board writer records the mover here, and the
-            account is the board's answer, not a verified platform identity.
-            A run started by a public create never has one, because the user
-            verifier is a static bearer token with no subject.
+            The account that approved this run. A card-started run records the
+            login the board reported for the move that took the card through a
+            human gate; a public create approval records the login (falling
+            back to the stable subject) of the OIDC-authenticated caller. The
+            dev bearer token has no subject, so it records no approver. Omitted
+            for a run that crossed no approval.
         requested_by:
           type: object
           readOnly: true
           description: |
             The resolved principal that asked for this run: a workspace member,
-            the workspace itself, or a service actor. Omitted on runs created
-            before principals were recorded.
+            the workspace itself, a service actor, or an OIDC-authenticated
+            caller. An OIDC principal carries `kind: user`, the stable `sub`
+            as `id`, the display/login `login`, `actor_type: user`,
+            `resolution: oidc`, and the optional `email` and `display_name`
+            claims. Omitted on runs created before principals were recorded.
           properties:
             kind:
               type: string
@@ -474,6 +476,10 @@ components:
             actor_type:
               type: string
             resolution:
+              type: string
+            email:
+              type: string
+            display_name:
               type: string
         stage:
           type: string

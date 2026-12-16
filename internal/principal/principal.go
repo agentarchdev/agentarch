@@ -2,6 +2,7 @@
 package principal
 
 import (
+	"context"
 	"strings"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
@@ -37,15 +38,20 @@ const (
 	ResolutionMissingActor = "missing_actor"
 	// ResolutionAPIRequest is a run created by the API with no GitHub actor.
 	ResolutionAPIRequest = "api_request"
+	// ResolutionOIDC is an API caller authenticated by a verified OIDC/JWT
+	// bearer token.
+	ResolutionOIDC = "oidc"
 )
 
 // Principal is the platform identity attached to a decision or run request.
 type Principal struct {
-	Kind       string `json:"kind,omitempty"`
-	ID         string `json:"id,omitempty"`
-	Login      string `json:"login,omitempty"`
-	ActorType  string `json:"actor_type,omitempty"`
-	Resolution string `json:"resolution,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	ID          string `json:"id,omitempty"`
+	Login       string `json:"login,omitempty"`
+	ActorType   string `json:"actor_type,omitempty"`
+	Resolution  string `json:"resolution,omitempty"`
+	Email       string `json:"email,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
 }
 
 // Workspace returns a resolved workspace member.
@@ -79,6 +85,49 @@ func System(name string) Principal {
 		ActorType:  ActorSystem,
 		Resolution: ResolutionSystem,
 	}
+}
+
+// Authenticated returns the principal for a verified OIDC/JWT caller. The
+// stable subject is the id; login, email and display name are display and
+// audit claims from the provider.
+func Authenticated(subject, login, email, displayName string) Principal {
+	subject = strings.TrimSpace(subject)
+	login = strings.TrimSpace(login)
+	if login == "" {
+		login = subject
+	}
+	return Principal{
+		Kind:        KindUser,
+		ID:          subject,
+		Login:       login,
+		ActorType:   ActorUser,
+		Resolution:  ResolutionOIDC,
+		Email:       strings.TrimSpace(email),
+		DisplayName: strings.TrimSpace(displayName),
+	}
+}
+
+type principalContextKey struct{}
+
+// WithPrincipal attaches an authenticated principal to a request context.
+func WithPrincipal(ctx context.Context, p Principal) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, principalContextKey{}, p)
+}
+
+// FromContext returns the authenticated principal attached by the auth
+// middleware, if any.
+func FromContext(ctx context.Context) (Principal, bool) {
+	if ctx == nil {
+		return Principal{}, false
+	}
+	p, ok := ctx.Value(principalContextKey{}).(Principal)
+	if !ok || p.IsZero() {
+		return Principal{}, false
+	}
+	return p, true
 }
 
 // IsZero reports whether the principal is unset.
