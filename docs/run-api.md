@@ -1157,13 +1157,20 @@ The control plane reads:
 | `GRAFANA_URL` | empty | Grafana web UI base for the card comment's trace link. The link opens the provisioned Tempo datasource (uid `tempo`). Empty omits the link. Chart key `control-plane.grafanaURL` (subchart `grafanaURL`). |
 | `SANDBOX_NAMESPACE` | `control-plane` | Namespace for the run Sandbox and its Secret. |
 | `SANDBOX_TEMPLATE` | `agent-run` | SandboxTemplate blueprint for a run. |
+| `SANDBOX_INIT_IMAGE` | `busybox:1.36` | Image for the `agentarch-egress-settle` init container. Must be digest-pinned (`name@sha256:<64 hex>`) or tagged (`name:tag`); a bare or malformed reference fails startup naming this variable. |
 | `GATEWAY_URL` | `http://agentgateway.agentgateway-system.svc/v1` | The gateway the control plane itself calls, for a leader turn. |
 | `RUN_GATEWAY_URL` | `GATEWAY_URL` | Injected into the pod as `OPENAI_BASE_URL`. Separate from `GATEWAY_URL` because a control plane outside the cluster reaches the gateway on a forwarded address while its pods reach it on the service name. |
 | `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT` | `http://agentarch-otel-collector.control-plane.svc:4318` | Injected into the pod as `OTEL_EXPORTER_OTLP_ENDPOINT`. |
 | `TEMPORAL_HOSTPORT` | `localhost:7233` | Temporal frontend. In-cluster: `temporal-frontend:7233`. |
 | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace. |
 | `TEMPORAL_TASK_QUEUE` | `agentarch-runs` | Queue shared by the starter and worker. |
-| `WORKFLOW_WORKER` | `false` | Start the worker in this process. The chart sets it to `true`. |
+| `TEMPORAL_TLS` | `false` | Enable TLS on the Temporal gRPC connection (`true` or `false`). TLS settings below require `TEMPORAL_TLS=true`. |
+| `TEMPORAL_TLS_SERVER_NAME` | empty | Expected TLS server name (SNI and certificate verification). |
+| `TEMPORAL_TLS_CA_FILE` | empty | PEM CA bundle for verifying the Temporal server. When unset, Go system roots apply (including a mounted bundle through `SSL_CERT_FILE`/`SSL_CERT_DIR`). When set, the certificates are added to the system pool. Unreadable or invalid files fail startup naming this variable. |
+| `TEMPORAL_TLS_CERT_FILE` / `TEMPORAL_TLS_KEY_FILE` | empty | mTLS client certificate and key. They must be set together, and unreadable or mismatched files fail startup naming both variables. |
+| `TEMPORAL_API_KEY` | empty | Temporal API key for the `authorization: Bearer` gRPC metadata; may coexist with mTLS. The value is never logged or included in errors. |
+| `TEMPORAL_API_KEY_FILE` | empty | Path to a file containing the API key, as an alternative to `TEMPORAL_API_KEY`; set at most one. |
+| `WORKFLOW_WORKER` | `false` | Start the Temporal worker in this process. Set `false` on API replicas when a dedicated worker runs, and `true` on worker replicas. |
 | `FACTORY_SOURCE_DIR` | empty | Directory of team-owned definitions to publish. Empty disables the in-process sync, and `factoryctl sync` is the writer. |
 | `FACTORY_SYNC_INTERVAL` | `30s` | How often the in-process sync republishes. A failed sync leaves the previous pointer in place. |
 | `FACTORY_WORKSPACES` | empty | Comma-separated publication allow-list. Empty publishes nothing: a folder a team merged cannot run until the platform names it here. A non-empty list publishes exactly those folders and skips the rest. |
@@ -1201,3 +1208,51 @@ per-workspace Secret and ConfigMap are not chart objects, because a team
 provisions them. `docs/secrets.md` lists the credential keys; the
 `agentarch-control-plane` Secret supplies the master key, the internal token, and
 the dev bearer token.
+
+### Temporal TLS and API-key configuration
+
+`TEMPORAL_TLS=true` builds a TLS 1.2+ gRPC transport. `TEMPORAL_TLS_SERVER_NAME`
+sets the expected server name; `TEMPORAL_TLS_CA_FILE` supplies a private CA
+bundle; `TEMPORAL_TLS_CERT_FILE` and `TEMPORAL_TLS_KEY_FILE` supply an mTLS
+client certificate and must be set together. Files are read and validated at
+startup: a missing/unreadable file, malformed PEM, or mismatched key pair fails
+startup with an error naming the environment variable, before the process
+serves traffic. `TEMPORAL_API_KEY` (or `TEMPORAL_API_KEY_FILE`) adds API-key
+credentials and may be combined with mTLS; setting both API-key sources is an
+error. The API key is never logged, and config errors never echo it. An API key
+without `TEMPORAL_TLS=true` still gets the Temporal SDK's default TLS transport
+with system roots.
+
+### CA trust for external HTTPS and gRPC
+
+Go's standard TLS roots honor `SSL_CERT_FILE` and `SSL_CERT_DIR`. The chart
+mounts a CA bundle at `/etc/agentarch/ca/ca-bundle.crt` and sets
+`SSL_CERT_FILE` to that path (plus `SSL_CERT_DIR` when applicable). All
+control-plane HTTP clients (LiteLLM management, leader/lesson model gateway,
+board/GitHub API clients) use Go's default transport and therefore trust the
+mounted bundle; the Temporal gRPC client leaves `RootCAs` nil when
+`TEMPORAL_TLS_CA_FILE` is empty, so it also trusts the same system roots. When
+`TEMPORAL_TLS_CA_FILE` is set, those certificates are appended to the system
+pool. No custom CA environment variable is required.
+
+### Readiness and liveness
+
+- `GET /healthz` is local liveness only: it answers `200 {"status":"ok"}`
+  without calling any dependency, so a Postgres or Temporal outage cannot
+  restart the pod through the liveness probe.
+- `GET /readyz` checks the configured dependencies and answers
+  `200 {"status":"ready"}` when all pass, or
+  `503 {"status":"not_ready","reasons":["postgres: ...", "temporal: ..."]}`
+  when one or more are unreachable. Checks are bounded by a 2s timeout and a
+  panicking check is reported as a failure; the handler never exits the
+  process.
+
+### API and worker topology
+
+`WORKFLOW_WORKER` selects whether the process registers the Temporal worker.
+API replicas can run with `WORKFLOW_WORKER=false` and serve only HTTP; worker
+replicas run with `WORKFLOW_WORKER=true` and need not be exposed by the API
+Service (they still serve HTTP locally for probes, and `/readyz` reports their
+own Postgres and Temporal reachability). On SIGINT/SIGTERM the process stops
+listening, drains HTTP for up to 10s, and stops the Temporal worker gracefully
+before exiting.

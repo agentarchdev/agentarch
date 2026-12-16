@@ -1,0 +1,105 @@
+package httpapi
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+// DefaultReadinessTimeout bounds how long GET /readyz waits for dependency
+// checks before reporting them not ready.
+const DefaultReadinessTimeout = 2 * time.Second
+
+// ReadinessCheck is one dependency probe. Check must return nil when the
+// dependency is usable and an error otherwise.
+type ReadinessCheck struct {
+	Name  string
+	Check func(context.Context) error
+}
+
+// ReadinessConfig configures the GET /readyz handler. Zero Timeout uses
+// DefaultReadinessTimeout.
+type ReadinessConfig struct {
+	Checks  []ReadinessCheck
+	Timeout time.Duration
+}
+
+// ReadinessHandler returns the dependency-aware readiness handler. It answers
+// 200 with {"status":"ready"} when every check succeeds and 503 with
+// {"status":"not_ready","reasons":[...]} when one or more fail. The handler
+// never exits the process and panics inside a check are reported as failures,
+// so a dependency outage cannot take down liveness.
+func ReadinessHandler(cfg ReadinessConfig) http.HandlerFunc {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = DefaultReadinessTimeout
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		type checkResult struct {
+			index int
+			err   error
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+
+		results := make(chan checkResult, len(cfg.Checks))
+		pending := 0
+		for i, check := range cfg.Checks {
+			if check.Check == nil {
+				continue
+			}
+			pending++
+			go func(index int, fn func(context.Context) error) {
+				results <- checkResult{index: index, err: runReadinessCheck(ctx, fn)}
+			}(i, check.Check)
+		}
+
+		errs := make([]error, len(cfg.Checks))
+		completed := make([]bool, len(cfg.Checks))
+		for pending > 0 {
+			select {
+			case res := <-results:
+				errs[res.index] = res.err
+				completed[res.index] = true
+				pending--
+			case <-ctx.Done():
+				for i, check := range cfg.Checks {
+					if check.Check != nil && !completed[i] && errs[i] == nil {
+						errs[i] = ctx.Err()
+					}
+				}
+				pending = 0
+			}
+		}
+
+		reasons := make([]string, 0, len(cfg.Checks))
+		for i, check := range cfg.Checks {
+			if check.Check != nil && errs[i] != nil {
+				reasons = append(reasons, fmt.Sprintf("%s: %v", check.Name, errs[i]))
+			}
+		}
+		if len(reasons) > 0 {
+			writeJSON(w, http.StatusServiceUnavailable, readinessResponse{
+				Status:  "not_ready",
+				Reasons: reasons,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, readinessResponse{Status: "ready"})
+	}
+}
+
+func runReadinessCheck(ctx context.Context, check func(context.Context) error) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = fmt.Errorf("readiness check panicked")
+		}
+	}()
+	return check(ctx)
+}
+
+type readinessResponse struct {
+	Status  string   `json:"status"`
+	Reasons []string `json:"reasons,omitempty"`
+}
