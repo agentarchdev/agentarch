@@ -105,6 +105,8 @@ func SameRepositoryHead(baseRepository, headRepository string) bool {
 type PullRepository struct {
 	FullName string `json:"full_name"`
 	Name     string `json:"name,omitempty"`
+	ID       int64  `json:"id,omitempty"`
+	URL      string `json:"url,omitempty"`
 	Owner    Actor  `json:"owner,omitempty"`
 }
 

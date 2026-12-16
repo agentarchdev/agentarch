@@ -157,6 +157,62 @@ func FailingCheckConclusion(conclusion string) bool {
 	}
 }
 
+type repositoryIdentity struct {
+	fullName string
+	id       int64
+	url      string
+}
+
+func pullRepositoryIdentity(repo PullRepository) repositoryIdentity {
+	return repositoryIdentity{
+		fullName: strings.TrimSpace(repo.FullName),
+		id:       repo.ID,
+		url:      strings.TrimRight(strings.TrimSpace(repo.URL), "/"),
+	}
+}
+
+func (id repositoryIdentity) present() bool {
+	return id.fullName != "" || id.id != 0 || id.url != ""
+}
+
+// checkPullRequestRepositoryIdentity verifies one side of the pull request
+// against the top-level payload repository. GitHub omits full_name from the
+// pull request's nested head/base repositories on real App deliveries, while
+// the nested objects and the top-level repository share numeric id and url.
+// Every identity signal both objects carry must agree, and at least one signal
+// must be present on both sides; a missing repo or an unshared identity is a
+// fork or malformed link and stays ignored.
+func checkPullRequestRepositoryIdentity(side string, candidate, repository PullRepository, repositoryName string) error {
+	got := pullRepositoryIdentity(candidate)
+	want := pullRepositoryIdentity(repository)
+	if !got.present() {
+		return fmt.Errorf("%w: pull request %s repository is missing", ErrCheckRunIgnored, side)
+	}
+	compared := false
+	if got.fullName != "" && want.fullName != "" {
+		compared = true
+		if !strings.EqualFold(got.fullName, want.fullName) {
+			return fmt.Errorf("%w: pull request %s repository %s is not %s", ErrCheckRunIgnored, side, got.fullName, want.fullName)
+		}
+	}
+	if got.id != 0 && want.id != 0 {
+		compared = true
+		if got.id != want.id {
+			return fmt.Errorf("%w: pull request %s repository id %d is not %d", ErrCheckRunIgnored, side, got.id, want.id)
+		}
+	}
+	if got.url != "" && want.url != "" {
+		compared = true
+		if !strings.EqualFold(got.url, want.url) {
+			return fmt.Errorf("%w: pull request %s repository url %s is not %s", ErrCheckRunIgnored, side, got.url, want.url)
+		}
+	}
+	if !compared {
+		return fmt.Errorf("%w: pull request %s repository shares no identity signal with %s", ErrCheckRunIgnored, side, repositoryName)
+	}
+	return nil
+}
+
 // DecodeCheckRun reads one check_run delivery and resolves its pull-request
 // link. The event header is passed in because GitHub does not repeat it in the
 // body. A malformed payload is an error; a check the platform accepts without
@@ -222,11 +278,13 @@ func DecodeCheckRun(event, deliveryID string, body []byte, now time.Time, exclud
 		if repository == "" {
 			return CheckRunResult{}, fmt.Errorf("%w: check_run names no repository", ErrCheckRunIgnored)
 		}
-		if baseRepo != "" && !strings.EqualFold(baseRepo, repository) {
-			return CheckRunResult{}, fmt.Errorf("%w: pull request base repository %s differs from %s", ErrCheckRunIgnored, baseRepo, repository)
+		if err := checkPullRequestRepositoryIdentity("head", candidate.Head.Repo, payload.Repository, repository); err != nil {
+			return CheckRunResult{}, err
 		}
-		if headRepo == "" || !strings.EqualFold(headRepo, repository) {
-			return CheckRunResult{}, fmt.Errorf("%w: pull request head repository %s is not %s", ErrCheckRunIgnored, headRepo, repository)
+		if pullRepositoryIdentity(candidate.Base.Repo).present() {
+			if err := checkPullRequestRepositoryIdentity("base", candidate.Base.Repo, payload.Repository, repository); err != nil {
+				return CheckRunResult{}, err
+			}
 		}
 	}
 	if repository == "" {

@@ -27,6 +27,98 @@ func checkRunBody(action, status, conclusion, sender, senderType string) string 
 	}`
 }
 
+func githubActionsCheckRunBody(topRepo, headRepo, baseRepo string) string {
+	head := strings.Repeat("a", 40)
+	base := strings.Repeat("b", 40)
+	return `{
+		"action": "completed",
+		"check_run": {
+			"id": 153134518936, "name": "verify", "head_sha": "` + head + `",
+			"status": "completed", "conclusion": "failure",
+			"completed_at": "2026-12-16T03:40:55Z", "started_at": "2026-12-16T03:40:00Z",
+			"app": {"id": 15368, "slug": "github-actions", "name": "GitHub Actions"},
+			"pull_requests": [{
+				"number": 95,
+				"head": {"ref": "agentarch/run-run-1", "sha": "` + head + `", "repo": ` + headRepo + `},
+				"base": {"ref": "main", "sha": "` + base + `", "repo": ` + baseRepo + `}
+			}]
+		},
+		"repository": ` + topRepo + `,
+		"sender": {"id": 2929174, "login": "bolacha", "type": "User"}
+	}`
+}
+
+func TestDecodeCheckRunAcceptsGitHubActionsRepoIdentityWithoutHeadFullName(t *testing.T) {
+	const (
+		repoURL  = "https://api.github.com/repos/agentarchdev/agentarch"
+		topRepo  = `{"id": 1494164045, "name": "agentarch", "full_name": "agentarchdev/agentarch", "url": "` + repoURL + `"}`
+		nested   = `{"id": 1494164045, "name": "agentarch", "url": "` + repoURL + `"}`
+		headSHA  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		delivery = "delivery-live-shape"
+	)
+	result, err := DecodeCheckRun(EventCheckRun, delivery, []byte(githubActionsCheckRunBody(topRepo, nested, nested)), time.Now())
+	if err != nil {
+		t.Fatalf("DecodeCheckRun: %v", err)
+	}
+	if result.Repository != "agentarchdev/agentarch" || result.PullRequestNumber != 95 ||
+		result.HeadRef != "agentarch/run-run-1" || result.RunID != "run-1" ||
+		result.HeadSHA != headSHA || result.PullRequestMissing {
+		t.Fatalf("result = %+v", result)
+	}
+	if result.Sender.Login != "bolacha" || result.Sender.Type != "User" || result.CheckAppID != 15368 ||
+		result.CheckAppSlug != "github-actions" {
+		t.Fatalf("sender/app = %+v app id=%d slug=%q", result.Sender, result.CheckAppID, result.CheckAppSlug)
+	}
+}
+
+func TestDecodeCheckRunAcceptsRepositoryIdentityWithNormalizedURLAndAbsentBase(t *testing.T) {
+	const (
+		topRepo  = `{"id":1494164045,"full_name":"AgentArchDev/AgentArch","url":"https://API.GitHub.com/repos/agentarchdev/agentarch/"}`
+		headRepo = `{"full_name":"agentarchdev/agentarch","id":1494164045,"url":"https://api.github.com/repos/agentarchdev/agentarch"}`
+	)
+	result, err := DecodeCheckRun(EventCheckRun, "delivery-normalized",
+		[]byte(githubActionsCheckRunBody(topRepo, headRepo, `{}`)), time.Now())
+	if err != nil {
+		t.Fatalf("DecodeCheckRun: %v", err)
+	}
+	if result.Repository != "AgentArchDev/AgentArch" || result.RunID != "run-1" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestDecodeCheckRunIgnoresRepositoryIdentityMismatch(t *testing.T) {
+	const (
+		repoURL = "https://api.github.com/repos/agentarchdev/agentarch"
+		topRepo = `{"id": 1494164045, "name": "agentarch", "full_name": "agentarchdev/agentarch", "url": "` + repoURL + `"}`
+		good    = `{"id": 1494164045, "name": "agentarch", "url": "` + repoURL + `"}`
+	)
+	cases := map[string]string{
+		"head id differs": githubActionsCheckRunBody(topRepo,
+			`{"id": 99, "url": "`+repoURL+`"}`, good),
+		"head url differs": githubActionsCheckRunBody(topRepo,
+			`{"id": 1494164045, "url": "https://api.github.com/repos/fork/agentarch"}`, good),
+		"head full_name differs": githubActionsCheckRunBody(topRepo,
+			`{"full_name": "fork/agentarch", "id": 1494164045, "url": "`+repoURL+`"}`, good),
+		"base id and url differ": githubActionsCheckRunBody(topRepo, good,
+			`{"id": 99, "url": "https://api.github.com/repos/fork/agentarch"}`),
+		"missing head repo": githubActionsCheckRunBody(topRepo, `{}`, good),
+		"head repo name only": githubActionsCheckRunBody(topRepo,
+			`{"name": "agentarch"}`, good),
+		"no shared identity signal": githubActionsCheckRunBody(
+			`{"full_name": "agentarchdev/agentarch"}`,
+			`{"id": 1494164045, "url": "`+repoURL+`"}`, `{"id": 1494164045, "url": "`+repoURL+`"}`),
+		"missing payload repository": githubActionsCheckRunBody(`{}`, good, good),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeCheckRun(EventCheckRun, "delivery-conflict", []byte(body), time.Now())
+			if !errors.Is(err, ErrCheckRunIgnored) {
+				t.Fatalf("err = %v, want ErrCheckRunIgnored", err)
+			}
+		})
+	}
+}
+
 func TestDecodeCheckRunAcceptsFailingCompletedHumanCheck(t *testing.T) {
 	result, err := DecodeCheckRun(EventCheckRun, "delivery-1", []byte(checkRunBody("completed", "completed", "failure", "alice", "User")), time.Now())
 	if err != nil {
