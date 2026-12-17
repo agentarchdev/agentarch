@@ -52,18 +52,18 @@ Use `deploy/` (or the published OCI chart) for every install.
 
 ```sh
 helm upgrade --install agentarch \
-  oci://ghcr.io/agentarchdev/charts/agentarch@sha256:d5296208d4061bf4827ea52540988ec6f460f11209c28cc169b3953ac4409550 \
+  oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52 \
   --namespace agentarch --create-namespace \
   -f values-production.yaml
 ```
 
-The same chart version `0.2.2` can be selected by tag, though a digest does
+The same chart version `0.2.3` can be selected by tag, though a digest does
 not change if a tag is ever overwritten:
 
 ```sh
 helm upgrade --install agentarch \
   oci://ghcr.io/agentarchdev/charts/agentarch \
-  --version 0.2.2 \
+  --version 0.2.3 \
   --namespace agentarch --create-namespace \
   -f values-production.yaml
 ```
@@ -85,14 +85,14 @@ and the Secret key names needed for enabled features, never their values.
 
 | Artifact | Published reference | Source |
 | --- | --- | --- |
-| Chart OCI `agentarch` 0.2.2 | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:d5296208d4061bf4827ea52540988ec6f460f11209c28cc169b3953ac4409550` (tag `0.2.2`) | `publish-chart.yml` run [49929652448](https://github.com/agentarchdev/agentarch/actions/runs/49929652448) on `f708fcb`; includes the factory git-sync and credential fix |
+| Chart OCI `agentarch` 0.2.3 | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52` (tag `0.2.3`) | `publish-chart.yml` run [49954111206](https://github.com/agentarchdev/agentarch/actions/runs/49954111206) on `4f62e67`; includes the optional cloudflared tunnel Deployment and install checklist |
 | Control-plane image 0.2.0 | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c` (tag `0.2.0`) | `control-plane-image.yml` run [49830086757](https://github.com/agentarchdev/agentarch/actions/runs/49830086757) on `dda4e17`; verified `linux/amd64` + `linux/arm64`, user `nonroot:nonroot`, entrypoint `/control-plane` |
 
 The published control-plane image is public and pulls anonymously from GHCR;
-`helm pull oci://ghcr.io/agentarchdev/charts/agentarch --version 0.2.2` also
+`helm pull oci://ghcr.io/agentarchdev/charts/agentarch --version 0.2.3` also
 succeeds anonymously. The chart is installed by digest above; the image digest
-is pinned in `values-production.example.yaml`. The chart `0.2.2` package was
-published from the merged `main` commit `f708fcb`; the control-plane image was
+is pinned in `values-production.example.yaml`. The chart `0.2.3` package was
+published from the merged `main` commit `4f62e67`; the control-plane image was
 built from the merged `main` commit `dda4e17`. The chart package's bundled
 example snapshot is from publication time; use the pinned example from the
 repository at the release commit (or set `control-plane.image.digest`
@@ -487,6 +487,12 @@ traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contr
 | `control-plane.githubBoardLogins` | `""` | Comma-separated bot logins excluded from human review (`GITHUB_BOARD_LOGINS`). |
 | `control-plane.grafanaURL` | `""` | Optional dashboard link (`GRAFANA_URL`). |
 
+The shipped `control-plane.factory.gitSync` path is exercised live by
+`make factory-sync-live` (`scripts/acceptance/factory-sync-live.sh`) and by CI.
+It installs the chart with git-sync enabled against an in-cluster disposable
+git repository and asserts that a new commit publishes a new snapshot pointer
+and version without a host-mounted factory directory or a Deployment patch.
+
 The worker Deployment shares the API pod template contract (probes, resources,
 CA/Temporal/claims mounts, extra env/volumes, git-sync, PDB/topology spread)
 but uses a separate selector (`component=worker`), sets `WORKFLOW_WORKER=true`,
@@ -607,7 +613,7 @@ Platform-owned images are digest-pinned in `values.yaml` /
 | Image | Reference / source |
 | --- | --- |
 | control-plane | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c` (v0.2.0, built by `control-plane-image.yml` from `dda4e17`, run `49830086757`) |
-| chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:d5296208d4061bf4827ea52540988ec6f460f11209c28cc169b3953ac4409550` (0.2.2, built by `publish-chart.yml` from `f708fcb`, run `49929652448`) |
+| chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52` (0.2.3, built by `publish-chart.yml` from `4f62e67`, run `49954111206`) |
 | factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7` (v0.3.1, built by `publish-factoryctl.yml` from `df13140`; `/migrate` embeds migrations 0001–0004) |
 | egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d` — built by `egress-proxy-image.yml` |
 | git-sync | `registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0` |
@@ -682,7 +688,7 @@ prefer digests for production.
 - The control-plane image (`0.2.0`, multi-arch `linux/amd64`/`linux/arm64`,
   `nonroot`, entrypoint `/control-plane`) is published by
   `.github/workflows/control-plane-image.yml` and pinned by digest in
-  `values-production.example.yaml`; the `agentarch` chart `0.2.2` is published
+  `values-production.example.yaml`; the `agentarch` chart `0.2.3` is published
   as an OCI artifact by `.github/workflows/publish-chart.yml` and can be
   installed by digest. What remains instance-specific: the pre-created Secret
   contents, external PostgreSQL/Temporal/LiteLLM/gateway/OTLP endpoints and

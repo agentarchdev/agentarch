@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -201,6 +201,15 @@ acceptance:
 # ledger/evidence/production-core-install-<timestamp>.md.
 acceptance-production: helm-deps
 	bash scripts/acceptance/prod-core-install.sh
+
+# Chart-managed factory git-sync live acceptance in an isolated namespace on
+# the current cluster. Creates a disposable in-cluster Postgres and git
+# repository, installs the chart with control-plane.factory.gitSync.enabled=true,
+# proves a new config commit publishes a new snapshot pointer/version without a
+# host directory or manual patch, and deletes the namespace. CI runs this on a
+# fresh kind cluster; locally point kubectl at colima/k3s, kind or k3d.
+factory-sync-live: helm-deps
+	bash scripts/acceptance/factory-sync-live.sh
 
 # Run the published coding-harness image (the digest pinned in
 # factory/catalog.yaml) with Docker against a fresh, small, non-AgentArch Go
