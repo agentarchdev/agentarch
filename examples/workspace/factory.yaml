@@ -1,0 +1,31 @@
+# Starter workspace defaults and run policy. Copy this folder into your
+# configuration repository as <workspace-id>/ and replace the placeholder
+# values described in docs/workspace-template.md.
+# An agent file overrides either default.
+runtime: coding
+model: deepseek-flash
+
+# The GitHub Projects v2 board this workspace moves cards on. Replace the
+# quoted project number and the column names with your project's Status options.
+# The credential stays in the platform-owned Secret; this file never names one.
+board:
+  provider: github
+  project_number: "1"
+  success_column: Review
+  failure_column: Blocked
+
+# Bounds and gate for every run in this workspace. 1200 seconds matches the
+# verify runner's execution cap; the budget stays well below the platform
+# ceiling. A create above the workspace maximum is refused, not clamped.
+policy:
+  timeout:
+    default_seconds: 900
+    max_seconds: 1200
+  budget_usd:
+    default: 5.00
+    max: 20.00
+  approval:
+    # Off in the starter so onboarding does not deadlock on a manual approval
+    # nobody is watching. Set required: true and a timeout_seconds no larger
+    # than 3600 once your approvers are ready to answer runs.
+    required: false
