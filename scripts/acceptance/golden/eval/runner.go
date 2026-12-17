@@ -841,9 +841,9 @@ func buildRunEnv(m Manifest, card Card, spec RunSpec, key, lessonsJSON, githubBa
 		"AGENTARCH_GITHUB_API":      githubBase,
 		"AGENTARCH_HARNESS_TIMEOUT": m.Limits.HarnessTimeout.String(),
 		// The fixture's bundled Go/Helm gate and acceptance commands. The
-		// pinned image ignores injected commands until the runtime base
-		// image is published; the source wrapper and task-file renderer
-		// consume them here.
+		// pinned 0.6.0 image ignores injected commands until a runtime image
+		// is built and pinned from the recipe; the source wrapper and
+		// task-file renderer consume them here.
 		"AGENTARCH_GATE_COMMANDS":   `["go build ./...","make verify"]`,
 		"AGENTARCH_VERIFY_COMMANDS": `["make verify"]`,
 	}

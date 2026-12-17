@@ -221,7 +221,7 @@ func validateRecipeBase(file, base, harnessBase string, allowPlaceholder bool) [
 	if !allowPlaceholder {
 		if digest, ok := digestFromReference(base); ok && isPlaceholderDigest(digest) {
 			return []error{fieldError(file, "base",
-				"uses the placeholder harness base digest; wait for the platform to publish the base and pin its real digest")}
+				"uses the placeholder harness base digest; pin the published digest from runtimes/harness-base.yaml")}
 		}
 	}
 	harnessBase = strings.TrimSpace(harnessBase)
