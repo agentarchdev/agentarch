@@ -716,13 +716,12 @@ func TestShippedGoHelmRecipeValidatesAgainstManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadHarnessBaseManifest() error: %v", err)
 	}
-	if !IsPlaceholderHarnessBase(manifest.Reference()) {
-		t.Fatalf("shipped manifest = %q, want the pre-publication placeholder", manifest.Reference())
+	if IsPlaceholderHarnessBase(manifest.Reference()) {
+		t.Fatalf("shipped manifest = %q, want a published non-placeholder digest", manifest.Reference())
 	}
 	recipe, digest, err := LoadRecipe("../../runtimes/recipes/go-helm.yaml", RecipeValidationOptions{
-		HarnessBase:                 manifest.Reference(),
-		ExpectedName:                "go-helm",
-		AllowPlaceholderHarnessBase: true,
+		HarnessBase:  manifest.Reference(),
+		ExpectedName: "go-helm",
 	})
 	if err != nil {
 		t.Fatalf("shipped go-helm recipe invalid: %v", err)

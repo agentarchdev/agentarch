@@ -41,38 +41,35 @@ running the wrong wrapper would either edit a checkout during verification or
 verify during coding. A bundle or runtime recipe cannot set the role: the
 adapter owns that variable and drops any bundle attempt to shadow it.
 
-### Base pin and current placeholder
+### Base pin
 
 The platform's current base is pinned in `runtimes/harness-base.yaml` at the
 platform repository root:
 
 ```yaml
 repository: ghcr.io/agentarchdev/agentarch/harness-base
-digest: sha256:<64 hex characters>
+digest: sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25
 version: 0.1.0
 platforms:
   - linux/amd64
   - linux/arm64
-published_commit: <commit>
+published_commit: 378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6
 ```
 
 The validator compares a recipe's `base` field against this exact
-`repository@digest`. In this change the image is **not yet published**; the
-manifest and the first recipe carry an all-zero placeholder digest until the
-orchestrator publishes the base with `harness-base-image.yml`, records the
-published digest and commit in `runtimes/harness-base.yaml`, updates
-`runtimes/recipes/go-helm.yaml`, and sets `RUNTIME_HARNESS_BASE` (chart key
-`control-plane.factory.runtimeHarnessBase`) to the same reference.
+`repository@digest`. Version `0.1.0` was published from main `378f119` by
+`harness-base-image.yml` run `50145497681` (multi-arch index with provenance
+and an SBOM); `runtimes/recipes/go-helm.yaml` carries the same digest. Set
+`RUNTIME_HARNESS_BASE` (chart key `control-plane.factory.runtimeHarnessBase`)
+to the same reference when running runtime recipes.
 
 **Never set `RUNTIME_HARNESS_BASE`, `--harness-base`, or the chart's
-`runtimeHarnessBase` to the all-zero/all-`f` placeholder.** Leave them empty
-until the base image is published. The loader rejects a placeholder digest on
-the configured base and on a live recipe or pin, so it cannot activate a pin
-with a hand-picked image. The placeholder is accepted only when validating a
-recipe against the platform manifest for pre-publication checks
-(`factoryctl validate-recipe --harness-base-manifest ...` and `make
-recipe-validate`). Exact equality is still enforced once the real digest is
-configured.
+`runtimeHarnessBase` to an all-zero/all-`f` placeholder digest.** The loader
+rejects a placeholder digest on the configured base and on a live recipe or
+pin, so it cannot activate a pin with a hand-picked image. A placeholder is
+accepted only when validating a recipe against a pre-publication platform
+manifest (`factoryctl validate-recipe --harness-base-manifest ...`). Exact
+equality to the published digest above is enforced for live configuration.
 
 Chart syncJob caveat: setting `control-plane.factory.runtimeHarnessBase` makes
 the Job pass `--harness-base` to its `factoryctl` image. The chart default
@@ -281,9 +278,10 @@ recipe built from the generic base:
 - `egress_hosts` names the Debian, Go, Helm and GitHub hosts the build and
   modules need.
 
-The recipe's `base` is the all-zero placeholder until the orchestrator
-publishes and pins the generic base. The bundled Go/Helm behavior also remains
-in the shipped catalogue, whose pinned images are unchanged in this change.
+The recipe's `base` is the published harness-base `0.1.0` digest pinned in
+`runtimes/harness-base.yaml`. Building and pinning a runtime image from this
+recipe is the runtime builder's job; the bundled Go/Helm behavior also remains
+in the shipped catalogue, whose pinned images are unchanged.
 
 ## Scaffolding and local validation
 
@@ -307,8 +305,8 @@ factoryctl init --dir ./config-repo --workspace ws \
 
 The environment variables `RUNTIME_HARNESS_BASE` and
 `ALLOWED_IMAGE_REGISTRIES=ghcr.io` can supply the same two settings instead of
-the flags. Use the published, non-placeholder base digest; the all-zero/all-`f`
-placeholder is rejected for a live scaffold.
+the flags. Use the published base digest from `runtimes/harness-base.yaml`; an
+all-zero/all-`f` placeholder digest is rejected for a live scaffold.
 
 - `--runtime catalog` (the default) keeps the shipped catalogue bundles.
 - `--runtime <name>` renders `runtimes/<name>.yaml` from the embedded template
@@ -381,8 +379,8 @@ the same command. The reusable `factory-validate.yml` workflow accepts a
    snapshot records the pinned runtime bundle, its image digest and recipe
    digest.
 
-Phase 2a (this change) delivers the base definition and dispatcher, the recipe
-schema and validator, the pin activation contract, snapshots carrying runtime
-bundles, adapter role dispatch, the first Go/Helm recipe, and scaffolding and
-documentation. The platform-hosted builder and the actual published base and
-pins are Phase 2b / the orchestrator's release step.
+Phase 2a delivers the base definition and dispatcher, the recipe schema and
+validator, the pin activation contract, snapshots carrying runtime bundles,
+adapter role dispatch, the first Go/Helm recipe, scaffolding and documentation.
+The harness-base `0.1.0` image is published and pinned here; the
+platform-hosted builder and runtime pins are Phase 2b.

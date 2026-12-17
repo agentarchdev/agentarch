@@ -278,14 +278,13 @@ factoryctl init --dir ./company-agentarch-config-repo --workspace my-workspace \
   --allowed-registries ghcr.io
 ```
 
-Use the published harness base digest. The all-zero/all-`f` placeholder from
-`runtimes/harness-base.yaml` is accepted only for pre-publication manifest
+Use the published harness base digest from `runtimes/harness-base.yaml`. An
+all-zero/all-`f` placeholder is accepted only for pre-publication manifest
 validation, never as a live `--harness-base` / `RUNTIME_HARNESS_BASE` or chart
-`runtimeHarnessBase`; leave the live setting empty until publication. A
-runtime scaffold renders `runtime-harness-base` (and, when a pin is rendered,
-`allowed-registries`) into the generated workflow and defaults
-`validator-image` to `source` with `validator-ref: main` until a factoryctl
-release after `0.4.0` supports runtime recipes.
+`runtimeHarnessBase`. A runtime scaffold renders `runtime-harness-base` (and,
+when a pin is rendered, `allowed-registries`) into the generated workflow and
+defaults `validator-image` to `source` with `validator-ref: main` until a
+factoryctl release after `0.4.0` supports runtime recipes.
 
 The generated tree is:
 
@@ -559,10 +558,10 @@ Rules enforced by the loader (full schema and lifecycle in
 
 The first built-in recipe is `runtimes/recipes/go-helm.yaml` (scaffolded with
 `factoryctl init --runtime go-helm --harness-base <published ref>`). Its base
-digest in the platform repository is the placeholder until the platform
-publishes the generic harness base and pins its digest; never configure that
-placeholder as a live platform base, and leave `RUNTIME_HARNESS_BASE` empty
-until publication.
+is the published harness-base `0.1.0` digest pinned in
+`runtimes/harness-base.yaml`. Use that published reference for a live
+`RUNTIME_HARNESS_BASE`; all-zero/all-`f` placeholder digests are rejected for
+live configuration.
 
 ### Runtime image and compute (`runtime.yaml`)
 
@@ -1021,7 +1020,7 @@ uses, so review and publish agree.
 | `--policy-max-budget-usd` | Ceiling on a workspace's `policy.budget_usd.max`. A number. | `POLICY_MAX_BUDGET_USD` in the image (unset), then the loader default, 50. |
 | `--allowed-registries` | Comma-separated registries a `runtime.yaml` image or runtime pin image may come from. `docker.io` is the registry for a reference with no host. | `ALLOWED_IMAGE_REGISTRIES` in the image (unset), an empty list: no team or pinned image is allowed. |
 | `--harness-base` | Current platform harness base reference `<repository>@sha256:<64 hex>` that every `runtimes/<name>.yaml` recipe must build from. An all-zero/all-`f` placeholder digest is rejected. | `RUNTIME_HARNESS_BASE` in the process; if unset, a tree with recipes fails closed. |
-| `--harness-base-manifest` | Path to the platform's `runtimes/harness-base.yaml`, used when `--harness-base` and `RUNTIME_HARNESS_BASE` are empty. With `validate-recipe` this also accepts the pre-publication placeholder digest; live configured bases never do. | No manifest: the base comes from the flag or environment. |
+| `--harness-base-manifest` | Path to the platform's `runtimes/harness-base.yaml`, used when `--harness-base` and `RUNTIME_HARNESS_BASE` are empty. With `validate-recipe` this also accepts a pre-publication placeholder digest; live configured bases never do. | No manifest: the base comes from the flag or environment. |
 | `--mcp-hosts` | Comma-separated MCP endpoint hosts an `mcp.yaml` may name. | `MCP_ALLOWED_HOSTS` in the image (unset), an empty list: no host is allowed. |
 
 The two allow-lists fail closed: an empty list refuses the definition rather
