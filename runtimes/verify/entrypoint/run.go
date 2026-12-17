@@ -129,9 +129,10 @@ func writeGitIdentity(cfg Config) error {
 // checkoutExact fetches and checks out exactly cfg.TargetCommit. It performs
 // only local read-only history operations: init, remote add, fetch, checkout
 // --detach, rev-parse, rev-list, diff and show. The fetch includes the target
-// commit's direct parent(s) so the change summary and diff are computed
-// against the real base instead of treating a shallow commit as a root. No
-// branch, commit, tag or push is issued.
+// commit's direct parent(s), and changeContext fetches the injected PR base
+// when needed, so the change summary and diff cover the full pull request
+// instead of treating a shallow commit as a root. No branch, commit, tag or
+// push is issued.
 func checkoutExact(ctx context.Context, cfg Config) (string, error) {
 	if err := os.MkdirAll(cfg.RepoDir, 0o755); err != nil {
 		return "", fmt.Errorf("create checkout dir %s: %w", cfg.RepoDir, err)
@@ -162,33 +163,53 @@ func checkoutExact(ctx context.Context, cfg Config) (string, error) {
 	return head, nil
 }
 
-// resolveChangeBase returns the parent commit the target is compared against.
-// A root commit has no base (root is true). A merge commit is compared with
-// its first parent, which is the base branch side of a PR merge. If the
-// shallow fetch did not deliver the parent object, it is fetched explicitly;
-// that is still a read-only fetch and does not move HEAD or any branch.
-func resolveChangeBase(ctx context.Context, cfg Config, head string) (base string, root, merge bool, err error) {
+// resolveChangeBase returns the commit the target is compared against and a
+// human-readable basis label. When the platform injected the PR base commit,
+// it is fetched read-only and used (preferring the merge-base with head, which
+// may require bounded deepening of the shallow clone) so a multi-commit PR is
+// reviewed as the full PR change rather than only the head commit. Without a
+// usable PR base, a root commit has no base (root is true) and a merge commit
+// is compared with its first parent. A missing parent object is fetched
+// read-only; HEAD and every branch stay untouched.
+func resolveChangeBase(ctx context.Context, cfg Config, head string) (base string, root bool, basis string, err error) {
+	targetBase := strings.TrimSpace(cfg.TargetBaseCommit)
+	if targetBase != "" && !strings.EqualFold(targetBase, head) {
+		if err := ensureGitCommit(ctx, cfg, targetBase); err == nil {
+			if mergeBase := findMergeBase(ctx, cfg, targetBase, head); mergeBase != "" {
+				return mergeBase, false, fmt.Sprintf(
+					"PR base %s (merge-base %s) -> head %s",
+					shortCommit(targetBase), shortCommit(mergeBase), shortCommit(head),
+				), nil
+			}
+			return targetBase, false, fmt.Sprintf(
+				"PR base %s -> head %s", shortCommit(targetBase), shortCommit(head),
+			), nil
+		}
+	}
 	out, err := runGit(ctx, cfg, "rev-list", "--parents", "-n", "1", head)
 	if err != nil {
-		return "", false, false, fmt.Errorf("git rev-list parents: %w", err)
+		return "", false, "", fmt.Errorf("git rev-list parents: %w", err)
 	}
 	fields := strings.Fields(out)
 	if len(fields) == 0 {
-		return "", false, false, errors.New("git rev-list returned no commit")
+		return "", false, "", errors.New("git rev-list returned no commit")
 	}
 	if len(fields) == 1 {
-		return "", true, false, nil
+		return "", true, fmt.Sprintf("root commit %s; diff against the empty tree", shortCommit(head)), nil
 	}
 	base = fields[1]
-	merge = len(fields) > 2
 	if err := ensureGitCommit(ctx, cfg, base); err != nil {
-		return "", false, false, err
+		return "", false, "", err
 	}
-	return base, false, merge, nil
+	label := "parent"
+	if len(fields) > 2 {
+		label = "first parent of merge"
+	}
+	return base, false, fmt.Sprintf("%s %s -> head %s", label, shortCommit(base), shortCommit(head)), nil
 }
 
 // ensureGitCommit makes sure a commit object needed for the diff is present
-// locally, fetching only that parent when the shallow fetch did not include it.
+// locally, fetching only that commit when the shallow fetch did not include it.
 func ensureGitCommit(ctx context.Context, cfg Config, commit string) error {
 	if out, err := runGit(ctx, cfg, "rev-parse", "--verify", "--quiet", commit+"^{commit}"); err == nil &&
 		strings.TrimSpace(out) != "" {
@@ -200,12 +221,45 @@ func ensureGitCommit(ctx context.Context, cfg Config, commit string) error {
 	return nil
 }
 
+// findMergeBase locates the common ancestor of the PR base and head. A shallow
+// clone fetched only the commits themselves, so history is deepened in bounded
+// increments with read-only fetches until merge-base succeeds or history is
+// complete. An empty result leaves the caller to diff against the PR base.
+func findMergeBase(ctx context.Context, cfg Config, base, head string) string {
+	if mergeBase, ok := localMergeBase(ctx, cfg, base, head); ok {
+		return mergeBase
+	}
+	for attempt := 0; attempt < 6; attempt++ {
+		shallow, err := runGit(ctx, cfg, "rev-parse", "--is-shallow-repository")
+		if err != nil || strings.TrimSpace(shallow) != "true" {
+			return ""
+		}
+		depth := 64 << attempt
+		if _, err := runGit(ctx, cfg, "fetch", fmt.Sprintf("--deepen=%d", depth), "origin", base, head); err != nil {
+			return ""
+		}
+		if mergeBase, ok := localMergeBase(ctx, cfg, base, head); ok {
+			return mergeBase
+		}
+	}
+	return ""
+}
+
+func localMergeBase(ctx context.Context, cfg Config, base, head string) (string, bool) {
+	out, err := runGit(ctx, cfg, "merge-base", base, head)
+	if err != nil {
+		return "", false
+	}
+	mergeBase := strings.TrimSpace(out)
+	return mergeBase, mergeBase != ""
+}
+
 // changeContext computes the commit's real stat summary and unified diff. A
 // root commit is diffed against the empty tree with --root; every other
-// commit, including a merge, is diffed against the base returned by
-// resolveChangeBase.
+// commit is diffed against the PR base from resolveChangeBase (or its parent
+// or first merge parent when no PR base was injected).
 func changeContext(ctx context.Context, cfg Config, head string) (summary, diff, basis string, err error) {
-	base, root, merge, err := resolveChangeBase(ctx, cfg, head)
+	base, root, basis, err := resolveChangeBase(ctx, cfg, head)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -218,8 +272,7 @@ func changeContext(ctx context.Context, cfg Config, head string) (summary, diff,
 		if err != nil {
 			return "", "", "", fmt.Errorf("git show root diff: %w", err)
 		}
-		return strings.TrimSpace(summaryOut), strings.TrimSpace(diffOut),
-			fmt.Sprintf("root commit %s; diff against the empty tree", shortCommit(head)), nil
+		return strings.TrimSpace(summaryOut), strings.TrimSpace(diffOut), basis, nil
 	}
 	subjectOut, err := runGit(ctx, cfg, "log", "-1", "--format=%h %s", head)
 	if err != nil {
@@ -233,11 +286,6 @@ func changeContext(ctx context.Context, cfg Config, head string) (summary, diff,
 	if err != nil {
 		return "", "", "", fmt.Errorf("git diff patch: %w", err)
 	}
-	label := "parent"
-	if merge {
-		label = "first parent of merge"
-	}
-	basis = fmt.Sprintf("%s %s -> head %s", label, shortCommit(base), shortCommit(head))
 	summary = strings.TrimSpace(strings.TrimSpace(subjectOut) + "\n" + statOut)
 	return summary, strings.TrimSpace(patchOut), basis, nil
 }

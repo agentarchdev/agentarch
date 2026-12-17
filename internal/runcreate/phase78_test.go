@@ -54,7 +54,8 @@ func TestVerifyRunPinsTargetsComputeAndSuccessColumn(t *testing.T) {
 		t.Fatalf("compute = %q / %q, want ephemeral", run.Compute, run.Definition.Compute)
 	}
 	if run.TargetRunID != "run-1" || run.TargetCommit != "abc123" ||
-		run.TargetPullRequest == nil || run.TargetPullRequest.URL != targetPR.URL || run.TargetPullRequest.Number != 42 {
+		run.TargetPullRequest == nil || run.TargetPullRequest.URL != targetPR.URL ||
+		run.TargetPullRequest.Number != 42 || run.TargetPullRequest.BaseCommit != "base" {
 		t.Fatalf("targets = %q %q %+v", run.TargetRunID, run.TargetCommit, run.TargetPullRequest)
 	}
 	if run.Definition.Kind != factory.KindVerify || !run.Definition.Verify() {

@@ -1084,6 +1084,26 @@ func TestRunEnvInjectsVerifyChecksOnlyForVerifyRuns(t *testing.T) {
 	}
 }
 
+// Verify runs receive the target pull request base commit; coding runs never
+// receive the verify-only variable even if a request carries it.
+func TestRunEnvInjectsVerifyBaseCommitOnlyForVerifyRuns(t *testing.T) {
+	adapter := newTestAdapter(t, newFakeClient(t, templateObject()))
+	req := testRequest()
+	req.Kind = "verify"
+	req.TargetBaseCommit = "b9880a6f97a51840d6abb0168eea31af35c0dc84"
+	env := envMap(adapter.runEnv("run-"+testRunID, req))
+	if got := env[envTargetBaseCommit]; got != req.TargetBaseCommit {
+		t.Fatalf("%s = %q, want %q", envTargetBaseCommit, got, req.TargetBaseCommit)
+	}
+
+	coding := testRequest()
+	coding.Kind = "coding"
+	coding.TargetBaseCommit = req.TargetBaseCommit
+	if got, found := envMap(adapter.runEnv("run-"+testRunID, coding))[envTargetBaseCommit]; found {
+		t.Fatalf("coding run received %s = %q, want none", envTargetBaseCommit, got)
+	}
+}
+
 // envMap flattens a pod env list into name -> literal value. Secret-backed
 // entries have no value and are skipped.
 func envMap(entries []map[string]any) map[string]string {

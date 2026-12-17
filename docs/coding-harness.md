@@ -39,7 +39,10 @@ The wrapper clones the repository, materializes the skills the agent selected,
 runs the model through the run's LiteLLM key and the workspace's skills and MCP
 servers, runs `go build ./...` and `make verify`, refuses to touch
 `.github/workflows`, refuses a diff that looks like a credential, pushes
-`agentarch/run-<id>`, and opens a draft pull request.
+`agentarch/run-<id>`, and opens a draft pull request. For the AgentArch
+repository only, it temporarily copies the baked chart archives into
+`deploy/charts` for the gate and removes or restores them before staging, so
+target checkouts and pull requests never include injected chart files.
 
 ### Pull-request follow-up mode
 
@@ -316,5 +319,11 @@ What that does **not** prove:
   `HEAD:refs/heads/agentarch/run-<id>` refspec, and the wrapper's pre-push
   guard. Do not weaken the ruleset on the assumption that the token cannot
   push `main`.
+- A run clones its base branch once and does not fetch or rebase later. If the
+  base branch advances during the run and the new base changes a
+  `.github/workflows/` file, GitHub can reject pushing the stale branch even
+  when the model did not touch workflows. The wrapper returns the named
+  workflow-permission refusal; recovery requires a fresh run on the current
+  base branch.
 - Cosign signing is optional in the image workflow. Digest pinning is the
   supply-chain control; a signature, when present, is an extra.

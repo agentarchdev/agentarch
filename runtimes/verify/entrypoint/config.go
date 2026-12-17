@@ -17,24 +17,25 @@ import (
 )
 
 const (
-	envRunID        = "AGENTARCH_RUN_ID"
-	envWorkspace    = "AGENTARCH_WORKSPACE"
-	envAgent        = "AGENTARCH_AGENT"
-	envRepository   = "AGENTARCH_REPOSITORY"
-	envTargetRunID  = "AGENTARCH_TARGET_RUN_ID"
-	envTargetCommit = "AGENTARCH_TARGET_COMMIT"
-	envTargetPRURL  = "AGENTARCH_TARGET_PR_URL"
-	envTargetPRNum  = "AGENTARCH_TARGET_PR_NUMBER"
-	envTask         = "AGENTARCH_TASK"
-	envCardTitle    = "AGENTARCH_CARD_TITLE"
-	envCardURL      = "AGENTARCH_CARD_URL"
-	envModel        = "AGENTARCH_MODEL"
-	envOpenAIBase   = "OPENAI_BASE_URL"
-	envOpenAIKey    = "OPENAI_API_KEY"
-	envGitToken     = "GIT_TOKEN"
-	envHome         = "HOME"
-	envChecks       = "AGENTARCH_VERIFY_COMMANDS"
-	envCloneURL     = "AGENTARCH_CLONE_URL"
+	envRunID            = "AGENTARCH_RUN_ID"
+	envWorkspace        = "AGENTARCH_WORKSPACE"
+	envAgent            = "AGENTARCH_AGENT"
+	envRepository       = "AGENTARCH_REPOSITORY"
+	envTargetRunID      = "AGENTARCH_TARGET_RUN_ID"
+	envTargetCommit     = "AGENTARCH_TARGET_COMMIT"
+	envTargetPRURL      = "AGENTARCH_TARGET_PR_URL"
+	envTargetPRNum      = "AGENTARCH_TARGET_PR_NUMBER"
+	envTargetBaseCommit = "AGENTARCH_TARGET_BASE_COMMIT"
+	envTask             = "AGENTARCH_TASK"
+	envCardTitle        = "AGENTARCH_CARD_TITLE"
+	envCardURL          = "AGENTARCH_CARD_URL"
+	envModel            = "AGENTARCH_MODEL"
+	envOpenAIBase       = "OPENAI_BASE_URL"
+	envOpenAIKey        = "OPENAI_API_KEY"
+	envGitToken         = "GIT_TOKEN"
+	envHome             = "HOME"
+	envChecks           = "AGENTARCH_VERIFY_COMMANDS"
+	envCloneURL         = "AGENTARCH_CLONE_URL"
 
 	defaultWorkDir = "/workspace"
 	defaultHome    = "/home/agent"
@@ -44,24 +45,25 @@ const (
 
 // Config is the pod contract rendered into a verify run.
 type Config struct {
-	RunID          string
-	Workspace      string
-	Agent          string
-	Repository     string
-	TargetRunID    string
-	TargetCommit   string
-	TargetPRURL    string
-	TargetPRNumber string
-	Task           string
-	CardTitle      string
-	CardURL        string
-	Model          string
-	OpenAIBaseURL  string
-	OpenAIAPIKey   string
-	GitToken       string
-	Home           string
-	WorkDir        string
-	RepoDir        string
+	RunID            string
+	Workspace        string
+	Agent            string
+	Repository       string
+	TargetRunID      string
+	TargetCommit     string
+	TargetPRURL      string
+	TargetPRNumber   string
+	TargetBaseCommit string
+	Task             string
+	CardTitle        string
+	CardURL          string
+	Model            string
+	OpenAIBaseURL    string
+	OpenAIAPIKey     string
+	GitToken         string
+	Home             string
+	WorkDir          string
+	RepoDir          string
 	// CloneURL overrides the https://github.com/<repository>.git clone URL.
 	// Tests point it at a local bare repository.
 	CloneURL string
@@ -84,26 +86,27 @@ type Config struct {
 // to inject.
 func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 	cfg := Config{
-		RunID:          strings.TrimSpace(get(envRunID)),
-		Workspace:      strings.TrimSpace(get(envWorkspace)),
-		Agent:          strings.TrimSpace(get(envAgent)),
-		Repository:     strings.TrimSpace(get(envRepository)),
-		TargetRunID:    strings.TrimSpace(get(envTargetRunID)),
-		TargetCommit:   strings.TrimSpace(get(envTargetCommit)),
-		TargetPRURL:    strings.TrimSpace(get(envTargetPRURL)),
-		TargetPRNumber: strings.TrimSpace(get(envTargetPRNum)),
-		Task:           get(envTask),
-		CardTitle:      get(envCardTitle),
-		CardURL:        strings.TrimSpace(get(envCardURL)),
-		Model:          strings.TrimSpace(get(envModel)),
-		OpenAIBaseURL:  strings.TrimSpace(get(envOpenAIBase)),
-		OpenAIAPIKey:   strings.TrimSpace(get(envOpenAIKey)),
-		GitToken:       strings.TrimSpace(get(envGitToken)),
-		Home:           strings.TrimSpace(get(envHome)),
-		WorkDir:        defaultWorkDir,
-		Timeout:        defaultTimeout,
-		HTTP:           http.DefaultClient,
-		Log:            log,
+		RunID:            strings.TrimSpace(get(envRunID)),
+		Workspace:        strings.TrimSpace(get(envWorkspace)),
+		Agent:            strings.TrimSpace(get(envAgent)),
+		Repository:       strings.TrimSpace(get(envRepository)),
+		TargetRunID:      strings.TrimSpace(get(envTargetRunID)),
+		TargetCommit:     strings.TrimSpace(get(envTargetCommit)),
+		TargetPRURL:      strings.TrimSpace(get(envTargetPRURL)),
+		TargetPRNumber:   strings.TrimSpace(get(envTargetPRNum)),
+		TargetBaseCommit: strings.TrimSpace(get(envTargetBaseCommit)),
+		Task:             get(envTask),
+		CardTitle:        get(envCardTitle),
+		CardURL:          strings.TrimSpace(get(envCardURL)),
+		Model:            strings.TrimSpace(get(envModel)),
+		OpenAIBaseURL:    strings.TrimSpace(get(envOpenAIBase)),
+		OpenAIAPIKey:     strings.TrimSpace(get(envOpenAIKey)),
+		GitToken:         strings.TrimSpace(get(envGitToken)),
+		Home:             strings.TrimSpace(get(envHome)),
+		WorkDir:          defaultWorkDir,
+		Timeout:          defaultTimeout,
+		HTTP:             http.DefaultClient,
+		Log:              log,
 	}
 	if cfg.Home == "" {
 		cfg.Home = defaultHome

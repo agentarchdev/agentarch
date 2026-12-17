@@ -344,37 +344,38 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 	}
 	started := time.Now()
 	ref, err := a.Runtime.Create(ctx, sandbox.RunRequest{
-		RunID:           in.RunID,
-		Namespace:       namespace,
-		SecretName:      "run-" + in.RunID,
-		Key:             key,
-		Claims:          token,
-		Model:           in.Model,
-		KeyAlias:        in.KeyAlias,
-		Runtime:         in.Definition.Runtime,
-		ConfigVersion:   in.ConfigVersion,
-		Instructions:    in.Definition.Instructions,
-		Skills:          in.Definition.Skills,
-		Env:             envVars(in.Definition.Env),
-		Image:           in.Definition.Image,
-		TeamImage:       in.Definition.TeamImage,
-		Kind:            in.Definition.Kind,
-		Resources:       sandboxResources(in.Definition.Resources),
-		GitToken:        gitToken,
-		Task:            in.CardBody,
-		CardTitle:       in.CardTitle,
-		CardURL:         in.CardURL,
-		Repository:      in.Repository,
-		TargetRunID:     in.TargetRunID,
-		TargetCommit:    in.TargetCommit,
-		TargetPRURL:     targetPRURL(in.TargetPullRequest),
-		TargetPRNumber:  targetPRNumber(in.TargetPullRequest),
-		Branch:          in.Branch,
-		Feedback:        formatPRFeedback(in.PRFeedback),
-		Checks:          append([]string(nil), in.Definition.Checks...),
-		SkillsConfigMap: in.SkillsConfigMap,
-		MCPServers:      in.MCPServers,
-		Lessons:         append([]lesson.Selected(nil), lessons...),
+		RunID:            in.RunID,
+		Namespace:        namespace,
+		SecretName:       "run-" + in.RunID,
+		Key:              key,
+		Claims:           token,
+		Model:            in.Model,
+		KeyAlias:         in.KeyAlias,
+		Runtime:          in.Definition.Runtime,
+		ConfigVersion:    in.ConfigVersion,
+		Instructions:     in.Definition.Instructions,
+		Skills:           in.Definition.Skills,
+		Env:              envVars(in.Definition.Env),
+		Image:            in.Definition.Image,
+		TeamImage:        in.Definition.TeamImage,
+		Kind:             in.Definition.Kind,
+		Resources:        sandboxResources(in.Definition.Resources),
+		GitToken:         gitToken,
+		Task:             in.CardBody,
+		CardTitle:        in.CardTitle,
+		CardURL:          in.CardURL,
+		Repository:       in.Repository,
+		TargetRunID:      in.TargetRunID,
+		TargetCommit:     in.TargetCommit,
+		TargetPRURL:      targetPRURL(in.TargetPullRequest),
+		TargetPRNumber:   targetPRNumber(in.TargetPullRequest),
+		TargetBaseCommit: targetPRBaseCommit(in.TargetPullRequest),
+		Branch:           in.Branch,
+		Feedback:         formatPRFeedback(in.PRFeedback),
+		Checks:           append([]string(nil), in.Definition.Checks...),
+		SkillsConfigMap:  in.SkillsConfigMap,
+		MCPServers:       in.MCPServers,
+		Lessons:          append([]lesson.Selected(nil), lessons...),
 		Attributes: sandbox.Attributes{
 			WorkspaceID: in.WorkspaceID,
 			ProjectID:   in.ProjectID,
@@ -716,6 +717,13 @@ func targetPRNumber(pr *runs.PullRequest) int {
 		return 0
 	}
 	return pr.Number
+}
+
+func targetPRBaseCommit(pr *runs.PullRequest) string {
+	if pr == nil {
+		return ""
+	}
+	return strings.TrimSpace(pr.BaseCommit)
 }
 
 // formatPRFeedback renders bounded feedback facts for the wrapper. The wrapper

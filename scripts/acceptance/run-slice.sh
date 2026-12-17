@@ -6138,7 +6138,7 @@ run_verify_scenario() {
   pr_url="https://github.com/agentarchdev/agentarch/pull/$pr_number"
   local card_key code impl_run verify_run impl_status verify_pod image
   local log="$ACCEPT_TMP/verify-$label.log" findings_file="$ACCEPT_TMP/verify-$label-findings.json"
-  local findings_line env_target_run env_target_commit env_target_pr env_commands
+  local findings_line env_target_run env_target_commit env_target_pr env_target_base env_commands
   local script comment mint_check
   card_key=$(card_workflow_id "$item")
 
@@ -6181,6 +6181,7 @@ sleep 5"
   assert_eq "$impl_status" succeeded "$label verify: implementer run status"
   assert_eq "$(jq -r '.pull_request.url // empty' "$LAST_BODY")" "$pr_url" "$label verify: implementer run PR URL"
   assert_eq "$(jq -r '.pull_request.head_commit // empty' "$LAST_BODY")" "$commit" "$label verify: implementer run head commit"
+  assert_eq "$(jq -r '.pull_request.base_commit // empty' "$LAST_BODY")" "$commit" "$label verify: implementer run PR base commit"
   assert_eq "$(jq -r '.pull_request.number // empty' "$LAST_BODY")" "$pr_number" "$label verify: implementer run PR number"
   assert_eq "$(jq -r '.target_run_id // empty' "$LAST_BODY")" "" "$label verify: implementer run has no target"
   assert_eq "$(board_state | jq -r '.github.token_mints | length')" 0 \
@@ -6216,10 +6217,12 @@ sleep 5"
   env_target_run=$(jq -r '[.spec.containers[0].env[] | select(.name == "AGENTARCH_TARGET_RUN_ID") | .value][0] // empty' "$ACCEPT_TMP/verify-$label-pod.json")
   env_target_commit=$(jq -r '[.spec.containers[0].env[] | select(.name == "AGENTARCH_TARGET_COMMIT") | .value][0] // empty' "$ACCEPT_TMP/verify-$label-pod.json")
   env_target_pr=$(jq -r '[.spec.containers[0].env[] | select(.name == "AGENTARCH_TARGET_PR_URL") | .value][0] // empty' "$ACCEPT_TMP/verify-$label-pod.json")
+  env_target_base=$(jq -r '[.spec.containers[0].env[] | select(.name == "AGENTARCH_TARGET_BASE_COMMIT") | .value][0] // empty' "$ACCEPT_TMP/verify-$label-pod.json")
   env_commands=$(jq -r '[.spec.containers[0].env[] | select(.name == "AGENTARCH_VERIFY_COMMANDS") | .value][0] // empty' "$ACCEPT_TMP/verify-$label-pod.json")
   assert_eq "$env_target_run" "$impl_run" "$label verify: pod target run env"
   assert_eq "$env_target_commit" "$commit" "$label verify: pod target commit env"
   assert_eq "$env_target_pr" "$pr_url" "$label verify: pod target PR env"
+  assert_eq "$env_target_base" "$commit" "$label verify: pod target PR base commit env"
   assert_contains "$env_commands" "go test ./runtimes/verify/entrypoint" "$label verify: pod commands include go test"
   assert_contains "$env_commands" "bash -n scripts/acceptance/run-slice.sh" "$label verify: pod commands include bash -n"
   pass "$label verify: live pod runs catalogue verify image $VERIFIER_IMAGE"
@@ -6241,6 +6244,7 @@ sleep 5"
   assert_eq "$(jq -r '.target_run_id // empty' "$LAST_BODY")" "$impl_run" "$label verify: run target_run_id"
   assert_eq "$(jq -r '.target_commit // empty' "$LAST_BODY")" "$commit" "$label verify: run target_commit"
   assert_eq "$(jq -r '.target_pull_request.url // empty' "$LAST_BODY")" "$pr_url" "$label verify: run target pull request"
+  assert_eq "$(jq -r '.target_pull_request.base_commit // empty' "$LAST_BODY")" "$commit" "$label verify: run target pull request base commit"
   assert_eq "$(jq -r '.pull_request // empty' "$LAST_BODY")" "" "$label verify: verify run opened no pull request"
   assert_eq "$(jq -r '.verification.result // empty' "$LAST_BODY")" "$want_result" "$label verify: run verification result"
 

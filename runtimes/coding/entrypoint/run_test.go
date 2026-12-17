@@ -327,6 +327,133 @@ func TestRunRefusesACredentialInTheDiff(t *testing.T) {
 	}
 }
 
+func bakedChartsDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "agent-sandbox-0.1.6.tgz"), []byte("chart archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestRunNonAgentArchRepoNeverCommitsBakedCharts(t *testing.T) {
+	requireGit(t)
+	bare, _ := seedRemote(t)
+	server := httptest.NewServer((&fakeGitHub{}).handler(t))
+	defer server.Close()
+
+	cfg := testConfig(t, bare, server.URL)
+	cfg.Repository = "repocompanion/companion"
+	cfg.BakedCharts = bakedChartsDir(t)
+	cfg.HarnessCommand = []string{"sh", "-c", `echo "updated" >> README.md`}
+	cfg.GateCommands = []string{"test ! -e deploy/charts/agent-sandbox-0.1.6.tgz"}
+
+	if _, err := Run(context.Background(), cfg); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	names := lines([]byte(git(t, bare, "show", "--name-only", "--format=", cfg.BranchName())))
+	if len(names) != 1 || names[0] != "README.md" {
+		t.Fatalf("branch files = %v, want only README.md (no injected chart archives)", names)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.RepoDir, "deploy", "charts", "agent-sandbox-0.1.6.tgz")); !os.IsNotExist(err) {
+		t.Fatalf("target checkout retained injected chart archive: %v", err)
+	}
+}
+
+func TestRunAgentArchGateSeesBakedChartsButCommitExcludesThem(t *testing.T) {
+	requireGit(t)
+	bare, _ := seedRemote(t)
+	server := httptest.NewServer((&fakeGitHub{}).handler(t))
+	defer server.Close()
+
+	cfg := testConfig(t, bare, server.URL)
+	cfg.BakedCharts = bakedChartsDir(t)
+	cfg.HarnessCommand = []string{"sh", "-c", `echo "updated" >> README.md`}
+	// The offline AgentArch gate still sees the baked archives.
+	cfg.GateCommands = []string{"test -f deploy/charts/agent-sandbox-0.1.6.tgz"}
+
+	if _, err := Run(context.Background(), cfg); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	names := lines([]byte(git(t, bare, "show", "--name-only", "--format=", cfg.BranchName())))
+	if len(names) != 1 || names[0] != "README.md" {
+		t.Fatalf("branch files = %v, want only README.md (no injected chart archives)", names)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.RepoDir, "deploy", "charts", "agent-sandbox-0.1.6.tgz")); !os.IsNotExist(err) {
+		t.Fatalf("AgentArch checkout retained injected chart archive: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.RepoDir, "deploy")); !os.IsNotExist(err) {
+		t.Fatalf("AgentArch checkout retained temporary deploy directory: %v", err)
+	}
+}
+
+func TestRunAgentArchGateRestoresCommittedChartArchive(t *testing.T) {
+	requireGit(t)
+	bare, seed := seedRemote(t)
+	committed := []byte("committed chart bytes\n")
+	committedPath := filepath.Join("deploy", "charts", "agent-sandbox-0.1.6.tgz")
+	fullPath := filepath.Join(seed, committedPath)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullPath, committed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, seed, "add", ".")
+	git(t, seed, "commit", "-m", "commit chart archive")
+	git(t, seed, "push", "origin", "main")
+	server := httptest.NewServer((&fakeGitHub{}).handler(t))
+	defer server.Close()
+
+	cfg := testConfig(t, bare, server.URL)
+	cfg.BakedCharts = bakedChartsDir(t)
+	cfg.HarnessCommand = []string{"sh", "-c", `echo "updated" >> README.md`}
+	cfg.GateCommands = []string{"grep -qx 'chart archive' deploy/charts/agent-sandbox-0.1.6.tgz"}
+
+	if _, err := Run(context.Background(), cfg); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	names := lines([]byte(git(t, bare, "show", "--name-only", "--format=", cfg.BranchName())))
+	if len(names) != 1 || names[0] != "README.md" {
+		t.Fatalf("branch files = %v, want only README.md after restoring the committed chart", names)
+	}
+	if got := git(t, bare, "show", cfg.BranchName()+":"+filepath.ToSlash(committedPath)); got != strings.TrimSpace(string(committed)) {
+		t.Fatalf("branch chart bytes = %q, want the committed bytes", got)
+	}
+	if got, err := os.ReadFile(filepath.Join(cfg.RepoDir, committedPath)); err != nil || string(got) != string(committed) {
+		t.Fatalf("checkout chart = %q, %v; want restored committed bytes", got, err)
+	}
+}
+
+func TestRunMapsLowercaseWorkflowsPushRejectionToNamedRefusal(t *testing.T) {
+	requireGit(t)
+	bare, _ := seedRemote(t)
+	hookDir := filepath.Join(bare, "hooks")
+	if err := os.MkdirAll(hookDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hook := filepath.Join(hookDir, "pre-receive")
+	script := "#!/bin/sh\n" +
+		"echo 'refusing to allow a GitHub App to create or update workflow .github/workflows/ci.yml without workflows permission' >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("rejected push must not call GitHub: %s %s", r.Method, r.URL)
+	}))
+	defer server.Close()
+
+	cfg := testConfig(t, bare, server.URL)
+	cfg.HarnessCommand = []string{"sh", "-c", `echo change > change.txt`}
+	cfg.GateCommands = nil
+
+	_, err := Run(context.Background(), cfg)
+	if err == nil || err.Error() != "push rejected: the run token cannot modify .github/workflows (missing Workflows permission)" {
+		t.Fatalf("Run() = %v, want the named workflows refusal", err)
+	}
+}
+
 func TestPrePushHookRefusesMainAndTags(t *testing.T) {
 	requireGit(t)
 	cfg := testConfig(t, "/unused", "http://127.0.0.1:1")

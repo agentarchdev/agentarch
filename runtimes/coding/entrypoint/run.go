@@ -509,26 +509,23 @@ func harnessEnv(cfg Config, configPath string) []string {
 	return env
 }
 
-// runGate runs the CI-equivalent checks in the checkout. The chart archives
-// are copied first because the repository does not commit them and the pod has
-// no Helm repository access.
-func runGate(ctx context.Context, cfg Config) error {
-	if cfg.BakedCharts != "" {
-		if entries, err := os.ReadDir(cfg.BakedCharts); err == nil {
-			target := filepath.Join(cfg.RepoDir, "deploy", "charts")
-			if err := os.MkdirAll(target, 0o755); err == nil {
-				for _, entry := range entries {
-					if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tgz") {
-						continue
-					}
-					source := filepath.Join(cfg.BakedCharts, entry.Name())
-					destination := filepath.Join(target, entry.Name())
-					if err := copyFile(source, destination); err != nil {
-						return fmt.Errorf("copy chart %s: %w", entry.Name(), err)
-					}
-				}
-			}
+// runGate runs the CI-equivalent checks in the checkout. For the AgentArch
+// repository only, it temporarily copies the baked chart archives into
+// deploy/charts because that repository does not commit them and the pod has
+// no Helm repository access. The copies are removed or restored before the
+// gate returns, so a target checkout and its commit never contain injected
+// chart artifacts.
+func runGate(ctx context.Context, cfg Config) (retErr error) {
+	if cfg.BakedCharts != "" && isAgentArchRepository(cfg.Repository) {
+		cleanup, err := injectBakedCharts(cfg)
+		if err != nil {
+			return err
 		}
+		defer func() {
+			if err := cleanup(); err != nil && retErr == nil {
+				retErr = err
+			}
+		}()
 	}
 	for _, command := range cfg.GateCommands {
 		if strings.TrimSpace(command) == "" {
@@ -544,6 +541,114 @@ func runGate(ctx context.Context, cfg Config) error {
 		}
 	}
 	return nil
+}
+
+// isAgentArchRepository reports whether the target is the platform's own
+// repository, the only checkout whose offline gate needs the baked charts.
+func isAgentArchRepository(repository string) bool {
+	return strings.EqualFold(strings.TrimSpace(repository), "agentarchdev/agentarch")
+}
+
+type bakedChartBackup struct {
+	path    string
+	existed bool
+	data    []byte
+	mode    os.FileMode
+}
+
+type bakedChartCleanup struct {
+	backups       []bakedChartBackup
+	chartsDir     string
+	deployDir     string
+	chartsExisted bool
+	deployExisted bool
+}
+
+func dirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// injectBakedCharts copies the baked .tgz files into a temporary checkout
+// location and returns a cleanup that removes the copies or restores any
+// pre-existing files byte for byte.
+func injectBakedCharts(cfg Config) (func() error, error) {
+	noop := func() error { return nil }
+	entries, err := os.ReadDir(cfg.BakedCharts)
+	if err != nil {
+		return noop, nil
+	}
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tgz") {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	if len(names) == 0 {
+		return noop, nil
+	}
+	chartsDir := filepath.Join(cfg.RepoDir, "deploy", "charts")
+	deployDir := filepath.Join(cfg.RepoDir, "deploy")
+	cleanup := &bakedChartCleanup{
+		chartsDir:     chartsDir,
+		deployDir:     deployDir,
+		chartsExisted: dirExists(chartsDir),
+		deployExisted: dirExists(deployDir),
+	}
+	if err := os.MkdirAll(chartsDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create chart dir: %w", err)
+	}
+	for _, name := range names {
+		destination := filepath.Join(chartsDir, name)
+		backup := bakedChartBackup{path: destination}
+		if info, statErr := os.Stat(destination); statErr == nil {
+			backup.existed = true
+			backup.mode = info.Mode().Perm()
+			data, readErr := os.ReadFile(destination)
+			if readErr != nil {
+				_ = cleanup.restore()
+				return nil, fmt.Errorf("backup chart %s: %w", name, readErr)
+			}
+			backup.data = data
+		} else if !os.IsNotExist(statErr) {
+			_ = cleanup.restore()
+			return nil, fmt.Errorf("inspect chart %s: %w", name, statErr)
+		}
+		cleanup.backups = append(cleanup.backups, backup)
+		source := filepath.Join(cfg.BakedCharts, name)
+		if err := copyFile(source, destination); err != nil {
+			_ = cleanup.restore()
+			return nil, fmt.Errorf("copy chart %s: %w", name, err)
+		}
+	}
+	return cleanup.restore, nil
+}
+
+func (c *bakedChartCleanup) restore() error {
+	var errs []error
+	for _, backup := range c.backups {
+		if backup.existed {
+			if err := os.WriteFile(backup.path, backup.data, backup.mode); err != nil {
+				errs = append(errs, fmt.Errorf("restore chart %s: %w", filepath.Base(backup.path), err))
+				continue
+			}
+			if err := os.Chmod(backup.path, backup.mode); err != nil {
+				errs = append(errs, fmt.Errorf("restore chart %s mode: %w", filepath.Base(backup.path), err))
+			}
+			continue
+		}
+		if err := os.Remove(backup.path); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Errorf("remove injected chart %s: %w", filepath.Base(backup.path), err))
+		}
+	}
+	if !c.chartsExisted {
+		_ = os.Remove(c.chartsDir)
+	}
+	if !c.deployExisted {
+		_ = os.Remove(c.deployDir)
+	}
+	return errors.Join(errs...)
 }
 
 func copyFile(source, destination string) error {
@@ -676,18 +781,26 @@ func pushBranch(ctx context.Context, cfg Config) error {
 	}
 	refspec := "HEAD:refs/heads/" + branch
 	if _, err := runGit(ctx, cfg, cfg.RepoDir, "push", "origin", refspec); err != nil {
-		message := err.Error() + " " + string(mustOutput(err))
-		switch {
-		case strings.Contains(message, "Workflows"):
-			return fmt.Errorf("push rejected: the run token cannot modify .github/workflows (missing Workflows permission)")
-		case strings.Contains(message, "GH006"):
-			return fmt.Errorf("push rejected: refs/heads/main is protected; the wrapper never pushes main")
-		case strings.Contains(message, "Authentication failed"):
-			return fmt.Errorf("git push failed: authentication failed; the run token expired")
-		}
-		return fmt.Errorf("push %s: %w: %s", branch, err, tail(mustOutput(err)))
+		return classifyPushFailure(err, branch, mustOutput(err))
 	}
 	return nil
+}
+
+// classifyPushFailure maps a git push rejection to the named refusal the
+// platform reports. GitHub's workflow rejection uses lowercase "workflows
+// permission", so matching is case-insensitive.
+func classifyPushFailure(err error, branch string, output []byte) error {
+	message := err.Error() + " " + string(output)
+	lower := strings.ToLower(message)
+	switch {
+	case strings.Contains(lower, "workflows"):
+		return fmt.Errorf("push rejected: the run token cannot modify .github/workflows (missing Workflows permission)")
+	case strings.Contains(lower, "gh006"):
+		return fmt.Errorf("push rejected: refs/heads/main is protected; the wrapper never pushes main")
+	case strings.Contains(lower, "authentication failed"):
+		return fmt.Errorf("git push failed: authentication failed; the run token expired")
+	}
+	return fmt.Errorf("push %s: %w: %s", branch, err, tail(output))
 }
 
 // mustOutput recovers the git output from a wrapped error. gitCommand keeps it
