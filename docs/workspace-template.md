@@ -30,12 +30,88 @@ failed verification still lands in `Blocked` through the workspace
 `Blocked` retry success routes back through `Verify`, and
 `limits.max_attempts: 3` bounds how many times a card can rework.
 
+## Scaffold a configuration repository with `factoryctl init`
+
+For a new company configuration repository, scaffold the whole tree instead of
+assembling it by hand:
+
+```sh
+factoryctl init --dir ./company-agentarch-config-repo --workspace my-workspace
+```
+
+The command uses the starter workspace and platform catalogue embedded in the
+`factoryctl` binary, so the published CLI or container image works without a
+checkout of this repository. By default `catalog.yaml` is the catalogue shipped
+with the CLI version. Pass `--catalog <path>` to copy a supplied platform
+catalogue verbatim, for example the `factory/catalog.yaml` from the platform
+release you are installing, so the tree matches that release.
+
+The generated tree is:
+
+```text
+<dir>/
+├── catalog.yaml                     platform-owned catalogue copied verbatim
+├── <workspace-id>/                  seeded from examples/workspace/
+│   ├── factory.yaml                 defaults, placeholder board mapping, policy
+│   ├── squad.yaml                   routing and placeholder approver
+│   ├── members.yaml                 placeholder member ids and logins
+│   └── agents/
+│       ├── implementation.yaml      placeholder coding instructions
+│       └── verifier.yaml            placeholder verify instructions
+└── .github/
+    ├── CODEOWNERS                   catalogue/platform and workspace/team rules
+    └── workflows/factory.yml        calls the reusable factory-validate workflow
+```
+
+The generated workflow calls
+`agentarchdev/agentarch/.github/workflows/factory-validate.yml` and pins the
+validator image by digest. Replacements and next steps printed by the command
+cover every placeholder:
+
+- workspace id: the folder name is the workspace id (pass `--workspace`; the
+  default is `workspace`);
+- board: `factory.yaml` `board.project_number` (initially `"1"`),
+  `success_column` and `failure_column`, and the matching `squad.yaml` stage
+  column names;
+- members and approver: the `members.yaml` logins and display names and the
+  `Review` approver in `squad.yaml` (initially `replace-with-maintainer` and
+  `replace-with-reviewer`);
+- instructions: the placeholder text in both agent files;
+- CODEOWNERS: the `@replace-with-team` and `@platform-team` handles;
+- validation workflow: pin `--validator-ref` to a platform release commit and
+  keep `--validator-image` on the digest that release publishes.
+
+`factoryctl init` refuses an existing non-empty directory or any existing
+generated file unless `--force` is passed; unrelated files are preserved.
+`--dry-run` lists the files it would write without touching the directory. The
+command validates the generated tree with the same loader and platform limits
+`factoryctl validate` applies before reporting success, and it never writes
+secrets. The starter validates as generated (defaults and placeholder logins
+are valid configuration values), and you can re-run validation any time:
+
+```sh
+factoryctl validate --source ./company-agentarch-config-repo
+```
+
+Use the `factoryctl` binary or image from a platform release that includes
+`init` and `board-init` (the currently published `v0.3.1` image digest predates
+them; use `go run ./cmd/factoryctl` from a platform checkout until the next
+release pins the updated image). The container image entrypoint is
+`factoryctl`; mount the parent directory and pass the container path:
+
+```sh
+docker run --rm -v "$PWD:/work" \
+  ghcr.io/agentarchdev/agentarch/factoryctl:<release-tag-or-digest> \
+  init --dir /work/company-agentarch-config-repo --workspace my-workspace
+```
+
 ## Copy it into your configuration repository
 
 A configuration repository's root **is** the factory source tree: it holds a
-platform-owned `catalog.yaml` and one folder per workspace. Copy the starter
-directory, rename it to your workspace id (lowercase letters, digits, dot,
-underscore, or dash, at most 63 characters), and keep the files inside it:
+platform-owned `catalog.yaml` and one folder per workspace. To add a workspace
+to an existing repository by hand, copy the starter directory, rename it to
+your workspace id (lowercase letters, digits, dot, underscore, or dash, at most
+63 characters), and keep the files inside it:
 
 ```sh
 # from your configuration repository root
@@ -75,6 +151,46 @@ Then replace every placeholder:
    call the platform's reusable `.github/workflows/factory-validate.yml` from
    your configuration repository with a digest-pinned validator image (see
    [Team-owned agent configuration](team-config.md#validate-before-review)).
+   `factoryctl init` writes both files for you.
+
+## Provision the board and finish onboarding
+
+After the placeholders are replaced, provision the GitHub Projects v2 board that
+`factory.yaml` and `squad.yaml` expect:
+
+```sh
+factoryctl board-init \
+  --owner <github-user-or-org> --owner-type user|org \
+  --title "<project title>" \
+  --source ./company-agentarch-config-repo --workspace my-workspace
+```
+
+Before running it, put a project-scoped token in `GITHUB_TOKEN` (or name
+another environment variable with `--token-env`); the token is never printed.
+The command finds an existing project by `--title` (or `--project <number>`)
+and creates one when none matches, creates a single-select `Status` field when
+the project has none, appends any missing options, and creates or ensures a
+board view named `Board` (override with `--view` / `--view-layout`). The Status
+option order is deterministic: the `squad.yaml` stage columns in declaration
+order, then the workspace `success_column` and `failure_column`, with
+duplicates removed. Existing options, cards and extra columns are preserved;
+columns are never deleted or renamed, so rerunning is safe and changes nothing
+when the board already matches. `--dry-run` prints the GraphQL plan without
+calling GitHub.
+
+The command reports the project number and the remaining steps:
+
+1. Set `board.project_number` in `<workspace>/factory.yaml` to the reported
+   number (quoted string) and align the workspace columns with the Status
+   options.
+2. Create the platform-owned `agentarch-board-<workspace>` (and git) Secrets as
+   described in [Install checklist](install-checklist.md). Never put a token or
+   key in the repository.
+3. Add the workspace to the platform's `control-plane.factory.workspaces`
+   allow-list, point factory sync at the repository, and sync. See
+   [Install checklist](install-checklist.md) for the one Helm install and smoke
+   check, and [Publish and roll out](team-config.md#publish-and-roll-out) for
+   the workspace switch.
 
 ## Validate
 
@@ -104,6 +220,20 @@ go run ./cmd/factoryctl validate --source examples --catalog factory/catalog.yam
 ```
 
 A valid starter prints `factory: 1 workspace and 2 agents valid`.
+
+## Onboarding flow at a glance
+
+1. **Scaffold:** `factoryctl init --dir <config-repo> --workspace <id>` creates
+   the valid tree (`catalog.yaml`, workspace folder, CODEOWNERS, validation
+   workflow) and lists the placeholders to replace.
+2. **Edit:** replace the board project/columns, members, approver, instructions,
+   CODEOWNERS handles, and pin the workflow ref and image digest.
+3. **Board:** `factoryctl board-init ...` creates or ensures the project,
+   `Status` options and board view, then reports the project number.
+4. **Secrets and install:** create the platform Secrets using the
+   [Install checklist](install-checklist.md), then perform one Helm install.
+5. **Sync and verify:** enable the workspace in the platform allow-list, let
+   factory sync publish the snapshot, and run the checklist smoke checks.
 
 ## Before a workspace can run
 

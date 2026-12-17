@@ -16,8 +16,9 @@ one audit trail:
 
 - **Onboarding is a pull request.** A team adds `factory/<workspace>/` and
   merges it. The merge puts the folder in Git; it does not publish anything
-  yet. A copyable starter with safe defaults, squad routing, members and
-  implementation and verifier agents lives at `examples/workspace/`; see
+  yet. `factoryctl init` scaffolds a valid repository from the starter, or you
+  can copy the starter with safe defaults, squad routing, members and
+  implementation and verifier agents from `examples/workspace/`; see
   [Starter workspace template](workspace-template.md).
 - **CODEOWNERS per folder is ownership.** A team owns its workspace folder;
   the platform owns the catalogue, the loader, the workflow file, and the
@@ -98,18 +99,72 @@ factory/
         └── <skill>/SKILL.md      optional: workspace skill content
 ```
 
-## Starting a new workspace
+## Starting a new workspace and its board
 
-Copy `examples/workspace/` as the first version of a new `factory/<workspace>/`
-folder (or the workspace folder at a configuration repository's root) instead
-of assembling the files from the examples below. It ships approval off, a
-900/1200 second timeout window within the verify cap, $5/$20 budgets, a
-`Todo -> Verify -> Review` squad with failures parked in `Blocked` and retries
-routed back through `Verify`, placeholder members, and one `coding` agent and
-one `verify` agent. Replace the board project number, columns, logins,
-approver and instructions as described in
-[Starter workspace template](workspace-template.md). `make factory-validate`
-validates the starter along with the shipped tree.
+A new company installation follows one sequence. Steps that need credentials or
+cluster access refer to the [Install checklist](install-checklist.md); this
+section covers the repository and board parts.
+
+The currently published `v0.3.1` `factoryctl` image digest
+(`sha256:46cea1e1…`) predates `init` and `board-init`. Until the next release
+publishes and pins the updated image, run steps 1 and 3 from a `factoryctl`
+binary from a platform release that includes them (or `go run
+./cmd/factoryctl` from a platform checkout); the existing digest remains valid
+for `validate` and for the generated validation workflow.
+
+1. **Scaffold the configuration repository.**
+   `factoryctl init --dir <config-repo> --workspace <workspace-id>` creates a
+   valid tree from the starter embedded in the CLI: `catalog.yaml` (the shipped
+   catalogue, or a supplied platform catalogue copied verbatim with
+   `--catalog`), the `<workspace-id>/` folder with `factory.yaml`, `squad.yaml`,
+   `members.yaml` and both agents, `.github/CODEOWNERS`, and
+   `.github/workflows/factory.yml` calling the reusable
+   `factory-validate` workflow with a digest-pinned validator image. It refuses
+   existing files or a non-empty directory unless `--force`, supports
+   `--dry-run` to list the files, validates the rendered tree with the platform
+   loader and limits before reporting success, and prints every remaining
+   placeholder plus the next steps. Placeholders cover workspace id, board
+   project and columns, member logins, approver, agent instructions, CODEOWNERS
+   handles, and the workflow ref and image digest. See
+   [Scaffold a configuration repository](workspace-template.md#scaffold-a-configuration-repository-with-factoryctl-init).
+2. **Fill the placeholders and validate.**
+   Replace the board, member, approver and instruction placeholders, then run
+   `factoryctl validate --source <config-repo>` (the generated tree already
+   passes before the edits). Commit and push the repository.
+3. **Provision the board.**
+   `factoryctl board-init --owner <login> --owner-type user|org --title "<title>"
+   --source <config-repo> --workspace <workspace-id>` finds or creates the
+   GitHub Projects v2 project, creates or ensures the `Status` single-select
+   field and board view, and prints the project number and the remaining
+   configuration steps. It derives the Status options deterministically from
+   the workspace: `squad.yaml` stage columns in declaration order, then
+   `success_column` and `failure_column`, deduplicated. It only appends missing
+   options; existing options, cards and extra columns are preserved, and it
+   never deletes or renames a column, so rerunning is idempotent. A token from
+   `GITHUB_TOKEN` (or `--token-env`) needs the `project` scope and permission to
+   edit the project; it is never printed. `--dry-run` prints the GraphQL plan
+   without calling GitHub. Owner-type mismatches, missing permissions and
+   unconfirmed mutations fail with specific messages.
+4. **Map the project in the tree.**
+   Put the reported number in `<workspace>/factory.yaml` `board.project_number`
+   as a quoted string, and keep `success_column`, `failure_column` and the
+   `squad.yaml` stage columns matching the project's `Status` options.
+5. **Create the Secrets and install.**
+   Create the platform-owned `agentarch-board-<workspace>` and
+   `agentarch-git-<workspace>` Secrets with the [Install checklist](install-checklist.md)
+   steps, then perform the one Helm install. Never put credentials in the
+   repository.
+6. **Enable, sync and verify.**
+   Add the workspace to the platform's `control-plane.factory.workspaces`
+   allow-list, point factory sync at the configuration repository, sync, and
+   run the checklist smoke check.
+
+`factoryctl board-view` remains available for adding or updating additional
+named views on an existing project (see
+[External board integration](board-integration.md#creating-a-board-view)). The
+starter workspace in `examples/workspace/` is the single canonical source both
+`init` and manual copies use; `make factory-validate` validates it along with
+the shipped tree.
 
 ## Authoring
 

@@ -1,0 +1,8 @@
+# Ownership for this AgentArch configuration repository.
+# Replace both team handles with your real GitHub teams or users.
+
+# The catalogue is platform-owned; a team file may only name what it declares.
+/catalog.yaml {{PLATFORM_TEAM}}
+
+# Each workspace folder is owned by its team. Add one rule per workspace.
+/{{WORKSPACE}}/ {{OWNER_TEAM}}
