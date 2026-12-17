@@ -17,3 +17,4 @@ jobs:
     with:
       source-path: .
       validator-image: {{VALIDATOR_IMAGE}}
+{{RUNTIME_WORKFLOW_INPUTS}}

@@ -8,23 +8,27 @@ import (
 	"testing"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
-	"github.com/agentarchdev/agentarch/internal/scaffold"
+)
+
+var (
+	testCLIHarnessBase     = "ghcr.io/agentarchdev/agentarch/harness-base@sha256:" + strings.Repeat("a", 64)
+	testCLIPlaceholderBase = "ghcr.io/agentarchdev/agentarch/harness-base@sha256:" + strings.Repeat("0", 64)
 )
 
 func TestRunValidateRecipeValidatesSingleFile(t *testing.T) {
 	t.Setenv("RUNTIME_HARNESS_BASE", "")
 	t.Setenv("ALLOWED_IMAGE_REGISTRIES", "")
-	recipe := "name: workbench\nbase: " + scaffold.DefaultHarnessBase + "\nsetup:\n  - make --version\nenv: {}\ndefaults:\n  gate_commands:\n    - make test\n  verify_commands:\n    - make test\negress_hosts: []\nplatforms:\n  - linux/amd64\n"
+	recipe := "name: workbench\nbase: " + testCLIHarnessBase + "\nsetup:\n  - make --version\nenv: {}\ndefaults:\n  gate_commands:\n    - make test\n  verify_commands:\n    - make test\negress_hosts: []\nplatforms:\n  - linux/amd64\n"
 	file := filepath.Join(t.TempDir(), "workbench.yaml")
 	if err := os.WriteFile(file, []byte(recipe), 0o644); err != nil {
 		t.Fatalf("write recipe: %v", err)
 	}
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"validate-recipe", "--file", file, "--harness-base", scaffold.DefaultHarnessBase}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"validate-recipe", "--file", file, "--harness-base", testCLIHarnessBase}, &stdout, &stderr); code != 0 {
 		t.Fatalf("run(validate-recipe) = %d; stderr %s", code, stderr.String())
 	}
 	out := stdout.String()
-	for _, want := range []string{"recipe workbench valid", "base " + scaffold.DefaultHarnessBase, "digest " + factory.RecipeDigest([]byte(recipe))} {
+	for _, want := range []string{"recipe workbench valid", "base " + testCLIHarnessBase, "digest " + factory.RecipeDigest([]byte(recipe))} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("stdout = %q, want %q", out, want)
 		}
@@ -33,7 +37,7 @@ func TestRunValidateRecipeValidatesSingleFile(t *testing.T) {
 
 func TestRunValidateRecipeReportsFindingsAndRequiresHarnessBase(t *testing.T) {
 	t.Setenv("RUNTIME_HARNESS_BASE", "")
-	valid := "name: workbench\nbase: " + scaffold.DefaultHarnessBase + "\nsetup: [make]\n"
+	valid := "name: workbench\nbase: " + testCLIHarnessBase + "\nsetup: [make]\n"
 	invalid := valid + "privileged: true\n"
 	validFile := filepath.Join(t.TempDir(), "workbench.yaml")
 	if err := os.WriteFile(validFile, []byte(valid), 0o644); err != nil {
@@ -53,12 +57,24 @@ func TestRunValidateRecipeReportsFindingsAndRequiresHarnessBase(t *testing.T) {
 	}
 
 	stderr.Reset()
-	if code := run([]string{"validate-recipe", "--file", invalidFile, "--harness-base", scaffold.DefaultHarnessBase}, &stdout, &stderr); code != 1 {
+	if code := run([]string{"validate-recipe", "--file", invalidFile, "--harness-base", testCLIHarnessBase}, &stdout, &stderr); code != 1 {
 		t.Fatalf("run(validate-recipe with bad recipe) = %d, want 1; stderr %s", code, stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "privileged") {
 		t.Fatalf("stderr = %q, want unknown-field finding", stderr.String())
 	}
+
+	stderr.Reset()
+	if code := run([]string{"validate-recipe", "--file", validFile, "--harness-base", testCLIPlaceholderBase}, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "placeholder") {
+		t.Fatalf("run(validate-recipe placeholder base) = %d; stderr %q, want placeholder error", code, stderr.String())
+	}
+
+	stderr.Reset()
+	t.Setenv("RUNTIME_HARNESS_BASE", testCLIPlaceholderBase)
+	if code := run([]string{"validate-recipe", "--file", validFile}, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "placeholder") {
+		t.Fatalf("run(validate-recipe env placeholder base) = %d; stderr %q, want placeholder error", code, stderr.String())
+	}
+	t.Setenv("RUNTIME_HARNESS_BASE", "")
 
 	stderr.Reset()
 	if code := run([]string{"validate-recipe", "--file", validFile, "--harness-base-manifest", "does-not-exist.yaml"}, &stdout, &stderr); code != 2 {
@@ -85,19 +101,22 @@ func TestRunValidateRecipeUsesRepositoryManifest(t *testing.T) {
 }
 
 func TestRunInitWithRuntimeRecipeAndPin(t *testing.T) {
-	t.Setenv("ALLOWED_IMAGE_REGISTRIES", "ghcr.io")
+	t.Setenv("ALLOWED_IMAGE_REGISTRIES", "")
 	t.Setenv("RUNTIME_HARNESS_BASE", "")
 	dir := t.TempDir()
 	image := "ghcr.io/agentarchdev/agentarch/runtimes/go-helm@sha256:" + strings.Repeat("b", 64)
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"init", "--dir", dir, "--workspace", "ws", "--runtime", "go-helm", "--runtime-image", image}, &stdout, &stderr); code != 0 {
+	if code := run([]string{
+		"init", "--dir", dir, "--workspace", "ws", "--runtime", "go-helm", "--runtime-image", image,
+		"--harness-base", testCLIHarnessBase, "--allowed-registries", "ghcr.io",
+	}, &stdout, &stderr); code != 0 {
 		t.Fatalf("run(init --runtime) = %d; stderr %s", code, stderr.String())
 	}
 	recipe, err := os.ReadFile(filepath.Join(dir, "runtimes", "go-helm.yaml"))
 	if err != nil {
 		t.Fatalf("read recipe: %v", err)
 	}
-	if !strings.Contains(string(recipe), "base: "+scaffold.DefaultHarnessBase) {
+	if !strings.Contains(string(recipe), "base: "+testCLIHarnessBase) {
 		t.Fatalf("recipe missing harness base: %s", recipe)
 	}
 	pin, err := os.ReadFile(filepath.Join(dir, "runtimes", "pins", "go-helm.yaml"))
@@ -106,6 +125,20 @@ func TestRunInitWithRuntimeRecipeAndPin(t *testing.T) {
 	}
 	if !strings.Contains(string(pin), "recipe_digest: "+factory.RecipeDigest(recipe)) || !strings.Contains(string(pin), "image: "+image) {
 		t.Fatalf("pin = %s", pin)
+	}
+	workflow, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "factory.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"runtime-harness-base: " + testCLIHarnessBase,
+		"validator-image: source",
+		"validator-ref: main",
+		"allowed-registries: ghcr.io",
+	} {
+		if !strings.Contains(string(workflow), want) {
+			t.Fatalf("workflow = %s, want %q", workflow, want)
+		}
 	}
 	impl, err := os.ReadFile(filepath.Join(dir, "ws", "agents", "implementation.yaml"))
 	if err != nil {
@@ -131,10 +164,13 @@ func TestRunInitWithRuntimeRecipeAndPin(t *testing.T) {
 	if !strings.Contains(stdout.String(), "validate-recipe") {
 		t.Fatalf("stdout = %q, want recipe validation next step", stdout.String())
 	}
-	// The written tree loads from disk with the same runtime pin.
+	// The written tree loads from disk using the same settings the generated
+	// workflow passes through env and inputs.
+	t.Setenv("ALLOWED_IMAGE_REGISTRIES", "ghcr.io")
+	t.Setenv("RUNTIME_HARNESS_BASE", testCLIHarnessBase)
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"validate", "--source", dir, "--harness-base", scaffold.DefaultHarnessBase}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"validate", "--source", dir}, &stdout, &stderr); code != 0 {
 		t.Fatalf("run(validate) on generated tree = %d; stderr %s", code, stderr.String())
 	}
 }
@@ -144,7 +180,7 @@ func TestRunInitWithRuntimeRecipeAloneKeepsCatalogueBinding(t *testing.T) {
 	t.Setenv("RUNTIME_HARNESS_BASE", "")
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"init", "--dir", dir, "--workspace", "ws", "--runtime", "rust-tools"}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"init", "--dir", dir, "--workspace", "ws", "--runtime", "rust-tools", "--harness-base", testCLIHarnessBase}, &stdout, &stderr); code != 0 {
 		t.Fatalf("run(init --runtime) = %d; stderr %s", code, stderr.String())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "runtimes", "rust-tools.yaml")); err != nil {
@@ -160,6 +196,25 @@ func TestRunInitWithRuntimeRecipeAloneKeepsCatalogueBinding(t *testing.T) {
 	if !strings.Contains(string(settings), "runtime: coding\n") {
 		t.Fatalf("workspace settings = %s, want catalogue runtime", settings)
 	}
+	workflow, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", "factory.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(workflow), "runtime-harness-base: "+testCLIHarnessBase) {
+		t.Fatalf("workflow = %s, want runtime harness base input", workflow)
+	}
+}
+
+func TestRunInitRuntimeImageRequiresAllowedRegistries(t *testing.T) {
+	t.Setenv("ALLOWED_IMAGE_REGISTRIES", "")
+	t.Setenv("RUNTIME_HARNESS_BASE", "")
+	dir := t.TempDir()
+	image := "ghcr.io/agentarchdev/agentarch/runtimes/tools@sha256:" + strings.Repeat("b", 64)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--dir", dir, "--workspace", "ws", "--runtime", "tools", "--runtime-image", image, "--harness-base", testCLIHarnessBase}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "ALLOWED_IMAGE_REGISTRIES") {
+		t.Fatalf("run(init without allowed registries) = %d; stderr %q, want registry guidance", code, stderr.String())
+	}
 }
 
 func TestRunInitRejectsInvalidRuntimeFlags(t *testing.T) {
@@ -168,9 +223,12 @@ func TestRunInitRejectsInvalidRuntimeFlags(t *testing.T) {
 	image := "ghcr.io/agentarchdev/agentarch/runtimes/tools@sha256:" + strings.Repeat("b", 64)
 	cases := [][]string{
 		{"init", "--dir", t.TempDir(), "--workspace", "ws", "--runtime-image", image},
-		{"init", "--dir", t.TempDir(), "--workspace", "ws", "--runtime", "../escape"},
-		{"init", "--dir", t.TempDir(), "--workspace", "ws", "--runtime", "tools", "--runtime-image", "ghcr.io/agentarchdev/agentarch/runtimes/tools:latest"},
+		{"init", "--dir", t.TempDir(), "--workspace", "ws", "--runtime", "../escape", "--harness-base", testCLIHarnessBase},
+		{"init", "--dir", t.TempDir(), "--workspace", "ws", "--runtime", "tools", "--runtime-image", "ghcr.io/agentarchdev/agentarch/runtimes/tools:latest", "--harness-base", testCLIHarnessBase},
 		{"init", "--dir", t.TempDir(), "--workspace", "ws", "--runtime", "tools", "--runtime-image", image, "--harness-base", "ghcr.io/agentarchdev/agentarch/harness-base:latest"},
+		{"init", "--dir", t.TempDir(), "--workspace", "ws", "--runtime", "tools"},
+		{"init", "--dir", t.TempDir(), "--workspace", "ws", "--runtime", "tools", "--harness-base", testCLIPlaceholderBase},
+		{"init", "--dir", t.TempDir(), "--workspace", "ws", "--runtime", "tools", "--runtime-image", image, "--harness-base", testCLIPlaceholderBase},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer

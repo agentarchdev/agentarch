@@ -9,6 +9,8 @@
 # runtimes/harness-base/Dockerfile with .github/workflows/harness-base-image.yml
 # and pins the published digest here and in runtimes/recipes/go-helm.yaml.
 # Runtime recipe validation enforces exact digest equality against this pin.
+# Never configure this all-zero/all-f placeholder as a live RUNTIME_HARNESS_BASE
+# or chart runtimeHarnessBase; leave the live setting empty until publication.
 repository: ghcr.io/agentarchdev/agentarch/harness-base
 digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
 version: 0.1.0

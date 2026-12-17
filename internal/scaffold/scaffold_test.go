@@ -9,6 +9,11 @@ import (
 	"github.com/agentarchdev/agentarch/internal/factory"
 )
 
+var (
+	testScaffoldHarnessBase = "ghcr.io/agentarchdev/agentarch/harness-base@sha256:" + strings.Repeat("a", 64)
+	testPlaceholderBase     = "ghcr.io/agentarchdev/agentarch/harness-base@sha256:" + strings.Repeat("0", 64)
+)
+
 // The embedded templates are copies of the canonical starter and catalogue.
 // This test fails if either copy drifts, so the published binary scaffolds the
 // same tree the repository validates in CI.
@@ -203,7 +208,7 @@ func TestShippedGoHelmRecipeMatchesTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve repository root: %v", err)
 	}
-	plan, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", Runtime: "go-helm"})
+	plan, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", Runtime: "go-helm", HarnessBase: testScaffoldHarnessBase})
 	if err != nil {
 		t.Fatalf("Render() unexpected error: %v", err)
 	}
@@ -220,6 +225,10 @@ func TestShippedGoHelmRecipeMatchesTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read shipped recipe: %v", err)
 	}
+	// The shipped recipe carries the all-zero pre-publication placeholder from
+	// the base manifest; rendering uses a real live base and must match apart
+	// from that placeholder.
+	rendered = strings.Replace(rendered, testScaffoldHarnessBase, testPlaceholderBase, 1)
 	if rendered != string(disk) {
 		t.Fatal("runtimes/recipes/go-helm.yaml differs from the scaffold template; keep them in sync")
 	}
@@ -228,10 +237,12 @@ func TestShippedGoHelmRecipeMatchesTemplate(t *testing.T) {
 func TestRenderRuntimeRecipeAndPinBindsBothAgents(t *testing.T) {
 	image := "ghcr.io/agentarchdev/agentarch/runtimes/rust-tools@sha256:" + strings.Repeat("a", 64)
 	plan, err := Render(Options{
-		Dir:          t.TempDir(),
-		Workspace:    "team-alpha",
-		Runtime:      "rust-tools",
-		RuntimeImage: image,
+		Dir:               t.TempDir(),
+		Workspace:         "team-alpha",
+		Runtime:           "rust-tools",
+		RuntimeImage:      image,
+		HarnessBase:       testScaffoldHarnessBase,
+		AllowedRegistries: []string{"ghcr.io"},
 	})
 	if err != nil {
 		t.Fatalf("Render() unexpected error: %v", err)
@@ -241,7 +252,7 @@ func TestRenderRuntimeRecipeAndPinBindsBothAgents(t *testing.T) {
 		files[file.Path] = string(file.Data)
 	}
 	recipe := files["runtimes/rust-tools.yaml"]
-	for _, want := range []string{"name: rust-tools", "base: " + DefaultHarnessBase, "make test", "egress_hosts: []"} {
+	for _, want := range []string{"name: rust-tools", "base: " + testScaffoldHarnessBase, "make test", "egress_hosts: []"} {
 		if !strings.Contains(recipe, want) {
 			t.Fatalf("recipe = %q, want %q", recipe, want)
 		}
@@ -251,12 +262,23 @@ func TestRenderRuntimeRecipeAndPinBindsBothAgents(t *testing.T) {
 		"runtime: rust-tools",
 		"recipe: runtimes/rust-tools.yaml",
 		"recipe_digest: " + factory.RecipeDigest([]byte(recipe)),
-		"base: " + DefaultHarnessBase,
+		"base: " + testScaffoldHarnessBase,
 		"image: " + image,
 		"signature: unsigned",
 	} {
 		if !strings.Contains(pin, want) {
 			t.Fatalf("pin = %q, want %q", pin, want)
+		}
+	}
+	workflow := files[".github/workflows/factory.yml"]
+	for _, want := range []string{
+		"runtime-harness-base: " + testScaffoldHarnessBase,
+		"validator-image: source",
+		"validator-ref: main",
+		"allowed-registries: ghcr.io",
+	} {
+		if !strings.Contains(workflow, want) {
+			t.Fatalf("workflow = %q, want %q", workflow, want)
 		}
 	}
 	if got := files["team-alpha/factory.yaml"]; !strings.Contains(got, "runtime: rust-tools\n") {
@@ -270,12 +292,15 @@ func TestRenderRuntimeRecipeAndPinBindsBothAgents(t *testing.T) {
 	if !strings.Contains(verifier, "runtime: rust-tools\nkind: verify\n") {
 		t.Fatalf("verifier agent = %q", verifier)
 	}
-	if err := Validate(plan.Files, factory.LoadOptions{AllowedRegistries: []string{"ghcr.io"}}); err != nil {
+	if err := Validate(plan.Files, factory.LoadOptions{AllowedRegistries: []string{"ghcr.io"}, HarnessBase: testScaffoldHarnessBase}); err != nil {
 		t.Fatalf("Validate() unexpected error: %v", err)
 	}
 	joined := strings.Join(plan.Replacements, "\n")
 	if !strings.Contains(joined, "runtime recipe") || !strings.Contains(joined, "runtime pin") {
 		t.Fatalf("replacements = %q, want runtime guidance", joined)
+	}
+	if !strings.Contains(joined, "validator-image: source") {
+		t.Fatalf("replacements = %q, want source validator guidance", joined)
 	}
 	if len(plan.NextSteps) == 0 || !strings.Contains(strings.Join(plan.NextSteps, "\n"), "validate-recipe") {
 		t.Fatalf("next steps = %v, want recipe validation guidance", plan.NextSteps)
@@ -283,7 +308,7 @@ func TestRenderRuntimeRecipeAndPinBindsBothAgents(t *testing.T) {
 }
 
 func TestRenderRuntimeRecipeWithoutPinLeavesCatalogueBinding(t *testing.T) {
-	plan, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", Runtime: "go-helm"})
+	plan, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", Runtime: "go-helm", HarnessBase: testScaffoldHarnessBase})
 	if err != nil {
 		t.Fatalf("Render() unexpected error: %v", err)
 	}
@@ -300,12 +325,47 @@ func TestRenderRuntimeRecipeWithoutPinLeavesCatalogueBinding(t *testing.T) {
 	if strings.Contains(files["ws/agents/implementation.yaml"], "kind:") {
 		t.Fatalf("implementation agent = %q, should not declare a config runtime kind without a pin", files["ws/agents/implementation.yaml"])
 	}
-	if err := Validate(plan.Files, factory.LoadOptions{}); err != nil {
+	workflow := files[".github/workflows/factory.yml"]
+	for _, want := range []string{
+		"runtime-harness-base: " + testScaffoldHarnessBase,
+		"validator-image: source",
+		"validator-ref: main",
+	} {
+		if !strings.Contains(workflow, want) {
+			t.Fatalf("workflow = %q, want %q", workflow, want)
+		}
+	}
+	if err := Validate(plan.Files, factory.LoadOptions{HarnessBase: testScaffoldHarnessBase}); err != nil {
 		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	if strings.Contains(workflow, "allowed-registries:") {
+		t.Fatalf("workflow = %q, recipe-only render must not need allowed-registries", workflow)
 	}
 	joined := strings.Join(plan.Replacements, "\n")
 	if !strings.Contains(joined, "not selected until a matching pin exists") {
 		t.Fatalf("replacements = %q, want pin-needed guidance", joined)
+	}
+}
+
+func TestRenderRuntimeRequiresPublishedHarnessBase(t *testing.T) {
+	for name, base := range map[string]string{
+		"missing":          "",
+		"zero placeholder": "ghcr.io/agentarchdev/agentarch/harness-base@sha256:" + strings.Repeat("0", 64),
+		"f placeholder":    "ghcr.io/agentarchdev/agentarch/harness-base@sha256:" + strings.Repeat("f", 64),
+		"other repo":       "ghcr.io/other/harness-base@sha256:" + strings.Repeat("a", 64),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", Runtime: "go-helm", HarnessBase: base})
+			if err == nil {
+				t.Fatal("Render() = nil, want a harness base error")
+			}
+			if name == "missing" && !strings.Contains(err.Error(), "--harness-base") {
+				t.Fatalf("error = %v, want --harness-base guidance", err)
+			}
+			if name != "missing" && !strings.Contains(err.Error(), "placeholder") && !strings.Contains(err.Error(), "platform harness base") {
+				t.Fatalf("error = %v, want configured harness base guidance", err)
+			}
+		})
 	}
 }
 
@@ -317,15 +377,17 @@ func TestRenderRuntimeRejectsInvalidImageOrName(t *testing.T) {
 		t.Fatal("Render() = nil, want invalid runtime name rejected")
 	}
 	plan, err := Render(Options{
-		Dir:          t.TempDir(),
-		Workspace:    "ws",
-		Runtime:      "tools",
-		RuntimeImage: "ghcr.io/agentarchdev/agentarch/runtimes/tools:latest",
+		Dir:               t.TempDir(),
+		Workspace:         "ws",
+		Runtime:           "tools",
+		RuntimeImage:      "ghcr.io/agentarchdev/agentarch/runtimes/tools:latest",
+		HarnessBase:       testScaffoldHarnessBase,
+		AllowedRegistries: []string{"ghcr.io"},
 	})
 	if err != nil {
 		t.Fatalf("Render() unexpected error: %v", err)
 	}
-	if err := Validate(plan.Files, factory.LoadOptions{AllowedRegistries: []string{"ghcr.io"}}); err == nil {
+	if err := Validate(plan.Files, factory.LoadOptions{AllowedRegistries: []string{"ghcr.io"}, HarnessBase: testScaffoldHarnessBase}); err == nil {
 		t.Fatal("Validate() = nil, want mutable runtime image pin rejected")
 	}
 }

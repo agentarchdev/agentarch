@@ -90,10 +90,16 @@ type RecipeDefaults struct {
 type RecipeValidationOptions struct {
 	// HarnessBase is the platform's current harness base reference,
 	// <repository>@sha256:<64 hex>. Empty fails closed: a recipe cannot be
-	// validated without knowing the current base digest.
+	// validated without knowing the current base digest. An all-zero or all-f
+	// placeholder digest is rejected unless AllowPlaceholderHarnessBase is set
+	// for pre-publication manifest validation.
 	HarnessBase string
 	// ExpectedName, when set, must equal the recipe's name (the file stem).
 	ExpectedName string
+	// AllowPlaceholderHarnessBase permits the all-zero/all-f placeholder digest
+	// from a platform manifest for pre-publication recipe validation. It must
+	// never be set for a configuration-repository load or live deployment base.
+	AllowPlaceholderHarnessBase bool
 }
 
 // RecipeDigest returns the canonical digest of a recipe file: sha256 over the
@@ -154,7 +160,7 @@ func validateRecipe(file string, raw []byte, recipe Recipe, opts RecipeValidatio
 			"must match the file name %q, got %q", opts.ExpectedName, recipe.Name))
 	}
 
-	errs = append(errs, validateRecipeBase(file, recipe.Base, opts.HarnessBase)...)
+	errs = append(errs, validateRecipeBase(file, recipe.Base, opts.HarnessBase, opts.AllowPlaceholderHarnessBase)...)
 
 	if len(recipe.Setup) > MaxRecipeSetupCommands {
 		errs = append(errs, fieldError(file, "setup",
@@ -203,13 +209,20 @@ func validateRecipe(file string, raw []byte, recipe Recipe, opts RecipeValidatio
 // validateRecipeBase enforces the digest-pinned platform harness base. The
 // configured base is required: without it the current digest is unknown and
 // the recipe fails closed rather than accepting an arbitrary digest-pinned
-// image.
-func validateRecipeBase(file, base, harnessBase string) []error {
+// image. The all-zero/all-f placeholder is only accepted when validating
+// against the pre-publication manifest.
+func validateRecipeBase(file, base, harnessBase string, allowPlaceholder bool) []error {
 	if strings.TrimSpace(base) == "" {
 		return []error{fieldError(file, "base", "is required: pin the platform harness base by digest")}
 	}
 	if _, err := imageRegistry(base); err != nil {
 		return []error{fieldError(file, "base", "%v", err)}
+	}
+	if !allowPlaceholder {
+		if digest, ok := digestFromReference(base); ok && isPlaceholderDigest(digest) {
+			return []error{fieldError(file, "base",
+				"uses the placeholder harness base digest; wait for the platform to publish the base and pin its real digest")}
+		}
 	}
 	harnessBase = strings.TrimSpace(harnessBase)
 	if harnessBase == "" {
@@ -219,6 +232,16 @@ func validateRecipeBase(file, base, harnessBase string) []error {
 	if _, err := imageRegistry(harnessBase); err != nil {
 		return []error{fieldError(file, "base",
 			"invalid platform harness base %q: %v", harnessBase, err)}
+	}
+	if imageRepository(harnessBase) != PlatformHarnessBaseRepository {
+		return []error{fieldError(file, "base",
+			"platform harness base %q must be %s", harnessBase, PlatformHarnessBaseRepository)}
+	}
+	if !allowPlaceholder {
+		if digest, ok := digestFromReference(harnessBase); ok && isPlaceholderDigest(digest) {
+			return []error{fieldError(file, "base",
+				"the configured platform harness base %s uses a placeholder digest; leave RUNTIME_HARNESS_BASE unset until the base image is published", harnessBase)}
+		}
 	}
 	if base == harnessBase {
 		return nil
@@ -231,6 +254,57 @@ func validateRecipeBase(file, base, harnessBase string) []error {
 	}
 	return []error{fieldError(file, "base",
 		"digest does not match the current platform harness base %s", harnessBase)}
+}
+
+// digestFromReference returns the sha256:<hex> suffix of an image reference.
+func digestFromReference(reference string) (string, bool) {
+	at := strings.LastIndex(reference, "@")
+	if at < 0 {
+		return "", false
+	}
+	digest := reference[at+1:]
+	if !strings.HasPrefix(digest, "sha256:") {
+		return "", false
+	}
+	return digest, true
+}
+
+// isPlaceholderDigest reports whether a digest is an all-zero or all-f
+// placeholder. Real image digests are effectively never one repeated nibble.
+func isPlaceholderDigest(digest string) bool {
+	hex := strings.ToLower(strings.TrimPrefix(digest, "sha256:"))
+	if len(hex) != 64 {
+		return false
+	}
+	return strings.Trim(hex, "0") == "" || strings.Trim(hex, "f") == ""
+}
+
+// IsPlaceholderHarnessBase reports whether a harness base reference carries an
+// all-zero or all-f placeholder digest.
+func IsPlaceholderHarnessBase(reference string) bool {
+	digest, ok := digestFromReference(strings.TrimSpace(reference))
+	return ok && isPlaceholderDigest(digest)
+}
+
+// ValidateConfiguredHarnessBase validates a live harness base reference from
+// RUNTIME_HARNESS_BASE or --harness-base: it must be a digest-pinned reference
+// to the platform harness base repository and must not use a placeholder
+// digest.
+func ValidateConfiguredHarnessBase(reference string) error {
+	value := strings.TrimSpace(reference)
+	if value == "" {
+		return nil
+	}
+	if IsPlaceholderHarnessBase(value) {
+		return fmt.Errorf("platform harness base %q uses a placeholder digest; leave RUNTIME_HARNESS_BASE unset until the harness base image is published", value)
+	}
+	if _, err := imageRegistry(value); err != nil {
+		return fmt.Errorf("invalid platform harness base %q: %v", value, err)
+	}
+	if imageRepository(value) != PlatformHarnessBaseRepository {
+		return fmt.Errorf("platform harness base %q must be %s", value, PlatformHarnessBaseRepository)
+	}
+	return nil
 }
 
 // imageRepository returns the reference without its @sha256 digest.
@@ -470,9 +544,15 @@ func LoadHarnessBaseManifest(path string) (HarnessBaseManifest, error) {
 }
 
 // ResolveHarnessBase returns the configured harness base, or the reference in
-// a manifest file when the explicit value is empty.
+// a manifest file when the explicit value is empty. An explicit configured
+// base is validated as live (shape, repository and no placeholder digest); the
+// manifest path is also used for pre-publication recipe validation and may
+// still carry the placeholder until the base is published.
 func ResolveHarnessBase(explicit, manifestPath string) (string, error) {
 	if value := strings.TrimSpace(explicit); value != "" {
+		if err := ValidateConfiguredHarnessBase(value); err != nil {
+			return "", err
+		}
 		return value, nil
 	}
 	if strings.TrimSpace(manifestPath) == "" {

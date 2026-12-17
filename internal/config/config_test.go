@@ -749,6 +749,12 @@ func TestRuntimeHarnessBase(t *testing.T) {
 	if _, err := RuntimeHarnessBase(); err == nil {
 		t.Fatal("RuntimeHarnessBase() with whitespace inside: want an error")
 	}
+	for _, fill := range []string{"0", "f", "F"} {
+		t.Setenv("RUNTIME_HARNESS_BASE", "ghcr.io/agentarchdev/agentarch/harness-base@sha256:"+strings.Repeat(fill, 64))
+		if _, err := RuntimeHarnessBase(); err == nil || !strings.Contains(err.Error(), "placeholder") {
+			t.Fatalf("RuntimeHarnessBase() with placeholder %q = %v, want a placeholder error", fill, err)
+		}
+	}
 }
 
 func TestPolicyCeilings(t *testing.T) {

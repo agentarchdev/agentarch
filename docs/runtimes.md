@@ -62,9 +62,23 @@ manifest and the first recipe carry an all-zero placeholder digest until the
 orchestrator publishes the base with `harness-base-image.yml`, records the
 published digest and commit in `runtimes/harness-base.yaml`, updates
 `runtimes/recipes/go-helm.yaml`, and sets `RUNTIME_HARNESS_BASE` (chart key
-`control-plane.factory.runtimeHarnessBase`) to the same reference. Validation
-still enforces exact equality at every step, so a placeholder cannot silently
-match a different digest.
+`control-plane.factory.runtimeHarnessBase`) to the same reference.
+
+**Never set `RUNTIME_HARNESS_BASE`, `--harness-base`, or the chart's
+`runtimeHarnessBase` to the all-zero/all-`f` placeholder.** Leave them empty
+until the base image is published. The loader rejects a placeholder digest on
+the configured base and on a live recipe or pin, so it cannot activate a pin
+with a hand-picked image. The placeholder is accepted only when validating a
+recipe against the platform manifest for pre-publication checks
+(`factoryctl validate-recipe --harness-base-manifest ...` and `make
+recipe-validate`). Exact equality is still enforced once the real digest is
+configured.
+
+Chart syncJob caveat: setting `control-plane.factory.runtimeHarnessBase` makes
+the Job pass `--harness-base` to its `factoryctl` image. The chart default
+`v0.4.0` image predates that flag, so override `control-plane.factory.syncJob.image`
+to a released `factoryctl` that supports runtime recipes (after `0.4.0`), or
+leave the value empty until that release is installed.
 
 Build the base locally from the repository root:
 
@@ -125,7 +139,7 @@ platforms:                         # optional; default amd64 + arm64
 | Field | Rules |
 | --- | --- |
 | `name` | Required; lowercase letters, digits, dot, underscore or dash; must equal the file stem. |
-| `base` | Required; digest-pinned reference to the platform harness base repository, and its digest must equal the current `RUNTIME_HARNESS_BASE` / `runtimes/harness-base.yaml` digest. A tag, another repository, another digest, or an unconfigured platform base is rejected. |
+| `base` | Required; digest-pinned reference to the platform harness base repository, and its digest must equal the current `RUNTIME_HARNESS_BASE` / `runtimes/harness-base.yaml` digest. A tag, another repository, another digest, an all-zero/all-`f` placeholder in a live load, or an unconfigured platform base is rejected. |
 | `setup` | Ordered command list; at most 64 entries, each at most 4,096 bytes and non-blank. Commands run during the image build; they are not run per pod. |
 | `env` | Map of at most 64 entries; names match `[A-Za-z_][A-Za-z0-9_]*`, at most 128 bytes; values at most 4,096 bytes. Injected into the run pod. Names reserved by the adapter (`AGENTARCH_*`, `OPENAI_*`, `GIT_TOKEN`, `HOME`, proxy variables) are rejected. |
 | `defaults.gate_commands` | Optional coding gate commands; each list entry follows the same non-blank, 4,096-byte, 32-entry bounds as workspace `checks:`. |
@@ -256,8 +270,10 @@ scaffold template `internal/scaffold/templates/recipe-go-helm.yaml`
 (name `go-helm`). It converts the previous Go/Helm harness toolchain into a
 recipe built from the generic base:
 
-- setup installs `make`, `python3`, `python3-yaml`, Go `1.27.5` verified against
-  its layout, and Helm `3.22.0` verified against its published SHA256;
+- setup installs `make`, `python3`, `python3-yaml`, Go `1.27.5` from its
+  published tarball (layout checked, not checksum-verified, matching the
+  existing coding and verify images), and Helm `3.22.0` verified against its
+  published SHA256;
 - env sets `PATH`, `GOTOOLCHAIN=local`, and per-run caches under the writable
   `/home/agent` (`GOMODCACHE`, `GOCACHE`) with `GOPROXY` fallback;
 - defaults are `go build ./...` and `make verify` for the coding gate, and
@@ -271,37 +287,59 @@ in the shipped catalogue, whose pinned images are unchanged in this change.
 
 ## Scaffolding and local validation
 
-Create a repository with a config runtime:
+Create a repository with a config runtime. A runtime recipe needs the
+published platform harness base; `--runtime-image` also needs its registry in
+the allow-list. The loader fails closed when either is missing:
 
 ```sh
 # Recipe + pin + workspace binding to one digest-pinned image:
 factoryctl init --dir ./config-repo --workspace ws \
   --runtime go-helm \
-  --runtime-image ghcr.io/agentarchdev/agentarch/runtimes/go-helm@sha256:<64 hex>
+  --runtime-image ghcr.io/agentarchdev/agentarch/runtimes/go-helm@sha256:<64 hex> \
+  --harness-base ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 hex> \
+  --allowed-registries ghcr.io
 
 # Recipe only (not selectable until a matching pin is added):
-factoryctl init --dir ./config-repo --workspace ws --runtime rust-tools
+factoryctl init --dir ./config-repo --workspace ws \
+  --runtime rust-tools \
+  --harness-base ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 hex>
 ```
+
+The environment variables `RUNTIME_HARNESS_BASE` and
+`ALLOWED_IMAGE_REGISTRIES=ghcr.io` can supply the same two settings instead of
+the flags. Use the published, non-placeholder base digest; the all-zero/all-`f`
+placeholder is rejected for a live scaffold.
 
 - `--runtime catalog` (the default) keeps the shipped catalogue bundles.
 - `--runtime <name>` renders `runtimes/<name>.yaml` from the embedded template
-  (`go-helm` uses the Go/Helm recipe, any other name gets a generic starter).
+  (`go-helm` uses the Go/Helm recipe, any other name gets a generic starter)
+  and requires `--harness-base` or `RUNTIME_HARNESS_BASE`.
 - `--runtime-image <digest-pinned ref>` additionally renders
   `runtimes/pins/<name>.yaml` and binds the workspace and both agents to the
-  runtime with `kind: coding` and `kind: verify`.
-- `--harness-base <ref>` (or `RUNTIME_HARNESS_BASE`) sets the base written to
-  the recipe; omit it to use the shipped placeholder.
+  runtime with `kind: coding` and `kind: verify`; the image registry must be
+  allowed by `--allowed-registries` or `ALLOWED_IMAGE_REGISTRIES`.
+- When a runtime recipe is scaffolded, the generated
+  `.github/workflows/factory.yml` passes the same `runtime-harness-base` input
+  to `factory-validate.yml` (and `allowed-registries` when a pin is rendered)
+  and pins `validator-ref`. Its default `validator-image` is `source` and
+  `validator-ref` is `main` because the published `v0.4.0` `factoryctl` image
+  predates runtime recipe support. Pass `--validator-ref <commit>` and either
+  keep `source` or pass `--validator-image <digest>` for a newer factoryctl
+  release, and keep the generated `runtime-harness-base` aligned with the base
+  the platform uses.
 
-Validate locally before opening a pull request:
+Validate locally before opening a pull request. In a configuration repository
+a recipe lives at `runtimes/<name>.yaml`; the platform repository's shipped
+first recipe lives at `runtimes/recipes/go-helm.yaml`.
 
 ```sh
-# One recipe against the configured base:
+# One recipe in a configuration repository against the configured base:
 factoryctl validate-recipe --file runtimes/go-helm.yaml --harness-base \
   ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 hex>
 
 # Or against the platform repository's base manifest:
 factoryctl validate-recipe --file runtimes/workbench.yaml \
-  --harness-base-manifest runtimes/harness-base.yaml
+  --harness-base-manifest /path/to/agentarch/runtimes/harness-base.yaml
 
 # The whole configuration tree (recipes, pins and workspaces):
 RUNTIME_HARNESS_BASE=ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 hex> \
@@ -319,7 +357,8 @@ platform repository, `make recipe-validate` validates
 `runtimes/recipes/go-helm.yaml` against `runtimes/harness-base.yaml`; CI runs
 the same command. The reusable `factory-validate.yml` workflow accepts a
 `runtime-harness-base` input for configuration repositories that contain
-`runtimes/`; it requires a validator image that supports `--harness-base`.
+`runtimes/`; it requires a validator image that supports `--harness-base` or
+`validator-image: source` at a ref that supports it.
 
 ## Build and pin lifecycle
 

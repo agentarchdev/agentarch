@@ -121,8 +121,9 @@ func runValidateRecipe(args []string, stdout, stderr io.Writer) int {
 		expected = strings.TrimSuffix(filepath.Base(*file), filepath.Ext(*file))
 	}
 	recipe, errs := factory.ValidateRecipe(*file, raw, factory.RecipeValidationOptions{
-		HarnessBase:  options.HarnessBase,
-		ExpectedName: expected,
+		HarnessBase:                 options.HarnessBase,
+		ExpectedName:                expected,
+		AllowPlaceholderHarnessBase: strings.TrimSpace(*load.harnessBase) == "" && strings.TrimSpace(*load.harnessBasePin) != "",
 	})
 	if len(errs) > 0 {
 		for _, item := range errs {

@@ -35,14 +35,14 @@ const (
 	// DefaultOwnerTeam and DefaultPlatformTeam are CODEOWNERS placeholders.
 	DefaultOwnerTeam    = "@replace-with-team"
 	DefaultPlatformTeam = "@platform-team"
-	// DefaultHarnessBase is the shipped harness base placeholder reference.
-	// It matches runtimes/harness-base.yaml until the orchestrator publishes
-	// and pins the generic base image; replace it with the published digest.
-	DefaultHarnessBase = "ghcr.io/agentarchdev/agentarch/harness-base@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 	// RuntimeCatalog selects the shipped catalogue bundles in a scaffolded
 	// workspace. Any other --runtime value creates a config-repository runtime
 	// recipe and optionally binds the workspace to it.
 	RuntimeCatalog = "catalog"
+	// SourceValidatorImage tells the reusable validation workflow to build
+	// factoryctl from the platform repository. It is the default for runtime
+	// scaffolds until a released factoryctl image supports runtime recipes.
+	SourceValidatorImage = "source"
 )
 
 // workspaceNamePattern matches the loader's workspace-name grammar, so an
@@ -74,9 +74,14 @@ type Options struct {
 	// runtime selectable, and binds both agents to it. It must be digest-pinned
 	// and its registry must be allowed by the loader options.
 	RuntimeImage string
-	// HarnessBase is the platform harness base reference written into the
-	// recipe. Empty uses DefaultHarnessBase.
+	// HarnessBase is the published platform harness base reference written into
+	// the recipe and the generated validation workflow. It is required when
+	// Runtime is set and may not be the all-zero/all-f placeholder.
 	HarnessBase string
+	// AllowedRegistries is written into the generated validation workflow as
+	// allowed-registries when RuntimeImage emits a pin. It is required with
+	// RuntimeImage so the generated workflow validates the same pin image.
+	AllowedRegistries []string
 }
 
 // File is one generated file. Path is slash-separated and relative to Dir.
@@ -103,20 +108,25 @@ func (o Options) withDefaults() Options {
 	if o.ValidatorRef == "" {
 		o.ValidatorRef = DefaultValidatorRef
 	}
+	if o.Runtime == RuntimeCatalog {
+		o.Runtime = ""
+	}
 	if o.ValidatorImage == "" {
-		o.ValidatorImage = DefaultValidatorImage
+		if o.Runtime != "" {
+			// The published v0.4.0 validator predates runtime recipe support;
+			// source mode checks out the pinned validator ref instead.
+			o.ValidatorImage = SourceValidatorImage
+		} else {
+			o.ValidatorImage = DefaultValidatorImage
+		}
+	} else if o.Runtime != "" && o.ValidatorImage == DefaultValidatorImage {
+		o.ValidatorImage = SourceValidatorImage
 	}
 	if o.OwnerTeam == "" {
 		o.OwnerTeam = DefaultOwnerTeam
 	}
 	if o.PlatformTeam == "" {
 		o.PlatformTeam = DefaultPlatformTeam
-	}
-	if o.Runtime == RuntimeCatalog {
-		o.Runtime = ""
-	}
-	if o.HarnessBase == "" {
-		o.HarnessBase = DefaultHarnessBase
 	}
 	return o
 }
@@ -142,6 +152,15 @@ func Render(opts Options) (Plan, error) {
 	if opts.Runtime != "" {
 		if len(opts.Runtime) > factory.MaxNameLength || !workspaceNamePattern.MatchString(opts.Runtime) {
 			return Plan{}, fmt.Errorf("runtime recipe name %q is not valid: %s", opts.Runtime, workspaceNamePattern.String())
+		}
+		if strings.TrimSpace(opts.HarnessBase) == "" {
+			return Plan{}, fmt.Errorf("runtime recipe requires --harness-base or RUNTIME_HARNESS_BASE with the published platform harness base")
+		}
+		if err := factory.ValidateConfiguredHarnessBase(opts.HarnessBase); err != nil {
+			return Plan{}, fmt.Errorf("runtime recipe: %w", err)
+		}
+		if opts.RuntimeImage != "" && len(opts.AllowedRegistries) == 0 {
+			return Plan{}, fmt.Errorf("runtime pin requires --allowed-registries or ALLOWED_IMAGE_REGISTRIES so the generated validation workflow allows the image registry")
 		}
 		// A recipe without a pin is valid but not selectable: creating a
 		// recipe and requesting a build is the intended flow.
@@ -208,9 +227,23 @@ func Render(opts Options) (Plan, error) {
 	if err != nil {
 		return Plan{}, fmt.Errorf("read workflow template: %w", err)
 	}
+	runtimeInputs := ""
+	if opts.Runtime != "" {
+		// The reusable workflow needs the same configured base to validate the
+		// recipe, and source mode needs the same validator ref pinned by the
+		// caller workflow. A pin also needs the registry allow-list.
+		runtimeInputs = fmt.Sprintf(
+			"      runtime-harness-base: %s\n      validator-ref: %s",
+			opts.HarnessBase, opts.ValidatorRef)
+		if opts.RuntimeImage != "" {
+			runtimeInputs += fmt.Sprintf("\n      allowed-registries: %s",
+				strings.Join(opts.AllowedRegistries, ","))
+		}
+	}
 	workflow = []byte(strings.NewReplacer(
 		"{{VALIDATOR_REF}}", opts.ValidatorRef,
 		"{{VALIDATOR_IMAGE}}", opts.ValidatorImage,
+		"{{RUNTIME_WORKFLOW_INPUTS}}", runtimeInputs,
 	).Replace(string(workflow)))
 	files[".github/workflows/factory.yml"] = workflow
 
@@ -323,16 +356,22 @@ func replacements(opts Options) []string {
 		fmt.Sprintf("members and approver: replace replace-with-maintainer and replace-with-reviewer in %s/members.yaml and the Review approver in %s/squad.yaml", ws, ws),
 		fmt.Sprintf("instructions: replace the placeholder text in %s/agents/implementation.yaml and %s/agents/verifier.yaml", ws, ws),
 		"CODEOWNERS: replace @replace-with-team and @platform-team in .github/CODEOWNERS with your real GitHub handles",
-		fmt.Sprintf("validation workflow: pin .github/workflows/factory.yml to a platform release commit (%s) and the validator image digest it publishes with (%s)", opts.ValidatorRef, opts.ValidatorImage),
 	)
+	if opts.ValidatorImage == SourceValidatorImage {
+		items = append(items, fmt.Sprintf(
+			"validation workflow: pin .github/workflows/factory.yml to a platform release commit (%s); it uses validator-image: source because the published v0.4.0 image predates runtime recipe validation, or pass --validator-image with a newer factoryctl release digest", opts.ValidatorRef))
+	} else {
+		items = append(items, fmt.Sprintf(
+			"validation workflow: pin .github/workflows/factory.yml to a platform release commit (%s) and the validator image digest it publishes with (%s)", opts.ValidatorRef, opts.ValidatorImage))
+	}
 	if opts.Runtime != "" {
 		items = append(items, fmt.Sprintf(
 			"runtime recipe: edit runtimes/%s.yaml setup commands, defaults and egress_hosts for your toolchain; base %s must equal the platform's published harness base digest",
 			opts.Runtime, opts.HarnessBase))
 		if opts.RuntimeImage != "" {
 			items = append(items, fmt.Sprintf(
-				"runtime pin: runtimes/pins/%s.yaml activates runtime %q with image %s; confirm it is the platform-built digest from the runtime builder",
-				opts.Runtime, opts.Runtime, opts.RuntimeImage))
+				"runtime pin: runtimes/pins/%s.yaml activates runtime %q with image %s; confirm it is the platform-built digest from the runtime builder (generated from --harness-base %s)",
+				opts.Runtime, opts.Runtime, opts.RuntimeImage, opts.HarnessBase))
 		} else {
 			items = append(items, fmt.Sprintf(
 				"runtime binding: runtime %q is not selected until a matching pin exists; request a platform build, then set runtime: %s, kind: coding/verify and workspace checks as needed",
@@ -392,9 +431,6 @@ func Validate(files []File, opts factory.LoadOptions) error {
 		}
 	}
 	opts.CatalogPath = filepath.Join(root, "catalog.yaml")
-	if strings.TrimSpace(opts.HarnessBase) == "" {
-		opts.HarnessBase = DefaultHarnessBase
-	}
 	if _, err := factory.Load(root, opts); err != nil {
 		return err
 	}

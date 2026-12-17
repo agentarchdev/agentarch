@@ -254,6 +254,9 @@ func validatePin(file string, pin Pin, expectedName string, recipe Recipe, recip
 	} else {
 		if _, err := imageRegistry(pin.Base); err != nil {
 			errs = append(errs, fieldError(file, "base", "%v", err))
+		} else if digest, ok := digestFromReference(pin.Base); ok && isPlaceholderDigest(digest) {
+			errs = append(errs, fieldError(file, "base",
+				"uses the placeholder harness base digest; a pin requires the published platform harness base"))
 		} else if pin.Base != recipe.Base {
 			errs = append(errs, fieldError(file, "base",
 				"must equal the recipe base %s, got %s", recipe.Base, pin.Base))
@@ -266,6 +269,10 @@ func validatePin(file string, pin Pin, expectedName string, recipe Recipe, recip
 	if strings.TrimSpace(pin.Image) == "" {
 		errs = append(errs, fieldError(file, "image", "is required"))
 	} else {
+		if digest, ok := digestFromReference(pin.Image); ok && isPlaceholderDigest(digest) {
+			errs = append(errs, fieldError(file, "image",
+				"uses a placeholder digest; a pin requires the published built image"))
+		}
 		errs = append(errs, validateTeamImage(file, "image", pin.Image, allowedRegistries)...)
 	}
 
@@ -275,7 +282,7 @@ func validatePin(file string, pin Pin, expectedName string, recipe Recipe, recip
 	} else {
 		platformErrs := validateRecipePlatforms(file, pinPlatforms)
 		errs = append(errs, platformErrs...)
-		if len(platformErrs) == 0 && !sameStrings(pinPlatforms, recipe.RecipePlatforms()) {
+		if len(platformErrs) == 0 && !sameStringSet(pinPlatforms, recipe.RecipePlatforms()) {
 			errs = append(errs, fieldError(file, "platforms",
 				"must match the recipe platforms %s, got %s",
 				strings.Join(recipe.RecipePlatforms(), ", "), strings.Join(pinPlatforms, ", ")))
@@ -334,12 +341,16 @@ func (r Recipe) DefaultsCommands() RecipeDefaults {
 	return *r.Defaults
 }
 
-func sameStrings(left, right []string) bool {
+func sameStringSet(left, right []string) bool {
 	if len(left) != len(right) {
 		return false
 	}
-	for i := range left {
-		if left[i] != right[i] {
+	seen := make(map[string]bool, len(left))
+	for _, value := range left {
+		seen[value] = true
+	}
+	for _, value := range right {
+		if !seen[value] {
 			return false
 		}
 	}

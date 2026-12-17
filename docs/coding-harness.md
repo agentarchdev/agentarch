@@ -180,10 +180,13 @@ toolchain into setup, env and default gate/verify commands.
 This base is defined here but **not yet published**; `runtimes/harness-base.yaml`
 and the first recipe carry an all-zero placeholder digest until the
 orchestrator publishes the base, pins its digest and sets
-`RUNTIME_HARNESS_BASE`. The catalogue bundles and their pinned `0.6.0` images
-above are unchanged in this change, so current runs keep the existing image
-until the new base and pins are published. The recipe schema, base-digest
-enforcement, pin activation, snapshots and local validation are documented in
+`RUNTIME_HARNESS_BASE`. Never configure the placeholder as a live
+`RUNTIME_HARNESS_BASE`, `--harness-base` or chart `runtimeHarnessBase`; the
+loader rejects it and live settings stay empty until publication. The
+catalogue bundles and their pinned `0.6.0` images above are unchanged in this
+change, so current runs keep the existing image until the new base and pins are
+published. The recipe schema, base-digest enforcement, pin activation,
+snapshots and local validation are documented in
 [Runtime recipes and the platform harness base](runtimes.md).
 
 ## The GitHub App
