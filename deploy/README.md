@@ -533,6 +533,12 @@ traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contr
 | `control-plane.githubBoardLogins` | `""` | Comma-separated bot logins excluded from human review (`GITHUB_BOARD_LOGINS`). |
 | `control-plane.grafanaURL` | `""` | Optional dashboard link (`GRAFANA_URL`). |
 
+The shipped `control-plane.factory.gitSync` path is exercised live by
+`make factory-sync-live` (`scripts/acceptance/factory-sync-live.sh`) and by CI.
+It installs the chart with git-sync enabled against an in-cluster disposable
+git repository and asserts that a new commit publishes a new snapshot pointer
+and version without a host-mounted factory directory or a Deployment patch.
+
 The worker Deployment shares the API pod template contract (probes, resources,
 CA/Temporal/claims mounts, extra env/volumes, git-sync, PDB/topology spread)
 but uses a separate selector (`component=worker`), sets `WORKFLOW_WORKER=true`,
