@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"k8s.io/client-go/kubernetes"
@@ -36,6 +37,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runInit(args[1:], stdout, stderr)
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
+	case "validate-recipe":
+		return runValidateRecipe(args[1:], stdout, stderr)
 	case "sync":
 		return runSync(args[1:], stdout, stderr)
 	case "board-view":
@@ -79,6 +82,56 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "factory: %s and %s valid\n",
 		count(len(tree.Workspaces), "workspace"), count(tree.AgentCount(), "agent"))
+	return 0
+}
+
+// runValidateRecipe validates one config-repository runtime recipe against the
+// platform's configured harness base. The same validator the snapshot loader
+// and the future builder run, exposed so a recipe author can check a single
+// file before opening a pull request.
+func runValidateRecipe(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("validate-recipe", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	file := flags.String("file", "", "runtime recipe file to validate (for example runtimes/workbench.yaml)")
+	name := flags.String("name", "", "expected recipe name (default: the file stem)")
+	load, err := addLoadFlags(flags)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryctl validate-recipe: %v\n", err)
+		return 2
+	}
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if *file == "" {
+		fmt.Fprintln(stderr, "factoryctl validate-recipe: --file is required")
+		return 2
+	}
+	options, err := load.options(nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryctl validate-recipe: %v\n", err)
+		return 2
+	}
+	raw, err := os.ReadFile(*file)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryctl validate-recipe: %v\n", err)
+		return 1
+	}
+	expected := *name
+	if expected == "" {
+		expected = strings.TrimSuffix(filepath.Base(*file), filepath.Ext(*file))
+	}
+	recipe, errs := factory.ValidateRecipe(*file, raw, factory.RecipeValidationOptions{
+		HarnessBase:  options.HarnessBase,
+		ExpectedName: expected,
+	})
+	if len(errs) > 0 {
+		for _, item := range errs {
+			fmt.Fprintln(stderr, item)
+		}
+		return 1
+	}
+	fmt.Fprintf(stdout, "recipe %s valid: base %s, digest %s\n",
+		recipe.Name, recipe.Base, factory.RecipeDigest(raw))
 	return 0
 }
 
@@ -263,11 +316,13 @@ func splitList(raw string) []string {
 // same findings fail CI and publish; the environment supplies the defaults the
 // control plane reads.
 type loadFlags struct {
-	catalog       *string
-	registries    *string
-	mcpHosts      *string
-	policyTimeout *int
-	policyBudget  *float64
+	catalog        *string
+	registries     *string
+	mcpHosts       *string
+	harnessBase    *string
+	harnessBasePin *string
+	policyTimeout  *int
+	policyBudget   *float64
 }
 
 // addLoadFlags parses the platform limits the loader applies. The environment
@@ -284,6 +339,9 @@ func addLoadFlags(flags *flag.FlagSet) (*loadFlags, error) {
 	if _, err := config.MCPAllowedHosts(); err != nil {
 		return nil, err
 	}
+	if _, err := config.RuntimeHarnessBase(); err != nil {
+		return nil, err
+	}
 	timeout, err := config.PolicyMaxTimeoutSeconds()
 	if err != nil {
 		return nil, err
@@ -298,6 +356,10 @@ func addLoadFlags(flags *flag.FlagSet) (*loadFlags, error) {
 			"comma-separated registry allow-list for runtime.yaml images (default: $ALLOWED_IMAGE_REGISTRIES)"),
 		mcpHosts: flags.String("mcp-hosts", os.Getenv("MCP_ALLOWED_HOSTS"),
 			"comma-separated MCP endpoint host allow-list (default: $MCP_ALLOWED_HOSTS)"),
+		harnessBase: flags.String("harness-base", os.Getenv("RUNTIME_HARNESS_BASE"),
+			"platform harness base reference <repository>@sha256:<64 hex> (default: $RUNTIME_HARNESS_BASE)"),
+		harnessBasePin: flags.String("harness-base-manifest", "",
+			"path to the platform harness base pin file (runtimes/harness-base.yaml) when --harness-base is empty"),
 		policyTimeout: flags.Int("policy-max-timeout-seconds", timeout,
 			"platform ceiling on a workspace's timeout policy"),
 		policyBudget: flags.Float64("policy-max-budget-usd", budget,
@@ -314,11 +376,16 @@ func (l loadFlags) options(workspaces []string) (factory.LoadOptions, error) {
 	if err != nil {
 		return factory.LoadOptions{}, err
 	}
+	harnessBase, err := factory.ResolveHarnessBase(*l.harnessBase, *l.harnessBasePin)
+	if err != nil {
+		return factory.LoadOptions{}, err
+	}
 	return factory.LoadOptions{
 		CatalogPath:             *l.catalog,
 		Workspaces:              workspaces,
 		AllowedRegistries:       registries,
 		MCPHosts:                hosts,
+		HarnessBase:             harnessBase,
 		PolicyMaxTimeoutSeconds: *l.policyTimeout,
 		PolicyMaxBudgetUSD:      *l.policyBudget,
 	}, nil
@@ -379,7 +446,8 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "commands:")
 	fmt.Fprintln(w, "  init       scaffold a new configuration repository tree")
-	fmt.Fprintln(w, "  validate   validate a factory source tree")
+	fmt.Fprintln(w, "  validate   validate a factory source tree (workspaces, runtime recipes and pins)")
+	fmt.Fprintln(w, "  validate-recipe validate one runtime recipe against the platform harness base")
 	fmt.Fprintln(w, "  sync       publish a validated tree as versioned snapshots and pointers")
 	fmt.Fprintln(w, "  board-init create or ensure a GitHub project, its Status options and board view")
 	fmt.Fprintln(w, "  board-view create or update a GitHub project view")

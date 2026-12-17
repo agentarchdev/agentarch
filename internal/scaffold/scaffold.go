@@ -8,7 +8,9 @@
 package scaffold
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"os"
@@ -33,6 +35,14 @@ const (
 	// DefaultOwnerTeam and DefaultPlatformTeam are CODEOWNERS placeholders.
 	DefaultOwnerTeam    = "@replace-with-team"
 	DefaultPlatformTeam = "@platform-team"
+	// DefaultHarnessBase is the shipped harness base placeholder reference.
+	// It matches runtimes/harness-base.yaml until the orchestrator publishes
+	// and pins the generic base image; replace it with the published digest.
+	DefaultHarnessBase = "ghcr.io/agentarchdev/agentarch/harness-base@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	// RuntimeCatalog selects the shipped catalogue bundles in a scaffolded
+	// workspace. Any other --runtime value creates a config-repository runtime
+	// recipe and optionally binds the workspace to it.
+	RuntimeCatalog = "catalog"
 )
 
 // workspaceNamePattern matches the loader's workspace-name grammar, so an
@@ -57,6 +67,16 @@ type Options struct {
 	// OwnerTeam and PlatformTeam are the CODEOWNERS handles.
 	OwnerTeam    string
 	PlatformTeam string
+	// Runtime selects a config-repository runtime recipe to render. Empty or
+	// RuntimeCatalog keeps the shipped catalogue bundles.
+	Runtime string
+	// RuntimeImage, when set with Runtime, emits a matching pin, makes the
+	// runtime selectable, and binds both agents to it. It must be digest-pinned
+	// and its registry must be allowed by the loader options.
+	RuntimeImage string
+	// HarnessBase is the platform harness base reference written into the
+	// recipe. Empty uses DefaultHarnessBase.
+	HarnessBase string
 }
 
 // File is one generated file. Path is slash-separated and relative to Dir.
@@ -92,6 +112,12 @@ func (o Options) withDefaults() Options {
 	if o.PlatformTeam == "" {
 		o.PlatformTeam = DefaultPlatformTeam
 	}
+	if o.Runtime == RuntimeCatalog {
+		o.Runtime = ""
+	}
+	if o.HarnessBase == "" {
+		o.HarnessBase = DefaultHarnessBase
+	}
 	return o
 }
 
@@ -113,6 +139,16 @@ func Render(opts Options) (Plan, error) {
 	if strings.ContainsAny(opts.ValidatorRef, " \t\r\n") {
 		return Plan{}, fmt.Errorf("validator ref %q must not contain whitespace", opts.ValidatorRef)
 	}
+	if opts.Runtime != "" {
+		if len(opts.Runtime) > factory.MaxNameLength || !workspaceNamePattern.MatchString(opts.Runtime) {
+			return Plan{}, fmt.Errorf("runtime recipe name %q is not valid: %s", opts.Runtime, workspaceNamePattern.String())
+		}
+		// A recipe without a pin is valid but not selectable: creating a
+		// recipe and requesting a build is the intended flow.
+	}
+	if opts.RuntimeImage != "" && opts.Runtime == "" {
+		return Plan{}, fmt.Errorf("runtime image requires --runtime <recipe-name>")
+	}
 
 	files := make(map[string][]byte)
 
@@ -121,6 +157,19 @@ func Render(opts Options) (Plan, error) {
 		return Plan{}, err
 	}
 	files["catalog.yaml"] = catalog
+
+	var recipeBytes []byte
+	if opts.Runtime != "" {
+		recipeBytes, err = renderRuntimeRecipe(opts)
+		if err != nil {
+			return Plan{}, err
+		}
+		files["runtimes/"+opts.Runtime+".yaml"] = recipeBytes
+		if opts.RuntimeImage != "" {
+			pin := renderRuntimePin(opts, recipeBytes)
+			files["runtimes/pins/"+opts.Runtime+".yaml"] = pin
+		}
+	}
 
 	err = fs.WalkDir(templates, "templates/workspace", func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -133,6 +182,9 @@ func Render(opts Options) (Plan, error) {
 		data, err := templates.ReadFile(path)
 		if err != nil {
 			return err
+		}
+		if opts.Runtime != "" && opts.RuntimeImage != "" {
+			data = bindWorkspaceToRuntime(rel, data, opts.Runtime)
 		}
 		files[filepath.ToSlash(filepath.Join(opts.Workspace, rel))] = data
 		return nil
@@ -177,8 +229,65 @@ func Render(opts Options) (Plan, error) {
 		Workspace:    opts.Workspace,
 		Files:        rendered,
 		Replacements: replacements(opts),
-		NextSteps:    nextSteps(opts),
+		NextSteps:    append(nextSteps(opts), runtimeNextSteps(opts)...),
 	}, nil
+}
+
+// renderRuntimeRecipe renders the starter recipe for --runtime. The built-in
+// go-helm recipe matches runtimes/recipes/go-helm.yaml; any other name gets
+// the generic language-neutral starter.
+func renderRuntimeRecipe(opts Options) ([]byte, error) {
+	templatePath := "templates/recipe-generic.yaml"
+	if opts.Runtime == "go-helm" {
+		templatePath = "templates/recipe-go-helm.yaml"
+	}
+	data, err := templates.ReadFile(templatePath)
+	if err != nil {
+		return nil, fmt.Errorf("read runtime recipe template: %w", err)
+	}
+	rendered := strings.NewReplacer(
+		"{{RUNTIME}}", opts.Runtime,
+		"{{HARNESS_BASE}}", opts.HarnessBase,
+	).Replace(string(data))
+	return []byte(rendered), nil
+}
+
+// renderRuntimePin renders the pin that activates a scaffolded runtime from a
+// user-supplied digest-pinned image. The platform builder replaces this pin
+// through a reviewed pull request when the recipe is built by the platform.
+func renderRuntimePin(opts Options, recipe []byte) []byte {
+	sum := sha256.Sum256(recipe)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	var builder strings.Builder
+	builder.WriteString("# Generated by factoryctl init. Replace this image with the\n")
+	builder.WriteString("# platform-built digest (or merge the runtime builder's pin pull request)\n")
+	builder.WriteString("# before relying on it; the runtime is selectable only while this pin\n")
+	builder.WriteString("# matches the recipe and base digests.\n")
+	fmt.Fprintf(&builder, "runtime: %s\n", opts.Runtime)
+	fmt.Fprintf(&builder, "recipe: runtimes/%s.yaml\n", opts.Runtime)
+	fmt.Fprintf(&builder, "recipe_digest: %s\n", digest)
+	fmt.Fprintf(&builder, "base: %s\n", opts.HarnessBase)
+	fmt.Fprintf(&builder, "image: %s\n", opts.RuntimeImage)
+	builder.WriteString("platforms:\n  - linux/amd64\n  - linux/arm64\n")
+	builder.WriteString("signature: unsigned\n")
+	return []byte(builder.String())
+}
+
+// bindWorkspaceToRuntime rewrites the starter workspace so both agents use the
+// config-repository runtime bundle with their roles declared. A recipe's single
+// pinned image serves coding and verification; the agent kind selects the
+// dispatcher role.
+func bindWorkspaceToRuntime(rel string, data []byte, runtime string) []byte {
+	text := string(data)
+	switch filepath.ToSlash(rel) {
+	case "factory.yaml":
+		text = strings.Replace(text, "runtime: coding\n", "runtime: "+runtime+"\n", 1)
+	case "agents/implementation.yaml":
+		text = strings.Replace(text, "runtime: coding\n", "runtime: "+runtime+"\nkind: coding\n", 1)
+	case "agents/verifier.yaml":
+		text = strings.Replace(text, "runtime: verify\n", "runtime: "+runtime+"\nkind: verify\n", 1)
+	}
+	return []byte(text)
 }
 
 func renderCatalog(path string) ([]byte, error) {
@@ -216,6 +325,20 @@ func replacements(opts Options) []string {
 		"CODEOWNERS: replace @replace-with-team and @platform-team in .github/CODEOWNERS with your real GitHub handles",
 		fmt.Sprintf("validation workflow: pin .github/workflows/factory.yml to a platform release commit (%s) and the validator image digest it publishes with (%s)", opts.ValidatorRef, opts.ValidatorImage),
 	)
+	if opts.Runtime != "" {
+		items = append(items, fmt.Sprintf(
+			"runtime recipe: edit runtimes/%s.yaml setup commands, defaults and egress_hosts for your toolchain; base %s must equal the platform's published harness base digest",
+			opts.Runtime, opts.HarnessBase))
+		if opts.RuntimeImage != "" {
+			items = append(items, fmt.Sprintf(
+				"runtime pin: runtimes/pins/%s.yaml activates runtime %q with image %s; confirm it is the platform-built digest from the runtime builder",
+				opts.Runtime, opts.Runtime, opts.RuntimeImage))
+		} else {
+			items = append(items, fmt.Sprintf(
+				"runtime binding: runtime %q is not selected until a matching pin exists; request a platform build, then set runtime: %s, kind: coding/verify and workspace checks as needed",
+				opts.Runtime, opts.Runtime))
+		}
+	}
 	if opts.OwnerTeam != DefaultOwnerTeam {
 		items = append(items, fmt.Sprintf("CODEOWNERS: workspace owner is %s (confirm it exists)", opts.OwnerTeam))
 	}
@@ -239,6 +362,18 @@ func nextSteps(opts Options) []string {
 	}
 }
 
+// nextStepsWithRuntime adds runtime validation guidance when a recipe was
+// rendered. It is kept separate so the base next steps stay readable.
+func runtimeNextSteps(opts Options) []string {
+	if opts.Runtime == "" {
+		return nil
+	}
+	return []string{
+		fmt.Sprintf("Validate a recipe directly: factoryctl validate-recipe --file %s/runtimes/%s.yaml --harness-base %s",
+			opts.Dir, opts.Runtime, opts.HarnessBase),
+	}
+}
+
 // Validate loads the rendered files with the platform loader in a temporary
 // directory, so an invalid scaffold is reported before anything is written.
 func Validate(files []File, opts factory.LoadOptions) error {
@@ -257,6 +392,9 @@ func Validate(files []File, opts factory.LoadOptions) error {
 		}
 	}
 	opts.CatalogPath = filepath.Join(root, "catalog.yaml")
+	if strings.TrimSpace(opts.HarnessBase) == "" {
+		opts.HarnessBase = DefaultHarnessBase
+	}
 	if _, err := factory.Load(root, opts); err != nil {
 		return err
 	}

@@ -29,10 +29,15 @@ type LoadOptions struct {
 	// workspace's definitions can land before the platform enables it.
 	Workspaces []string
 	// AllowedRegistries is the platform's registry allow-list for team images
-	// in runtime.yaml. It fails closed: empty refuses every team image, so a
-	// deployment that has not named its registries cannot publish one. A tree
-	// without runtime images loads either way.
+	// in runtime.yaml and pinned runtime bundle images. It fails closed: empty
+	// refuses every team image, so a deployment that has not named its
+	// registries cannot publish one. A tree without runtime images loads either
+	// way.
 	AllowedRegistries []string
+	// HarnessBase is the platform's current harness base reference,
+	// <repository>@sha256:<64 hex>. Runtime recipes must build from exactly
+	// this base; an empty value fails closed when a recipe is present.
+	HarnessBase string
 	// MCPHosts is the platform's allow-list for mcp.yaml endpoints. Empty
 	// approves no host, so a workspace that declares a server must have the
 	// platform name its host.
@@ -97,6 +102,11 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 		return Tree{}, joinErrors(errs)
 	}
 
+	runtimes, runtimeErrs := loadRuntimeCatalog(source, catalog, opts)
+	if err := joinErrors(runtimeErrs); err != nil {
+		return Tree{}, err
+	}
+
 	entries, err := os.ReadDir(source)
 	if err != nil {
 		return Tree{}, fmt.Errorf("read factory source %q: %w", source, err)
@@ -120,10 +130,15 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
+		// runtimes/ holds config-repository runtime recipes and pins, not a
+		// workspace folder.
+		if entry.Name() == "runtimes" {
+			continue
+		}
 		if filtered && !allowed[entry.Name()] {
 			continue
 		}
-		workspace, workspaceErrs := loadWorkspace(filepath.Join(source, entry.Name()), entry.Name(), catalog, opts)
+		workspace, workspaceErrs := loadWorkspace(filepath.Join(source, entry.Name()), entry.Name(), catalog, runtimes, opts)
 		errs = append(errs, workspaceErrs...)
 		if len(workspaceErrs) == 0 {
 			workspaces = append(workspaces, workspace)
@@ -137,10 +152,10 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 		return Tree{}, err
 	}
 	sort.Slice(workspaces, func(i, j int) bool { return workspaces[i].Name < workspaces[j].Name })
-	return Tree{Catalog: catalog, Workspaces: workspaces, Provenance: readProvenance(source)}, nil
+	return Tree{Catalog: catalog, Runtimes: runtimes, Workspaces: workspaces, Provenance: readProvenance(source)}, nil
 }
 
-func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspace, []error) {
+func loadWorkspace(dir, name string, catalog Catalog, runtimes RuntimeCatalog, opts LoadOptions) (Workspace, []error) {
 	workspace := Workspace{Name: name}
 	var errs []error
 	if err := validateName(filepath.Join(dir, "factory.yaml"), "workspace", name); err != nil {
@@ -154,7 +169,7 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 		errs = append(errs, err)
 	} else {
 		workspace.Settings = settings
-		errs = append(errs, validateSettings(settingsPath, settings, catalog, opts)...)
+		errs = append(errs, validateSettings(settingsPath, settings, catalog, runtimes, opts)...)
 	}
 
 	loadOptionalFile(filepath.Join(dir, "runtime.yaml"), &errs, func(path string) []error {
@@ -165,7 +180,7 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 		workspace.RuntimeImages = raw.Images
 		workspace.Compute = raw.Compute
 		var runtimeErrs []error
-		runtimeErrs = append(runtimeErrs, validateRuntimeImages(path, raw.Images, catalog, opts.AllowedRegistries)...)
+		runtimeErrs = append(runtimeErrs, validateRuntimeImages(path, raw.Images, catalog, runtimes, opts.AllowedRegistries)...)
 		runtimeErrs = append(runtimeErrs, validateRuntimeCompute(path, raw.Compute)...)
 		return runtimeErrs
 	})
@@ -212,7 +227,7 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 			errs = append(errs, err)
 			continue
 		}
-		agent, agentErrs := resolveAgent(path, raw, settings, catalog, name, workspace.RuntimeImages, workspace.Skills)
+		agent, agentErrs := resolveAgent(path, raw, settings, catalog, runtimes, name, workspace.RuntimeImages, workspace.Skills)
 		if first, ok := seen[raw.Agent]; ok && raw.Agent != "" {
 			errs = append(errs, fieldError(path, "agent",
 				"agent %q is also defined in %s", raw.Agent, first))
@@ -252,16 +267,35 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 	}
 	for i := range workspace.Agents {
 		agent := &workspace.Agents[i]
-		if !agent.Coding() {
-			continue
+		if agent.Coding() {
+			if len(agent.GateCommands) == 0 {
+				errs = append(errs, fieldError(settingsPath, "checks.coding.gate",
+					"is required: set it in factory.yaml or give runtime bundle %q a default gate_commands list", agent.Runtime))
+			}
+		} else if agent.Verify() && len(agent.Checks) == 0 {
+			errs = append(errs, fieldError(settingsPath, "checks.verify",
+				"is required: set it in factory.yaml or give runtime bundle %q a default verify_commands list", agent.Runtime))
 		}
-		if len(agent.GateCommands) == 0 {
-			errs = append(errs, fieldError(settingsPath, "checks.coding.gate",
-				"is required: set it in factory.yaml or give runtime bundle %q a default gate_commands list", agent.Runtime))
-		}
-		if len(verifyCommands) > 0 {
+		if agent.Coding() && len(verifyCommands) > 0 {
 			agent.Checks = append([]string(nil), verifyCommands...)
 		}
+	}
+
+	// Record only the config-repository runtime bundles this workspace actually
+	// references, so adding an unrelated recipe does not change its digest.
+	for _, agent := range workspace.Agents {
+		if bundle, ok, _ := runtimes.lookup(agent.Runtime); ok {
+			if workspace.RuntimeBundles == nil {
+				workspace.RuntimeBundles = make(map[string]RuntimeBundle)
+			}
+			workspace.RuntimeBundles[agent.Runtime] = bundle
+		}
+	}
+	if bundle, ok, _ := runtimes.lookup(settings.Runtime); ok {
+		if workspace.RuntimeBundles == nil {
+			workspace.RuntimeBundles = make(map[string]RuntimeBundle)
+		}
+		workspace.RuntimeBundles[settings.Runtime] = bundle
 	}
 
 	// The squad references agents, so it resolves after them. A workspace

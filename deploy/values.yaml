@@ -467,6 +467,10 @@ control-plane:
     syncInterval: 30s
     workspaces: []
     allowedImageRegistries: []
+    # Current platform harness base: <repository>@sha256:<64 hex>, for example
+    # ghcr.io/agentarchdev/agentarch/harness-base@sha256:<digest>. Recipes must
+    # build from exactly this base; empty refuses any recipe tree.
+    runtimeHarnessBase: ""
     mcpAllowedHosts: []
     policyMaxTimeoutSeconds: 86400
     policyMaxBudgetUSD: 50

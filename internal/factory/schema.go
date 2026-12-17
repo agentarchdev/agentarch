@@ -38,6 +38,14 @@ const (
 // label limits.
 const MaxNameLength = 63
 
+// Defaults for a config-repository runtime bundle. A recipe declares tools and
+// commands but not pod resources, so the platform supplies the same profile
+// and execution caps the shipped coding and verify bundles use.
+const (
+	DefaultRuntimeCodingMaxExecutionSeconds = 2400
+	DefaultRuntimeVerifyMaxExecutionSeconds = 1200
+)
+
 // Catalog is the platform-owned half of the source tree: the runtime bundles
 // and the model catalogue a team's files may reference.
 type Catalog struct {
@@ -191,8 +199,13 @@ type BoardSettings struct {
 // agentFile is the strict on-disk shape of one agent definition. It is
 // unexported so callers cannot construct one that skipped validation.
 type agentFile struct {
-	Agent        string   `yaml:"agent"`
-	Runtime      string   `yaml:"runtime"`
+	Agent   string `yaml:"agent"`
+	Runtime string `yaml:"runtime"`
+	// Kind selects the runner role for a config-repository runtime bundle,
+	// whose single pinned image serves both coding and verification. It must
+	// be "coding" or "verify" for such a bundle and is rejected on a catalogue
+	// bundle whose kind is already fixed.
+	Kind         string   `yaml:"kind"`
 	Model        string   `yaml:"model"`
 	Skills       []string `yaml:"skills"`
 	Instructions string   `yaml:"instructions"`
@@ -243,6 +256,10 @@ type Workspace struct {
 	// RuntimeImages maps a bundle to the image the team pinned for it in
 	// runtime.yaml. A bundle without an entry uses the catalogue's image.
 	RuntimeImages map[string]string
+	// RuntimeBundles are the config-repository runtime bundles this workspace
+	// references (by settings or an agent), resolved from valid recipes and
+	// matching pins. They are recorded in the snapshot.
+	RuntimeBundles map[string]RuntimeBundle
 	// MCPServers are the workspace's declared MCP endpoints from mcp.yaml.
 	MCPServers map[string]MCPServer
 	// Skills are the workspace's skill directories, keyed by skill name.
@@ -263,7 +280,9 @@ type Workspace struct {
 
 // Tree is a fully validated source tree.
 type Tree struct {
-	Catalog    Catalog
+	Catalog Catalog
+	// Runtimes are the config-repository runtime bundles and recipe states.
+	Runtimes   RuntimeCatalog
 	Workspaces []Workspace
 	// Provenance is the checkout the tree was loaded from, when the source is
 	// a git checkout. It is empty for a mounted or copied tree, which is

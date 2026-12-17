@@ -729,6 +729,28 @@ func TestAllowedImageRegistriesAndMCPHosts(t *testing.T) {
 	}
 }
 
+func TestRuntimeHarnessBase(t *testing.T) {
+	t.Setenv("RUNTIME_HARNESS_BASE", "")
+	if got, err := RuntimeHarnessBase(); err != nil || got != "" {
+		t.Fatalf("RuntimeHarnessBase() = %q, %v; want empty", got, err)
+	}
+	base := "ghcr.io/agentarchdev/agentarch/harness-base@sha256:" + strings.Repeat("a", 64)
+	t.Setenv("RUNTIME_HARNESS_BASE", "  "+base+"  ")
+	if got, err := RuntimeHarnessBase(); err != nil || got != base {
+		t.Fatalf("RuntimeHarnessBase() = %q, %v; want %q", got, err, base)
+	}
+	t.Setenv("RUNTIME_HARNESS_BASE", "ghcr.io/agentarchdev/agentarch/harness-base:latest")
+	if got, err := RuntimeHarnessBase(); err != nil || got != "ghcr.io/agentarchdev/agentarch/harness-base:latest" {
+		// Shape enforcement belongs to the factory loader; config only trims
+		// and rejects whitespace.
+		t.Fatalf("RuntimeHarnessBase() = %q, %v", got, err)
+	}
+	t.Setenv("RUNTIME_HARNESS_BASE", "ghcr.io/agentarchdev/agentarch/harness-base@sha256:"+strings.Repeat("a", 64)+" extra")
+	if _, err := RuntimeHarnessBase(); err == nil {
+		t.Fatal("RuntimeHarnessBase() with whitespace inside: want an error")
+	}
+}
+
 func TestPolicyCeilings(t *testing.T) {
 	t.Setenv("POLICY_MAX_TIMEOUT_SECONDS", "")
 	t.Setenv("POLICY_MAX_BUDGET_USD", "")

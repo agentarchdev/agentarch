@@ -42,7 +42,7 @@ func validateRuntimeCompute(file string, compute *Compute) []error {
 }
 
 // validateRuntimeImages checks every team-pinned image.
-func validateRuntimeImages(file string, images map[string]string, catalog Catalog, allowed []string) []error {
+func validateRuntimeImages(file string, images map[string]string, catalog Catalog, runtimes RuntimeCatalog, allowed []string) []error {
 	names := make([]string, 0, len(images))
 	for name := range images {
 		names = append(names, name)
@@ -54,8 +54,18 @@ func validateRuntimeImages(file string, images map[string]string, catalog Catalo
 		field := "images." + name
 		bundle, known := catalog.Bundles[name]
 		if !known {
-			errs = append(errs, fieldError(file, field,
-				"unknown runtime bundle %q: bundles are defined in catalog.yaml", name))
+			if _, runtimeFound, reason := runtimes.lookup(name); runtimeFound || reason != "" {
+				if reason != "" {
+					errs = append(errs, fieldError(file, field,
+						"runtime bundle %q is not selectable: %s", name, reason))
+				} else {
+					errs = append(errs, fieldError(file, field,
+						"runtime bundle %q is provided by a runtime recipe; its image is fixed by runtimes/pins/%s.yaml and cannot be overridden in runtime.yaml", name, name))
+				}
+			} else {
+				errs = append(errs, fieldError(file, field,
+					"unknown runtime bundle %q: bundles are defined in catalog.yaml", name))
+			}
 		}
 		errs = append(errs, validateTeamImage(file, field, images[name], allowed)...)
 		// A coding image is the platform's harness, not a team's runner. A

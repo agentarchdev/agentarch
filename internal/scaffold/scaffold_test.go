@@ -198,6 +198,138 @@ func TestWriteAllowsAGitDirectory(t *testing.T) {
 	}
 }
 
+func TestShippedGoHelmRecipeMatchesTemplate(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repository root: %v", err)
+	}
+	plan, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", Runtime: "go-helm"})
+	if err != nil {
+		t.Fatalf("Render() unexpected error: %v", err)
+	}
+	var rendered string
+	for _, file := range plan.Files {
+		if file.Path == "runtimes/go-helm.yaml" {
+			rendered = string(file.Data)
+		}
+	}
+	if rendered == "" {
+		t.Fatal("rendered tree is missing runtimes/go-helm.yaml")
+	}
+	disk, err := os.ReadFile(filepath.Join(root, "runtimes", "recipes", "go-helm.yaml"))
+	if err != nil {
+		t.Fatalf("read shipped recipe: %v", err)
+	}
+	if rendered != string(disk) {
+		t.Fatal("runtimes/recipes/go-helm.yaml differs from the scaffold template; keep them in sync")
+	}
+}
+
+func TestRenderRuntimeRecipeAndPinBindsBothAgents(t *testing.T) {
+	image := "ghcr.io/agentarchdev/agentarch/runtimes/rust-tools@sha256:" + strings.Repeat("a", 64)
+	plan, err := Render(Options{
+		Dir:          t.TempDir(),
+		Workspace:    "team-alpha",
+		Runtime:      "rust-tools",
+		RuntimeImage: image,
+	})
+	if err != nil {
+		t.Fatalf("Render() unexpected error: %v", err)
+	}
+	files := map[string]string{}
+	for _, file := range plan.Files {
+		files[file.Path] = string(file.Data)
+	}
+	recipe := files["runtimes/rust-tools.yaml"]
+	for _, want := range []string{"name: rust-tools", "base: " + DefaultHarnessBase, "make test", "egress_hosts: []"} {
+		if !strings.Contains(recipe, want) {
+			t.Fatalf("recipe = %q, want %q", recipe, want)
+		}
+	}
+	pin := files["runtimes/pins/rust-tools.yaml"]
+	for _, want := range []string{
+		"runtime: rust-tools",
+		"recipe: runtimes/rust-tools.yaml",
+		"recipe_digest: " + factory.RecipeDigest([]byte(recipe)),
+		"base: " + DefaultHarnessBase,
+		"image: " + image,
+		"signature: unsigned",
+	} {
+		if !strings.Contains(pin, want) {
+			t.Fatalf("pin = %q, want %q", pin, want)
+		}
+	}
+	if got := files["team-alpha/factory.yaml"]; !strings.Contains(got, "runtime: rust-tools\n") {
+		t.Fatalf("factory.yaml = %q, want runtime selection", got)
+	}
+	impl := files["team-alpha/agents/implementation.yaml"]
+	if !strings.Contains(impl, "runtime: rust-tools\nkind: coding\n") {
+		t.Fatalf("implementation agent = %q", impl)
+	}
+	verifier := files["team-alpha/agents/verifier.yaml"]
+	if !strings.Contains(verifier, "runtime: rust-tools\nkind: verify\n") {
+		t.Fatalf("verifier agent = %q", verifier)
+	}
+	if err := Validate(plan.Files, factory.LoadOptions{AllowedRegistries: []string{"ghcr.io"}}); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	joined := strings.Join(plan.Replacements, "\n")
+	if !strings.Contains(joined, "runtime recipe") || !strings.Contains(joined, "runtime pin") {
+		t.Fatalf("replacements = %q, want runtime guidance", joined)
+	}
+	if len(plan.NextSteps) == 0 || !strings.Contains(strings.Join(plan.NextSteps, "\n"), "validate-recipe") {
+		t.Fatalf("next steps = %v, want recipe validation guidance", plan.NextSteps)
+	}
+}
+
+func TestRenderRuntimeRecipeWithoutPinLeavesCatalogueBinding(t *testing.T) {
+	plan, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", Runtime: "go-helm"})
+	if err != nil {
+		t.Fatalf("Render() unexpected error: %v", err)
+	}
+	files := map[string]string{}
+	for _, file := range plan.Files {
+		files[file.Path] = string(file.Data)
+	}
+	if _, ok := files["runtimes/pins/go-helm.yaml"]; ok {
+		t.Fatal("recipe-only render must not emit a pin")
+	}
+	if !strings.Contains(files["ws/factory.yaml"], "runtime: coding\n") {
+		t.Fatalf("factory.yaml = %q, want catalogue runtime until a pin exists", files["ws/factory.yaml"])
+	}
+	if strings.Contains(files["ws/agents/implementation.yaml"], "kind:") {
+		t.Fatalf("implementation agent = %q, should not declare a config runtime kind without a pin", files["ws/agents/implementation.yaml"])
+	}
+	if err := Validate(plan.Files, factory.LoadOptions{}); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	joined := strings.Join(plan.Replacements, "\n")
+	if !strings.Contains(joined, "not selected until a matching pin exists") {
+		t.Fatalf("replacements = %q, want pin-needed guidance", joined)
+	}
+}
+
+func TestRenderRuntimeRejectsInvalidImageOrName(t *testing.T) {
+	if _, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", RuntimeImage: "ghcr.io/x/y@sha256:" + strings.Repeat("a", 64)}); err == nil {
+		t.Fatal("Render() = nil, want runtime image without runtime rejected")
+	}
+	if _, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", Runtime: "../escape"}); err == nil {
+		t.Fatal("Render() = nil, want invalid runtime name rejected")
+	}
+	plan, err := Render(Options{
+		Dir:          t.TempDir(),
+		Workspace:    "ws",
+		Runtime:      "tools",
+		RuntimeImage: "ghcr.io/agentarchdev/agentarch/runtimes/tools:latest",
+	})
+	if err != nil {
+		t.Fatalf("Render() unexpected error: %v", err)
+	}
+	if err := Validate(plan.Files, factory.LoadOptions{AllowedRegistries: []string{"ghcr.io"}}); err == nil {
+		t.Fatal("Validate() = nil, want mutable runtime image pin rejected")
+	}
+}
+
 func templateCatalog(t *testing.T) string {
 	t.Helper()
 	data, err := templates.ReadFile("templates/catalog.yaml")

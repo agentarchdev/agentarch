@@ -90,7 +90,7 @@ func TestUnknownBundleKindIsRejected(t *testing.T) {
 func TestResolveAgentCarriesCodingBounds(t *testing.T) {
 	catalog := codingCatalog(codingBundle())
 	agent, errs := resolveAgent("agents/coder.yaml", agentFile{Agent: "coder", Instructions: "do the card"},
-		Settings{Runtime: "coding", Model: "deepseek-flash"}, catalog, "ws-1", nil, nil)
+		Settings{Runtime: "coding", Model: "deepseek-flash"}, catalog, RuntimeCatalog{}, "ws-1", nil, nil)
 	if len(errs) != 0 {
 		t.Fatalf("resolveAgent() unexpected errors: %v", errs)
 	}

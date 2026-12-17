@@ -64,8 +64,11 @@ const (
 	envTargetBaseCommit = "AGENTARCH_TARGET_BASE_COMMIT"
 	envVerifyChecks     = "AGENTARCH_VERIFY_COMMANDS"
 	envGateCommands     = "AGENTARCH_GATE_COMMANDS"
-	envBranch           = "AGENTARCH_BRANCH"
-	envFeedback         = "AGENTARCH_FEEDBACK"
+	// envRunnerRole selects the wrapper the generic harness base dispatcher
+	// runs: "coding" or "verify". One runtime image serves both roles.
+	envRunnerRole = "AGENTARCH_RUNNER_ROLE"
+	envBranch     = "AGENTARCH_BRANCH"
+	envFeedback   = "AGENTARCH_FEEDBACK"
 	// envHome points $HOME at a writable emptyDir. The root filesystem is
 	// read-only, so a harness that writes under the home directory needs one.
 	envHome = "HOME"
@@ -161,6 +164,7 @@ var (
 		envTargetBaseCommit: true,
 		envVerifyChecks:     true,
 		envGateCommands:     true,
+		envRunnerRole:       true,
 		envBranch:           true,
 		envFeedback:         true,
 		envHTTPProxy:        true,
@@ -662,6 +666,7 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 	}
 	if req.Kind == "coding" || req.Kind == "verify" {
 		env = append(env,
+			map[string]any{"name": envRunnerRole, "value": req.Kind},
 			map[string]any{"name": envRunID, "value": req.RunID},
 			map[string]any{"name": envWorkspace, "value": req.Attributes.WorkspaceID},
 			map[string]any{"name": envAgent, "value": req.Attributes.Agent},

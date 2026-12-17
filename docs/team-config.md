@@ -2,8 +2,10 @@
 
 A team owns the agents its workspace runs: their instructions, model choice,
 skills, and the optional board mapping, run policy, runtime image and MCP
-servers. The platform owns the runtime images it ships, the model catalogue,
-the credentials, and the store that versions a workspace's configuration. Teams
+servers. A configuration repository may also declare runtime recipes and pins
+under `runtimes/`; the platform builds them from its generic harness base. The
+platform owns the harness base it publishes, the model catalogue, the
+credentials, and the store that versions a workspace's configuration. Teams
 write YAML in the company's configuration repository; the platform publishes
 it as an immutable snapshot, and every run records which snapshot it used.
 
@@ -42,7 +44,8 @@ never enter the repository. The platform's own release is not a team artifact.
 | Item | Today |
 | --- | --- |
 | Agent and instructions | Yes; `instructions` is required and capped at 64 KiB |
-| Runtime | A bundle name from `factory/catalog.yaml`; the image is the bundle's, or the workspace's `runtime.yaml` override |
+| Runtime | A bundle name from `factory/catalog.yaml`, or a config-repository runtime recipe name under `runtimes/` once its pin activates it; the image is the bundle's, the pin's, or for a catalogue bundle the workspace's `runtime.yaml` override |
+| Runtime recipe and pin | Yes; `runtimes/<name>.yaml` builds from the pinned platform harness base and serves coding and verification; `runtimes/pins/<name>.yaml` activates one digest-pinned image; see [Runtime recipes and the platform harness base](runtimes.md) |
 | Model | A name from the catalogue and the bundle's allowed list |
 | Skills | Names the bundle ships, plus optional workspace skill content under `skills/` |
 | Workspace defaults | `runtime` and `model` for its agents |
@@ -60,8 +63,9 @@ never enter the repository. The platform's own release is not a team artifact.
 | Workflows | No; the run and card workflows are platform code |
 
 All the optional shapes ship: `board:`, `policy:`, `runtime.yaml`, `mcp.yaml`,
-`skills/`, `squad.yaml`, `members.yaml`, and `lessons/`. A tree that uses none
-keeps the behaviour it had before they existed. Per-team policy is enforced:
+`skills/`, `squad.yaml`, `members.yaml`, `lessons/`, and `runtimes/`. A tree
+that uses none keeps the behaviour it had before they existed, and existing
+catalogue bundles keep working unchanged. Per-team policy is enforced:
 create computes the effective timeout and budget, refuses an over-cap request
 with `422`, and the workflow waits for an approval decision when the workspace
 requires one. A `max_seconds` or `max` must be paired with its
@@ -80,8 +84,11 @@ allow-list both fail closed: an empty `ALLOWED_IMAGE_REGISTRIES` refuses every
 The source tree is:
 
 ```text
-factory/
+<config-repo>/                    source root (the platform repository uses factory/)
 ├── catalog.yaml                  platform-owned: runtime bundles, model catalogue
+├── runtimes/                     optional config-repository runtimes
+│   ├── <name>.yaml               runtime recipe built from the harness base
+│   └── pins/<name>.yaml          platform-built pin that activates the recipe
 └── <workspace>/                  workspace slug; the folder name is the workspace id
     ├── factory.yaml              team defaults, optional board: and policy:
     ├── runtime.yaml              optional: digest-pinned images and compute mode
@@ -236,7 +243,8 @@ or, from this platform repository, `go run ./cmd/factoryctl validate --source
 /path/to/config-repo`. `make factory-validate` validates both the shipped
 `factory/` tree and the starter (`go run ./cmd/factoryctl validate --source
 examples --catalog factory/catalog.yaml`); a valid starter prints `factory: 1
-workspace and 2 agents valid`.
+workspace and 2 agents valid`. `make recipe-validate` validates the shipped
+Go/Helm runtime recipe against `runtimes/harness-base.yaml`.
 
 ### Scaffold with `factoryctl init`
 
@@ -249,11 +257,21 @@ The command uses the starter workspace and platform catalogue embedded in the
 checkout of this repository. By default `catalog.yaml` is the catalogue shipped
 with the CLI version. Pass `--catalog <path>` to copy a supplied platform
 catalogue verbatim, for example the `factory/catalog.yaml` from the platform
-release you are installing. The generated tree is:
+release you are installing. `--runtime <name>` also writes
+`runtimes/<name>.yaml` (`go-helm` uses the built-in Go/Helm recipe, any other
+name a generic starter); adding
+`--runtime-image ghcr.io/...@sha256:<64 hex>` writes the matching
+`runtimes/pins/<name>.yaml` and binds the workspace and both agents to it with
+`kind: coding` and `kind: verify`. A recipe without `--runtime-image` is not
+selectable until a pin exists. `--harness-base` (or `RUNTIME_HARNESS_BASE`)
+sets the base written into the recipe. The generated tree is:
 
 ```text
 <dir>/
 ├── catalog.yaml                     platform-owned catalogue copied verbatim
+├── runtimes/                        optional: --runtime recipe and --runtime-image pin
+│   ├── <name>.yaml                  runtime recipe
+│   └── pins/<name>.yaml             matching pin (only with --runtime-image)
 ├── <workspace-id>/                  seeded from examples/workspace/
 │   ├── factory.yaml                 defaults, placeholder board mapping, policy
 │   ├── squad.yaml                   routing and placeholder approver
@@ -282,7 +300,11 @@ cover every placeholder:
 - instructions: the placeholder text in both agent files;
 - CODEOWNERS: the `@replace-with-team` and `@platform-team` handles;
 - validation workflow: pin `--validator-ref` to a platform release commit and
-  keep `--validator-image` on the digest that release publishes.
+  keep `--validator-image` on the digest that release publishes;
+- config runtime (when `--runtime` is used): edit `runtimes/<name>.yaml`
+  setup commands, defaults and egress metadata. Without `--runtime-image` the
+  runtime is not selected until a matching pin exists; with it, confirm the pin
+  image is the platform-built digest.
 
 `factoryctl init` refuses an existing non-empty directory or any existing
 generated file unless `--force` is passed; unrelated files are preserved.
@@ -408,16 +430,18 @@ checks:
 ```
 
 - `checks.coding.gate` is the coding agent's gate. When omitted, a coding
-  bundle's optional catalogue `gate_commands` supplies the default. The shipped
-  Go bundle declares `go build ./...` and `make verify` (with an inline shell
-  step for AgentArch's baked chart archives, scoped to the AgentArch
-  repository); other repositories can override the list here or through their
-  own platform catalogue. A coding workspace with neither a workspace gate nor
-  a catalogue default is refused at publish naming `checks.coding.gate`; the
-  wrapper never invents a gate.
-- `checks.verify` overrides the verify bundle's catalogue `checks` for all
-  verify agents in the workspace. When omitted, verification uses the first
-  verify bundle's `checks`. A verify agent always has a non-empty list.
+  bundle's optional catalogue `gate_commands`, or a config runtime recipe's
+  `defaults.gate_commands`, supplies the default. The shipped Go bundle
+  declares `go build ./...` and `make verify` (with an inline shell step for
+  AgentArch's baked chart archives, scoped to the AgentArch repository); other
+  repositories can override the list here or through their own platform
+  catalogue or runtime recipe. A coding workspace with neither a workspace gate
+  nor a bundle/recipe default is refused at publish naming `checks.coding.gate`;
+  the wrapper never invents a gate.
+- `checks.verify` overrides the verify bundle's catalogue `checks`, or a config
+  runtime recipe's `defaults.verify_commands`, for all verify agents in the
+  workspace. When omitted, verification uses the verify bundle's `checks` or the
+  recipe default. A verify agent always has a non-empty list.
 - A declared `checks.coding` must carry a non-empty `gate`; a declared
   `checks.verify` must be non-empty. Every command must be non-blank, at most
   4,096 characters, and each list holds at most 32 entries. An empty list, a
@@ -433,8 +457,9 @@ checks:
   coding agent's task file.
 - A catalogue `gate_commands` entry is accepted only on a `kind: coding` bundle
   and is optional there; `checks` remains required only on `kind: verify` and
-  rejected elsewhere. The verify runner reads workspace overrides through the
-  injected environment, so changing `checks.verify` does not require a new
+  rejected elsewhere. A config runtime recipe's `defaults` have the same
+  meaning for both roles. The verify runner reads workspace overrides through
+  the injected environment, so changing `checks.verify` does not require a new
   verify image.
 
 The board mapping is pinned into the workflow input at create, so a merge
@@ -443,6 +468,70 @@ workspace's credentials from the Secret `agentarch-board-<workspace_id>` at
 handoff time. A run created before the mapping was pinned falls back to the
 ConfigMap of the same name for one release; the ConfigMap is not the primary
 mapping for a current run.
+
+### Runtime recipes and pins (`runtimes/`)
+
+A configuration repository may define its own runtime instead of choosing a
+catalogue bundle. A recipe at `runtimes/<name>.yaml` installs languages and
+tools on top of the platform's generic harness base; a pin at
+`runtimes/pins/<name>.yaml` activates it with one digest-pinned image that
+serves both coding and verification.
+
+```yaml
+# runtimes/workbench.yaml
+name: workbench
+base: ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 hex>
+setup:
+  - apt-get update && apt-get install -y --no-install-recommends make
+env: {}
+defaults:
+  gate_commands:
+    - make test
+  verify_commands:
+    - make test
+egress_hosts:
+  - deb.debian.org
+platforms:
+  - linux/amd64
+  - linux/arm64
+```
+
+An agent selects it by name and declares its runner role with `kind`:
+
+```yaml
+# <workspace>/agents/implementation.yaml
+agent: implementation
+runtime: workbench
+kind: coding
+instructions: |
+  ...
+```
+
+Rules enforced by the loader (full schema and lifecycle in
+[Runtime recipes and the platform harness base](runtimes.md)):
+
+- strict YAML with unknown fields rejected, at most 32 KiB; `base` must be
+  digest-pinned and equal the platform's current harness base
+  (`RUNTIME_HARNESS_BASE`); setup and env have bounded sizes and may not carry
+  secret-like literals;
+- a recipe is selectable only while a pin matches its exact bytes digest,
+  base, platforms and name, and the pin image is digest-pinned from a registry
+  in `ALLOWED_IMAGE_REGISTRIES`; a missing, stale or disallowed pin makes the
+  runtime unavailable with a named reason and never falls back to a catalogue
+  image;
+- `kind: coding` or `kind: verify` is required on an agent that uses a config
+  runtime and rejected on a catalogue bundle; both roles use the same pinned
+  image via the dispatcher;
+- recipe env is injected, recipe defaults fill absent `checks:`, and workspace
+  `checks:` still overrides. A config runtime has no default model or skills of
+  its own: name a catalogue model and use workspace skills;
+- `runtime.yaml` cannot override a config runtime's pinned image;
+- recipe names may not conflict with a catalogue bundle name. Existing
+  catalogue bundles and trees without `runtimes/` keep working unchanged.
+
+The first built-in recipe is `runtimes/recipes/go-helm.yaml` (scaffolded with
+`factoryctl init --runtime go-helm`). Its base digest is a placeholder until
+the platform publishes the generic harness base and pins its digest.
 
 ### Runtime image and compute (`runtime.yaml`)
 
@@ -462,7 +551,8 @@ SandboxTemplate's `command` and `args` for a team image, so the image's
 runner. The bundle still supplies the model allowance, environment entries and
 skill contract; `runtime.yaml` changes only the image. For a coding or verify
 bundle the team pin may repeat the catalogue's digest but may not diverge from
-it.
+it. A config runtime under `runtimes/` is different: its image comes only from
+its pin, so `runtime.yaml` naming that runtime is refused.
 
 A tag is rejected because a moving tag would make the snapshot's digest lie
 about what runs. An unknown bundle and a registry outside the allow-list are
@@ -660,7 +750,8 @@ Rules:
 The catalogue is platform-owned. A team file may name what appears there and
 nothing else; credentials and the model allowance stay with the platform, and
 a `runtime.yaml` image override is checked against the platform's registry
-allow-list.
+allow-list. A config runtime recipe may not reuse a catalogue bundle name; it
+is a separate bundle resolved from `runtimes/` and its pin.
 
 ```yaml
 # factory/catalog.yaml
@@ -731,12 +822,18 @@ factory/ws-acceptance/agents/agent-acceptance.yaml: field "runtime": unknown run
 ```
 
 The same loader applies the platform limits when a tree is published:
-`allowed-registries`, `mcp-hosts`, `policy-max-timeout-seconds` and
-`policy-max-budget-usd` default from `ALLOWED_IMAGE_REGISTRIES`,
-`MCP_ALLOWED_HOSTS`, `POLICY_MAX_TIMEOUT_SECONDS` and `POLICY_MAX_BUDGET_USD`.
-CI runs with its own defaults, so it reports the same findings unless the
-deployment narrows an allow-list or lowers a ceiling; those limits always apply
-at publish.
+`allowed-registries`, `harness-base`, `mcp-hosts`,
+`policy-max-timeout-seconds` and `policy-max-budget-usd` default from
+`ALLOWED_IMAGE_REGISTRIES`, `RUNTIME_HARNESS_BASE`, `MCP_ALLOWED_HOSTS`,
+`POLICY_MAX_TIMEOUT_SECONDS` and `POLICY_MAX_BUDGET_USD`. `harness-base` is
+required whenever the tree has `runtimes/` recipes: without the current base
+digest a recipe cannot be validated and fails closed. CI runs with its own
+defaults, so it reports the same findings unless the deployment narrows an
+allow-list or lowers a ceiling; those limits always apply at publish.
+
+To validate one recipe on its own, use `factoryctl validate-recipe` (and
+`make recipe-validate` in the platform repository); see
+[Runtime recipes and the platform harness base](runtimes.md).
 
 ### In the configuration repository
 
@@ -856,6 +953,7 @@ ghcr.io/agentarchdev/agentarch/factoryctl
 - `:0.1.0`, `:0.1.1`, `:0.2.0`, `:0.3.0`, `:0.3.1`, `:0.4.0`, ...: one tag per `v*` release tag.
 - `0.4.0` includes `/factoryctl` with `init` and `board-init`, and `/migrate` with migrations `0001` through `0004` (`0004_runs_store.sql` adds the durable run/key store tables; migrations are unchanged since `df13140`).
 - `0.3.1` remains valid for `validate` and `/migrate` but predates `init` and `board-init`.
+- Runtime recipe support (`runtimes/`, `validate-recipe`, `--harness-base`, `init --runtime`) is in the source tree and ships in the next `factoryctl` release after `0.4.0`; the pinned `0.4.0` image predates it. Validate a tree containing recipes with a release that supports them or the workflow's `validator-image: source` fallback.
 - `:latest`: the newest release; `linux/amd64` and `linux/arm64`.
 
 Each release records the manifest digest in its GitHub release notes. Resolve
@@ -890,7 +988,9 @@ uses, so review and publish agree.
 | `--source` | Path to the tree inside the container. | `factory`, relative to `/`; always pass it. |
 | `--policy-max-timeout-seconds` | Ceiling on a workspace's `policy.timeout.max_seconds`. An integer. | `POLICY_MAX_TIMEOUT_SECONDS` in the image (unset), then the loader default, 86400. |
 | `--policy-max-budget-usd` | Ceiling on a workspace's `policy.budget_usd.max`. A number. | `POLICY_MAX_BUDGET_USD` in the image (unset), then the loader default, 50. |
-| `--allowed-registries` | Comma-separated registries a `runtime.yaml` image may come from. `docker.io` is the registry for a reference with no host. | `ALLOWED_IMAGE_REGISTRIES` in the image (unset), an empty list: no team image is allowed. |
+| `--allowed-registries` | Comma-separated registries a `runtime.yaml` image or runtime pin image may come from. `docker.io` is the registry for a reference with no host. | `ALLOWED_IMAGE_REGISTRIES` in the image (unset), an empty list: no team or pinned image is allowed. |
+| `--harness-base` | Current platform harness base reference `<repository>@sha256:<64 hex>` that every `runtimes/<name>.yaml` recipe must build from. | `RUNTIME_HARNESS_BASE` in the process; if unset, a tree with recipes fails closed. |
+| `--harness-base-manifest` | Path to the platform's `runtimes/harness-base.yaml`, used when `--harness-base` and `RUNTIME_HARNESS_BASE` are empty. | No manifest: the base comes from the flag or environment. |
 | `--mcp-hosts` | Comma-separated MCP endpoint hosts an `mcp.yaml` may name. | `MCP_ALLOWED_HOSTS` in the image (unset), an empty list: no host is allowed. |
 
 The two allow-lists fail closed: an empty list refuses the definition rather
@@ -938,7 +1038,9 @@ docker run --rm --network none \
 
 The reusable workflow's inputs map to the flags above:
 `policy-max-timeout-seconds`, `policy-max-budget-usd`, `allowed-registries`,
-and `mcp-hosts`; leave one unset to use the loader default. To run an
+`runtime-harness-base`, and `mcp-hosts`; leave one unset to use the loader
+default (or, for `runtime-harness-base`, to fail closed only when a tree
+contains `runtimes/`). To run an
 unreleased commit of the platform instead of a published image, set
 `validator-image: source`; the workflow checks out `validator-repository` at
 `validator-ref` and runs `go run ./cmd/factoryctl` (needs Go and the module
@@ -1145,6 +1247,9 @@ the version it started with.
 | Path | Owner |
 | --- | --- |
 | `factory/<workspace>/**` (including `runtime.yaml`, `mcp.yaml`, `skills/`, `squad.yaml`, `members.yaml`, `lessons/`) | the workspace's team |
+| `runtimes/<name>.yaml` (recipe) | the requesting team, with platform review and build |
+| `runtimes/pins/<name>.yaml` (pin) | platform, opened by the runtime builder as a reviewed pull request |
+| `runtimes/harness-base.yaml` and `runtimes/harness-base/` (platform repository) | platform |
 | `factory/catalog.yaml` | platform |
 | `.github/workflows/factory-validate.yml` | platform |
 | `deploy/` runtime images, model allowance, credentials | platform |
@@ -1166,8 +1271,10 @@ with the real teams):
 
 A company's configuration repository keeps the same shape: one folder per
 workspace, CODEOWNERS naming the owning team for each folder, and the platform
-as reviewer for the catalogue. Credentials are never in the tree: the board
-token, MCP tokens and provider keys are Kubernetes Secrets.
+as reviewer for the catalogue and for runtime pins. Recipe files under
+`runtimes/` are reviewed configuration, and a pin's `image` digest is written
+by the platform builder, never hand-picked by a team. Credentials are never in
+the tree: the board token, MCP tokens and provider keys are Kubernetes Secrets.
 
 A team's change to an already-enabled `factory/<workspace>/` needs no platform
 file change. Adding a new workspace does: its folder alone publishes nothing,

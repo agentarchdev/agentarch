@@ -68,6 +68,11 @@ on:
         required: false
         type: string
         default: ''
+      runtime-harness-base:
+        description: Current platform harness base reference <repository>@sha256:<64 hex> required to validate a tree with runtimes/ recipes. Omit when the tree has no recipes. Requires a validator image that supports --harness-base.
+        required: false
+        type: string
+        default: ''
       mcp-hosts:
         description: Comma-separated MCP endpoint host allow-list. Omit to allow none, as the platform does.
         required: false
@@ -97,6 +102,7 @@ jobs:
           POLICY_MAX_TIMEOUT_SECONDS: ${{ inputs.policy-max-timeout-seconds }}
           POLICY_MAX_BUDGET_USD: ${{ inputs.policy-max-budget-usd }}
           ALLOWED_REGISTRIES: ${{ inputs.allowed-registries }}
+          RUNTIME_HARNESS_BASE: ${{ inputs.runtime-harness-base }}
           MCP_HOSTS: ${{ inputs.mcp-hosts }}
         run: |
           set -euo pipefail
@@ -109,6 +115,9 @@ jobs:
           fi
           if [ -n "${ALLOWED_REGISTRIES}" ]; then
             args+=("--allowed-registries=${ALLOWED_REGISTRIES}")
+          fi
+          if [ -n "${RUNTIME_HARNESS_BASE}" ]; then
+            args+=("--harness-base=${RUNTIME_HARNESS_BASE}")
           fi
           if [ -n "${MCP_HOSTS}" ]; then
             args+=("--mcp-hosts=${MCP_HOSTS}")
@@ -145,6 +154,7 @@ jobs:
           POLICY_MAX_TIMEOUT_SECONDS: ${{ inputs.policy-max-timeout-seconds }}
           POLICY_MAX_BUDGET_USD: ${{ inputs.policy-max-budget-usd }}
           ALLOWED_REGISTRIES: ${{ inputs.allowed-registries }}
+          RUNTIME_HARNESS_BASE: ${{ inputs.runtime-harness-base }}
           MCP_HOSTS: ${{ inputs.mcp-hosts }}
         run: |
           set -euo pipefail
@@ -157,6 +167,9 @@ jobs:
           fi
           if [ -n "${ALLOWED_REGISTRIES}" ]; then
             args+=("--allowed-registries=${ALLOWED_REGISTRIES}")
+          fi
+          if [ -n "${RUNTIME_HARNESS_BASE}" ]; then
+            args+=("--harness-base=${RUNTIME_HARNESS_BASE}")
           fi
           if [ -n "${MCP_HOSTS}" ]; then
             args+=("--mcp-hosts=${MCP_HOSTS}")

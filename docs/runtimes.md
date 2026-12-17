@@ -1,0 +1,349 @@
+# Runtime recipes and the platform harness base
+
+A runtime is the image a coding or verification run executes. Instead of one
+image per language or one image per role, a configuration repository declares a
+**runtime recipe** and the platform builds it on top of one **platform harness
+base**. The resulting image serves both coding and verification: the adapter
+sets the runner role, and the dispatcher entrypoint starts the matching wrapper.
+The workspace's `checks:` (or the recipe's defaults) supplies the language
+commands, so there is no per-language runtime matrix.
+
+This document covers the recipe schema, the harness base, egress metadata, the
+build and pin lifecycle, and local validation. Team configuration authoring is
+in [Team-owned agent configuration](team-config.md).
+
+## The platform harness base
+
+The generic base is defined in `runtimes/harness-base/Dockerfile` and published
+by `.github/workflows/harness-base-image.yml` as
+`ghcr.io/agentarchdev/agentarch/harness-base`. It is the only image a recipe may
+build from.
+
+What it carries:
+
+- both wrappers (`agentarch-harness` for coding, `agentarch-verify` for
+  verification) and the `agentarch-dispatcher` entrypoint;
+- `opencode`, `git`, `curl`, `jq`, `bash`, `ca-certificates`, `gzip`, `tar` and
+  `xz-utils`;
+- the non-root/read-only sandbox contract: `USER 65534:65534`,
+  `HOME=/home/agent` backed by the pod's writable `emptyDir`, no baked
+  repository caches and no baked chart archives.
+
+What it deliberately does **not** carry: Go, Helm, Python, Node, language
+toolchains, or project caches. A recipe installs whatever a workspace needs at
+image build time.
+
+The dispatcher reads `AGENTARCH_RUNNER_ROLE`. The adapter injects `coding` for a
+coding run and `verify` for a verification run, and the dispatcher execs
+`/usr/local/bin/agentarch-harness` or `/usr/local/bin/agentarch-verify`
+respectively. A missing or unknown role exits non-zero instead of guessing;
+running the wrong wrapper would either edit a checkout during verification or
+verify during coding. A bundle or runtime recipe cannot set the role: the
+adapter owns that variable and drops any bundle attempt to shadow it.
+
+### Base pin and current placeholder
+
+The platform's current base is pinned in `runtimes/harness-base.yaml` at the
+platform repository root:
+
+```yaml
+repository: ghcr.io/agentarchdev/agentarch/harness-base
+digest: sha256:<64 hex characters>
+version: 0.1.0
+platforms:
+  - linux/amd64
+  - linux/arm64
+published_commit: <commit>
+```
+
+The validator compares a recipe's `base` field against this exact
+`repository@digest`. In this change the image is **not yet published**; the
+manifest and the first recipe carry an all-zero placeholder digest until the
+orchestrator publishes the base with `harness-base-image.yml`, records the
+published digest and commit in `runtimes/harness-base.yaml`, updates
+`runtimes/recipes/go-helm.yaml`, and sets `RUNTIME_HARNESS_BASE` (chart key
+`control-plane.factory.runtimeHarnessBase`) to the same reference. Validation
+still enforces exact equality at every step, so a placeholder cannot silently
+match a different digest.
+
+Build the base locally from the repository root:
+
+```sh
+docker build -f runtimes/harness-base/Dockerfile -t agentarch-harness-base:local .
+```
+
+Publishing is a release action: tag `harness-base-v<version>` or run
+`harness-base-image.yml` with `workflow_dispatch`. The workflow pushes a
+`linux/amd64,linux/arm64` index, records provenance and an SBOM, refuses a
+single-arch result, prints the digest, and signs it with cosign when its OIDC
+identity can. **Pin the digest, never a tag**; a tag is mutable.
+
+## Configuration repository layout
+
+A configuration repository holds recipes and pins next to its workspaces:
+
+```text
+<config-repo>/
+├── catalog.yaml                 platform-owned catalogue bundles and models
+├── runtimes/
+│   ├── <name>.yaml              runtime recipe
+│   └── pins/
+│       └── <name>.yaml          platform-built pin that activates the recipe
+└── <workspace>/                 workspace folder (factory.yaml, agents/, ...)
+```
+
+`runtimes/` is not a workspace folder. A recipe name that matches a catalogue
+bundle name is rejected, so a config runtime can never accidentally shadow an
+existing catalogue bundle. A tree with no `runtimes/` directory loads exactly
+as before, and existing catalogue bundles keep working unchanged.
+
+## Recipe schema
+
+Every recipe is strict YAML: an unknown key is an error naming the file and the
+field. The file is capped at 32 KiB.
+
+```yaml
+name: workbench                    # must match runtimes/<name>.yaml
+base: ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 hex>
+setup:                             # ordered build-time shell commands
+  - apt-get update && apt-get install -y --no-install-recommends make
+  - rm -rf /var/lib/apt/lists/*
+env:                               # environment injected into every run pod
+  TOOL_HOME: /opt/tools
+defaults:                          # optional, inherited by workspaces
+  gate_commands:
+    - make test
+  verify_commands:
+    - make test
+egress_hosts:                      # optional metadata, not enforced
+  - deb.debian.org
+platforms:                         # optional; default amd64 + arm64
+  - linux/amd64
+  - linux/arm64
+```
+
+| Field | Rules |
+| --- | --- |
+| `name` | Required; lowercase letters, digits, dot, underscore or dash; must equal the file stem. |
+| `base` | Required; digest-pinned reference to the platform harness base repository, and its digest must equal the current `RUNTIME_HARNESS_BASE` / `runtimes/harness-base.yaml` digest. A tag, another repository, another digest, or an unconfigured platform base is rejected. |
+| `setup` | Ordered command list; at most 64 entries, each at most 4,096 bytes and non-blank. Commands run during the image build; they are not run per pod. |
+| `env` | Map of at most 64 entries; names match `[A-Za-z_][A-Za-z0-9_]*`, at most 128 bytes; values at most 4,096 bytes. Injected into the run pod. Names reserved by the adapter (`AGENTARCH_*`, `OPENAI_*`, `GIT_TOKEN`, `HOME`, proxy variables) are rejected. |
+| `defaults.gate_commands` | Optional coding gate commands; each list entry follows the same non-blank, 4,096-byte, 32-entry bounds as workspace `checks:`. |
+| `defaults.verify_commands` | Optional verification/acceptance commands, same bounds. |
+| `egress_hosts` | Optional metadata; at most 64 bare lowercase hostnames, each at most 253 bytes, no scheme, path, port or duplicates. |
+| `platforms` | Optional; only `linux/amd64` and `linux/arm64` are supported, `linux/amd64` is required, duplicates are rejected. Empty means both. |
+
+A recipe cannot declare another base image, `USER`, `ENTRYPOINT`, `CMD`,
+privileged mode, mounts, secrets or extra build context. Those belong to the
+platform base and the builder. Secret-like literals (API keys, GitHub tokens,
+bearer tokens, private keys, cloud keys) in setup commands, env values,
+defaults, metadata or names are rejected without echoing the value: recipes
+are public and reviewed. Put credentials in Kubernetes Secrets, never in a
+recipe.
+
+### Canonical recipe digest
+
+The recipe digest is `sha256:<64 hex>` over the **exact bytes** of
+`runtimes/<name>.yaml`. It is the canonical identity a pin records and compares
+against. Any byte change, including a comment, invalidates the existing pin
+until the recipe is rebuilt and repinned.
+
+### Egress hosts are metadata
+
+`egress_hosts` records the hosts a recipe's build and runtime access needs so
+reviewers and operators can see the requirement in one place. It does not widen
+the run pod's network policy or the egress proxy allow-list: those remain
+platform deployment configuration (`egressProxy.hosts` in `deploy/values.yaml`).
+A host missing from the deployment allow-list still fails closed at runtime.
+
+## Activation: pins
+
+A recipe alone is **not selectable**. The platform builder (Phase 2b) builds the
+recipe from the pinned base, publishes a multi-arch digest, and opens a
+reviewed pull request adding `runtimes/pins/<name>.yaml`:
+
+```yaml
+runtime: workbench
+recipe: runtimes/workbench.yaml
+recipe_digest: sha256:<64 hex>       # exact digest of the recipe bytes
+base: ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 hex>
+image: ghcr.io/agentarchdev/agentarch/runtimes/workbench@sha256:<64 hex>
+platforms:
+  - linux/amd64
+  - linux/arm64
+build_id: rb_...                     # optional build metadata
+built_from_commit: <commit>          # optional
+built_at: <timestamp>                # optional
+provenance: <reference>              # optional
+sbom: <reference>                    # optional
+signature: unsigned                  # optional: signed, unsigned or failed
+```
+
+The loader activates a runtime only when every condition holds:
+
+- the recipe validates and its digest equals the pin's `recipe_digest`;
+- the pin's `base` equals the recipe's `base` and the current platform harness
+  base;
+- the pin's `image` is digest-pinned and its registry is in
+  `ALLOWED_IMAGE_REGISTRIES` (an empty allow-list refuses every pin);
+- the pin's `runtime` equals the file stem, the recipe name and the pin's
+  `recipe` path (`runtimes/<name>.yaml`);
+- the pin's `platforms` match the recipe's effective platforms and include
+  `linux/amd64`.
+
+Missing, stale, mutable or disallowed pins are never silently selectable and
+never fall back to a catalogue image. A recipe with no pin is recorded as
+unavailable; a workspace or workspace setting that names it fails with that
+reason. An invalid pin is a validation error naming the field. A pin value for
+`signature` outside `signed`, `unsigned` or `failed` is rejected.
+
+When a runtime is selectable, the resolved bundle records the pinned image,
+recipe digest, base, platforms, egress hosts (metadata) and build id. The
+workspace snapshot stores the referenced runtime bundles under `runtimes`, so a
+snapshot digest and the run's pinned configuration identify exactly which
+recipe and image it was built from.
+
+## Using a recipe in a workspace
+
+A workspace selects a config runtime by naming it as an agent's `runtime`, just
+like a catalogue bundle, but each agent must also declare its runner `kind`:
+
+```yaml
+# <workspace>/factory.yaml
+runtime: workbench
+model: deepseek-flash
+
+# <workspace>/agents/implementation.yaml
+agent: implementation
+runtime: workbench
+kind: coding
+instructions: |
+  ...
+
+# <workspace>/agents/verifier.yaml
+agent: verifier
+runtime: workbench
+kind: verify
+instructions: |
+  ...
+```
+
+- `kind` is required (`coding` or `verify`) for a config runtime bundle and
+  rejected on a catalogue bundle. The adapter injects it as
+  `AGENTARCH_RUNNER_ROLE`; both agents use the same pinned image.
+- The recipe `env` entries are injected into the pod, except names the adapter
+  owns.
+- The recipe's `defaults.gate_commands` and `defaults.verify_commands` are the
+  fallback when the workspace declares no `checks:`. Workspace `checks:`
+  overrides them exactly as it overrides catalogue defaults.
+- A config runtime has no default model, model allowance or skills of its own:
+  the workspace or agent must name a model in the catalogue, and skills may
+  only be workspace skills.
+- A config runtime uses the default resources profile and fixed role execution
+  caps (2,400 s coding, 1,200 s verification); the recipe cannot declare
+  separate images or per-kind limits.
+- `runtime.yaml` cannot override the image of a config runtime: the pin is the
+  only image source.
+
+The existing catalogue bundles (`coding`, `verify`, `stub-shell`) continue to
+work unchanged through `factory/catalog.yaml`; a workspace that names none of
+the config runtimes keeps its previous behavior and snapshot shape.
+
+## First recipe: Go and Helm
+
+The built-in first recipe is `runtimes/recipes/go-helm.yaml` and the matching
+scaffold template `internal/scaffold/templates/recipe-go-helm.yaml`
+(name `go-helm`). It converts the previous Go/Helm harness toolchain into a
+recipe built from the generic base:
+
+- setup installs `make`, `python3`, `python3-yaml`, Go `1.27.5` verified against
+  its layout, and Helm `3.22.0` verified against its published SHA256;
+- env sets `PATH`, `GOTOOLCHAIN=local`, and per-run caches under the writable
+  `/home/agent` (`GOMODCACHE`, `GOCACHE`) with `GOPROXY` fallback;
+- defaults are `go build ./...` and `make verify` for the coding gate, and
+  `go test ./...` for verification;
+- `egress_hosts` names the Debian, Go, Helm and GitHub hosts the build and
+  modules need.
+
+The recipe's `base` is the all-zero placeholder until the orchestrator
+publishes and pins the generic base. The bundled Go/Helm behavior also remains
+in the shipped catalogue, whose pinned images are unchanged in this change.
+
+## Scaffolding and local validation
+
+Create a repository with a config runtime:
+
+```sh
+# Recipe + pin + workspace binding to one digest-pinned image:
+factoryctl init --dir ./config-repo --workspace ws \
+  --runtime go-helm \
+  --runtime-image ghcr.io/agentarchdev/agentarch/runtimes/go-helm@sha256:<64 hex>
+
+# Recipe only (not selectable until a matching pin is added):
+factoryctl init --dir ./config-repo --workspace ws --runtime rust-tools
+```
+
+- `--runtime catalog` (the default) keeps the shipped catalogue bundles.
+- `--runtime <name>` renders `runtimes/<name>.yaml` from the embedded template
+  (`go-helm` uses the Go/Helm recipe, any other name gets a generic starter).
+- `--runtime-image <digest-pinned ref>` additionally renders
+  `runtimes/pins/<name>.yaml` and binds the workspace and both agents to the
+  runtime with `kind: coding` and `kind: verify`.
+- `--harness-base <ref>` (or `RUNTIME_HARNESS_BASE`) sets the base written to
+  the recipe; omit it to use the shipped placeholder.
+
+Validate locally before opening a pull request:
+
+```sh
+# One recipe against the configured base:
+factoryctl validate-recipe --file runtimes/go-helm.yaml --harness-base \
+  ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 hex>
+
+# Or against the platform repository's base manifest:
+factoryctl validate-recipe --file runtimes/workbench.yaml \
+  --harness-base-manifest runtimes/harness-base.yaml
+
+# The whole configuration tree (recipes, pins and workspaces):
+RUNTIME_HARNESS_BASE=ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 hex> \
+ALLOWED_IMAGE_REGISTRIES=ghcr.io \
+factoryctl validate --source ./config-repo
+
+# In the platform repository, validate the shipped recipe and Go/Helm tree:
+make recipe-validate
+make verify
+```
+
+`factoryctl validate-recipe` prints the recipe name, base and canonical digest
+on success, and every field finding on failure, exiting non-zero. In the
+platform repository, `make recipe-validate` validates
+`runtimes/recipes/go-helm.yaml` against `runtimes/harness-base.yaml`; CI runs
+the same command. The reusable `factory-validate.yml` workflow accepts a
+`runtime-harness-base` input for configuration repositories that contain
+`runtimes/`; it requires a validator image that supports `--harness-base`.
+
+## Build and pin lifecycle
+
+1. A team or platform author opens a reviewed pull request adding or editing
+   `runtimes/<name>.yaml`. `factory-validate.yml` or `factoryctl
+   validate-recipe` checks the schema, base digest, bounds and secret-like
+   literals.
+2. The platform-hosted builder (Phase 2b) executes the recipe from the pinned
+   harness base, publishes a multi-arch image digest, and records provenance and
+   SBOM metadata. The builder owns build execution and registry credentials;
+   teams do not publish images themselves.
+3. The builder or platform opens a reviewed pull request adding or updating
+   `runtimes/pins/<name>.yaml` for that recipe digest, base and image digest.
+   Until that pin merges, the recipe is not selectable.
+4. Editing a recipe changes its digest and invalidates the pin; the runtime is
+   not selectable again until a new pin for the new digest and image merges.
+   Updating the platform harness base similarly invalidates recipes on the old
+   base until they are rebuilt and repinned against the new digest.
+5. Workspaces select the runtime by name and `kind`; the next published
+   snapshot records the pinned runtime bundle, its image digest and recipe
+   digest.
+
+Phase 2a (this change) delivers the base definition and dispatcher, the recipe
+schema and validator, the pin activation contract, snapshots carrying runtime
+bundles, adapter role dispatch, the first Go/Helm recipe, and scaffolding and
+documentation. The platform-hosted builder and the actual published base and
+pins are Phase 2b / the orchestrator's release step.

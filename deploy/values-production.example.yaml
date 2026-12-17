@@ -265,6 +265,9 @@ control-plane:
       - platform
     allowedImageRegistries:
       - ghcr.io
+    # Current platform harness base digest for runtimes/ recipes; empty refuses
+    # any tree that declares a runtime recipe.
+    runtimeHarnessBase: ""
     mcpAllowedHosts: []
     git:
       repositories:

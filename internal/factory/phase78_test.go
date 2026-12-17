@@ -103,11 +103,11 @@ func TestVerifyTeamImageMayRepeatButNotDivergeFromCatalogueDigest(t *testing.T) 
 	equal := Bundle{Kind: KindVerify, Image: "ghcr.io/agentarchdev/agentarch/verify-runner@sha256:" + strings.Repeat("c", 64), DefaultModel: "deepseek-flash", Models: []string{"deepseek-flash"}}
 	catalog := verifyCatalog(bundle)
 	allowed := []string{"ghcr.io"}
-	if errs := validateRuntimeImages("runtime.yaml", map[string]string{"verify": equal.Image}, catalog, allowed); len(errs) != 0 {
+	if errs := validateRuntimeImages("runtime.yaml", map[string]string{"verify": equal.Image}, catalog, RuntimeCatalog{}, allowed); len(errs) != 0 {
 		t.Fatalf("equal team digest rejected: %v", errs)
 	}
 	other := "ghcr.io/agentarchdev/agentarch/verify-runner@sha256:" + strings.Repeat("d", 64)
-	errs := validateRuntimeImages("runtime.yaml", map[string]string{"verify": other}, catalog, allowed)
+	errs := validateRuntimeImages("runtime.yaml", map[string]string{"verify": other}, catalog, RuntimeCatalog{}, allowed)
 	if len(errs) == 0 || !strings.Contains(errs[0].Error(), "does not match the catalogue") {
 		t.Fatalf("diverging verify digest errors = %v, want rejection", errs)
 	}
@@ -116,7 +116,7 @@ func TestVerifyTeamImageMayRepeatButNotDivergeFromCatalogueDigest(t *testing.T) 
 func TestResolveVerifyAgent(t *testing.T) {
 	catalog := verifyCatalog(verifyBundle())
 	agent, errs := resolveAgent("agents/verifier.yaml", agentFile{Agent: "verifier", Instructions: "verify"},
-		Settings{Runtime: "verify", Model: "deepseek-flash"}, catalog, "ws", nil, nil)
+		Settings{Runtime: "verify", Model: "deepseek-flash"}, catalog, RuntimeCatalog{}, "ws", nil, nil)
 	if len(errs) != 0 {
 		t.Fatalf("resolveAgent() errors = %v", errs)
 	}

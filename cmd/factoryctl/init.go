@@ -20,6 +20,10 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		"reusable workflow ref for .github/workflows/factory.yml (pin a release commit before merging)")
 	validatorImage := flags.String("validator-image", scaffold.DefaultValidatorImage,
 		"validator image reference written to .github/workflows/factory.yml")
+	runtime := flags.String("runtime", scaffold.RuntimeCatalog,
+		"runtime to scaffold: \"catalog\" keeps the shipped bundles, any other name creates runtimes/<name>.yaml")
+	runtimeImage := flags.String("runtime-image", "",
+		"digest-pinned image for the runtime recipe; when set, a matching pin and workspace binding are generated")
 	force := flags.Bool("force", false, "overwrite existing generated files and write into a non-empty directory")
 	dryRun := flags.Bool("dry-run", false, "list the files that would be written without writing them")
 	load, err := addLoadFlags(flags)
@@ -42,6 +46,9 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "factoryctl init: %v\n", err)
 		return 2
 	}
+	if options.HarnessBase == "" && *runtime != scaffold.RuntimeCatalog {
+		options.HarnessBase = scaffold.DefaultHarnessBase
+	}
 
 	plan, err := scaffold.Render(scaffold.Options{
 		Dir:            *dir,
@@ -49,6 +56,9 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		CatalogPath:    *load.catalog,
 		ValidatorRef:   *validatorRef,
 		ValidatorImage: *validatorImage,
+		Runtime:        *runtime,
+		RuntimeImage:   *runtimeImage,
+		HarnessBase:    options.HarnessBase,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "factoryctl init: %v\n", err)
@@ -85,6 +95,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		CatalogPath:             filepath.Join(plan.Dir, "catalog.yaml"),
 		AllowedRegistries:       options.AllowedRegistries,
 		MCPHosts:                options.MCPHosts,
+		HarnessBase:             options.HarnessBase,
 		PolicyMaxTimeoutSeconds: options.PolicyMaxTimeoutSeconds,
 		PolicyMaxBudgetUSD:      options.PolicyMaxBudgetUSD,
 	})

@@ -685,6 +685,18 @@ func AllowedImageRegistries() ([]string, error) {
 	return listSetting("ALLOWED_IMAGE_REGISTRIES")
 }
 
+// RuntimeHarnessBase returns RUNTIME_HARNESS_BASE: the platform's current
+// harness base reference, <repository>@sha256:<64 hex>. A runtime recipe must
+// build from exactly this base digest; empty fails closed when a recipe is
+// published. The factory loader validates the reference shape.
+func RuntimeHarnessBase() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("RUNTIME_HARNESS_BASE"))
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("invalid RUNTIME_HARNESS_BASE: must not contain whitespace")
+	}
+	return raw, nil
+}
+
 // MCPAllowedHosts returns MCP_ALLOWED_HOSTS: the comma-separated hosts an
 // mcp.yaml endpoint may name. Empty approves no host, so a declared server
 // fails until the platform lists its host.

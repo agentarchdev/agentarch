@@ -43,6 +43,20 @@ type SnapshotAgent struct {
 	GateCommands []string `json:"gate_commands,omitempty"`
 }
 
+// SnapshotRuntime records one config-repository runtime bundle pinned into a
+// snapshot. It carries the activation facts (recipe digest, base digest, image
+// digest, platforms) and the operator-facing egress metadata, so a snapshot
+// read back says exactly which reviewed recipe and built image it pinned.
+type SnapshotRuntime struct {
+	Name         string   `json:"name"`
+	Image        string   `json:"image"`
+	RecipeDigest string   `json:"recipe_digest"`
+	Base         string   `json:"base"`
+	Platforms    []string `json:"platforms,omitempty"`
+	EgressHosts  []string `json:"egress_hosts,omitempty"`
+	BuildID      string   `json:"build_id,omitempty"`
+}
+
 // Snapshot is one immutable configuration version of one workspace.
 //
 // Version is the digest of the resolved tree, so two commits that differ only
@@ -70,7 +84,11 @@ type Snapshot struct {
 	Members *MemberDirectory
 	// Compute is the workspace's optional runtime.yaml compute block. Nil is
 	// an old snapshot and reads as ephemeral.
-	Compute    *Compute
+	Compute *Compute
+	// Runtimes are the config-repository runtime bundles this workspace
+	// references, pinned from valid recipes and matching pins. Nil keeps the
+	// digest of a workspace that uses only catalogue bundles.
+	Runtimes   map[string]SnapshotRuntime
 	Agents     map[string]SnapshotAgent
 	Provenance Provenance
 	// MCPServers are the workspace's declared MCP endpoints, as mcp.yaml
@@ -159,6 +177,9 @@ type snapshotPayload struct {
 	Members *MemberDirectory `json:"members,omitempty"`
 	// Compute is nil unless runtime.yaml declares it, preserving old digests.
 	Compute *Compute `json:"compute,omitempty"`
+	// Runtimes is nil unless the workspace references a config-repository
+	// runtime bundle, preserving old digests.
+	Runtimes map[string]SnapshotRuntime `json:"runtimes,omitempty"`
 }
 
 // BuildSnapshot resolves one workspace into a deterministic, versioned
@@ -197,6 +218,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 
 	skillDigests := skillDigests(workspace.Skills)
 	lessons := snapshotLessons(workspace.Lessons)
+	runtimes := snapshotRuntimes(workspace.RuntimeBundles)
 	encoded, err := json.Marshal(snapshotPayload{
 		Workspace:  workspace.Name,
 		Settings:   workspace.Settings,
@@ -207,6 +229,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Lessons:    lessons,
 		Members:    workspace.Members,
 		Compute:    workspace.Compute,
+		Runtimes:   runtimes,
 	})
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("canonicalise workspace %q: %w", workspace.Name, err)
@@ -223,6 +246,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Lessons:    lessons,
 		Members:    workspace.Members,
 		Compute:    workspace.Compute,
+		Runtimes:   runtimes,
 		Agents:     make(map[string]SnapshotAgent, len(agents)),
 		MCPServers: workspace.MCPServers,
 	}
@@ -238,6 +262,27 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		}
 	}
 	return snapshot, nil
+}
+
+// snapshotRuntimes returns nil when no config-repository runtime bundle is
+// referenced, so an untouched tree keeps its digest.
+func snapshotRuntimes(bundles map[string]RuntimeBundle) map[string]SnapshotRuntime {
+	if len(bundles) == 0 {
+		return nil
+	}
+	result := make(map[string]SnapshotRuntime, len(bundles))
+	for name, bundle := range bundles {
+		result[name] = SnapshotRuntime{
+			Name:         name,
+			Image:        bundle.Image,
+			RecipeDigest: bundle.RecipeDigest,
+			Base:         bundle.Base,
+			Platforms:    append([]string(nil), bundle.Platforms...),
+			EgressHosts:  append([]string(nil), bundle.EgressHosts...),
+			BuildID:      bundle.BuildID,
+		}
+	}
+	return result
 }
 
 // snapshotKind omits the shell kind so a workspace that never adopted a
@@ -322,6 +367,13 @@ func (s Snapshot) data() (map[string]string, error) {
 			return nil, fmt.Errorf("encode workspace %q compute: %w", s.Workspace, err)
 		}
 		data[DataCompute] = string(compute)
+	}
+	if len(s.Runtimes) > 0 {
+		runtimes, err := json.Marshal(s.Runtimes)
+		if err != nil {
+			return nil, fmt.Errorf("encode workspace %q runtimes: %w", s.Workspace, err)
+		}
+		data[DataRuntimes] = string(runtimes)
 	}
 	return data, nil
 }

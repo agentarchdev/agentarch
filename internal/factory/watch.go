@@ -28,6 +28,7 @@ type Watcher struct {
 	// They are loader options so the same findings fail review and publish.
 	AllowedRegistries       []string
 	MCPHosts                []string
+	HarnessBase             string
 	PolicyMaxTimeoutSeconds int
 	PolicyMaxBudgetUSD      float64
 	// Now supplies the clock lesson timestamps are checked against. Nil uses
@@ -100,6 +101,7 @@ func (w Watcher) SyncOnce(ctx context.Context) (SyncResult, error) {
 		Workspaces:              w.Workspaces,
 		AllowedRegistries:       w.AllowedRegistries,
 		MCPHosts:                w.MCPHosts,
+		HarnessBase:             w.HarnessBase,
 		PolicyMaxTimeoutSeconds: w.PolicyMaxTimeoutSeconds,
 		PolicyMaxBudgetUSD:      w.PolicyMaxBudgetUSD,
 		Now:                     w.Now,

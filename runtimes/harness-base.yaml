@@ -1,0 +1,18 @@
+# Platform harness base pin.
+#
+# The generic base image carries both wrappers behind the dispatcher
+# entrypoint, opencode, git and common tools, the non-root/read-only sandbox
+# contract, and no language toolchains or repository caches. Runtime recipes
+# may build only from this base.
+#
+# PLACEHOLDER: the digest below is all zeros until the orchestrator publishes
+# runtimes/harness-base/Dockerfile with .github/workflows/harness-base-image.yml
+# and pins the published digest here and in runtimes/recipes/go-helm.yaml.
+# Runtime recipe validation enforces exact digest equality against this pin.
+repository: ghcr.io/agentarchdev/agentarch/harness-base
+digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+version: 0.1.0
+platforms:
+  - linux/amd64
+  - linux/arm64
+published_commit: ""

@@ -1,0 +1,20 @@
+# Runtime recipe starter. The platform builds this recipe from the pinned
+# harness base into one digest-pinned image that serves both coding and
+# verification. Replace the placeholder setup commands and defaults with the
+# languages, tools and acceptance commands your workspace needs. Recipes are
+# public and reviewed: never put credentials here.
+name: {{RUNTIME}}
+base: {{HARNESS_BASE}}
+setup:
+  - apt-get update && apt-get install -y --no-install-recommends make
+  - rm -rf /var/lib/apt/lists/*
+env: {}
+defaults:
+  gate_commands:
+    - make test
+  verify_commands:
+    - make test
+egress_hosts: []
+platforms:
+  - linux/amd64
+  - linux/arm64
