@@ -179,12 +179,13 @@ untrusted text, and the wrapper keeps every guard it applies to a first run.
 No-change follow-ups report `agentarch-run: stopped no_change`; the platform
 records the stop and comments on the card and pull request.
 
-The behaviour lives in the image's wrapper source. The `0.5.0` coding-harness
-image pinned in `factory/catalog.yaml` was built from commit `d6c88af` by
-`runtime-image.yml` workflow_dispatch run `49934126910` and contains this
-wrapper behavior plus the writable per-run Go module cache and proxy fallback;
-a deployment still pinned to an older digest keeps the older wrapper and cache
-behavior.
+The behaviour lives in the image's wrapper source. The `0.6.0` coding-harness
+image pinned in `factory/catalog.yaml` was built from commit `091c582` by
+`runtime-image.yml` workflow_dispatch run `49941715888` and contains this
+wrapper behavior, the AgentArch-only baked chart injection cleanup, the
+case-insensitive workflows-permission push refusal mapping, and the writable
+per-run Go module cache and proxy fallback; a deployment still pinned to an
+older digest keeps the older wrapper and cache behavior.
 
 ## Limits
 
