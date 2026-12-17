@@ -140,6 +140,10 @@ the baked archives, so their commits and pull requests cannot pick them up. A
 change that edits `Chart.lock` needs a rebuilt image; the pull request still
 gets full CI either way.
 
+`make second-repo-harness` exercises this image against a fresh non-AgentArch
+Go repository with a fake harness, no chart mask, and a dependency absent from
+the baked seed (see `scripts/acceptance/second-repo/README.md`).
+
 The Go module cache for the committed `go.sum` is baked at
 `/opt/agentarch/gomodcache` as a read-only module-proxy seed. The pod's root
 filesystem is read-only and runs as uid 65534, so `GOMODCACHE` points at the

@@ -63,6 +63,23 @@ jobs:
       - name: Check the run pod's egress policy
         run: make egress-policy
 
+  second-repo:
+    name: second-repo-harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      # Runs the published, digest-pinned coding-harness image against a fresh
+      # non-AgentArch Go repository with a fake harness and fake GitHub API.
+      # This covers the read-only module cache/proxy path, absent chart
+      # injection, and the commit/PR shape defects that only appear at the
+      # image boundary.
+      - run: make second-repo-harness
+
   guard:
     name: guard
     runs-on: ubuntu-latest
