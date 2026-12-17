@@ -1,0 +1,68 @@
+#!/bin/sh
+# Fake opencode for the custom-runtime second-repository check. It is mounted
+# over /usr/local/bin/opencode inside the custom runtime image so no model is
+# called. It records the container constraints the check asserts and writes
+# the requested Node.js change for a coding run.
+set -eu
+
+run_id="${AGENTARCH_RUN_ID:?AGENTARCH_RUN_ID is required}"
+diag="/workspace/diag-${run_id}.txt"
+
+{
+  printf 'uid=%s\n' "$(id -u)"
+  if touch /agentarch-root-probe 2>/dev/null; then
+    rm -f /agentarch-root-probe
+    printf 'rootfs=writable\n'
+  else
+    printf 'rootfs=readonly\n'
+  fi
+  if printf 'probe\n' > "$HOME/.home-probe" 2>/dev/null; then
+    printf 'home_writable=yes\n'
+  else
+    printf 'home_writable=no\n'
+  fi
+  printf 'home=%s\n' "$HOME"
+  printf 'node_version=%s\n' "$(node --version 2>/dev/null || echo missing)"
+  if command -v go >/dev/null 2>&1; then
+    printf 'go_present=yes\n'
+  else
+    printf 'go_present=no\n'
+  fi
+  printf 'runner_role=%s\n' "${AGENTARCH_RUNNER_ROLE:-}"
+  printf 'acceptance_runtime=%s\n' "${ACCEPTANCE_RUNTIME:-}"
+  printf 'gate_commands=%s\n' "${AGENTARCH_GATE_COMMANDS:-}"
+  printf 'verify_commands=%s\n' "${AGENTARCH_VERIFY_COMMANDS:-}"
+  if [ -n "${GIT_TOKEN:-}" ]; then
+    printf 'git_token_set=yes\n'
+  else
+    printf 'git_token_set=no\n'
+  fi
+} > "$diag"
+
+# The no-change follow-up leaves the checkout untouched so the wrapper prints
+# the stopped marker without pushing or calling GitHub.
+if [ "${SECOND_REPO_FAKE_MODE:-change}" = "no_change" ]; then
+  exit 0
+fi
+
+cat > src/sub.js <<'EOF'
+const { add } = require('./calc');
+
+// Subtract returns a minus b.
+function subtract(a, b) {
+  return add(a, -b);
+}
+
+module.exports = { subtract };
+EOF
+
+cat > test/sub.test.js <<'EOF'
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { subtract } = require('../src/sub');
+
+test('subtract', () => {
+  assert.equal(subtract(5, 2), 3);
+  assert.equal(subtract(2, 5), -3);
+});
+EOF

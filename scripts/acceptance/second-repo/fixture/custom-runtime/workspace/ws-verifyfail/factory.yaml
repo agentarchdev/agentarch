@@ -1,0 +1,23 @@
+runtime: node-workbench
+model: deepseek-flash
+board:
+  provider: github
+  project_number: "1"
+  success_column: Review
+  failure_column: Blocked
+policy:
+  timeout:
+    default_seconds: 900
+    max_seconds: 1200
+  budget_usd:
+    default: 5.00
+    max: 20.00
+  approval:
+    required: false
+checks:
+  coding:
+    gate:
+      - node --test
+      - node scripts/gate-check.js
+  verify:
+    - node -e "console.error('workspace-verify-failed'); process.exit(1)"

@@ -1,0 +1,6 @@
+agent: implementation
+runtime: node-workbench
+kind: coding
+model: deepseek-flash
+instructions: |
+  Work in this Node.js repository. This workspace declares a gate that fails.

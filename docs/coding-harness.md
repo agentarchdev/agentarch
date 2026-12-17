@@ -361,6 +361,22 @@ into the per-run module cache under `/home/agent/go/pkg/mod`, with
 - a no-change follow-up prints `agentarch-run: stopped no_change`, pushes
   nothing, and makes no GitHub call.
 
+`make custom-runtime-harness` (CI job `custom-runtime-harness`) runs the same
+harness with `--custom-runtime`. It validates a Node.js recipe fixture against
+the published harness-base manifest, builds the runtime image locally for
+`linux/amd64`, pushes it to an ephemeral local registry, renders and activates
+the digest-pinned pin through the config loader, and drives coding and verify
+through the dispatcher with workspace-declared Node gate/verify commands. It
+asserts the image contract (amd64, user 65534, dispatcher entrypoint), refused
+missing/unknown runner roles, Node present and Go absent, the framed failure
+markers for a failing workspace gate and verify command, card handoffs to
+`Review`/`Blocked`, and the no-change stop. The model gateway, GitHub API,
+`opencode` harness and board are fakes; the recipe validation, image build,
+local registry push, pin activation, container constraints, wrappers and
+handoff logic are real. Details are in
+`scripts/acceptance/second-repo/README.md`; the local proof and its limits are
+recorded in `docs/runtimes.md`.
+
 The golden-set evaluation runner still masks the baked charts for its matrix;
 this check deliberately does not, because it covers the chart-injection and
 module-cache defects that previously surfaced only on a real cluster at the

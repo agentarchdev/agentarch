@@ -360,6 +360,51 @@ the same command. The reusable `factory-validate.yml` workflow accepts a
 `runtimes/`; it requires a validator image that supports `--harness-base` or
 `validator-image: source` at a ref that supports it.
 
+## Local custom-runtime acceptance proof
+
+`make custom-runtime-harness` runs
+`go run ./scripts/acceptance/second-repo --root . --custom-runtime` (CI job
+`custom-runtime-harness`). It is a local, Docker-based proof that a
+configuration repository can declare a non-Go runtime, have it built and
+pinned, and use it for both coding and verification. The fixture lives in
+`scripts/acceptance/second-repo/fixture/custom-runtime/`; the flow is described
+in `scripts/acceptance/second-repo/README.md`.
+
+What it exercises for real:
+
+- validates `recipe.yaml` (runtime `node-workbench`, Debian `nodejs`, no Go,
+  workspace-overridable default commands, `platforms: [linux/amd64]`) against
+  the published `runtimes/harness-base.yaml` digest;
+- generates the Dockerfile and setup script with `internal/runtimebuild` and
+  builds a `linux/amd64` image from the published base digest; on an arm64 host
+  this build and the container runs are QEMU-emulated;
+- pushes the image to an ephemeral local `registry:2` and uses the resulting
+  digest-pinned reference, then renders `runtimes/pins/node-workbench.yaml` and
+  loads the materialized config tree with `factory.Load` using that local
+  registry as the allowed registry;
+- runs the image's dispatcher and both real wrapper binaries with the
+  production sandbox constraints (`--read-only`, uid 65534, writable `/tmp` and
+  per-run HOME, egress proxy) and the workspace's declared Node gate/verify
+  commands, proving they override the recipe defaults;
+- checks the framed outcome/verification markers, a no-change stop, the
+  workspace-declared gate and verify failure paths, and the real
+  `handoff.Service` moving a card to `Review` or `Blocked`.
+
+What is simulated or local-only:
+
+- a fake `opencode` replaces the coding harness/model; a fake model gateway
+  returns the verifier review; a fake GitHub REST server and in-memory board
+  replace GitHub;
+- the image is built and pushed locally; the platform runtime builder, GHCR
+  publication, the control-plane API and a Kubernetes/Temporal cluster are not
+  involved, and no live model or GitHub App credential is used;
+- the local registry is available only for the duration of the run, so the
+  pinned image is proven by the loader and container runs, not published for
+  other machines.
+
+This proof complements, and does not replace, the builder and pin-lifecycle
+tests that cover the platform-hosted build and pin pull-request flow.
+
 ## Build and pin lifecycle
 
 1. A team or platform author opens a reviewed pull request adding or editing
