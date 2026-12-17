@@ -117,13 +117,13 @@ helm-template: helm-deps
 	grep -q 'helm.sh/hook": pre-install,pre-upgrade' "$$prod"; \
 	grep -q 'serviceAccountName: default' "$$prod"; \
 	grep -q 'automountServiceAccountToken: false' "$$prod"; \
-	grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7' "$$prod"; \
+	grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564' "$$prod"; \
 	grep -q 'readinessProbe' "$$prod"; \
 	grep -q 'path: /readyz' "$$prod"; \
 	grep -q 'path: /healthz' "$$prod"; \
 	grep -q 'GITHUB_BOARD_LOGINS: "agentarch-board"' "$$local"; \
 	grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$local"; \
-	grep -q 'image: "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"' "$$local"; \
+	grep -q 'image: "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564"' "$$local"; \
 	grep -q 'serviceAccountName: default' "$$local"; \
 	grep -q 'automountServiceAccountToken: false' "$$local"; \
 	grep -q 'name: agentarch-otel-collector' "$$local"; \

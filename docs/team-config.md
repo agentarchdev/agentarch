@@ -105,12 +105,10 @@ A new company installation follows one sequence. Steps that need credentials or
 cluster access refer to the [Install checklist](install-checklist.md); this
 section covers the repository and board parts.
 
-The currently published `v0.3.1` `factoryctl` image digest
-(`sha256:46cea1e1…`) predates `init` and `board-init`. Until the next release
-publishes and pins the updated image, run steps 1 and 3 from a `factoryctl`
-binary from a platform release that includes them (or `go run
-./cmd/factoryctl` from a platform checkout); the existing digest remains valid
-for `validate` and for the generated validation workflow.
+The pinned `v0.4.0` `factoryctl` image digest (`sha256:d8b02585…`) includes
+`init` and `board-init`, so steps 1 and 3 can run directly from the published
+image or binary. Older digests such as `v0.3.1` remain valid for `validate` and
+for the generated validation workflow, but lack those two commands.
 
 1. **Scaffold the configuration repository.**
    `factoryctl init --dir <config-repo> --workspace <workspace-id>` creates a
@@ -591,7 +589,7 @@ jobs:
     uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564
 ```
 
 **A private platform repository** uses the workflow's source fallback

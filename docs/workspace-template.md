@@ -94,10 +94,10 @@ factoryctl validate --source ./company-agentarch-config-repo
 ```
 
 Use the `factoryctl` binary or image from a platform release that includes
-`init` and `board-init` (the currently published `v0.3.1` image digest predates
-them; use `go run ./cmd/factoryctl` from a platform checkout until the next
-release pins the updated image). The container image entrypoint is
-`factoryctl`; mount the parent directory and pass the container path:
+`init` and `board-init`. The pinned `v0.4.0` image (`sha256:d8b02585…`) and
+later releases include both; older digests such as `v0.3.1` remain valid for
+`validate` but lack them. The container image entrypoint is `factoryctl`; mount
+the parent directory and pass the container path:
 
 ```sh
 docker run --rm -v "$PWD:/work" \
@@ -200,7 +200,7 @@ runs at publish:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7 \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564 \
   validate --source /config
 ```
 

@@ -660,7 +660,7 @@ Platform-owned images are digest-pinned in `values.yaml` /
 | --- | --- |
 | control-plane | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c` (v0.2.0, built by `control-plane-image.yml` from `dda4e17`, run `49830086757`) |
 | chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52` (0.2.3, built by `publish-chart.yml` from `4f62e67`, run `49954111206`) |
-| factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7` (v0.3.1, built by `publish-factoryctl.yml` from `df13140`; `/migrate` embeds migrations 0001–0004) |
+| factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564` (v0.4.0, built by `publish-factoryctl.yml` from `29711c1`, run `49961986207`; `/migrate` embeds the unchanged migrations 0001–0004; `/factoryctl` includes `init` and `board-init`) |
 | egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d` — built by `egress-proxy-image.yml` |
 | git-sync | `registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0` |
 | agent-sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3` |
