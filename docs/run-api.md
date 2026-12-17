@@ -947,9 +947,10 @@ that expects `ANTHROPIC_*`, `CODEX_HOME`, a config file, or a second model needs
 a wrapper entrypoint inside the image to map the environment and write its
 config into a writable `$HOME`/`emptyDir` (the root filesystem stays read-only).
 The run key is scoped to the one model string, so auxiliary model calls must be
-pinned to that same model or a wrapper must avoid them. Any harness still has to
-emit the synthetic `agentarch.run` span (or equivalent) for the run trace and
-card trace link. See
+pinned to that same model or a wrapper must avoid them. The template's shell
+runner emits the synthetic `agentarch.run` span that feeds the run trace and
+card trace link; the reference coding harness emits no `agentarch.run` span and
+prints no trace line, so coding runs have no run trace or card trace link. See
 [Team-owned agent configuration › Runtime image and compute](team-config.md#runtime-image-and-compute-runtimeyaml)
 and [Coding harness](coding-harness.md) for the reference runner.
 
