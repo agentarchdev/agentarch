@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -129,12 +129,22 @@ helm-template: helm-deps
 	grep -q 'name: agentarch-otel-collector' "$$local"; \
 	grep -q 'kind: SandboxTemplate' "$$local"
 
+# The pre-install Secret helper is cluster-free tested with a fake kubectl; it
+# covers dry-run, creation, idempotent reruns, existing-Secret preservation,
+# explicit rotation, missing-input failure and no secret leakage. It is a
+# prerequisite of chart-render-matrix as well as verify so the CI chart job
+# runs it too.
+install-helper-test:
+	bash -n scripts/install/prepare-secrets.sh
+	bash -n scripts/install/prepare-secrets-test.sh
+	bash scripts/install/prepare-secrets-test.sh
+
 # The cross-field contract lives in deploy/templates/_validate.tpl and
 # deploy/values.schema.json. The matrix lints both supported profiles, renders
 # feature combinations (CA bundle, Temporal mTLS, external Collector exporter,
 # registry mirroring, external proxy, migration hook modes) and asserts the
 # production defaults fail fast for each missing requirement.
-chart-render-matrix: helm-deps
+chart-render-matrix: helm-deps install-helper-test
 	./scripts/chart-render-matrix.sh
 
 # The run pod's egress boundary is a platform control, so it is checked against
@@ -215,7 +225,7 @@ acceptance-production: helm-deps
 second-repo-harness:
 	go run ./scripts/acceptance/second-repo --root .
 
-verify: lint test openapi factory-validate helm-lint helm-template chart-render-matrix egress-policy
+verify: lint test openapi factory-validate install-helper-test helm-lint helm-template chart-render-matrix egress-policy
 
 # ==============================================================================
 # Observability is optional and local. `make verify` never resolves or lints

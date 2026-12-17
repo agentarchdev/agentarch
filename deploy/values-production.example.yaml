@@ -1,14 +1,24 @@
 # ==============================================================================
 # AgentArch production-core values example
 # ==============================================================================
-# Copy this file to values-production.yaml, replace every example endpoint,
-# Secret name, host and CIDR with your environment's values, then install the
-# published chart by its immutable OCI digest (or --version 0.2.2):
+# This is the single complete values file for a fresh production install: all
+# non-secret settings (environment, OIDC, external services, factory sync,
+# tunnel, ingress, scheduling) render from here at install time. Copy this file
+# to values-production.yaml, replace every example endpoint, Secret name, host
+# and CIDR with your environment's values, prepare the pre-install Secrets
+# below, then install the published chart by its immutable OCI digest (or
+# --version 0.2.2):
 #
 #   helm upgrade --install agentarch \
 #     oci://ghcr.io/agentarchdev/charts/agentarch@sha256:d5296208d4061bf4827ea52540988ec6f460f11209c28cc169b3953ac4409550 \
 #     --namespace agentarch --create-namespace \
 #     -f values-production.yaml
+#
+# Follow the one fresh-install flow in docs/install-checklist.md (external
+# services, GitHub Apps, config repository and board, this values file,
+# namespace and Secrets, single Helm install, read-only smoke checks). The
+# dev-to-production OIDC section there is an upgrade path for an existing dev
+# install only.
 #
 # The chart package's bundled example snapshot is from publication time; use
 # this pinned example from the repository at the release commit.
@@ -17,17 +27,30 @@
 # release built from main dda4e17. Keep the digest unless you build or mirror
 # your own image; if you mirror it, replace both repository and digest.
 #
-# Pre-create the Secret named by existingSecret (or sync it with External
-# Secrets) in the same namespace. Required keys:
-#   databaseUrl, migrationDatabaseUrl, litellmMasterKey, internalToken,
-#   claimsPrivateKey
-# Optional keys depending on configured features:
-#   githubWebhookSecret, githubPullWebhookSecret, temporalApiKey,
-#   temporalTlsCa (TLS), temporalTlsCert/temporalTlsKey (mTLS), caBundle,
-#   tunnelToken (when tunnel.enabled=true)
+# Prepare the namespace and pre-install Secrets with
+# scripts/install/prepare-secrets.sh before the Helm install (or sync the same
+# Secret names and keys with External Secrets). Put each value in a file mode
+# 0600 under a directory outside the repository (default ~/.secure/agentarch)
+# and run the helper with a dry run first; see docs/install-checklist.md for
+# the layout and flags. Chart Secret contract for the pre-created Secret named
+# by existingSecret:
+#   Required keys:
+#     databaseUrl, migrationDatabaseUrl, litellmMasterKey, internalToken,
+#     claimsPrivateKey, githubWebhookSecret
+#   Optional keys depending on configured features:
+#     githubPullWebhookSecret, temporalApiKey,
+#     temporalTlsCa (TLS), temporalTlsCert/temporalTlsKey (mTLS), caBundle,
+#     tunnelToken (when tunnel.enabled=true and tunnel.existingSecret equals
+#     existingSecret)
+#   Per workspace: agentarch-git-<workspace> and agentarch-board-<workspace>
+#   App credentials. Optional tunnel/TLS/pull/factory-git/lesson Secrets are
+#   created by helper flags matching tunnel.existingSecret,
+#   ingress.tls.secretName, images.pullSecrets and
+#   control-plane.factory.gitSync.existingSecret.
 # No secret values belong in this file. See deploy/README.md for the complete
-# Secret and rotation contract, and docs/install-checklist.md for the manual
-# steps (GitHub Apps, Secrets, config repo, tunnel DNS, OIDC cutover, smoke).
+# Secret and rotation contract and docs/install-checklist.md for the manual
+# steps. Never use scripts/dev/bootstrap-secrets.sh or dev secrets in
+# production.
 # ==============================================================================
 
 environment: production
