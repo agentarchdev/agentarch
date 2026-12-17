@@ -34,6 +34,7 @@ openapi:
 # every finding; a team fixes one pull request rather than one run at a time.
 factory-validate:
 	go run ./cmd/factoryctl validate --source factory
+	go run ./cmd/factoryctl validate --source examples --catalog factory/catalog.yaml
 
 # Publish the validated tree as immutable, digest-versioned snapshots plus one
 # pointer per workspace. The local loop; the control plane runs the same code
@@ -54,8 +55,11 @@ factoryctl-image:
 
 factoryctl-image-check: factoryctl-image
 	docker run --rm --network none \
-		-v "$(CURDIR)/factory:/config:ro" \
-		$(FACTORYCTL_IMAGE) validate --source /config
+		-v "$(CURDIR):/repo:ro" \
+		$(FACTORYCTL_IMAGE) validate --source /repo/factory
+	docker run --rm --network none \
+		-v "$(CURDIR):/repo:ro" \
+		$(FACTORYCTL_IMAGE) validate --source /repo/examples --catalog /repo/factory/catalog.yaml
 
 # Resolve the remote charts (agentgateway, litellm, temporal, tempo, the
 # Collector) into deploy/charts/. Chart.lock pins them, so build is

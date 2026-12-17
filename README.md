@@ -183,6 +183,13 @@ Upgrading an existing install or runtime image from the old name? The
   empty `MCP_ALLOWED_HOSTS` approves no host, and
   `POLICY_MAX_TIMEOUT_SECONDS` / `POLICY_MAX_BUDGET_USD` (defaults 86400
   seconds and $50) cap a workspace's policy.
+- Start a new workspace from the copyable starter in `examples/workspace/`:
+  defaults, run policy (approval off, timeout within the verify cap, bounded
+  budgets), squad routing from `Todo` through `Verify` to `Review` with
+  failures parked in `Blocked` and retries routed back through `Verify`,
+  member placeholders, and implementation and verifier agents. The loader
+  validates the starter in CI alongside `factory/`; the copy-and-edit steps
+  are in [Starter workspace template](docs/workspace-template.md).
 - `factoryctl sync` (and the control plane's watcher) publishes each
   allow-listed workspace as an immutable, digest-versioned ConfigMap, its skill
   content as a second immutable ConfigMap when present, and a pointer. The
@@ -298,6 +305,7 @@ and exercised by check 25 against the live cluster.
 ├── docs/                            # Run API, dev environment, secrets, board
 │   └── design/illustrative-chart/   # Archived root Chart/values examples
 ├── factory/                         # Team-owned agent definitions and catalogue
+├── examples/workspace/              # Copyable starter workspace config
 ├── scripts/                         # Acceptance, render matrix, OpenAPI checks
 ├── ledger/                          # Local evidence records (not committed)
 ├── Makefile
@@ -459,8 +467,9 @@ make verify
 - `gofmt` and `go vet` over the tree
 - `go test ./...`
 - YAML parsing and the contract invariants in `scripts/check_openapi.py`
-- team definition validation (`factoryctl validate --source factory`, the
-  `make factory-validate` target)
+- team definition validation (`factoryctl validate --source factory` plus the
+  starter example against the repository catalogue, the `make factory-validate`
+  target)
 - chart lint, render matrix and egress checks using the documented profiles:
   `helm lint deploy -f deploy/values-production.example.yaml`,
   `helm lint deploy -f deploy/values-local.yaml`, and
@@ -606,6 +615,7 @@ and `docs/`. It does not run `make dev-up` or the acceptance.
 - [Platform Helm chart: values, Secrets, published artifacts](deploy/README.md)
 - [Run API behavior and limits](docs/run-api.md)
 - [Team-owned agent configuration](docs/team-config.md)
+- [Starter workspace template](docs/workspace-template.md)
 - [Local development environment](docs/dev-environment.md)
 - [Secrets and environment variables](docs/secrets.md)
 - [Upgrading from Agento to AgentArch](docs/upgrade.md)
