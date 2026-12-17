@@ -160,6 +160,10 @@ way.
 `make second-repo-harness` exercises this image against a fresh non-AgentArch
 Go repository with a fake harness, no chart mask, and a dependency absent from
 the baked seed (see `scripts/acceptance/second-repo/README.md`).
+`make custom-runtime-harness` exercises the generic harness base plus a
+recipe-built Node.js image through the same dispatcher and wrappers with
+workspace-declared commands; see
+[docs/runtimes.md](../../docs/runtimes.md#local-custom-runtime-acceptance-proof).
 
 The Go module cache for the committed `go.sum` is baked at
 `/opt/agentarch/gomodcache` as a read-only module-proxy seed. The pod's root

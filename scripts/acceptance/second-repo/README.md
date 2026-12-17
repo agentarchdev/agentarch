@@ -4,6 +4,10 @@
 digest-pinned coding-harness image from `factory/catalog.yaml` with Docker
 against a fresh, small, non-AgentArch Go repository. It makes no model call.
 
+`make custom-runtime-harness` (CI job `custom-runtime-harness`) runs the same
+harness with a **custom non-Go runtime** built from a Node.js recipe; see
+[Custom-runtime check](#custom-runtime-check) below.
+
 ## What it does
 
 - Builds `fixture/repo/` into a deterministic local bare origin (`main` base
@@ -59,3 +63,77 @@ requests, and the per-run module cache on disk.
 - The golden-set evaluation runner still masks `/opt/agentarch/charts` for its
   older matrix; this check deliberately does not mask them so the
   AgentArch-only chart injection is proven at the image boundary.
+
+## Custom-runtime check
+
+`make custom-runtime-harness` runs
+`go run ./scripts/acceptance/second-repo --root . --custom-runtime`. It proves
+that a configuration repository can declare a non-Go runtime, have it built
+and pinned, and drive both coding and verification through the platform
+dispatcher and workspace-declared commands.
+
+The fixture tree lives in `fixture/custom-runtime/`:
+
+- `recipe.yaml` is a `node-workbench` recipe built on the published
+  `runtimes/harness-base.yaml` digest. Setup installs Debian `nodejs`; there is
+  no Go toolchain. It declares `ACCEPTANCE_RUNTIME=node-workbench`, deliberately
+  distinct default gate/verify commands (`recipe-default-...`) and
+  `platforms: [linux/amd64]`.
+- `workspace/ws/` declares a Node.js workspace whose `checks:` override those
+  recipe defaults (`node --test`, `node scripts/gate-check.js`,
+  `node scripts/verify-check.js`). `ws-gatefail/` and `ws-verifyfail/` carry
+  failing workspace-declared gate and verify commands.
+- `repo/` is a tiny Node.js repository; `fake-harness/opencode` records the
+  container constraints and injected commands, and writes the requested
+  `src/sub.js` / `test/sub.test.js` change.
+
+What is real:
+
+- recipe validation against `runtimes/harness-base.yaml`;
+- generation of the Dockerfile and setup script, and a real `docker build
+  --platform linux/amd64` from the published base digest;
+- an ephemeral local `registry:2` push and a real digest-pinned image
+  reference;
+- `runtimebuild.RenderPin` and `factory.Load` pin activation, including the
+  registry allow-list and base-digest checks, plus the workspace snapshots;
+- the platform dispatcher (missing/unknown role exits 2), the image toolchain
+  probe (Node present, Go absent, `opencode` present), and the real coding and
+  verify wrapper binaries with the production container constraints
+  (`--read-only`, `--user 65534:65534`, writable `/tmp` and per-run HOME);
+- the real `handoff.Service` moving cards to the workspace's `Review` or
+  `Blocked` columns and rendering verification evidence.
+
+What is simulated or local-only:
+
+- a fake model gateway replaces the verifier model (one review request per
+  verify run);
+- a fake GitHub REST server and fake board replace GitHub;
+- a fake `/usr/local/bin/opencode` replaces the harness/model for coding;
+- the image is built locally for `linux/amd64` and pushed to an ephemeral local
+  registry, not built by the platform runtime builder or published to GHCR;
+- no Kubernetes/Temporal cluster is involved.
+
+Scenarios:
+
+1. coding role via the dispatcher runs the workspace-declared Node gate, opens
+   one draft pull request, and preserves the container constraints;
+2. a no-change follow-up prints `stopped no_change`, pushes nothing, and makes
+   no GitHub call;
+3. a workspace-declared failing gate emits `outcome failed stage gate`, pushes
+   no branch or PR, and handoff lands `Blocked`;
+4. verify role via the dispatcher checks out the exact target commit, runs the
+   workspace-declared Node checks, asks the fake model for a review, emits
+   `verification-pass`, and handoff moves `Verify -> Review` with verification
+   evidence;
+5. a workspace-declared failing verify command emits `verification-fail` and
+   handoff lands `Blocked`;
+6. final invariants: `main` is unchanged, exactly one draft PR exists, and two
+   model requests were made.
+
+Requirements and limits: Docker with `linux/amd64` build support (QEMU-emulated
+on arm64 hosts), the published harness-base/proxy/`registry:2` images (pulled
+if absent), and network access during the image build for the Debian package
+mirror. The run uses `$HOME/.cache/agentarch-second-repo-custom-check` as its
+work directory (visible to Docker on macOS Colima); `--keep` retains it. Each
+custom container run mounts a fresh `/workspace` with the shared bare origin
+mounted at `/workspace/origin.git`, so runs do not share a checkout.

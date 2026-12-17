@@ -52,15 +52,17 @@ func main() {
 	keep := flag.Bool("keep", false, "keep the temporary work directory and print its path")
 	image := flag.String("image", "", "override the coding-harness image (default: factory/catalog.yaml bundles.coding.image)")
 	proxyImage := flag.String("proxy-image", "", "override the egress-proxy image (default: deploy/values.yaml egressProxy.image)")
+	customRuntime := flag.Bool("custom-runtime", false, "run the custom non-Go runtime recipe check (builds a Node.js runtime from the acceptance recipe, activates it through a local-registry pin and the config loader, and drives coding and verify through the dispatcher to Review)")
 	flag.Parse()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
 	if err := run(ctx, runConfig{
-		root:       *root,
-		keep:       *keep,
-		image:      *image,
-		proxyImage: *proxyImage,
+		root:          *root,
+		keep:          *keep,
+		image:         *image,
+		proxyImage:    *proxyImage,
+		customRuntime: *customRuntime,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "second-repo: FAIL: %v\n", err)
 		os.Exit(1)
@@ -69,10 +71,11 @@ func main() {
 }
 
 type runConfig struct {
-	root       string
-	keep       bool
-	image      string
-	proxyImage string
+	root          string
+	keep          bool
+	image         string
+	proxyImage    string
+	customRuntime bool
 }
 
 type catalog struct {
@@ -95,6 +98,9 @@ func run(ctx context.Context, opts runConfig) error {
 	root, err := filepath.Abs(opts.root)
 	if err != nil {
 		return err
+	}
+	if opts.customRuntime {
+		return runCustomRuntime(ctx, opts, root)
 	}
 	if opts.image == "" {
 		image, err := catalogCodingImage(filepath.Join(root, "factory", "catalog.yaml"))
@@ -425,37 +431,90 @@ type containerSpec struct {
 	cardTitle string
 	task      string
 	mode      string
+	// Custom-runtime fields. The default Go check leaves these empty and keeps
+	// its existing environment and image. Custom runs select the dispatcher
+	// role, inject workspace-declared command lists, and point at a fake model
+	// gateway instead of the dead host:9 endpoint.
+	customCommands bool
+	platform       string
+	runnerRole     string
+	gateCommands   []string
+	verifyCommands []string
+	instructions   string
+	modelBaseURL   string
+	envExtra       map[string]string
+	workspace      string
+	agent          string
+	targetRunID    string
+	targetCommit   string
+	targetPRURL    string
+	targetPRNumber string
+	targetBase     string
+	// runWorkspace, when set, is mounted as /workspace for this run. Custom
+	// runs use a fresh directory per run to avoid reusing a checkout or racing
+	// with a previous container's teardown; the shared origin is mounted into
+	// it so pushes and fetches still reach the same bare repository.
+	runWorkspace string
+}
+
+type containerResult struct {
+	stdout   []byte
+	stderr   []byte
+	exitCode int
 }
 
 func (r *harnessRunner) runContainer(ctx context.Context, spec containerSpec) ([]byte, error) {
-	if err := os.MkdirAll(spec.homeDir, 0o777); err != nil {
+	result, err := r.runContainerResult(ctx, spec)
+	if err != nil {
 		return nil, err
 	}
+	if result.exitCode == 0 {
+		return result.stdout, nil
+	}
+	return nil, fmt.Errorf("container exited %d\nstdout:\n%s\nstderr:\n%s",
+		result.exitCode, result.stdout, result.stderr)
+}
+
+func (r *harnessRunner) runContainerResult(ctx context.Context, spec containerSpec) (containerResult, error) {
+	if err := os.MkdirAll(spec.homeDir, 0o777); err != nil {
+		return containerResult{}, err
+	}
 	if err := os.Chmod(spec.homeDir, 0o777); err != nil {
-		return nil, err
+		return containerResult{}, err
+	}
+	workspace := spec.workspace
+	if workspace == "" {
+		workspace = "secondrepo"
+	}
+	agent := spec.agent
+	if agent == "" {
+		agent = "implementation"
+	}
+	instructions := spec.instructions
+	if instructions == "" {
+		instructions = "Work in the Go module. Keep the change focused and run make verify."
+	}
+	modelBaseURL := spec.modelBaseURL
+	if modelBaseURL == "" {
+		modelBaseURL = "http://host.docker.internal:9/v1"
 	}
 	env := map[string]string{
 		"AGENTARCH_RUN_ID":          spec.runID,
-		"AGENTARCH_WORKSPACE":       "secondrepo",
-		"AGENTARCH_AGENT":           "implementation",
+		"AGENTARCH_WORKSPACE":       workspace,
+		"AGENTARCH_AGENT":           agent,
 		"AGENTARCH_REPOSITORY":      repoOwner + "/" + repoName,
 		"AGENTARCH_CARD_TITLE":      spec.cardTitle,
 		"AGENTARCH_TASK":            spec.task,
 		"AGENTARCH_CARD_URL":        "https://github.com/" + repoOwner + "/" + repoName + "/issues/1",
-		"AGENTARCH_INSTRUCTIONS":    "Work in the Go module. Keep the change focused and run make verify.",
+		"AGENTARCH_INSTRUCTIONS":    instructions,
 		"AGENTARCH_MODEL":           "deepseek-flash",
-		"OPENAI_BASE_URL":           "http://host.docker.internal:9/v1",
+		"OPENAI_BASE_URL":           modelBaseURL,
 		"OPENAI_API_KEY":            "secondrepo-fake-key",
 		"GIT_TOKEN":                 "secondrepo-fake-token",
 		"HOME":                      "/home/agent",
 		"AGENTARCH_GITHUB_API":      r.fake.BaseURL(),
 		"AGENTARCH_CLONE_URL":       "/workspace/origin.git",
 		"AGENTARCH_HARNESS_TIMEOUT": defaultHarnessTimeout,
-		// The fixture's bundled Go gate; the pinned 0.6.0 image still uses its
-		// built-in equivalent until a runtime image is built and pinned from
-		// the recipe.
-		"AGENTARCH_GATE_COMMANDS":   `["go build ./...","make verify"]`,
-		"AGENTARCH_VERIFY_COMMANDS": `["make verify"]`,
 		"SECOND_REPO_FAKE_MODE":     spec.mode,
 		// The chart's egress proxy admits only its allow-list. Keep the fake
 		// GitHub and loopback on the direct path.
@@ -463,11 +522,56 @@ func (r *harnessRunner) runContainer(ctx context.Context, spec containerSpec) ([
 		"HTTPS_PROXY": "http://egress-proxy:8080",
 		"NO_PROXY":    "host.docker.internal,localhost,127.0.0.1",
 	}
+	if spec.customCommands {
+		// Workspace-declared command lists (or an intentionally empty list for
+		// a verify run, which the adapter does not send a coding gate to).
+		if len(spec.gateCommands) > 0 {
+			raw, err := json.Marshal(spec.gateCommands)
+			if err != nil {
+				return containerResult{}, fmt.Errorf("encode gate commands: %w", err)
+			}
+			env["AGENTARCH_GATE_COMMANDS"] = string(raw)
+		}
+		if len(spec.verifyCommands) > 0 {
+			raw, err := json.Marshal(spec.verifyCommands)
+			if err != nil {
+				return containerResult{}, fmt.Errorf("encode verify commands: %w", err)
+			}
+			env["AGENTARCH_VERIFY_COMMANDS"] = string(raw)
+		}
+	} else {
+		// The fixture's bundled Go gate; the pinned 0.6.0 image still uses its
+		// built-in equivalent until a runtime image is built and pinned from
+		// the recipe.
+		env["AGENTARCH_GATE_COMMANDS"] = `["go build ./...","make verify"]`
+		env["AGENTARCH_VERIFY_COMMANDS"] = `["make verify"]`
+	}
+	if spec.runnerRole != "" {
+		env["AGENTARCH_RUNNER_ROLE"] = spec.runnerRole
+	}
 	if spec.branch != "" {
 		env["AGENTARCH_BRANCH"] = spec.branch
 	}
 	if spec.feedback != "" {
 		env["AGENTARCH_FEEDBACK"] = spec.feedback
+	}
+	if spec.targetRunID != "" {
+		env["AGENTARCH_TARGET_RUN_ID"] = spec.targetRunID
+	}
+	if spec.targetCommit != "" {
+		env["AGENTARCH_TARGET_COMMIT"] = spec.targetCommit
+	}
+	if spec.targetPRURL != "" {
+		env["AGENTARCH_TARGET_PR_URL"] = spec.targetPRURL
+	}
+	if spec.targetPRNumber != "" {
+		env["AGENTARCH_TARGET_PR_NUMBER"] = spec.targetPRNumber
+	}
+	if spec.targetBase != "" {
+		env["AGENTARCH_TARGET_BASE_COMMIT"] = spec.targetBase
+	}
+	for name, value := range spec.envExtra {
+		env[name] = value
 	}
 	names := make([]string, 0, len(env))
 	for name := range env {
@@ -484,11 +588,30 @@ func (r *harnessRunner) runContainer(ctx context.Context, spec containerSpec) ([
 		"--user", "65534:65534",
 		"--tmpfs", "/tmp:rw,exec,size=256m",
 		"--add-host", "host.docker.internal:host-gateway",
-		"-v", r.workDir + ":/workspace:rw",
-		"-v", spec.homeDir + ":/home/agent:rw",
+	}
+	if spec.platform != "" {
+		args = append(args, "--platform", spec.platform)
+	}
+	workspaceSource := r.workDir
+	if spec.runWorkspace != "" {
+		removeAllWritable(spec.runWorkspace)
+		if err := os.MkdirAll(spec.runWorkspace, 0o777); err != nil {
+			return containerResult{}, err
+		}
+		if err := os.Chmod(spec.runWorkspace, 0o777); err != nil {
+			return containerResult{}, err
+		}
+		workspaceSource = spec.runWorkspace
+	}
+	args = append(args,
+		"-v", workspaceSource+":/workspace:rw",
+		"-v", spec.homeDir+":/home/agent:rw",
 		// The fake harness replaces opencode only; nothing else in the image
 		// is masked, including /opt/agentarch/charts.
-		"-v", r.fakeHarness + ":/usr/local/bin/opencode:ro",
+		"-v", r.fakeHarness+":/usr/local/bin/opencode:ro",
+	)
+	if spec.runWorkspace != "" {
+		args = append(args, "-v", r.workDir+"/origin.git:/workspace/origin.git:rw")
 	}
 	for _, name := range names {
 		args = append(args, "-e", name+"="+env[name])
@@ -506,18 +629,17 @@ func (r *harnessRunner) runContainer(ctx context.Context, spec containerSpec) ([
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanupCancel()
 		_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", spec.name).Run()
-		return nil, fmt.Errorf("container timed out after %s\nstdout:\n%s\nstderr:\n%s",
+		return containerResult{}, fmt.Errorf("container timed out after %s\nstdout:\n%s\nstderr:\n%s",
 			runCtx.Err(), stdout.String(), stderr.String())
 	}
 	if err == nil {
-		return stdout.Bytes(), nil
+		return containerResult{stdout: stdout.Bytes(), stderr: stderr.Bytes()}, nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return nil, fmt.Errorf("container exited %d\nstdout:\n%s\nstderr:\n%s",
-			exitErr.ExitCode(), stdout.String(), stderr.String())
+		return containerResult{stdout: stdout.Bytes(), stderr: stderr.Bytes(), exitCode: exitErr.ExitCode()}, nil
 	}
-	return nil, fmt.Errorf("docker run: %w", err)
+	return containerResult{}, fmt.Errorf("docker run: %w", err)
 }
 
 type runCheck struct {
@@ -756,7 +878,13 @@ func probeWorkspace(ctx context.Context, image, workDir string) error {
 	if err != nil {
 		return fmt.Errorf("work directory %s is not visible inside Docker (on macOS Colima use a path under the user's home): %v: %s", workDir, err, strings.TrimSpace(string(out)))
 	}
-	if got := strings.TrimSpace(string(out)); got != token {
+	got := strings.TrimSpace(string(out))
+	// Docker prints a platform-mismatch warning on stderr when an amd64 image
+	// runs on an arm64 host; it is not part of the probe's output.
+	if idx := strings.LastIndex(got, "\n"); idx >= 0 && strings.HasPrefix(got, "WARNING:") {
+		got = strings.TrimSpace(got[idx+1:])
+	}
+	if got != token {
 		return fmt.Errorf("work directory %s probe read %q, want %q", workDir, got, token)
 	}
 	return nil
@@ -1062,12 +1190,15 @@ func chmodTree(root string, mode os.FileMode) error {
 }
 
 type markers struct {
-	Result      string
-	PullRequest string
-	Branch      string
-	BaseCommit  string
-	HeadCommit  string
-	Stopped     string
+	Result               string
+	PullRequest          string
+	Branch               string
+	BaseCommit           string
+	HeadCommit           string
+	Stopped              string
+	Outcome              string
+	Verification         string
+	VerificationFindings string
 }
 
 func parseMarkers(stdout []byte) (markers, error) {
@@ -1103,6 +1234,14 @@ func parseMarkers(stdout []byte) (markers, error) {
 			m.HeadCommit = strings.TrimSpace(strings.TrimPrefix(line, "agentarch-run: head-commit "))
 		case strings.HasPrefix(line, "agentarch-run: stopped "):
 			m.Stopped = strings.TrimSpace(strings.TrimPrefix(line, "agentarch-run: stopped "))
+		case strings.HasPrefix(line, "agentarch-run: outcome "):
+			m.Outcome = strings.TrimSpace(strings.TrimPrefix(line, "agentarch-run: outcome "))
+		case line == "agentarch-run: verification-pass":
+			m.Verification = "pass"
+		case line == "agentarch-run: verification-fail":
+			m.Verification = "fail"
+		case strings.HasPrefix(line, "agentarch-run: verification-findings "):
+			m.VerificationFindings = strings.TrimSpace(strings.TrimPrefix(line, "agentarch-run: verification-findings "))
 		}
 	}
 	return m, nil

@@ -1,0 +1,6 @@
+agent: verifier
+runtime: node-workbench
+kind: verify
+model: deepseek-flash
+instructions: |
+  Verify the implementation. This workspace declares an acceptance check that fails.

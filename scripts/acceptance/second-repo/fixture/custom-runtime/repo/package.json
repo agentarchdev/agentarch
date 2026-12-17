@@ -1,0 +1,6 @@
+{
+  "name": "secondrepo-node",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Small non-AgentArch Node.js repository for the custom-runtime second-repository check."
+}

@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi runtime-builder-test factory-validate recipe-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi runtime-builder-test factory-validate recipe-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness custom-runtime-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -247,6 +247,18 @@ factory-sync-live: helm-deps
 # access to the module proxy, GitHub, and the image registry on first run.
 second-repo-harness:
 	go run ./scripts/acceptance/second-repo --root .
+
+# Run the same second-repository harness with a custom non-Go runtime. It
+# validates the Node.js recipe fixture against the published harness-base
+# manifest, builds the runtime image from the generated Dockerfile/setup
+# script, pushes it to an ephemeral local registry, activates the rendered pin
+# through the config loader, and drives coding and verify through the
+# dispatcher with workspace-declared Node gate/verify commands. A fake model
+# gateway, fake GitHub API, fake opencode and in-memory board replace external
+# services; Docker, a first-run base/registry pull and the Debian package
+# mirror during the image build are real.
+custom-runtime-harness:
+	go run ./scripts/acceptance/second-repo --root . --custom-runtime
 
 verify: lint test openapi runtime-builder-test factory-validate recipe-validate install-helper-test helm-lint helm-template chart-render-matrix egress-policy
 

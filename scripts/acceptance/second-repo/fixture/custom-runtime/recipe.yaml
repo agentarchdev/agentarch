@@ -1,0 +1,25 @@
+# Acceptance-only custom runtime recipe. It installs Node.js (and no Go) on
+# the platform harness base, so the custom-runtime second-repository check and
+# local end-to-end proof run a workspace that does not have the platform's Go
+# toolchain. Workspace checks in fixture/custom-runtime/workspace override the
+# deliberately distinct defaults below, proving that workspace-declared
+# gate/verify commands are what the adapter injects.
+name: node-workbench
+base: ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25
+setup:
+  - |
+    apt-get update \
+      && apt-get install -y --no-install-recommends nodejs \
+      && rm -rf /var/lib/apt/lists/*
+env:
+  ACCEPTANCE_RUNTIME: node-workbench
+defaults:
+  gate_commands:
+    - echo recipe-default-gate-must-not-run
+  verify_commands:
+    - echo recipe-default-verify-must-not-run
+egress_hosts:
+  - deb.debian.org
+  - security.debian.org
+platforms:
+  - linux/amd64

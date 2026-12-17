@@ -1,0 +1,7 @@
+agent: verifier
+runtime: node-workbench
+kind: verify
+model: deepseek-flash
+instructions: |
+  Verify the implementation against the exact target commit using the
+  workspace-declared acceptance commands and an independent review.
