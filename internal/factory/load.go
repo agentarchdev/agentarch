@@ -233,6 +233,37 @@ func loadWorkspace(dir, name string, catalog Catalog, opts LoadOptions) (Workspa
 		return workspace.Agents[i].Name < workspace.Agents[j].Name
 	})
 
+	// Resolve the workspace's completion command contract. A coding agent
+	// needs a non-empty gate list from checks.coding.gate or its bundle
+	// default. Its Checks field carries the acceptance (verify) commands
+	// rendered into the task file: the workspace verify override if present,
+	// otherwise the first verify agent's bundle checks in agent-name order.
+	// Verify agents already carry their own effective checks from resolveAgent.
+	var verifyCommands []string
+	if settings.Checks != nil && settings.Checks.Verify != nil {
+		verifyCommands = append([]string(nil), settings.Checks.Verify...)
+	} else {
+		for _, agent := range workspace.Agents {
+			if agent.Verify() && len(agent.Checks) > 0 {
+				verifyCommands = append([]string(nil), agent.Checks...)
+				break
+			}
+		}
+	}
+	for i := range workspace.Agents {
+		agent := &workspace.Agents[i]
+		if !agent.Coding() {
+			continue
+		}
+		if len(agent.GateCommands) == 0 {
+			errs = append(errs, fieldError(settingsPath, "checks.coding.gate",
+				"is required: set it in factory.yaml or give runtime bundle %q a default gate_commands list", agent.Runtime))
+		}
+		if len(verifyCommands) > 0 {
+			agent.Checks = append([]string(nil), verifyCommands...)
+		}
+	}
+
 	// The squad references agents, so it resolves after them. A workspace
 	// without squad.yaml keeps today's behavior: no column starts work.
 	agentNames := make(map[string]string, len(workspace.Agents))

@@ -593,7 +593,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			})
 			var outcome HandoffOutcome
 			handoffErr := sdkworkflow.ExecuteActivity(
-				handoffCtx, (*Activities).HandoffBoard, handoffRequest(in, view.Run),
+				handoffCtx, (*Activities).HandoffBoard, handoffRequest(in, view.Run, runArtifact.Outcome),
 			).Get(handoffCtx, &outcome)
 			if handoffErr != nil {
 				view.Run.Error = appendError(view.Run.Error,
@@ -930,6 +930,9 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			// Append rather than replace so a ledger write failure stays visible.
 			final = sandbox.RunFailed
 			view.Run.Error = appendError(view.Run.Error, "verification failed")
+			if runArtifact.Outcome != nil && runArtifact.Outcome.Result == "failed" {
+				view.Run.Error = appendError(view.Run.Error, runArtifact.Outcome.ErrorMessage())
+			}
 		case view.Run.Verification == nil && final == sandbox.RunSucceeded:
 			final = sandbox.RunFailed
 			view.Run.Error = errorPtr("verification result missing from the runner log")
@@ -951,7 +954,11 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		} else {
 			setStatus(runs.StatusFailed)
 			if view.Run.Error == nil {
-				view.Run.Error = errorPtr("agent pod exited unsuccessfully")
+				if runArtifact.Outcome != nil && runArtifact.Outcome.Result == "failed" {
+					view.Run.Error = errorPtr(runArtifact.Outcome.ErrorMessage())
+				} else {
+					view.Run.Error = errorPtr("agent pod exited unsuccessfully")
+				}
 			}
 		}
 	default:

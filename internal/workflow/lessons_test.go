@@ -48,7 +48,7 @@ func TestInputFromRequestCarriesLessonsAndRefs(t *testing.T) {
 	if len(run.Lessons) != 1 || run.Lessons[0] != selected.Ref {
 		t.Fatalf("Input.run().Lessons = %+v, want the read-only refs", run.Lessons)
 	}
-	handoff := handoffRequest(in, run)
+	handoff := handoffRequest(in, run, nil)
 	if len(handoff.Lessons) != 1 || handoff.Lessons[0] != selected.Ref {
 		t.Fatalf("HandoffRequest.Lessons = %+v, want the refs carried", handoff.Lessons)
 	}

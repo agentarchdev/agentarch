@@ -107,10 +107,14 @@ type RunRequest struct {
 	TargetPRURL      string
 	TargetPRNumber   int
 	TargetBaseCommit string
-	// Checks are the verify bundle's platform-owned commands, JSON-encoded
-	// into AGENTARCH_VERIFY_COMMANDS for verify runs.
-	Checks     []string
-	SecretName string
+	// Checks are the verify agent's effective commands, JSON-encoded into
+	// AGENTARCH_VERIFY_COMMANDS. A verify run executes them; a coding run
+	// renders them as acceptance criteria.
+	Checks []string
+	// GateCommands are the coding agent's effective gate commands,
+	// JSON-encoded into AGENTARCH_GATE_COMMANDS.
+	GateCommands []string
+	SecretName   string
 	// Key is the run-scoped virtual key. The adapter writes it to the run's
 	// Secret and never logs it.
 	Key string

@@ -18,19 +18,20 @@ bundles:
       - name: AGENTARCH_RUNNER
         value: stub-shell
   coding:
-    # The coding harness. Its image prints the result, pull-request, and
-    # head-commit markers and runs its own gate; the pod carries the resource
-    # profile and the execution cap a checkout needs. Digest-pinned from the
-    # 0.6.0 multi-arch publish, built from commit 091c582 by the
-    # runtime-image.yml workflow_dispatch run 49941715888. It carries
-    # pull-request follow-up mode (AGENTARCH_BRANCH, AGENTARCH_FEEDBACK,
-    # no_change stop), the nonce frame around the wrapper markers, a writable
-    # per-run Go module cache seeded from /opt/agentarch/gomodcache with the
-    # proxy-compatible fallback, AgentArch-only baked chart injection that is
-    # cleaned up before staging so target commits never include chart
-    # archives, and case-insensitive mapping of the workflows-permission push
-    # rejection to the named refusal; a tag would make the snapshot's digest
-    # lie about what runs.
+    # The coding harness. Its image prints the result, pull-request, outcome,
+    # and head-commit markers; the pod receives its gate through
+    # AGENTARCH_GATE_COMMANDS and the pod carries the resource profile and the
+    # execution cap a checkout needs. Digest-pinned from the 0.6.0 multi-arch
+    # publish, built from commit 091c582 by the runtime-image.yml
+    # workflow_dispatch run 49941715888. That image predates the injected
+    # command contract and still runs the wrapper's old built-in Go/Helm gate;
+    # source in this repository reads AGENTARCH_GATE_COMMANDS and is published
+    # by the runtime base-image phase. Either way the bundled Go/Helm behavior
+    # below is equivalent: go build, then make verify with the image's baked
+    # chart archives copied in temporarily for the AgentArch chart. The copies
+    # are restored or removed before the wrapper stages the diff, so target
+    # commits never include chart archives. A tag would make the snapshot's
+    # digest lie about what runs.
     kind: coding
     image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:723f06fdb19c368c0b189ad89d6018adc390f5a2123235354fb0755cc7bbfaf1
     default_model: deepseek-flash
@@ -39,6 +40,33 @@ bundles:
       - deepseek-chat
     skills:
       - go-testing
+    gate_commands:
+      - go build ./...
+      - |
+        if [ -d /opt/agentarch/charts ] && [ -f deploy/Chart.yaml ] && grep -q '^name: agentarch$' deploy/Chart.yaml; then
+          backup=$(mktemp -d)
+          charts_existed=0; [ -d deploy/charts ] && charts_existed=1
+          deploy_existed=0; [ -d deploy ] && deploy_existed=1
+          mkdir -p deploy/charts
+          for src in /opt/agentarch/charts/*.tgz; do
+            [ -f "$src" ] || continue
+            name=$(basename "$src")
+            if [ -e "deploy/charts/$name" ]; then cp -p "deploy/charts/$name" "$backup/$name"; fi
+            cp "$src" "deploy/charts/$name"
+          done
+          cleanup() {
+            for src in /opt/agentarch/charts/*.tgz; do
+              [ -f "$src" ] || continue
+              name=$(basename "$src")
+              if [ -f "$backup/$name" ]; then cp -p "$backup/$name" "deploy/charts/$name"; else rm -f "deploy/charts/$name"; fi
+            done
+            rm -rf "$backup"
+            [ "$charts_existed" = 1 ] || rmdir deploy/charts 2>/dev/null || true
+            [ "$deploy_existed" = 1 ] || rmdir deploy 2>/dev/null || true
+          }
+          trap cleanup EXIT
+        fi
+        make verify
     max_execution_seconds: 2400
     resources:
       requests:
@@ -50,8 +78,9 @@ bundles:
         ephemeral-storage: 8Gi
   verify:
     # The independent verifier. It fetches the exact target commit read-only,
-    # runs the platform-owned checks in this list, asks the verifier model for
-    # a review, and emits pass/fail findings markers. Digest-pinned from the
+    # runs the checks in this list (workspace checks.verify overrides it),
+    # asks the verifier model for a review, and emits pass/fail findings
+    # markers. Digest-pinned from the
     # 0.6.0 multi-arch publish, built from commit 091c582 by the
     # runtime-image.yml workflow_dispatch run 49941715888, which adds the
     # full PR-base review diff (AGENTARCH_TARGET_BASE_COMMIT with bounded

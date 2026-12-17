@@ -14,16 +14,21 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+const maxOutcomeReasonRunes = 400
 
 func main() {
 	cfg, err := ConfigFromEnv(os.Getenv, os.Stdout)
 	if err != nil {
+		writeFailureMarkers(os.Stdout, StageConfig, boundOutcomeReason(err.Error()))
 		fmt.Fprintf(os.Stderr, "coding harness: %v\n", err)
 		os.Exit(2)
 	}
@@ -32,10 +37,49 @@ func main() {
 
 	result, err := Run(ctx, cfg)
 	if err != nil {
+		stage, reason := outcomeForError(err)
+		writeFailureMarkers(os.Stdout, stage, reason)
 		fmt.Fprintf(os.Stderr, "coding harness: %v\n", err)
 		os.Exit(1)
 	}
 	writeResultMarkers(os.Stdout, result)
+}
+
+// outcomeForError extracts the staged failure the marker names. An untyped
+// error still gets a bounded reason and the generic wrapper stage.
+func outcomeForError(err error) (stage, reason string) {
+	stage = "wrapper"
+	var staged *StageError
+	if errors.As(err, &staged) && staged.Stage != "" {
+		stage = staged.Stage
+	}
+	return stage, boundOutcomeReason(err.Error())
+}
+
+// boundOutcomeReason collapses whitespace to one line and bounds the rune
+// count so a marker line stays readable and cannot carry a pod log flood.
+func boundOutcomeReason(raw string) string {
+	reason := strings.Join(strings.Fields(raw), " ")
+	if utf8.RuneCountInString(reason) <= maxOutcomeReasonRunes {
+		return reason
+	}
+	runes := []rune(reason)
+	return string(runes[:maxOutcomeReasonRunes-3]) + "..."
+}
+
+// writeFailureMarkers prints a fresh-nonce framed outcome marker for a failed
+// run. The nonce is generated after the child processes have exited, so
+// harness stdout in the same pod log cannot forge a failure stage or reason.
+func writeFailureMarkers(w io.Writer, stage, reason string) {
+	nonce := markerNonce()
+	fmt.Fprintf(w, "%s%s\n", MarkerBeginPrefix, nonce)
+	fmt.Fprintf(w, "%s%s\n", OutcomePrefix, FormatFailureOutcome(stage, reason))
+	fmt.Fprintf(w, "%s%s\n", MarkerEndPrefix, nonce)
+}
+
+// FormatFailureOutcome is the one-line outcome body shared with tests.
+func FormatFailureOutcome(stage, reason string) string {
+	return fmt.Sprintf("failed stage %s reason %s", stage, reason)
 }
 
 // writeResultMarkers prints the machine-readable lines the platform parses
@@ -47,6 +91,7 @@ func main() {
 func writeResultMarkers(w io.Writer, result Result) {
 	nonce := markerNonce()
 	fmt.Fprintf(w, "%s%s\n", MarkerBeginPrefix, nonce)
+	fmt.Fprintf(w, "%s%s\n", OutcomePrefix, "succeeded")
 	if result.Summary != "" {
 		fmt.Fprintf(w, "%s%s\n", ResultPrefix, result.Summary)
 	}
@@ -80,6 +125,7 @@ func markerNonce() string {
 const (
 	MarkerBeginPrefix = "agentarch-run: markers-begin "
 	MarkerEndPrefix   = "agentarch-run: markers-end "
+	OutcomePrefix     = "agentarch-run: outcome "
 	ResultPrefix      = "agentarch-run: result "
 	PullRequestPrefix = "agentarch-run: pull-request "
 	BranchPrefix      = "agentarch-run: branch "

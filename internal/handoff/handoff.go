@@ -75,6 +75,10 @@ type Request struct {
 	// Coding marks a run that implements a card and may open a pull request.
 	// It changes the "no pull request" sentence, not the move or the marker.
 	Coding bool
+	// Outcome is the wrapper's structured failure/success marker, when one
+	// was parsed. A failed outcome names the stage and bounded reason in the
+	// card comment.
+	Outcome *RunOutcome
 	// Verification is the verifier's structured result when a verify run
 	// produced one. Verifier toggles the identity lines in the comment.
 	Verification  *Verification
@@ -270,6 +274,9 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	}
 	if req.Verification == nil {
 		req.Verification = req.Artifact.Verification
+	}
+	if req.Outcome == nil {
+		req.Outcome = req.Artifact.Outcome
 	}
 	if req.TargetCommit == "" && req.Artifact.HeadCommit != "" {
 		req.TargetCommit = req.Artifact.HeadCommit
@@ -583,6 +590,17 @@ func Body(req Request) string {
 	}
 	if req.PullRequest != nil && req.PullRequest.URL != "" {
 		fmt.Fprintf(&b, "- Pull request: <%s>\n", req.PullRequest.URL)
+	}
+	if req.Outcome != nil && req.Outcome.Result == outcomeFailed {
+		stage := req.Outcome.Stage
+		if stage == "" {
+			stage = "unknown"
+		}
+		reason := strings.ReplaceAll(strings.TrimSpace(req.Outcome.Reason), "`", "'")
+		if reason == "" {
+			reason = "no reason was reported"
+		}
+		fmt.Fprintf(&b, "- Outcome: **failed** at stage `%s`: %s\n", stage, reason)
 	}
 	if req.Verification != nil {
 		result := req.Verification.Result

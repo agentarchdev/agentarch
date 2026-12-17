@@ -63,6 +63,7 @@ const (
 	envTargetPRNumber   = "AGENTARCH_TARGET_PR_NUMBER"
 	envTargetBaseCommit = "AGENTARCH_TARGET_BASE_COMMIT"
 	envVerifyChecks     = "AGENTARCH_VERIFY_COMMANDS"
+	envGateCommands     = "AGENTARCH_GATE_COMMANDS"
 	envBranch           = "AGENTARCH_BRANCH"
 	envFeedback         = "AGENTARCH_FEEDBACK"
 	// envHome points $HOME at a writable emptyDir. The root filesystem is
@@ -159,6 +160,7 @@ var (
 		envTargetPRNumber:   true,
 		envTargetBaseCommit: true,
 		envVerifyChecks:     true,
+		envGateCommands:     true,
 		envBranch:           true,
 		envFeedback:         true,
 		envHTTPProxy:        true,
@@ -689,6 +691,19 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 		if req.Kind == "coding" && req.Feedback != "" {
 			env = append(env, map[string]any{"name": envFeedback, "value": req.Feedback})
 		}
+		if req.Kind == "coding" && len(req.GateCommands) > 0 {
+			if payload, err := json.Marshal(req.GateCommands); err == nil {
+				env = append(env, map[string]any{"name": envGateCommands, "value": string(payload)})
+			}
+		}
+		// A coding run receives the acceptance (verify) commands so the
+		// wrapper can render them into the task file; only a verify run
+		// executes them.
+		if len(req.Checks) > 0 {
+			if payload, err := json.Marshal(req.Checks); err == nil {
+				env = append(env, map[string]any{"name": envVerifyChecks, "value": string(payload)})
+			}
+		}
 		if req.Kind == "verify" {
 			env = append(env,
 				map[string]any{"name": envTargetRunID, "value": req.TargetRunID},
@@ -697,11 +712,6 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 				map[string]any{"name": envTargetPRNumber, "value": fmt.Sprintf("%d", req.TargetPRNumber)},
 				map[string]any{"name": envTargetBaseCommit, "value": req.TargetBaseCommit},
 			)
-			if len(req.Checks) > 0 {
-				if payload, err := json.Marshal(req.Checks); err == nil {
-					env = append(env, map[string]any{"name": envVerifyChecks, "value": string(payload)})
-				}
-			}
 		}
 	}
 	// The run pod has no public route: the NetworkPolicy admits the proxy and

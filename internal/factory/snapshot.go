@@ -32,10 +32,15 @@ type SnapshotAgent struct {
 	MaxExecutionSeconds int        `json:"max_execution_seconds,omitempty"`
 	Resources           *Resources `json:"resources,omitempty"`
 	Env                 []EnvVar   `json:"env,omitempty"`
-	// Checks are the verify bundle's platform-owned commands. They are part of
-	// the digest so changing what a verifier runs is a new configuration
-	// version.
+	// Checks are the verify agent's effective check commands, or for a coding
+	// agent the acceptance (verify) commands rendered into its prompt. They
+	// are part of the digest so changing what a verifier runs, or what an
+	// implementer is told is accepted, is a new configuration version.
 	Checks []string `json:"checks,omitempty"`
+	// GateCommands are a coding agent's effective gate commands (workspace
+	// override or catalogue default), injected as AGENTARCH_GATE_COMMANDS.
+	// Part of the digest so changing the gate is a new configuration version.
+	GateCommands []string `json:"gate_commands,omitempty"`
 }
 
 // Snapshot is one immutable configuration version of one workspace.
@@ -161,6 +166,17 @@ type snapshotPayload struct {
 func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 	agents := make([]SnapshotAgent, 0, len(workspace.Agents))
 	for _, agent := range workspace.Agents {
+		// Loaded workspaces always carry resolved lists. Direct snapshot
+		// callers that construct an Agent with only a Bundle keep the
+		// bundle's defaults for compatibility with older tests and callers.
+		checks := agent.Checks
+		if checks == nil {
+			checks = agent.Bundle.Checks
+		}
+		gateCommands := agent.GateCommands
+		if gateCommands == nil {
+			gateCommands = agent.Bundle.GateCommands
+		}
 		agents = append(agents, SnapshotAgent{
 			Name:                agent.Name,
 			Runtime:             agent.Runtime,
@@ -173,7 +189,8 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 			MaxExecutionSeconds: agent.MaxExecutionSeconds,
 			Resources:           agent.Resources,
 			Env:                 agent.Bundle.Env,
-			Checks:              append([]string(nil), agent.Bundle.Checks...),
+			Checks:              append([]string(nil), checks...),
+			GateCommands:        append([]string(nil), gateCommands...),
 		})
 	}
 	sort.Slice(agents, func(i, j int) bool { return agents[i].Name < agents[j].Name })
