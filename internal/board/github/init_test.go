@@ -430,6 +430,8 @@ func TestPlanBoardInitValidatesSpec(t *testing.T) {
 		{name: "no title or number", spec: InitSpec{Owner: "bolacha", OwnerType: OwnerTypeUser, Columns: []string{"Todo"}}},
 		{name: "no columns", spec: InitSpec{Owner: "bolacha", OwnerType: OwnerTypeUser, Title: "B"}},
 		{name: "duplicate columns", spec: InitSpec{Owner: "bolacha", OwnerType: OwnerTypeUser, Title: "B", Columns: []string{"Todo", "Todo"}}},
+		{name: "slash in column", spec: InitSpec{Owner: "bolacha", OwnerType: OwnerTypeUser, Title: "B", Columns: []string{"Review/2"}}},
+		{name: "control character in column", spec: InitSpec{Owner: "bolacha", OwnerType: OwnerTypeUser, Title: "B", Columns: []string{"Review\n2"}}},
 		{name: "bad layout", spec: InitSpec{Owner: "bolacha", OwnerType: OwnerTypeUser, Title: "B", Columns: []string{"Todo"}, ViewLayout: "timeline"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -441,6 +443,52 @@ func TestPlanBoardInitValidatesSpec(t *testing.T) {
 	if _, err := PlanBoardInit(valid); err != nil {
 		t.Fatalf("PlanBoardInit(valid) unexpected error: %v", err)
 	}
+}
+
+const initCreateFieldWithProgressOK = `{"data":{"createProjectV2Field":{"projectV2Field":{"id":"F_status","name":"Status","options":[{"id":"opt_todo","name":"Todo","color":"GRAY","description":""},{"id":"opt_progress","name":"In Progress","color":"BLUE","description":""}]}}}}`
+
+func TestEnsureBoardAcceptsStatusColumnsWithSpaces(t *testing.T) {
+	spec := InitSpec{
+		Owner:      "bolacha",
+		OwnerType:  OwnerTypeUser,
+		Title:      "AgentArch board",
+		Columns:    []string{"Todo", "In Progress"},
+		ViewName:   "Board",
+		ViewLayout: ViewLayoutBoard,
+	}
+	if _, err := PlanBoardInit(spec); err != nil {
+		t.Fatalf("PlanBoardInit() rejected a column with a space: %v", err)
+	}
+	fake, srv := newFakeServer(t,
+		responseSpec{body: initOwnerUser},
+		responseSpec{body: initProjectsNone},
+		responseSpec{body: initCreateProjectOK},
+		responseSpec{body: initFieldsNone},
+		responseSpec{body: initCreateFieldWithProgressOK},
+		responseSpec{body: initViewsNone},
+		responseSpec{body: initNoViewAfterCreate},
+	)
+	adapter := newAdapter(t, fake, srv)
+	result, err := adapter.EnsureBoard(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("EnsureBoard() rejected a column with a space: %v", err)
+	}
+	if !reflect.DeepEqual(result.StatusOptions, []string{"Todo", "In Progress"}) {
+		t.Fatalf("StatusOptions = %v, want Todo and In Progress", result.StatusOptions)
+	}
+	requests := fake.captured()
+	if len(requests) != 7 {
+		t.Fatalf("requests = %d, want the full create sequence", len(requests))
+	}
+	requireCall(t, requests[4], createStatusFieldMutation, map[string]any{"input": map[string]any{
+		"projectId": "PVT_9",
+		"dataType":  "SINGLE_SELECT",
+		"name":      "Status",
+		"singleSelectOptions": []any{
+			map[string]any{"name": "Todo", "color": "GRAY", "description": ""},
+			map[string]any{"name": "In Progress", "color": "BLUE", "description": ""},
+		},
+	}})
 }
 
 func requireQuery(t *testing.T, got capturedRequest, want string) {

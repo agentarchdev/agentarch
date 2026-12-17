@@ -207,7 +207,12 @@ Upgrading an existing install or runtime image from the old name? The
   deleted or renamed, and `--dry-run` prints the GraphQL plan without calling
   GitHub. The token comes from `GITHUB_TOKEN` or `--token-env` and is never
   printed; the command reports the project number and the remaining
-  `factory.yaml`, Secret, allow-list and factory-sync steps.
+  `factory.yaml`, Secret, allow-list and factory-sync steps. The currently
+  published `v0.3.1` `factoryctl` image digest (`sha256:46cea1e1…`) predates
+  `init` and `board-init`; until the next release publishes and pins the
+  updated image, run those two commands from a `factoryctl` binary from a
+  platform release that includes them (or `go run ./cmd/factoryctl`). The
+  existing digest remains valid for `validate`.
 - `factoryctl sync` (and the control plane's watcher) publishes each
   allow-listed workspace as an immutable, digest-versioned ConfigMap, its skill
   content as a second immutable ConfigMap when present, and a pointer. The

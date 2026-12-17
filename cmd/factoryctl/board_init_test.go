@@ -198,3 +198,52 @@ func TestRunBoardInitWithoutSquadUsesSuccessThenFailure(t *testing.T) {
 		t.Fatalf("stdout = %q, want success then failure columns", stdout.String())
 	}
 }
+
+// GitHub's default Status option is "In Progress", and the loader accepts
+// spaces in stage and board columns. A validated tree using one must dry-run
+// and provision without a column-name rejection.
+func TestRunBoardInitAcceptsStatusColumnWithSpaces(t *testing.T) {
+	dir := scaffoldForBoardInit(t)
+	factoryPath := filepath.Join(dir, "ws", "factory.yaml")
+	factoryYAML, err := os.ReadFile(factoryPath)
+	if err != nil {
+		t.Fatalf("read factory.yaml: %v", err)
+	}
+	updatedFactory := strings.Replace(string(factoryYAML), "success_column: Review", "success_column: In Progress", 1)
+	if updatedFactory == string(factoryYAML) {
+		t.Fatal("factory.yaml did not contain the expected success_column placeholder")
+	}
+	if err := os.WriteFile(factoryPath, []byte(updatedFactory), 0o644); err != nil {
+		t.Fatalf("write factory.yaml: %v", err)
+	}
+	squadPath := filepath.Join(dir, "ws", "squad.yaml")
+	squadYAML, err := os.ReadFile(squadPath)
+	if err != nil {
+		t.Fatalf("read squad.yaml: %v", err)
+	}
+	updatedSquad := strings.Replace(string(squadYAML), "- column: Review", "- column: In Progress", 1)
+	updatedSquad = strings.Replace(updatedSquad, "on_success: Review", "on_success: In Progress", 1)
+	if updatedSquad == string(squadYAML) {
+		t.Fatal("squad.yaml did not contain the expected Review stage")
+	}
+	if err := os.WriteFile(squadPath, []byte(updatedSquad), 0o644); err != nil {
+		t.Fatalf("write squad.yaml: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"validate", "--source", dir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(validate) on space-column tree = %d; stderr %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code := run([]string{
+		"board-init", "--owner", "bolacha", "--owner-type", "user", "--title", "B",
+		"--source", dir, "--workspace", "ws", "--dry-run",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run(board-init --dry-run) = %d, want 0; stderr %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Status options in order: Todo, Verify, Blocked, In Progress") {
+		t.Fatalf("stdout = %q, want the space-containing column in order", stdout.String())
+	}
+}

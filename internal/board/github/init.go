@@ -242,8 +242,8 @@ func checkInitSpec(spec InitSpec) error {
 	}
 	seen := make(map[string]bool, len(spec.Columns))
 	for _, column := range spec.Columns {
-		if strings.ContainsAny(column, " \t\r\n") {
-			return fmt.Errorf("github: Status column %q must not contain whitespace", column)
+		if err := checkStatusColumn(column); err != nil {
+			return err
 		}
 		if seen[column] {
 			return fmt.Errorf("github: duplicate Status column %q", column)
@@ -252,6 +252,25 @@ func checkInitSpec(spec InitSpec) error {
 	}
 	if err := checkViewSpec(ViewSpec{ProjectNumber: 1, Name: spec.ViewName, Layout: spec.ViewLayout}); err != nil {
 		return err
+	}
+	return nil
+}
+
+// checkStatusColumn applies the loader's column rules: a column is non-empty,
+// may contain internal spaces (GitHub's own default option is "In Progress"),
+// may not contain "/" because attempt keys are written
+// "<column>/<attempt>", and must not carry control characters.
+func checkStatusColumn(column string) error {
+	if column == "" {
+		return errors.New("github: Status column name is required")
+	}
+	if strings.Contains(column, "/") {
+		return fmt.Errorf("github: Status column %q must not contain %q: attempt keys are written \"<column>/<attempt>\"", column, "/")
+	}
+	for _, r := range column {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("github: Status column %q must not contain control characters", column)
+		}
 	}
 	return nil
 }

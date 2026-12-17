@@ -94,9 +94,10 @@ factoryctl validate --source ./company-agentarch-config-repo
 ```
 
 Use the `factoryctl` binary or image from a platform release that includes
-`init` (or `go run ./cmd/factoryctl` from a platform checkout). The container
-image entrypoint is `factoryctl`; mount the parent directory and pass the
-container path:
+`init` and `board-init` (the currently published `v0.3.1` image digest predates
+them; use `go run ./cmd/factoryctl` from a platform checkout until the next
+release pins the updated image). The container image entrypoint is
+`factoryctl`; mount the parent directory and pass the container path:
 
 ```sh
 docker run --rm -v "$PWD:/work" \

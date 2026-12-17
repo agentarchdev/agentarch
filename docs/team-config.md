@@ -105,6 +105,13 @@ A new company installation follows one sequence. Steps that need credentials or
 cluster access refer to the [Install checklist](install-checklist.md); this
 section covers the repository and board parts.
 
+The currently published `v0.3.1` `factoryctl` image digest
+(`sha256:46cea1e1…`) predates `init` and `board-init`. Until the next release
+publishes and pins the updated image, run steps 1 and 3 from a `factoryctl`
+binary from a platform release that includes them (or `go run
+./cmd/factoryctl` from a platform checkout); the existing digest remains valid
+for `validate` and for the generated validation workflow.
+
 1. **Scaffold the configuration repository.**
    `factoryctl init --dir <config-repo> --workspace <workspace-id>` creates a
    valid tree from the starter embedded in the CLI: `catalog.yaml` (the shipped
