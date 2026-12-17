@@ -232,7 +232,12 @@ race remains documented in `docs/run-api.md` and `docs/upgrade.md`.
 ## Manual inbound edge
 
 `scripts/dev/inbound-edge.sh` runs the host control plane behind a named
-Cloudflare tunnel for inbound GitHub webhook deliveries. It is manual only: no
+Cloudflare tunnel for inbound GitHub webhook deliveries. A cluster-managed
+alternative for a production install is the chart's optional, off-by-default
+`tunnel.enabled` cloudflared Deployment documented in
+[deploy/README.md](../deploy/README.md#cloudflare-tunnel-optional) and
+[install-checklist.md](install-checklist.md#6-configure-the-tunnel-dns-and-route);
+the host helper below remains the manual development/capture path. It is manual only: no
 launchd or other always-on service is installed, and GitHub does not retry a
 delivery while the edge is stopped. The production edge is configured at
 `https://hooks.agentarch.dev/v1/hooks/github` through the named tunnel

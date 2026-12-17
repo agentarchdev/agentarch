@@ -23,9 +23,11 @@
 #   claimsPrivateKey
 # Optional keys depending on configured features:
 #   githubWebhookSecret, githubPullWebhookSecret, temporalApiKey,
-#   temporalTlsCa (TLS), temporalTlsCert/temporalTlsKey (mTLS), caBundle
+#   temporalTlsCa (TLS), temporalTlsCert/temporalTlsKey (mTLS), caBundle,
+#   tunnelToken (when tunnel.enabled=true)
 # No secret values belong in this file. See deploy/README.md for the complete
-# Secret and rotation contract.
+# Secret and rotation contract, and docs/install-checklist.md for the manual
+# steps (GitHub Apps, Secrets, config repo, tunnel DNS, OIDC cutover, smoke).
 # ==============================================================================
 
 environment: production
@@ -171,6 +173,23 @@ ingress:
   tls:
     enabled: true
     secretName: agentarch-tls
+
+# Optional Cloudflare tunnel for inbound GitHub webhooks. Off by default.
+# When enabled, the chart renders a non-root cloudflared Deployment that reads
+# the tunnel token from tunnel.existingSecret key tunnel.tokenKey; the chart
+# never creates that Secret in production. Point the Cloudflare public hostname
+# at http://<release>-control-plane.<namespace>.svc:80 and set the GitHub App
+# webhook URL to https://<host>/v1/hooks/github. See docs/install-checklist.md.
+tunnel:
+  enabled: false
+  existingSecret: ""       # required when enabled; may be existingSecret or a dedicated Secret
+  tokenKey: tunnelToken
+  image:
+    repository: cloudflare/cloudflared
+    tag: "2026.11.0"
+    digest: sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344
+    pullPolicy: IfNotPresent
+  replicas: 2
 
 sandbox:
   enabled: true

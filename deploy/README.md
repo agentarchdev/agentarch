@@ -3,7 +3,11 @@
 `deploy/` is the single runnable `agentarch` chart. It installs the control
 plane, its optional separate Temporal worker, the run SandboxTemplate and
 default-deny run NetworkPolicy, the optional egress proxy, optional Ingress,
-the migration Job, and the optional agent-sandbox controller and CRDs.
+the optional off-by-default Cloudflare tunnel, the migration Job, and the
+optional agent-sandbox controller and CRDs. The manual install steps the chart
+cannot do (GitHub Apps, cluster Secrets, configuration repository, tunnel DNS,
+OIDC cutover, smoke verification) are in one place:
+[docs/install-checklist.md](../docs/install-checklist.md).
 
 The default profile (`values.yaml`) is **production external-only**. It
 requires an existing Kubernetes Secret and external PostgreSQL, Temporal, a
@@ -110,6 +114,7 @@ local profile and is rejected when `environment=production`.
 | `claimsPrivateKey` | yes | mounted at `/etc/agentarch/claims/claims-private-key.pem`; production sets `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` and never the inline env |
 | `githubWebhookSecret` | optional | unified GitHub webhook route (`GITHUB_WEBHOOK_SECRET`) |
 | `githubPullWebhookSecret` | optional | dedicated pull webhook route (`GITHUB_PULL_WEBHOOK_SECRET`) |
+| `tunnelToken` | optional, when `tunnel.enabled=true` | cloudflared tunnel token read by the chart-managed tunnel Deployment (`tunnel.existingSecret`/`tunnel.tokenKey`); never rendered, logged, or passed in argv |
 | `temporalApiKey` | optional | `TEMPORAL_API_KEY` via `secretKeyRef`; never logged |
 | `temporalTlsCa` | when Temporal TLS uses a private CA | mounted as `/etc/agentarch/temporal/ca.crt` |
 | `temporalTlsCert`, `temporalTlsKey` | when `temporal.tls.mtls=true` | mounted as `/etc/agentarch/temporal/tls.crt` and `tls.key` |
@@ -389,6 +394,37 @@ sets the nginx body-size annotation; configure the equivalent for other
 controllers. Direct installs without the optional Ingress must provide the same
 raw-body, header and body-limit contract at their own edge.
 
+### Cloudflare tunnel (optional)
+
+The chart can manage an in-cluster `cloudflared` Deployment for inbound GitHub
+webhook deliveries. It is **off by default**; no tunnel Deployment is rendered
+unless `tunnel.enabled=true`. The chart never creates the tunnel Secret in any
+profile; the Deployment reads the token through `secretKeyRef` from a
+pre-created Secret and the token is never rendered, logged, or passed in argv.
+Enabling the tunnel without an existing Secret or token key fails template
+validation before any resource renders.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `tunnel.enabled` | `false` | Render the non-root cloudflared Deployment. Off renders nothing. |
+| `tunnel.existingSecret` | `""` | Pre-created Secret holding the tunnel token. Required when enabled; may be the same Secret as `existingSecret` or a dedicated one. |
+| `tunnel.tokenKey` | `tunnelToken` | Secret key holding the cloudflared tunnel token (`TUNNEL_TOKEN`). Required non-empty when enabled. |
+| `tunnel.image` | digest-pinned official `cloudflare/cloudflared` `2026.11.0` | `repository`, `tag`, `digest`, `pullPolicy`. Digest required in production and takes precedence over the tag; follows global `images.registry`/`images.prefix` and pull secrets. |
+| `tunnel.replicas` | `2` | cloudflared replicas; at least 1. |
+| `tunnel.metricsPort` | `2000` | Metrics listener port; readiness uses HTTP `/ready`, liveness uses a TCP check on this port so a Cloudflare outage does not restart-loop. |
+| `tunnel.resources` | requests/limits | Tunnel resources. |
+| `tunnel.topologySpread` | `enabled: false` | Optional topology spread (`maxSkew`, `topologyKey`, `whenUnsatisfiable`). |
+| `tunnel.nodeSelector` / `tolerations` / `affinity` | empty | Scheduling controls for the tunnel Deployment. |
+
+The tunnel runs with `runAsNonRoot: true`, UID/GID `65532`, `seccompProfile:
+RuntimeDefault`, `allowPrivilegeEscalation: false`, all capabilities dropped,
+`readOnlyRootFilesystem: true`, and a writable `/tmp` emptyDir. The chart only
+creates the Deployment; Cloudflare DNS, the public hostname/service route, the
+tunnel token Secret, and the GitHub App webhook URL/secret are manual steps
+covered in [docs/install-checklist.md](../docs/install-checklist.md#6-configure-the-tunnel-dns-and-route).
+The optional Ingress remains the alternative when an external edge terminates
+traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contract).
+
 ### Run SandboxTemplate, tests and control-plane workload
 
 | Key | Default | Meaning |
@@ -515,7 +551,9 @@ Bare `helm template agentarch deploy` intentionally fails fast with
 production install input. The render matrix covers production external mode,
 custom release/namespace, CA bundle, Temporal mTLS, Collector external exporter
 scrubbing, registry/pull secrets, external proxy, migration hook modes, worker
-split, Ingress/TLS, helm test templates, the local profile and fail-fast
+split, Ingress/TLS, helm test templates, the optional tunnel off/on (digest,
+secretRef, security context, probes, no chart-created Secret, no secret in
+NOTES, fail-fast missing Secret/key/digest), the local profile and fail-fast
 missing/mutually-exclusive values.
 
 `helm test <release> -n <namespace>` runs two secret-free smoke pods: API
@@ -569,6 +607,7 @@ Platform-owned images are digest-pinned in `values.yaml` /
 | egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d` — built by `egress-proxy-image.yml` |
 | git-sync | `registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0` |
 | agent-sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3` |
+| cloudflared (tunnel, optional) | `cloudflare/cloudflared@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344` (2026.11.0 multi-arch; mirror it if you enable the tunnel in an air-gapped install) |
 | sandbox runner/init and helm tests | `busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662` |
 
 `images.registry` and `images.prefix` rewrite the leading registry path of every
@@ -665,5 +704,10 @@ prefer digests for production.
 - Ingress controller behavior (raw body, header preservation, 1 MiB limit,
   timeouts, WebSocket/streaming) is owned by the controller/edge; the chart
   routes the default webhook and API paths and keeps metrics off the Ingress.
+- The optional chart-managed tunnel creates only the cloudflared Deployment.
+  Creating the Cloudflare tunnel, DNS route, public hostname/service mapping,
+  tunnel token Secret, and the GitHub App webhook configuration remains
+  manual; the chart never creates or prints the token, and the tunnel token
+  Secret is pre-created even in the local profile.
 - No automatic Secret hot reload, automatic rotation, HPA/autoscaling, backup
   jobs or provider-neutral VCS/board support exists in this chart.
