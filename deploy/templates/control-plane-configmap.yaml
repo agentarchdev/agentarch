@@ -79,6 +79,7 @@ data:
   FACTORY_SYNC_INTERVAL: {{ $factory.syncInterval | default "30s" | quote }}
   FACTORY_WORKSPACES: {{ join "," ($factory.workspaces | default (list)) | quote }}
   ALLOWED_IMAGE_REGISTRIES: {{ join "," ($factory.allowedImageRegistries | default (list)) | quote }}
+  RUNTIME_HARNESS_BASE: {{ $factory.runtimeHarnessBase | default "" | quote }}
   MCP_ALLOWED_HOSTS: {{ join "," ($factory.mcpAllowedHosts | default (list)) | quote }}
   POLICY_MAX_TIMEOUT_SECONDS: {{ $factory.policyMaxTimeoutSeconds | default 86400 | quote }}
   POLICY_MAX_BUDGET_USD: {{ $factory.policyMaxBudgetUSD | default 50 | quote }}

@@ -210,8 +210,9 @@ referenced with `secretKeyRef` or mounted files. The fixed names are:
   `OTEL_EXPORTER_OTLP_ENDPOINT`, `TELEMETRY_ALLOW_UNSCRUBBED`.
 - Factory/board: `BOARD_PROVIDER`, `BOARD_API_URL`, `GITHUB_BOARD_LOGINS`,
   `GRAFANA_URL`, `FACTORY_SOURCE_DIR`, `FACTORY_SYNC_INTERVAL`,
-  `FACTORY_WORKSPACES`, `ALLOWED_IMAGE_REGISTRIES`, `MCP_ALLOWED_HOSTS`,
-  `POLICY_MAX_TIMEOUT_SECONDS`, `POLICY_MAX_BUDGET_USD`, `GIT_REPOSITORIES`.
+  `FACTORY_WORKSPACES`, `ALLOWED_IMAGE_REGISTRIES`, `RUNTIME_HARNESS_BASE`,
+  `MCP_ALLOWED_HOSTS`, `POLICY_MAX_TIMEOUT_SECONDS`, `POLICY_MAX_BUDGET_USD`,
+  `GIT_REPOSITORIES`.
 - Migration Job: `MIGRATION_DATABASE_URL`.
 - CA trust when `caBundle.enabled`: `SSL_CERT_FILE=/etc/agentarch/ca/ca-bundle.crt`
   and `SSL_CERT_DIR=/etc/agentarch/ca` on the control-plane, worker, migration
@@ -515,6 +516,7 @@ traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contr
 | `control-plane.factory.syncInterval` | `30s` | `FACTORY_SYNC_INTERVAL`. |
 | `control-plane.factory.workspaces` | `[]` | Allowed factory workspace list (`FACTORY_WORKSPACES`); fail-closed publish allow-list. |
 | `control-plane.factory.allowedImageRegistries` | `[]` | `ALLOWED_IMAGE_REGISTRIES` allow-list; fail-closed. |
+| `control-plane.factory.runtimeHarnessBase` | `""` | `RUNTIME_HARNESS_BASE`: current platform harness base reference `<repository>@sha256:<64 hex>`. Recipes in `runtimes/` must build from exactly this digest; empty refuses a tree with recipes. Never set the all-zero/all-`f` placeholder from `runtimes/harness-base.yaml`; leave empty until the base image is published. When set, the syncJob passes `--harness-base`, so its factoryctl image must support that flag; override `control-plane.factory.syncJob.image` to a post-0.4.0 release (the chart default `v0.4.0` predates it). |
 | `control-plane.factory.mcpAllowedHosts` | `[]` | `MCP_ALLOWED_HOSTS` allow-list; fail-closed. |
 | `control-plane.factory.policyMaxTimeoutSeconds` | `86400` | `POLICY_MAX_TIMEOUT_SECONDS`. |
 | `control-plane.factory.policyMaxBudgetUSD` | `50` | `POLICY_MAX_BUDGET_USD`. |

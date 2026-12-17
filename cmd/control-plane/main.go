@@ -622,6 +622,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	factoryHarnessBase, err := config.RuntimeHarnessBase()
+	if err != nil {
+		return err
+	}
 	factoryPolicyTimeout, err := config.PolicyMaxTimeoutSeconds()
 	if err != nil {
 		return err
@@ -1044,6 +1048,7 @@ func run(logger *slog.Logger) error {
 			Workspaces:              factoryWorkspaces,
 			AllowedRegistries:       factoryRegistries,
 			MCPHosts:                factoryMCPHosts,
+			HarnessBase:             factoryHarnessBase,
 			PolicyMaxTimeoutSeconds: factoryPolicyTimeout,
 			PolicyMaxBudgetUSD:      factoryPolicyBudget,
 			Syncer:                  factory.Syncer{Client: factoryClient, Namespace: namespace},

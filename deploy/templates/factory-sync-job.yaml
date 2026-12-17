@@ -66,6 +66,10 @@ spec:
             - {{ .Release.Namespace | quote }}
             - --workspaces
             - {{ join "," ($factory.workspaces | default (list)) | quote }}
+            {{- if $factory.runtimeHarnessBase }}
+            - --harness-base
+            - {{ $factory.runtimeHarnessBase | quote }}
+            {{- end }}
           {{- if .Values.caBundle.enabled }}
           env:
             {{- include "agentarch.caTrustEnv" . | nindent 12 }}

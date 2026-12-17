@@ -8,17 +8,23 @@ same URL in `pull_request`.
 This document is for the operator. It covers the platform configuration, the
 GitHub App credential, the network policy, and the honest limits of what has
 been proven. The image's own contract is in
-[`runtimes/coding/README.md`](../runtimes/coding/README.md).
+[`runtimes/coding/README.md`](../runtimes/coding/README.md); configurable
+runtime images built on the generic platform harness base are in
+[Runtime recipes and the platform harness base](runtimes.md).
 
 ## What runs
 
 A coding run is a shell run with three additions:
 
 - **A bundle kind.** `factory/catalog.yaml` may declare a bundle with
-  `kind: coding`. That bundle must carry `max_execution_seconds` and a
-  `resources` profile; a shell bundle may not. The image is digest-pinned like
-  every other catalogue image, and the adapter runs its ENTRYPOINT instead of
-  the template's stub command.
+  `kind: coding`; a config-repository runtime recipe under `runtimes/` selects
+  the role with `kind: coding` on the agent. A catalogue coding bundle must
+  carry `max_execution_seconds` and a `resources` profile; a shell bundle may
+  not. The image is digest-pinned like every other catalogue image, and the
+  adapter runs its ENTRYPOINT instead of the template's stub command. A config
+  runtime uses one image for both roles: the adapter sets
+  `AGENTARCH_RUNNER_ROLE=coding`, and the generic harness base dispatcher execs
+  `agentarch-harness` (or `agentarch-verify` for `verify`).
 - **A repository and a token.** The control plane mints a GitHub App
   installation token for the run, narrowed to the one repository and the
   permissions a branch and a draft pull request need. The token is written to
@@ -102,7 +108,8 @@ is missing from the index or has no `SKILL.md`.
 | Setting | Where | Value |
 | --- | --- | --- |
 | Coding bundle | `factory/catalog.yaml` | `kind: coding`, digest-pinned image, `deepseek-flash`, `gate_commands`, `max_execution_seconds`, `resources` |
-| Gate and acceptance commands | workspace `factory.yaml` `checks:`, else catalogue `gate_commands` / verify `checks` | pinned in the snapshot; injected as `AGENTARCH_GATE_COMMANDS` and `AGENTARCH_VERIFY_COMMANDS` |
+| Config runtime | `runtimes/<name>.yaml` + `runtimes/pins/<name>.yaml`, agent `kind: coding` | one digest-pinned image for coding and verification; `AGENTARCH_RUNNER_ROLE` selects the wrapper; recipe env and defaults; see [Runtime recipes](runtimes.md) |
+| Gate and acceptance commands | workspace `factory.yaml` `checks:`, else catalogue `gate_commands` / verify `checks`, else recipe `defaults` | pinned in the snapshot; injected as `AGENTARCH_GATE_COMMANDS` and `AGENTARCH_VERIFY_COMMANDS` |
 | Workspace repository | `GIT_REPOSITORIES` (`control-plane.factory.git.repositories` in `deploy/values.yaml`) | `ws-name=owner/repo` |
 | Network policy | `deploy/values.yaml` → `networkPolicy.enabled` | `true` (default): deny inbound and admit only DNS, the gateway, the Collector and the egress proxy |
 | Egress allow-list | `deploy/values.yaml` → `egressProxy.hosts` | exact hostnames; GitHub and the Go module proxy by default |
@@ -159,6 +166,28 @@ factory` (and `make factory-sync` for the local profile). A deployment still
 pinned to an image older than `0.4.0` keeps the first-run wrapper behavior and
 will not honor the follow-up branch, framed markers, or stop marker.
 
+### Generic harness base and runtime recipes
+
+The generic platform harness base (`runtimes/harness-base/Dockerfile`,
+`ghcr.io/agentarchdev/agentarch/harness-base`) carries both wrappers behind
+`agentarch-dispatcher`, opencode, git and common tools, the non-root/read-only
+contract, and no language toolchains or repository caches. A runtime recipe
+under `runtimes/` installs a workspace's toolchain on that base, and the agent's
+`kind` selects the coding or verification wrapper in the same image. The first
+recipe, `runtimes/recipes/go-helm.yaml`, converts the previous Go/Helm
+toolchain into setup, env and default gate/verify commands.
+
+This base is defined here but **not yet published**; `runtimes/harness-base.yaml`
+and the first recipe carry an all-zero placeholder digest until the
+orchestrator publishes the base, pins its digest and sets
+`RUNTIME_HARNESS_BASE`. Never configure the placeholder as a live
+`RUNTIME_HARNESS_BASE`, `--harness-base` or chart `runtimeHarnessBase`; the
+loader rejects it and live settings stay empty until publication. The
+catalogue bundles and their pinned `0.6.0` images above are unchanged in this
+change, so current runs keep the existing image until the new base and pins are
+published. The recipe schema, base-digest enforcement, pin activation,
+snapshots and local validation are documented in
+[Runtime recipes and the platform harness base](runtimes.md).
 
 ## The GitHub App
 
@@ -388,5 +417,10 @@ What that does **not** prove:
   when the model did not touch workflows. The wrapper returns the named
   workflow-permission refusal; recovery requires a fresh run on the current
   base branch.
+- **The generic base and its first recipe are not live yet.** The harness-base
+  image was built locally and its contract is covered by tests, but no image
+  has been published, no recipe pin exists, and `runtimes/harness-base.yaml`
+  carries the placeholder digest. The catalogue's Go/Helm bundles continue to
+  run the pinned `0.6.0` coding and verify images.
 - Cosign signing is optional in the image workflow. Digest pinning is the
   supply-chain control; a signature, when present, is an extra.

@@ -1092,6 +1092,39 @@ func TestRunEnvInjectsVerifyChecksForVerifyAndCodingRuns(t *testing.T) {
 	}
 }
 
+// One runtime image serves coding and verification; the adapter tells the
+// harness-base dispatcher which wrapper to exec through AGENTARCH_RUNNER_ROLE.
+// A bundle cannot override the role the server selected.
+func TestRunEnvInjectsRunnerRoleAndRefusesBundleOverride(t *testing.T) {
+	adapter := newTestAdapter(t, newFakeClient(t, templateObject()))
+	coding := testRequest()
+	coding.Kind = "coding"
+	coding.Env = []sandbox.EnvVar{
+		{Name: envRunnerRole, Value: "verify"},
+		{Name: "TOOL_HOME", Value: "/opt/tools"},
+	}
+	codingEnv := envMap(adapter.runEnv("run-"+testRunID, coding))
+	if got := codingEnv[envRunnerRole]; got != "coding" {
+		t.Fatalf("coding %s = %q, want coding", envRunnerRole, got)
+	}
+	if got := codingEnv["TOOL_HOME"]; got != "/opt/tools" {
+		t.Fatalf("coding TOOL_HOME = %q, want bundle env preserved", got)
+	}
+
+	verify := testRequest()
+	verify.Kind = "verify"
+	verify.Env = []sandbox.EnvVar{{Name: envRunnerRole, Value: "coding"}}
+	if got := envMap(adapter.runEnv("run-"+testRunID, verify))[envRunnerRole]; got != "verify" {
+		t.Fatalf("verify %s = %q, want verify", envRunnerRole, got)
+	}
+
+	other := testRequest()
+	other.Kind = "probe"
+	if got, found := envMap(adapter.runEnv("run-"+testRunID, other))[envRunnerRole]; found {
+		t.Fatalf("non-runner request received %s = %q, want none", envRunnerRole, got)
+	}
+}
+
 // Verify runs receive the target pull request base commit; coding runs never
 // receive the verify-only variable even if a request carries it.
 func TestRunEnvInjectsVerifyBaseCommitOnlyForVerifyRuns(t *testing.T) {

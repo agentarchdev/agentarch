@@ -444,6 +444,7 @@
             "syncInterval": { "type": "string" },
             "workspaces": { "type": "array", "items": { "type": "string" } },
             "allowedImageRegistries": { "type": "array", "items": { "type": "string" } },
+            "runtimeHarnessBase": { "type": "string" },
             "mcpAllowedHosts": { "type": "array", "items": { "type": "string" } },
             "policyMaxTimeoutSeconds": { "type": "integer", "minimum": 1 },
             "policyMaxBudgetUSD": { "type": "number", "minimum": 0 },

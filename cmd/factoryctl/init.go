@@ -18,8 +18,12 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		"workspace id and folder name (lowercase letters, digits, dot, underscore or dash)")
 	validatorRef := flags.String("validator-ref", scaffold.DefaultValidatorRef,
 		"reusable workflow ref for .github/workflows/factory.yml (pin a release commit before merging)")
-	validatorImage := flags.String("validator-image", scaffold.DefaultValidatorImage,
-		"validator image reference written to .github/workflows/factory.yml")
+	validatorImage := flags.String("validator-image", "",
+		"validator image reference written to .github/workflows/factory.yml (default: the published v0.4.0 digest, or \"source\" for a runtime recipe until a release supports runtime validation)")
+	runtime := flags.String("runtime", scaffold.RuntimeCatalog,
+		"runtime to scaffold: \"catalog\" keeps the shipped bundles, any other name creates runtimes/<name>.yaml (requires --harness-base or RUNTIME_HARNESS_BASE)")
+	runtimeImage := flags.String("runtime-image", "",
+		"digest-pinned image for the runtime recipe; when set, a matching pin and workspace binding are generated (requires --allowed-registries or ALLOWED_IMAGE_REGISTRIES)")
 	force := flags.Bool("force", false, "overwrite existing generated files and write into a non-empty directory")
 	dryRun := flags.Bool("dry-run", false, "list the files that would be written without writing them")
 	load, err := addLoadFlags(flags)
@@ -44,11 +48,15 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	plan, err := scaffold.Render(scaffold.Options{
-		Dir:            *dir,
-		Workspace:      *workspace,
-		CatalogPath:    *load.catalog,
-		ValidatorRef:   *validatorRef,
-		ValidatorImage: *validatorImage,
+		Dir:               *dir,
+		Workspace:         *workspace,
+		CatalogPath:       *load.catalog,
+		ValidatorRef:      *validatorRef,
+		ValidatorImage:    *validatorImage,
+		Runtime:           *runtime,
+		RuntimeImage:      *runtimeImage,
+		HarnessBase:       options.HarnessBase,
+		AllowedRegistries: options.AllowedRegistries,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "factoryctl init: %v\n", err)
@@ -85,6 +93,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		CatalogPath:             filepath.Join(plan.Dir, "catalog.yaml"),
 		AllowedRegistries:       options.AllowedRegistries,
 		MCPHosts:                options.MCPHosts,
+		HarnessBase:             options.HarnessBase,
 		PolicyMaxTimeoutSeconds: options.PolicyMaxTimeoutSeconds,
 		PolicyMaxBudgetUSD:      options.PolicyMaxBudgetUSD,
 	})

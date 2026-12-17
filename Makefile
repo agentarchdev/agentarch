@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi factory-validate recipe-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -35,6 +35,13 @@ openapi:
 factory-validate:
 	go run ./cmd/factoryctl validate --source factory
 	go run ./cmd/factoryctl validate --source examples --catalog factory/catalog.yaml
+
+# Validate the shipped runtime recipe against the pinned platform harness base.
+# The base manifest is a placeholder zero digest until the harness-base image
+# is published; the check still proves the recipe schema, base repository and
+# digest equality against the manifest.
+recipe-validate:
+	go run ./cmd/factoryctl validate-recipe --file runtimes/recipes/go-helm.yaml --harness-base-manifest runtimes/harness-base.yaml
 
 # Publish the validated tree as immutable, digest-versioned snapshots plus one
 # pointer per workspace. The local loop; the control plane runs the same code
@@ -234,7 +241,7 @@ factory-sync-live: helm-deps
 second-repo-harness:
 	go run ./scripts/acceptance/second-repo --root .
 
-verify: lint test openapi factory-validate install-helper-test helm-lint helm-template chart-render-matrix egress-policy
+verify: lint test openapi factory-validate recipe-validate install-helper-test helm-lint helm-template chart-render-matrix egress-policy
 
 # ==============================================================================
 # Observability is optional and local. `make verify` never resolves or lints

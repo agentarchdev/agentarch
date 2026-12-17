@@ -28,6 +28,9 @@ jobs:
       # The starter workspace is copyable onboarding config; validate it
       # against the repository catalogue so it cannot rot.
       - run: go run ./cmd/factoryctl validate --source examples --catalog factory/catalog.yaml
+      # The shipped Go/Helm recipe must stay valid against the platform harness
+      # base manifest, ready for the base digest to be published and pinned.
+      - run: go run ./cmd/factoryctl validate-recipe --file runtimes/recipes/go-helm.yaml --harness-base-manifest runtimes/harness-base.yaml
 
   image:
     name: image

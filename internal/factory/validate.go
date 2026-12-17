@@ -24,10 +24,24 @@ func validateName(file, field, name string) error {
 	return nil
 }
 
+// defaultRuntimeResources is the container profile a config-repository runtime
+// bundle gets. A recipe installs tools and declares commands, not resources;
+// the platform supplies the same profile the shipped harness bundles carry.
+func defaultRuntimeResources() *Resources {
+	return &Resources{
+		Requests: ResourceList{CPU: "500m", Memory: "1Gi"},
+		Limits: ResourceList{
+			CPU:              "2",
+			Memory:           "4Gi",
+			EphemeralStorage: "8Gi",
+		},
+	}
+}
+
 // resolveAgent applies the workspace defaults and the bundle, then checks every
 // reference. A workspace default is a fallback, not a constraint: an agent may
-// name anything the catalogue allows.
-func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog, workspace string, runtimeImages map[string]string, workspaceSkills map[string]Skill) (Agent, []error) {
+// name anything the catalogue or a selectable config-repository runtime allows.
+func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog, runtimes RuntimeCatalog, workspace string, runtimeImages map[string]string, workspaceSkills map[string]Skill) (Agent, []error) {
 	var errs []error
 
 	if err := validateName(file, "agent", raw.Agent); err != nil {
@@ -42,16 +56,66 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 		errs = append(errs, fieldError(file, "runtime",
 			"is required: set it on the agent or in factory.yaml"))
 	}
-	bundle, bundleFound := catalog.Bundles[runtime]
-	if runtime != "" && !bundleFound {
-		errs = append(errs, fieldError(file, "runtime",
-			"unknown runtime bundle %q: bundles are defined in catalog.yaml", runtime))
+	bundle, catalogueBundle := catalog.Bundles[runtime]
+	runtimeBundle, runtimeFound, unavailableReason := runtimes.lookup(runtime)
+	switch {
+	case runtime == "":
+	case !catalogueBundle && !runtimeFound:
+		if unavailableReason != "" {
+			errs = append(errs, fieldError(file, "runtime",
+				"runtime %q is not selectable: %s", runtime, unavailableReason))
+		} else {
+			errs = append(errs, fieldError(file, "runtime",
+				"unknown runtime bundle %q: bundles are defined in catalog.yaml or runtimes/<name>.yaml", runtime))
+		}
 	}
+
 	image := bundle.Image
 	teamImage := false
-	if override, ok := runtimeImages[runtime]; ok {
-		image = override
+	kind := bundleKind(bundle)
+	maxExecutionSeconds := bundle.MaxExecutionSeconds
+	resources := bundle.Resources
+	gateDefaults := bundle.GateCommands
+	checkDefaults := bundle.Checks
+	env := bundle.Env
+
+	if runtimeFound && !catalogueBundle {
+		// A config-repository runtime bundle is one pinned image that serves
+		// both coding and verification. The agent declares which role it
+		// plays, and the adapter sets the dispatcher's runner role from it.
+		image = runtimeBundle.Image
 		teamImage = true
+		env = runtimeBundle.Env
+		gateDefaults = runtimeBundle.GateCommands
+		checkDefaults = runtimeBundle.VerifyCommands
+		switch raw.Kind {
+		case KindCoding:
+			kind = KindCoding
+			maxExecutionSeconds = DefaultRuntimeCodingMaxExecutionSeconds
+		case KindVerify:
+			kind = KindVerify
+			maxExecutionSeconds = DefaultRuntimeVerifyMaxExecutionSeconds
+		case "":
+			errs = append(errs, fieldError(file, "kind",
+				"is required for runtime bundle %q: set kind to %q or %q", runtime, KindCoding, KindVerify))
+		default:
+			errs = append(errs, fieldError(file, "kind",
+				"unknown kind %q for runtime bundle %q: want %q or %q", raw.Kind, runtime, KindCoding, KindVerify))
+		}
+		resources = defaultRuntimeResources()
+	} else if raw.Kind != "" {
+		errs = append(errs, fieldError(file, "kind",
+			"is only valid for a config-repository runtime bundle; catalogue bundle %q has a fixed kind", runtime))
+	}
+
+	if override, ok := runtimeImages[runtime]; ok {
+		if runtimeFound && !catalogueBundle {
+			errs = append(errs, fieldError(file, "runtime",
+				"runtime bundle %q is a config-repository runtime; its image is fixed by its pin and cannot be overridden in runtime.yaml", runtime))
+		} else {
+			image = override
+			teamImage = true
+		}
 	}
 
 	model := raw.Model
@@ -60,7 +124,7 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 		model = settings.Model
 		modelSource = "factory.yaml"
 	}
-	if model == "" {
+	if model == "" && catalogueBundle {
 		model = bundle.DefaultModel
 		modelSource = "the bundle's default_model"
 	}
@@ -72,20 +136,20 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 		if _, ok := catalog.Models[model]; !ok {
 			errs = append(errs, fieldError(file, "model",
 				"unknown model %q (from %s): models are defined in catalog.yaml", model, modelSource))
-		} else if bundleFound && !contains(bundle.Models, model) {
+		} else if catalogueBundle && !contains(bundle.Models, model) {
 			errs = append(errs, fieldError(file, "model",
 				"model %q is not allowed by runtime bundle %q", model, runtime))
 		}
 	}
 
-	if bundleFound {
+	if catalogueBundle || runtimeFound {
 		workspaceDir := filepath.Dir(filepath.Dir(file))
 		for _, skill := range raw.Skills {
 			if skill == "" {
 				errs = append(errs, fieldError(file, "skills", "skill names must not be empty"))
 				continue
 			}
-			inBundle := contains(bundle.Skills, skill)
+			inBundle := catalogueBundle && contains(bundle.Skills, skill)
 			_, inWorkspace := workspaceSkills[skill]
 			switch {
 			case inBundle && inWorkspace:
@@ -106,9 +170,8 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 			"must be at most %d bytes, got %d", MaxInstructionsBytes, len(raw.Instructions)))
 	}
 
-	kind := bundleKind(bundle)
-	gateCommands := append([]string(nil), bundle.GateCommands...)
-	checks := append([]string(nil), bundle.Checks...)
+	gateCommands := append([]string(nil), gateDefaults...)
+	checks := append([]string(nil), checkDefaults...)
 	if settings.Checks != nil {
 		if kind == KindCoding && settings.Checks.Coding != nil && settings.Checks.Coding.Gate != nil {
 			gateCommands = append([]string(nil), settings.Checks.Coding.Gate...)
@@ -116,6 +179,13 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 		if kind == KindVerify && settings.Checks.Verify != nil {
 			checks = append([]string(nil), settings.Checks.Verify...)
 		}
+	}
+	resolvedBundle := bundle
+	resolvedBundle.Env = env
+	if !catalogueBundle && runtimeFound {
+		resolvedBundle.Image = image
+		resolvedBundle.MaxExecutionSeconds = maxExecutionSeconds
+		resolvedBundle.Resources = resources
 	}
 	return Agent{
 		Name:                raw.Agent,
@@ -126,11 +196,11 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 		Skills:              raw.Skills,
 		Instructions:        raw.Instructions,
 		Kind:                kind,
-		MaxExecutionSeconds: bundle.MaxExecutionSeconds,
-		Resources:           bundle.Resources,
+		MaxExecutionSeconds: maxExecutionSeconds,
+		Resources:           resources,
 		GateCommands:        gateCommands,
 		Checks:              checks,
-		Bundle:              bundle,
+		Bundle:              resolvedBundle,
 	}, errs
 }
 
@@ -147,12 +217,20 @@ func bundleKind(bundle Bundle) string {
 // an unused default still has to name something the platform knows, so a team
 // learns about a typo before the first agent inherits it. The board and policy
 // blocks are checked with their own rules.
-func validateSettings(file string, settings Settings, catalog Catalog, opts LoadOptions) []error {
+func validateSettings(file string, settings Settings, catalog Catalog, runtimes RuntimeCatalog, opts LoadOptions) []error {
 	var errs []error
 	if settings.Runtime != "" {
 		if _, ok := catalog.Bundles[settings.Runtime]; !ok {
-			errs = append(errs, fieldError(file, "runtime",
-				"unknown runtime bundle %q: bundles are defined in catalog.yaml", settings.Runtime))
+			_, found, reason := runtimes.lookup(settings.Runtime)
+			switch {
+			case found:
+			case reason != "":
+				errs = append(errs, fieldError(file, "runtime",
+					"runtime %q is not selectable: %s", settings.Runtime, reason))
+			default:
+				errs = append(errs, fieldError(file, "runtime",
+					"unknown runtime bundle %q: bundles are defined in catalog.yaml or runtimes/<name>.yaml", settings.Runtime))
+			}
 		}
 	}
 	if settings.Model != "" {

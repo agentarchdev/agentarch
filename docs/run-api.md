@@ -891,6 +891,7 @@ The adapter injects:
 | `AGENTARCH_OTEL_SPAN_ATTRS` | adapter, OTLP/JSON | Span attributes (operation, model, run id) as array contents, so the shell appends only integer usage values. |
 | `AGENTARCH_MODEL` | adapter, from the resolved agent or the request override | The model the pod asks the gateway for. |
 | `AGENTARCH_RUNTIME` | adapter, from the snapshot | The runtime bundle the agent resolved to. |
+| `AGENTARCH_RUNNER_ROLE` | adapter, from the resolved agent kind (`coding` or `verify`) | Selects the wrapper the generic harness base dispatcher execs. Present only on coding and verify runs; a bundle or recipe cannot override it. |
 | `AGENTARCH_CONFIG_VERSION` | adapter, from the run | The full digest of the workspace snapshot the create read. |
 | `AGENTARCH_INSTRUCTIONS` | adapter, from the snapshot | The agent's instructions. |
 | `AGENTARCH_SKILLS` | adapter, from the snapshot | Comma-separated skill names; the stub runner does not load them. |
@@ -903,7 +904,9 @@ The adapter also adds a read-only `/skills` mount when the run has workspace
 skill content and a read-only `/run/secrets/mcp.json` mount when it declares MCP
 servers. A team image pinned in `runtime.yaml` drops the SandboxTemplate's
 `command` and `args`, so the image's entrypoint runs instead of the shell
-runner; a catalogue image keeps the shell runner.
+runner; a catalogue image keeps the shell runner. A config-repository runtime
+bundle from `runtimes/` likewise runs its pinned image's entrypoint, with the
+role env selecting coding or verification inside the same image.
 
 The two OTLP/JSON values are built by the adapter with `encoding/json`, so an
 identifier or model name cannot break or inject into the payload. The image is
@@ -940,8 +943,17 @@ gateway accepts LiteLLM's virtual key on the `Authorization` header.
 The runtime seam is harness-neutral, and there is no per-run `harness`
 selector: `RunCreate` rejects unknown fields, `image` is not accepted on the
 request, and the image comes from the resolved agent's catalogue bundle (or a
-workspace `runtime.yaml` pin for that bundle). The image is server-side and
-allowlisted.
+workspace `runtime.yaml` pin for that catalogue bundle), or from the matching
+pin of a config-repository runtime declared under `runtimes/`. The image is
+server-side and allowlisted.
+
+One config runtime image serves both coding and verification. The agent's
+`kind` sets `AGENTARCH_RUNNER_ROLE`, the generic harness base dispatcher execs
+the matching wrapper (`agentarch-harness` or `agentarch-verify`), and the
+workspace snapshot pins the runtime bundle's image, recipe digest, base,
+platforms and egress metadata under `runtimes`. A recipe without a matching,
+valid pin is not selectable and never falls back to a catalogue image. See
+[Runtime recipes and the platform harness base](runtimes.md).
 
 A team image must run its own entrypoint that reads the injected environment
 contract. The OpenAI-shaped names are literal, not a generic gateway contract:
@@ -1215,7 +1227,8 @@ The control plane reads:
 | `FACTORY_SOURCE_DIR` | empty | Directory of team-owned definitions to publish. Empty disables the in-process sync, and `factoryctl sync` is the writer. |
 | `FACTORY_SYNC_INTERVAL` | `30s` | How often the in-process sync republishes. A failed sync leaves the previous pointer in place. |
 | `FACTORY_WORKSPACES` | empty | Comma-separated publication allow-list. Empty publishes nothing: a folder a team merged cannot run until the platform names it here. A non-empty list publishes exactly those folders and skips the rest. |
-| `ALLOWED_IMAGE_REGISTRIES` | empty | Comma-separated registries a `runtime.yaml` image may come from. Empty refuses every team image; a catalogue-only tree still loads. Chart key `control-plane.factory.allowedImageRegistries`. |
+| `ALLOWED_IMAGE_REGISTRIES` | empty | Comma-separated registries a `runtime.yaml` image or runtime pin image may come from. Empty refuses every team or pinned image; a catalogue-only tree still loads. Chart key `control-plane.factory.allowedImageRegistries`. |
+| `RUNTIME_HARNESS_BASE` | empty | Current platform harness base reference `<repository>@sha256:<64 hex>` that every `runtimes/<name>.yaml` recipe must build from. Empty refuses a tree containing recipes; a tree without `runtimes/` still loads. Never set the all-zero/all-`f` placeholder; leave empty until the base is published. Chart key `control-plane.factory.runtimeHarnessBase`. |
 | `MCP_ALLOWED_HOSTS` | empty | Comma-separated hosts an `mcp.yaml` endpoint may name. Empty approves no host. Chart key `control-plane.factory.mcpAllowedHosts`. |
 | `POLICY_MAX_TIMEOUT_SECONDS` | `86400` | Platform ceiling on a workspace's `policy.timeout` maximum. Chart key `control-plane.factory.policyMaxTimeoutSeconds`. |
 | `POLICY_MAX_BUDGET_USD` | `50` | Platform ceiling on a workspace's `policy.budget_usd` maximum. Chart key `control-plane.factory.policyMaxBudgetUSD`. |

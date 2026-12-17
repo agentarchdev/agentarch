@@ -685,6 +685,37 @@ func AllowedImageRegistries() ([]string, error) {
 	return listSetting("ALLOWED_IMAGE_REGISTRIES")
 }
 
+// RuntimeHarnessBase returns RUNTIME_HARNESS_BASE: the platform's current
+// harness base reference, <repository>@sha256:<64 hex>. A runtime recipe must
+// build from exactly this base digest; empty fails closed when a recipe is
+// published. The factory loader validates the reference shape and repository;
+// this function rejects the all-zero/all-f placeholder digest so it can never
+// be configured as a live base.
+func RuntimeHarnessBase() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("RUNTIME_HARNESS_BASE"))
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("invalid RUNTIME_HARNESS_BASE: must not contain whitespace")
+	}
+	if usesPlaceholderHarnessDigest(raw) {
+		return "", fmt.Errorf("invalid RUNTIME_HARNESS_BASE: uses the placeholder harness base digest; leave it unset until the harness base image is published")
+	}
+	return raw, nil
+}
+
+// usesPlaceholderHarnessDigest reports whether an image reference ends in an
+// all-zero or all-f sha256 placeholder digest.
+func usesPlaceholderHarnessDigest(reference string) bool {
+	at := strings.LastIndex(reference, "@sha256:")
+	if at < 0 {
+		return false
+	}
+	hex := strings.ToLower(reference[at+len("@sha256:"):])
+	if len(hex) != 64 || strings.Trim(hex, "0123456789abcdef") != "" {
+		return false
+	}
+	return strings.Trim(hex, "0") == "" || strings.Trim(hex, "f") == ""
+}
+
 // MCPAllowedHosts returns MCP_ALLOWED_HOSTS: the comma-separated hosts an
 // mcp.yaml endpoint may name. Empty approves no host, so a declared server
 // fails until the platform lists its host.

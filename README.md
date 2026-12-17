@@ -294,7 +294,7 @@ and exercised by check 25 against the live cluster.
 │   ├── values-local.yaml            # Profile used by the local install
 │   └── values-production.example.yaml
 ├── dev/                             # Compose LiteLLM and .env.example
-├── docs/                            # Run API, dev environment, secrets, board, config
+├── docs/                            # Run API, dev environment, secrets, board, config, runtimes
 ├── factory/                         # Team-owned agent definitions and catalogue
 ├── examples/workspace/              # Copyable starter workspace config
 ├── scripts/                         # Acceptance, render matrix, OpenAPI checks
@@ -573,6 +573,7 @@ and `docs/`. It does not run `make dev-up` or the acceptance.
 - [Platform Helm chart: values, Secrets, published artifacts](deploy/README.md)
 - [Run API behavior and limits](docs/run-api.md)
 - [Team-owned agent configuration, starter, and validator](docs/team-config.md)
+- [Runtime recipes and the platform harness base](docs/runtimes.md)
 - [Local development environment](docs/dev-environment.md)
 - [Secrets and environment variables](docs/secrets.md)
 - [Upgrading from Agento to AgentArch](docs/upgrade.md)
