@@ -3,6 +3,10 @@
 {{- $factory := $cp.factory | default dict }}
 {{- $builder := $cp.runtimeBuilder | default dict }}
 {{- $harnessBase := $builder.harnessBase | default ($factory.runtimeHarnessBase | default "") }}
+{{- $imageRegistry := include "agentarch.runtimeImageRegistry" . }}
+{{- $imagePrefix := include "agentarch.runtimeImagePrefix" . }}
+{{- $allowedHostsCsv := include "agentarch.runtimeAllowedHosts" . }}
+{{- $provider := include "agentarch.runtimeBuilderProvider" . }}
 {{- $gitSync := $factory.gitSync | default dict }}
 {{- $telemetry := .Values.telemetry | default dict }}
 {{- $temporal := .Values.temporal | default dict }}
@@ -80,14 +84,17 @@ data:
   FACTORY_SOURCE_DIR: {{ include "agentarch.factorySourceDir" . | quote }}
   FACTORY_SYNC_INTERVAL: {{ $factory.syncInterval | default "30s" | quote }}
   FACTORY_WORKSPACES: {{ join "," ($factory.workspaces | default (list)) | quote }}
-  ALLOWED_IMAGE_REGISTRIES: {{ join "," ($factory.allowedImageRegistries | default (list)) | quote }}
+  ALLOWED_IMAGE_REGISTRIES: {{ $allowedHostsCsv | quote }}
   RUNTIME_HARNESS_BASE: {{ $harnessBase | quote }}
   RUNTIME_BUILDER_ENABLED: {{ $builder.enabled | default false | quote }}
+  RUNTIME_BUILD_PROVIDER: {{ $provider | quote }}
   RUNTIME_BUILD_PLATFORM_REPOSITORY: {{ $builder.platformRepository | default "agentarchdev/agentarch" | quote }}
   RUNTIME_BUILD_WORKFLOW_REF: {{ $builder.workflowRef | default "main" | quote }}
   RUNTIME_BUILD_WORKFLOW_FILE: {{ $builder.workflowFile | default "runtime-build.yml" | quote }}
-  RUNTIME_BUILD_REGISTRY: {{ $builder.registry | default "ghcr.io" | quote }}
-  RUNTIME_BUILD_IMAGE_PREFIX: {{ $builder.imagePrefix | default "agentarchdev/agentarch/runtimes" | quote }}
+  RUNTIME_IMAGE_REGISTRY: {{ $imageRegistry | quote }}
+  RUNTIME_BUILD_REGISTRY: {{ $imageRegistry | quote }}
+  RUNTIME_IMAGE_PREFIX: {{ $imagePrefix | quote }}
+  RUNTIME_BUILD_IMAGE_PREFIX: {{ $imagePrefix | quote }}
   RUNTIME_BUILD_CONFIG_REPOSITORY: {{ $builder.configRepository | default "agentarchdev/agentarch-config" | quote }}
   RUNTIME_BUILD_CONFIG_REPOSITORIES: {{ join "," ($builder.configRepositories | default (list)) | quote }}
   RUNTIME_BUILD_CONCURRENCY: {{ $builder.concurrency | default 1 | quote }}

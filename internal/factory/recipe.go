@@ -37,11 +37,6 @@ const (
 	MaxRecipeHostBytes = 253
 )
 
-// PlatformHarnessBaseRepository is the image repository every runtime recipe
-// must build from. A recipe may name only this repository, pinned by the
-// platform's current digest; it can never substitute another base.
-const PlatformHarnessBaseRepository = "ghcr.io/agentarchdev/agentarch/harness-base"
-
 // SupportedRuntimePlatforms are the platforms a recipe may request. Every
 // recipe must include linux/amd64; arm64 is opt-out, not opt-in.
 var SupportedRuntimePlatforms = []string{"linux/amd64", "linux/arm64"}
@@ -215,8 +210,11 @@ func validateRecipeBase(file, base, harnessBase string, allowPlaceholder bool) [
 	if strings.TrimSpace(base) == "" {
 		return []error{fieldError(file, "base", "is required: pin the platform harness base by digest")}
 	}
-	if _, err := imageRegistry(base); err != nil {
+	if _, err := ParseImageReference(base); err != nil {
 		return []error{fieldError(file, "base", "%v", err)}
+	}
+	if err := ValidateImageRepository(imageRepository(base)); err != nil {
+		return []error{fieldError(file, "base", "must be a digest-pinned repository reference <registry>[:port]/<path>@sha256:<64 hex>: %v", err)}
 	}
 	if !allowPlaceholder {
 		if digest, ok := digestFromReference(base); ok && isPlaceholderDigest(digest) {
@@ -229,13 +227,13 @@ func validateRecipeBase(file, base, harnessBase string, allowPlaceholder bool) [
 		return []error{fieldError(file, "base",
 			"cannot be validated: the platform harness base is not configured (set RUNTIME_HARNESS_BASE or pass --harness-base)")}
 	}
-	if _, err := imageRegistry(harnessBase); err != nil {
+	if _, err := ParseImageReference(harnessBase); err != nil {
 		return []error{fieldError(file, "base",
 			"invalid platform harness base %q: %v", harnessBase, err)}
 	}
-	if imageRepository(harnessBase) != PlatformHarnessBaseRepository {
+	if err := ValidateImageRepository(imageRepository(harnessBase)); err != nil {
 		return []error{fieldError(file, "base",
-			"platform harness base %q must be %s", harnessBase, PlatformHarnessBaseRepository)}
+			"invalid platform harness base %q: %v", harnessBase, err)}
 	}
 	if !allowPlaceholder {
 		if digest, ok := digestFromReference(harnessBase); ok && isPlaceholderDigest(digest) {
@@ -287,9 +285,10 @@ func IsPlaceholderHarnessBase(reference string) bool {
 }
 
 // ValidateConfiguredHarnessBase validates a live harness base reference from
-// RUNTIME_HARNESS_BASE or --harness-base: it must be a digest-pinned reference
-// to the platform harness base repository and must not use a placeholder
-// digest.
+// RUNTIME_HARNESS_BASE or --harness-base: it must be a syntactically valid
+// digest-pinned repository reference <registry>[:port]/<path>@sha256:<64 hex>
+// and must not use a placeholder digest. Any registry/repository is accepted:
+// the configured value plus the platform manifest are the trust root.
 func ValidateConfiguredHarnessBase(reference string) error {
 	value := strings.TrimSpace(reference)
 	if value == "" {
@@ -298,11 +297,11 @@ func ValidateConfiguredHarnessBase(reference string) error {
 	if IsPlaceholderHarnessBase(value) {
 		return fmt.Errorf("platform harness base %q uses a placeholder digest; set RUNTIME_HARNESS_BASE to the published digest from runtimes/harness-base.yaml", value)
 	}
-	if _, err := imageRegistry(value); err != nil {
+	if err := ValidateImageRepository(imageRepository(value)); err != nil {
 		return fmt.Errorf("invalid platform harness base %q: %v", value, err)
 	}
-	if imageRepository(value) != PlatformHarnessBaseRepository {
-		return fmt.Errorf("platform harness base %q must be %s", value, PlatformHarnessBaseRepository)
+	if _, err := ParseImageReference(value); err != nil {
+		return fmt.Errorf("invalid platform harness base %q: %v", value, err)
 	}
 	return nil
 }
@@ -504,6 +503,17 @@ type HarnessBaseManifest struct {
 	Version         string   `yaml:"version"`
 	Platforms       []string `yaml:"platforms"`
 	PublishedCommit string   `yaml:"published_commit"`
+	// Mirrors lists equivalent repositories serving the same digest. The
+	// builder workflow accepts the repository or a listed mirror at the exact
+	// manifest digest.
+	Mirrors []string `yaml:"mirrors"`
+}
+
+// HarnessBaseManifestOptions controls manifest validation. The zero value is
+// the live default: placeholder digests are rejected. Only the pre-publication
+// validate-recipe path sets AllowPlaceholderHarnessBase.
+type HarnessBaseManifestOptions struct {
+	AllowPlaceholderHarnessBase bool
 }
 
 // Reference returns repository@digest.
@@ -512,7 +522,15 @@ func (m HarnessBaseManifest) Reference() string {
 }
 
 // LoadHarnessBaseManifest reads and validates the platform harness base pin.
+// Placeholder digests are rejected by default; use
+// LoadHarnessBaseManifestWithOptions only for pre-publication validation.
 func LoadHarnessBaseManifest(path string) (HarnessBaseManifest, error) {
+	return LoadHarnessBaseManifestWithOptions(path, HarnessBaseManifestOptions{})
+}
+
+// LoadHarnessBaseManifestWithOptions reads and validates the platform harness
+// base pin with explicit validation options.
+func LoadHarnessBaseManifestWithOptions(path string, opts HarnessBaseManifestOptions) (HarnessBaseManifest, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return HarnessBaseManifest{}, fieldError(path, "", "%v", err)
@@ -524,19 +542,37 @@ func LoadHarnessBaseManifest(path string) (HarnessBaseManifest, error) {
 	var errs []error
 	if strings.TrimSpace(manifest.Repository) == "" {
 		errs = append(errs, fieldError(path, "repository", "is required"))
-	} else if manifest.Repository != PlatformHarnessBaseRepository {
-		errs = append(errs, fieldError(path, "repository",
-			"must be the platform harness base repository %s, got %s",
-			PlatformHarnessBaseRepository, manifest.Repository))
+	} else if err := ValidateImageRepository(manifest.Repository); err != nil {
+		errs = append(errs, fieldError(path, "repository", "%v", err))
 	}
 	if !strings.HasPrefix(manifest.Digest, "sha256:") || !isHex64(strings.TrimPrefix(manifest.Digest, "sha256:")) {
 		errs = append(errs, fieldError(path, "digest",
 			"must be a sha256 digest (sha256:<64 hex>), got %q", manifest.Digest))
+	} else if !opts.AllowPlaceholderHarnessBase && isPlaceholderDigest(manifest.Digest) {
+		errs = append(errs, fieldError(path, "digest",
+			"uses the placeholder harness base digest; pin the published digest from the platform build"))
 	}
 	if strings.TrimSpace(manifest.Version) == "" {
 		errs = append(errs, fieldError(path, "version", "is required"))
 	}
 	errs = append(errs, validateRecipePlatforms(path, manifest.Platforms)...)
+	seen := map[string]bool{}
+	if strings.TrimSpace(manifest.Repository) != "" {
+		seen[strings.ToLower(strings.TrimSpace(manifest.Repository))] = true
+	}
+	for i, mirror := range manifest.Mirrors {
+		field := fmt.Sprintf("mirrors[%d]", i)
+		if err := ValidateImageRepository(mirror); err != nil {
+			errs = append(errs, fieldError(path, field, "%v", err))
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(mirror))
+		if seen[key] {
+			errs = append(errs, fieldError(path, field, "duplicate harness base repository %q", mirror))
+			continue
+		}
+		seen[key] = true
+	}
 	if err := joinErrors(errs); err != nil {
 		return HarnessBaseManifest{}, err
 	}
@@ -544,11 +580,16 @@ func LoadHarnessBaseManifest(path string) (HarnessBaseManifest, error) {
 }
 
 // ResolveHarnessBase returns the configured harness base, or the reference in
-// a manifest file when the explicit value is empty. An explicit configured
-// base is validated as live (shape, repository and no placeholder digest); the
-// manifest path is also used for recipe validation, including pre-publication
-// manifests that may still carry a placeholder until the base is published.
+// a manifest file when the explicit value is empty. Both live paths reject a
+// placeholder digest.
 func ResolveHarnessBase(explicit, manifestPath string) (string, error) {
+	return ResolveHarnessBaseWithOptions(explicit, manifestPath, HarnessBaseManifestOptions{})
+}
+
+// ResolveHarnessBaseWithOptions is ResolveHarnessBase with explicit manifest
+// options for the pre-publication validate-recipe path. An explicit configured
+// base is always validated as live, regardless of options.
+func ResolveHarnessBaseWithOptions(explicit, manifestPath string, opts HarnessBaseManifestOptions) (string, error) {
 	if value := strings.TrimSpace(explicit); value != "" {
 		if err := ValidateConfiguredHarnessBase(value); err != nil {
 			return "", err
@@ -558,7 +599,7 @@ func ResolveHarnessBase(explicit, manifestPath string) (string, error) {
 	if strings.TrimSpace(manifestPath) == "" {
 		return "", nil
 	}
-	manifest, err := LoadHarnessBaseManifest(manifestPath)
+	manifest, err := LoadHarnessBaseManifestWithOptions(manifestPath, opts)
 	if err != nil {
 		return "", err
 	}

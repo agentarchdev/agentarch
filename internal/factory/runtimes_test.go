@@ -2,6 +2,8 @@ package factory
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,16 +12,17 @@ import (
 )
 
 const (
-	testHarnessDigest = "1111111111111111111111111111111111111111111111111111111111111111"
-	testRuntimeDigest = "2222222222222222222222222222222222222222222222222222222222222222"
+	testHarnessRepository = "ghcr.io/agentarchdev/agentarch/harness-base"
+	testHarnessDigest     = "1111111111111111111111111111111111111111111111111111111111111111"
+	testRuntimeDigest     = "2222222222222222222222222222222222222222222222222222222222222222"
 )
 
 func testHarnessBase() string {
-	return PlatformHarnessBaseRepository + "@sha256:" + testHarnessDigest
+	return testHarnessRepository + "@sha256:" + testHarnessDigest
 }
 
 func placeholderHarnessBase(fill string) string {
-	return PlatformHarnessBaseRepository + "@sha256:" + strings.Repeat(fill, 64)
+	return testHarnessRepository + "@sha256:" + strings.Repeat(fill, 64)
 }
 
 func testRuntimeImage() string {
@@ -128,7 +131,7 @@ func TestValidateRecipeRejectsInvalidContent(t *testing.T) {
 		{
 			name: "base tag",
 			mutate: func(s string) string {
-				return strings.Replace(s, testHarnessBase(), PlatformHarnessBaseRepository+":latest", 1)
+				return strings.Replace(s, testHarnessBase(), testHarnessRepository+":latest", 1)
 			},
 			field: "base",
 			text:  "must be pinned by digest",
@@ -165,9 +168,9 @@ func TestValidateRecipeRejectsInvalidContent(t *testing.T) {
 		{
 			name:   "configured harness base other repository",
 			mutate: func(s string) string { return s },
-			opts:   RecipeValidationOptions{HarnessBase: "ghcr.io/other/harness-base@sha256:" + testHarnessDigest},
+			opts:   RecipeValidationOptions{HarnessBase: "registry.internal.example.com:5000/team/harness-base@sha256:" + testHarnessDigest},
 			field:  "base",
-			text:   "must be " + PlatformHarnessBaseRepository,
+			text:   "must be the platform harness base registry.internal.example.com:5000/team/harness-base",
 		},
 		{
 			name:   "unconfigured harness base",
@@ -618,7 +621,7 @@ func TestHarnessBaseManifestPlaceholderAndRecipeMatch(t *testing.T) {
 	if manifest.Reference() != testHarnessBase() {
 		// The shipped manifest pins the published digest, not the test digest;
 		// only the shape is asserted here.
-		if !strings.HasPrefix(manifest.Reference(), PlatformHarnessBaseRepository+"@sha256:") {
+		if !strings.HasPrefix(manifest.Reference(), testHarnessRepository+"@sha256:") {
 			t.Fatalf("manifest reference = %q", manifest.Reference())
 		}
 	}
@@ -650,8 +653,18 @@ func TestHarnessBaseManifestPlaceholderAndRecipeMatch(t *testing.T) {
 	if err := ValidateConfiguredHarnessBase(""); err != nil {
 		t.Fatalf("ValidateConfiguredHarnessBase(empty) error: %v", err)
 	}
-	if err := ValidateConfiguredHarnessBase("ghcr.io/other/harness-base@sha256:" + testHarnessDigest); err == nil || !strings.Contains(err.Error(), PlatformHarnessBaseRepository) {
-		t.Fatalf("ValidateConfiguredHarnessBase(other repo) = %v, want repository error", err)
+	if err := ValidateConfiguredHarnessBase("registry.internal.example.com:5000/team/harness-base@sha256:" + testHarnessDigest); err != nil {
+		t.Fatalf("ValidateConfiguredHarnessBase(internal repo) = %v, want acceptance", err)
+	}
+	for _, malformed := range []string{
+		"registry.internal.example.com:5000/team/harness-base:latest",
+		"https://registry.internal.example.com:5000/team/harness-base@sha256:" + testHarnessDigest,
+		"registry.internal.example.com:0/team/harness-base@sha256:" + testHarnessDigest,
+		"registry.internal.example.com:5000/team/harness-base",
+	} {
+		if err := ValidateConfiguredHarnessBase(malformed); err == nil {
+			t.Fatalf("ValidateConfiguredHarnessBase(%q) = nil, want rejection", malformed)
+		}
 	}
 }
 
@@ -708,6 +721,209 @@ func TestSnapshotRuntimesReaderRoundTrip(t *testing.T) {
 		got.Runtimes["workbench"].Image != testRuntimeImage() ||
 		got.Runtimes["workbench"].Base != testHarnessBase() {
 		t.Fatalf("read runtime = %+v", got.Runtimes["workbench"])
+	}
+}
+
+func TestPinAllowListSharedContractMatrix(t *testing.T) {
+	recipeRaw := []byte(validRecipe("workbench"))
+	recipe, errs := ValidateRecipe("runtimes/workbench.yaml", recipeRaw, RecipeValidationOptions{
+		HarnessBase: testHarnessBase(), ExpectedName: "workbench",
+	})
+	if len(errs) != 0 {
+		t.Fatalf("ValidateRecipe() unexpected errors: %v", errs)
+	}
+	recipeDigest := RecipeDigest(recipeRaw)
+	for _, tc := range []struct {
+		name    string
+		image   string
+		allowed []string
+		wantErr string
+	}{
+		{"host path accepted", "ghcr.io/acme/runtimes/workbench@sha256:" + testRuntimeDigest, []string{"ghcr.io/acme"}, ""},
+		{"host path sibling rejected", "ghcr.io/acme-evil/runtimes/workbench@sha256:" + testRuntimeDigest, []string{"ghcr.io/acme"}, "not allowed"},
+		{"host prefix rejected", "ghcr.io.evil/acme/workbench@sha256:" + testRuntimeDigest, []string{"ghcr.io/acme"}, "not allowed"},
+		{"port host path accepted", "registry.example.com:5000/team/workbench@sha256:" + testRuntimeDigest, []string{"registry.example.com:5000/team"}, ""},
+		{"port host without port rejected", "registry.example.com/team/workbench@sha256:" + testRuntimeDigest, []string{"registry.example.com:5000/team"}, "not allowed"},
+		{"port other port rejected", "registry.example.com:50000/team/workbench@sha256:" + testRuntimeDigest, []string{"registry.example.com:5000/team"}, "not allowed"},
+		{"docker.io default accepted", "busybox@sha256:" + testRuntimeDigest, []string{"docker.io"}, ""},
+		{"empty allow-list fails closed", "ghcr.io/acme/workbench@sha256:" + testRuntimeDigest, []string{}, "ALLOWED_IMAGE_REGISTRIES"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pin := strings.Replace(validPin("workbench", string(recipeRaw)), testRuntimeImage(), tc.image, 1)
+			_, errs := ValidatePin("runtimes/pins/workbench.yaml", []byte(pin), "workbench",
+				recipe, recipeDigest, tc.allowed, testHarnessBase())
+			if tc.wantErr == "" {
+				if len(errs) != 0 {
+					t.Fatalf("ValidatePin() unexpected errors: %v", errs)
+				}
+				return
+			}
+			if len(errs) == 0 {
+				t.Fatal("ValidatePin() succeeded, want error")
+			}
+			joined := joinFieldErrors(t, errs)
+			if !strings.Contains(joined, tc.wantErr) {
+				t.Fatalf("ValidatePin() errors = %q, want %q", joined, tc.wantErr)
+			}
+		})
+	}
+}
+
+func joinFieldErrors(t *testing.T, errs []error) string {
+	t.Helper()
+	parts := make([]string, 0, len(errs))
+	for _, err := range errs {
+		parts = append(parts, err.Error())
+	}
+	return strings.Join(parts, "\n")
+}
+
+func writeHarnessManifest(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "harness-base.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	return path
+}
+
+func TestHarnessBaseManifestMirrorsAndPlaceholderOptions(t *testing.T) {
+	validBody := "repository: registry.internal.example.com:5000/team/harness-base\n" +
+		"digest: sha256:" + testHarnessDigest + "\n" +
+		"version: 0.1.0\n" +
+		"platforms:\n  - linux/amd64\n" +
+		"published_commit: 0123456789abcdef0123456789abcdef01234567\n" +
+		"mirrors:\n  - ghcr.io/acme/harness-base\n  - registry.example.com:5000/mirror/harness-base\n"
+	manifest, err := LoadHarnessBaseManifest(writeHarnessManifest(t, validBody))
+	if err != nil {
+		t.Fatalf("LoadHarnessBaseManifest() error: %v", err)
+	}
+	if manifest.Reference() != "registry.internal.example.com:5000/team/harness-base@sha256:"+testHarnessDigest {
+		t.Fatalf("manifest reference = %q", manifest.Reference())
+	}
+	if len(manifest.Mirrors) != 2 {
+		t.Fatalf("mirrors = %v", manifest.Mirrors)
+	}
+	// A mirror repository is usable as the configured base at the manifest digest.
+	mirrorBase := manifest.Mirrors[0] + "@" + manifest.Digest
+	if err := ValidateConfiguredHarnessBase(mirrorBase); err != nil {
+		t.Fatalf("ValidateConfiguredHarnessBase(mirror) = %v", err)
+	}
+	mirrorRecipe := []byte(strings.Replace(validRecipe("workbench"), testHarnessBase(), mirrorBase, 1))
+	if _, errs := ValidateRecipe("runtimes/workbench.yaml", mirrorRecipe, RecipeValidationOptions{
+		HarnessBase: mirrorBase, ExpectedName: "workbench",
+	}); len(errs) != 0 {
+		t.Fatalf("mirror recipe rejected: %v", errs)
+	}
+	mirrorPin := strings.Replace(validPin("workbench", string(mirrorRecipe)), testHarnessBase(), mirrorBase, 1)
+	mirrorTree, err := Load(writeTree(t, runtimeFiles(string(mirrorRecipe), mirrorPin)), LoadOptions{
+		HarnessBase:       mirrorBase,
+		AllowedRegistries: []string{"ghcr.io"},
+	})
+	if err != nil {
+		t.Fatalf("Load() with mirror base recipe/pin error: %v", err)
+	}
+	if bundle := mirrorTree.Runtimes.Bundles["workbench"]; bundle.Base != mirrorBase {
+		t.Fatalf("mirror bundle base = %q, want %q", bundle.Base, mirrorBase)
+	}
+
+	for name, mutate := range map[string]func(string) string{
+		"duplicate repository": func(s string) string {
+			return strings.Replace(s, "ghcr.io/acme/harness-base", "registry.internal.example.com:5000/team/harness-base", 1)
+		},
+		"duplicate mirror": func(s string) string {
+			return strings.Replace(s, "registry.example.com:5000/mirror/harness-base", "ghcr.io/acme/harness-base", 1)
+		},
+		"mirror with digest": func(s string) string {
+			return strings.Replace(s, "ghcr.io/acme/harness-base", "ghcr.io/acme/harness-base@sha256:"+testHarnessDigest, 1)
+		},
+		"placeholder mirror repository": func(s string) string {
+			return strings.Replace(s, "ghcr.io/acme/harness-base", "ghcr.io/acme/placeholder", 1)
+		},
+		"malformed mirror": func(s string) string {
+			return strings.Replace(s, "ghcr.io/acme/harness-base", "ghcr.io/acme/harness-base:latest", 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadHarnessBaseManifest(writeHarnessManifest(t, mutate(validBody))); err == nil {
+				t.Fatal("LoadHarnessBaseManifest() succeeded, want error")
+			}
+		})
+	}
+
+	placeholderBody := "repository: registry.internal.example.com:5000/team/harness-base\n" +
+		"digest: sha256:" + strings.Repeat("0", 64) + "\n" +
+		"version: 0.1.0\n" +
+		"platforms:\n  - linux/amd64\n"
+	placeholderPath := writeHarnessManifest(t, placeholderBody)
+	if _, err := LoadHarnessBaseManifest(placeholderPath); err == nil || !strings.Contains(err.Error(), "placeholder") {
+		t.Fatalf("LoadHarnessBaseManifest(placeholder) = %v, want placeholder error", err)
+	}
+	if _, err := ResolveHarnessBase("", placeholderPath); err == nil || !strings.Contains(err.Error(), "placeholder") {
+		t.Fatalf("ResolveHarnessBase(placeholder manifest) = %v, want placeholder error", err)
+	}
+	manifest, err = LoadHarnessBaseManifestWithOptions(placeholderPath, HarnessBaseManifestOptions{AllowPlaceholderHarnessBase: true})
+	if err != nil {
+		t.Fatalf("LoadHarnessBaseManifestWithOptions(pre-publication placeholder) = %v", err)
+	}
+	if manifest.Digest != "sha256:"+strings.Repeat("0", 64) {
+		t.Fatalf("pre-publication digest = %q", manifest.Digest)
+	}
+	resolved, err := ResolveHarnessBaseWithOptions("", placeholderPath, HarnessBaseManifestOptions{AllowPlaceholderHarnessBase: true})
+	if err != nil || resolved != manifest.Reference() {
+		t.Fatalf("ResolveHarnessBaseWithOptions(pre-publication) = %q, %v", resolved, err)
+	}
+	// An explicit configured base never accepts a placeholder, even with the
+	// validation option set for a manifest.
+	if _, err := ResolveHarnessBaseWithOptions(placeholderHarnessBase("0"), placeholderPath, HarnessBaseManifestOptions{AllowPlaceholderHarnessBase: true}); err == nil {
+		t.Fatal("ResolveHarnessBaseWithOptions accepted an explicit placeholder base")
+	}
+}
+
+func TestLoadAcceptsInternalConfiguredHarnessBase(t *testing.T) {
+	internalRepo := "registry.internal.example.com:5000/team/harness-base"
+	internalBase := internalRepo + "@sha256:" + testHarnessDigest
+	recipe := strings.Replace(validRecipe("workbench"), testHarnessBase(), internalBase, 1)
+	pin := strings.Replace(validPin("workbench", recipe), testHarnessBase(), internalBase, 1)
+	pin = strings.Replace(pin, testRuntimeImage(),
+		"registry.internal.example.com:5000/team/runtimes/workbench@sha256:"+testRuntimeDigest, 1)
+	root := writeTree(t, runtimeFiles(recipe, pin))
+	tree, err := Load(root, LoadOptions{
+		HarnessBase:       internalBase,
+		AllowedRegistries: []string{"registry.internal.example.com:5000/team"},
+	})
+	if err != nil {
+		t.Fatalf("Load() with internal harness base error: %v", err)
+	}
+	bundle, ok := tree.Runtimes.Bundles["workbench"]
+	if !ok || bundle.Base != internalBase {
+		t.Fatalf("runtime bundle = %+v, want base %s", bundle, internalBase)
+	}
+}
+
+func TestLoadRejectsOldHarnessReferenceAfterSameDigestSwitchAndAcceptsUpdated(t *testing.T) {
+	oldRepo := "ghcr.io/agentarchdev/agentarch/harness-base"
+	newRepo := "registry.internal.example.com:5000/team/harness-base"
+	sameDigest := "sha256:" + testHarnessDigest
+	oldBase := oldRepo + "@" + sameDigest
+	newBase := newRepo + "@" + sameDigest
+	oldRecipe := strings.Replace(validRecipe("workbench"), testHarnessBase(), oldBase, 1)
+	oldPin := strings.Replace(validPin("workbench", oldRecipe), testHarnessBase(), oldBase, 1)
+	opts := LoadOptions{
+		HarnessBase:       newBase,
+		AllowedRegistries: []string{"ghcr.io", "registry.internal.example.com:5000/team"},
+	}
+	if _, err := Load(writeTree(t, runtimeFiles(oldRecipe, oldPin)), opts); err == nil || !strings.Contains(err.Error(), "must be the platform harness base") {
+		t.Fatalf("Load() with old repository same digest = %v, want harness base mismatch", err)
+	}
+	updatedRecipe := strings.Replace(validRecipe("workbench"), testHarnessBase(), newBase, 1)
+	updatedPin := strings.Replace(validPin("workbench", updatedRecipe), testHarnessBase(), newBase, 1)
+	tree, err := Load(writeTree(t, runtimeFiles(updatedRecipe, updatedPin)), opts)
+	if err != nil {
+		t.Fatalf("Load() with updated repository = %v", err)
+	}
+	if bundle := tree.Runtimes.Bundles["workbench"]; bundle.Base != newBase {
+		t.Fatalf("bundle base = %q, want %q", bundle.Base, newBase)
 	}
 }
 

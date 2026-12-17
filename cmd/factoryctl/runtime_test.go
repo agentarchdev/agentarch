@@ -35,6 +35,18 @@ func TestRunValidateRecipeValidatesSingleFile(t *testing.T) {
 	}
 }
 
+func TestRunValidateRejectsMalformedAllowListFlag(t *testing.T) {
+	t.Setenv("ALLOWED_IMAGE_REGISTRIES", "")
+	t.Setenv("RUNTIME_HARNESS_BASE", "")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"validate", "--source", t.TempDir(), "--allowed-registries", "https://ghcr.io/acme"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("run(validate malformed allow-list) = %d, want 2; stderr %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "invalid --allowed-registries entry") {
+		t.Fatalf("stderr = %q, want allow-list error", stderr.String())
+	}
+}
+
 func TestRunValidateRecipeReportsFindingsAndRequiresHarnessBase(t *testing.T) {
 	t.Setenv("RUNTIME_HARNESS_BASE", "")
 	valid := "name: workbench\nbase: " + testCLIHarnessBase + "\nsetup: [make]\n"
@@ -84,6 +96,47 @@ func TestRunValidateRecipeReportsFindingsAndRequiresHarnessBase(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"validate-recipe"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("run(validate-recipe without --file) = %d, want 2", code)
+	}
+}
+
+func TestRunValidateRecipeHarnessBaseManifestPlaceholderException(t *testing.T) {
+	t.Setenv("RUNTIME_HARNESS_BASE", "")
+	t.Setenv("ALLOWED_IMAGE_REGISTRIES", "")
+	dir := t.TempDir()
+	placeholderManifest := filepath.Join(dir, "harness-base.yaml")
+	body := "repository: registry.internal.example.com:5000/team/harness-base\n" +
+		"digest: sha256:" + strings.Repeat("0", 64) + "\n" +
+		"version: 0.1.0\n" +
+		"platforms:\n  - linux/amd64\n"
+	if err := os.WriteFile(placeholderManifest, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recipe := filepath.Join(dir, "workbench.yaml")
+	recipeBody := "name: workbench\nbase: registry.internal.example.com:5000/team/harness-base@sha256:" + strings.Repeat("0", 64) +
+		"\nsetup: [make]\n"
+	if err := os.WriteFile(recipe, []byte(recipeBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"validate-recipe", "--file", recipe, "--harness-base-manifest", placeholderManifest}, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(validate-recipe pre-publication placeholder manifest) = %d; stderr %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "recipe workbench valid") {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+	// Explicit placeholder bases remain rejected even with the manifest option.
+	stderr.Reset()
+	if code := run([]string{"validate-recipe", "--file", recipe, "--harness-base-manifest", placeholderManifest, "--harness-base", "registry.internal.example.com:5000/team/harness-base@sha256:" + strings.Repeat("0", 64)}, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "placeholder") {
+		t.Fatalf("run(validate-recipe explicit placeholder) = %d; stderr %q, want placeholder error", code, stderr.String())
+	}
+	// Malformed published digests still fail the pre-publication path.
+	tagManifest := filepath.Join(dir, "tag-manifest.yaml")
+	if err := os.WriteFile(tagManifest, []byte(strings.Replace(body, "sha256:"+strings.Repeat("0", 64), "latest", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if code := run([]string{"validate-recipe", "--file", recipe, "--harness-base-manifest", tagManifest}, &stdout, &stderr); code == 0 {
+		t.Fatalf("run(validate-recipe tag manifest) = %d, want failure", code)
 	}
 }
 

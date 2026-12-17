@@ -17,6 +17,10 @@ through the egress proxy.
 */ -}}
 {{- $sandbox := .Values.sandbox | default dict }}
 {{- $image := $sandbox.image | default dict }}
+{{- $runtimePullSecrets := list }}
+{{- if include "agentarch.runtimePullSecretNames" . }}
+{{- $runtimePullSecrets = splitList "," (include "agentarch.runtimePullSecretNames" .) }}
+{{- end }}
 {{- if or (not (hasKey $sandbox "enabled")) $sandbox.enabled }}
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
@@ -50,9 +54,11 @@ spec:
         runAsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
-      {{- if include "agentarch.hasPullSecrets" . }}
+      {{- if $runtimePullSecrets }}
       imagePullSecrets:
-        {{- include "agentarch.imagePullSecrets" . | nindent 8 }}
+        {{- range $secret := $runtimePullSecrets }}
+        - name: {{ $secret | quote }}
+        {{- end }}
       {{- end }}
       containers:
         - name: agent

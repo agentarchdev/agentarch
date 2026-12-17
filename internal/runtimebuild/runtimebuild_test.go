@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	testHarnessRepo  = factory.PlatformHarnessBaseRepository
+	testHarnessRepo  = "ghcr.io/agentarchdev/agentarch/harness-base"
 	testBaseDigest   = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	testBaseRef      = testHarnessRepo + "@" + testBaseDigest
 	testImageDigest  = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -1580,6 +1580,198 @@ func TestTimeoutMinutesBounds(t *testing.T) {
 	}
 	if got := DispatchInputs(testBuildForClient(), 0)["timeout_minutes"]; got != "45" {
 		t.Fatalf("default timeout_minutes = %q, want 45", got)
+	}
+}
+
+func TestRegistryAllowedSharedContractMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		registry   string
+		repository string
+		allowed    []string
+		want       bool
+	}{
+		{"host path accepts descendant", "ghcr.io", "ghcr.io/acme/runtimes/x", []string{"ghcr.io/acme"}, true},
+		{"host path rejects other namespace", "ghcr.io", "ghcr.io/other/runtimes/x", []string{"ghcr.io/acme"}, false},
+		{"host path rejects acme-evil", "ghcr.io", "ghcr.io/acme-evil/runtimes/x", []string{"ghcr.io/acme"}, false},
+		{"host path rejects acme2", "ghcr.io", "ghcr.io/acme2/runtimes/x", []string{"ghcr.io/acme"}, false},
+		{"host path rejects host prefix", "ghcr.io", "ghcr.io.evil/acme/runtimes/x", []string{"ghcr.io/acme"}, false},
+		{"port host path accepts descendant", "registry.example.com:5000", "registry.example.com:5000/team/runtimes/x", []string{"registry.example.com:5000/team"}, true},
+		{"port host path rejects host without port", "registry.example.com:5000", "registry.example.com/team/runtimes/x", []string{"registry.example.com:5000/team"}, false},
+		{"port host path rejects other path", "registry.example.com:5000", "registry.example.com:5000/other/runtimes/x", []string{"registry.example.com:5000/team"}, false},
+		{"port host path rejects other port", "registry.example.com:5000", "registry.example.com:50000/team/runtimes/x", []string{"registry.example.com:5000/team"}, false},
+		{"bare host accepts any path", "ghcr.io", "ghcr.io/anything/x", []string{"ghcr.io"}, true},
+		{"bare host with port mismatches host", "registry.example.com:5000", "registry.example.com/team/x", []string{"registry.example.com:5000"}, false},
+		{"case insensitive", "GHCR.IO", "GHCR.IO/ACME/X", []string{"ghcr.io/acme"}, true},
+		{"docker.io default", "docker.io", "busybox", []string{"docker.io"}, true},
+		{"hostless repository fallback under configured registry", "ghcr.io", "team/runtimes/x", []string{"ghcr.io/team"}, true},
+		{"port-only first component is not hostless", "ghcr.io", "registry:5000/team/x", []string{"ghcr.io"}, false},
+		{"localhost first component is not hostless", "ghcr.io", "localhost/team/x", []string{"ghcr.io"}, false},
+		{"empty list fails closed", "ghcr.io", "ghcr.io/acme/x", nil, false},
+		{"trailing slash entry trimmed", "ghcr.io", "ghcr.io/acme/x", []string{"ghcr.io/acme/"}, true},
+		{"malformed entry does not match", "ghcr.io", "ghcr.io/acme/x", []string{"https://ghcr.io/acme"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RegistryAllowed(tc.registry, tc.repository, tc.allowed); got != tc.want {
+				t.Fatalf("RegistryAllowed(%q, %q, %v) = %v, want %v", tc.registry, tc.repository, tc.allowed, got, tc.want)
+			}
+		})
+	}
+	cfg := testConfig()
+	cfg.Registry = "registry.example.com:5000"
+	cfg.ImagePrefix = "team"
+	cfg.AllowedRegistries = []string{"registry.example.com:5000/team"}
+	if !cfg.ImageRegistryAllowed(cfg.ImageRepositoryFor("workbench")) {
+		t.Fatal("ImageRegistryAllowed rejected host/path prefix for derived repository")
+	}
+	cfg.AllowedRegistries = []string{"registry.example.com/team"}
+	if cfg.ImageRegistryAllowed(cfg.ImageRepositoryFor("workbench")) {
+		t.Fatal("ImageRegistryAllowed accepted host without port")
+	}
+}
+
+func TestProviderSemanticsNormalizeAndFailClosed(t *testing.T) {
+	if got := (Config{Enabled: false}).Normalize().Provider; got != ProviderNone {
+		t.Fatalf("disabled omitted provider = %q, want none", got)
+	}
+	if got := (Config{Enabled: true}).Normalize().Provider; got != ProviderGitHub {
+		t.Fatalf("enabled omitted provider = %q, want github", got)
+	}
+	if got := (Config{Enabled: true, Provider: ProviderNone}).Normalize(); got.EffectiveEnabled() {
+		t.Fatalf("enabled=true provider=none EffectiveEnabled() = true, want false")
+	}
+	if got := (Config{Enabled: false, Provider: ProviderNone}).Normalize(); got.EffectiveEnabled() || got.Provider != ProviderNone {
+		t.Fatalf("disabled provider=none = %+v", got)
+	}
+}
+
+func TestDisabledServiceGatesProviderNone(t *testing.T) {
+	svc, _, builder, pin := newTestService(t)
+	ctx := context.Background()
+	build := createTestBuild(t, svc, "key-1")
+	svc.Config.Enabled = true
+	svc.Config.Provider = ProviderNone
+	if svc.Enabled() {
+		t.Fatal("provider=none service reports Enabled() true")
+	}
+	if _, failure := svc.Create(ctx, CreateRequest{Commit: testCommit, Runtime: testRuntime}, RequestedBy{}, "key-2"); failure == nil || failure.Status != http.StatusServiceUnavailable || failure.Message != ErrDisabled.Error() {
+		t.Fatalf("create provider=none failure = %+v", failure)
+	}
+	if _, err := svc.Get(ctx, build.ID); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("get provider=none err = %v, want ErrDisabled", err)
+	}
+	if _, failure := svc.List(ctx, ListFilter{}); failure == nil || failure.Message != ErrDisabled.Error() {
+		t.Fatalf("list provider=none failure = %+v", failure)
+	}
+	if _, failure := svc.BaseUpdate(ctx, BaseUpdateRequest{}); failure == nil || failure.Message != ErrDisabled.Error() {
+		t.Fatalf("base update provider=none failure = %+v", failure)
+	}
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatalf("provider=none RunOnce: %v", err)
+	}
+	if len(builder.dispatched) != 0 {
+		t.Fatalf("provider=none dispatched %d builds", len(builder.dispatched))
+	}
+	if len(pin.calls) != 0 {
+		t.Fatalf("provider=none touched GitHub: %v", pin.calls)
+	}
+}
+
+func TestBaseUpdateSweepCustomInternalBaseAndForeignRepo(t *testing.T) {
+	oldRepo := "registry.internal.example.com:5000/team/harness-base"
+	oldDigest := testBaseDigest
+	oldBase := oldRepo + "@" + oldDigest
+	newDigest := "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+	newBase := oldRepo + "@" + newDigest
+	cfg := testConfig()
+	cfg.HarnessBase = newBase
+	reader := newFakeReader()
+	recipe := testRecipeYAML("pinned", oldBase)
+	reader.put(testRepo, "main", "runtimes/pinned.yaml", recipe)
+	reader.put(testRepo, "main", "runtimes/pins/pinned.yaml", []byte("runtime: pinned\n"))
+	reader.put(testRepo, "main", "runtimes/foreign.yaml", testRecipeYAML("foreign", "ghcr.io/other/harness-base@"+oldDigest))
+	reader.put(testRepo, "main", "runtimes/placeholder.yaml", testRecipeYAML("placeholder", oldRepo+"@sha256:"+strings.Repeat("0", 64)))
+	reader.put(testRepo, "main", "runtimes/current.yaml", testRecipeYAML("current", newBase))
+	builder := newFakeBuilder()
+	svc := NewService(cfg, NewMemoryStore(), reader, builder,
+		&PinProposer{GitHub: newFakePinGitHub("runtimes/pinned.yaml", recipe)}, "test-owner")
+	svc.Now = func() time.Time { return time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC) }
+	ctx := context.Background()
+
+	report, failure := svc.BaseUpdate(ctx, BaseUpdateRequest{DryRun: true})
+	if failure != nil {
+		t.Fatalf("dry run: %v", failure)
+	}
+	if !report.Changed || len(report.Affected) != 1 || report.Affected[0].Runtime != "pinned" {
+		t.Fatalf("dry run report = %+v", report)
+	}
+	skipped := map[string]string{}
+	for _, s := range report.Skipped {
+		skipped[s.Runtime] = s.Reason
+	}
+	if skipped["foreign"] != "base_not_harness" {
+		t.Fatalf("foreign recipe skip = %v, want base_not_harness", skipped)
+	}
+	if skipped["placeholder"] != "placeholder_base" {
+		t.Fatalf("placeholder recipe skip = %v, want placeholder_base", skipped)
+	}
+	if skipped["current"] != "current_base" {
+		t.Fatalf("current recipe skip = %v, want current_base", skipped)
+	}
+
+	report, failure = svc.BaseUpdate(ctx, BaseUpdateRequest{})
+	if failure != nil {
+		t.Fatalf("sweep: %v", failure)
+	}
+	if len(report.Affected) != 1 || report.Affected[0].Action != "created" {
+		t.Fatalf("sweep report = %+v", report)
+	}
+	build, err := svc.Get(ctx, report.Affected[0].BuildID)
+	if err != nil {
+		t.Fatalf("get build: %v", err)
+	}
+	if build.Base.Image != oldRepo || build.Base.Digest != newDigest {
+		t.Fatalf("base update build base = %+v", build.Base)
+	}
+	if !strings.Contains(build.RecipeYAML, "base: "+newBase) {
+		t.Fatalf("proposed recipe YAML = %s", build.RecipeYAML)
+	}
+}
+
+func TestBaseUpdateSameDigestRepositorySwitchIsOperatorMigration(t *testing.T) {
+	oldRepo := testHarnessRepo
+	newRepo := "registry.internal.example.com:5000/team/harness-base"
+	sameDigest := testBaseDigest
+	newBase := newRepo + "@" + sameDigest
+	cfg := testConfig()
+	cfg.HarnessBase = newBase
+	reader := newFakeReader()
+	reader.put(testRepo, "main", "runtimes/pinned.yaml", testRecipeYAML("pinned", oldRepo+"@"+sameDigest))
+	reader.put(testRepo, "main", "runtimes/pins/pinned.yaml", []byte("runtime: pinned\n"))
+	svc := NewService(cfg, NewMemoryStore(), reader, newFakeBuilder(),
+		&PinProposer{GitHub: newFakePinGitHub("runtimes/pinned.yaml", testRecipeYAML("pinned", oldRepo+"@"+sameDigest))}, "test-owner")
+	svc.Now = func() time.Time { return time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC) }
+	ctx := context.Background()
+	// The previous sweep already recorded this digest under the old repository.
+	owner := svc.Owner + ":base-sweep"
+	if claimed, err := svc.Store.ClaimBaseSweep(ctx, owner, svc.Now(), time.Minute); err != nil || !claimed {
+		t.Fatalf("claim seed sweep: claimed=%v err=%v", claimed, err)
+	}
+	if err := svc.Store.CompleteBaseSweep(ctx, owner, svc.Now(), BaseState{
+		CurrentBaseDigest: sameDigest, LastSeenDigest: sameDigest,
+	}); err != nil {
+		t.Fatalf("seed base state: %v", err)
+	}
+	report, failure := svc.BaseUpdate(ctx, BaseUpdateRequest{})
+	if failure != nil {
+		t.Fatalf("same-digest switch sweep: %v", failure)
+	}
+	if report.Changed || len(report.Affected) != 0 {
+		t.Fatalf("same-digest repository switch triggered sweep: %+v", report)
+	}
+	list, _ := svc.List(ctx, ListFilter{})
+	if len(list.Items) != 0 {
+		t.Fatalf("same-digest repository switch created builds: %d", len(list.Items))
 	}
 }
 

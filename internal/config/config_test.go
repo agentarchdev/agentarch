@@ -757,6 +757,181 @@ func TestRuntimeHarnessBase(t *testing.T) {
 	}
 }
 
+func TestAllowedImageRegistriesRejectsMalformedEntries(t *testing.T) {
+	for _, entry := range []string{
+		"https://ghcr.io/acme",
+		"ghcr.io /acme",
+		"ghcr.io/acme/",
+		"/acme/runtimes",
+		"ghcr.io:0/acme",
+		"ghcr.io:70000/acme",
+		"ghcr.io/acme//runtimes",
+		"ghcr.io/acme/@bad",
+	} {
+		t.Run(entry, func(t *testing.T) {
+			t.Setenv("ALLOWED_IMAGE_REGISTRIES", entry)
+			if _, err := AllowedImageRegistries(); err == nil {
+				t.Fatalf("AllowedImageRegistries(%q) succeeded, want error", entry)
+			}
+		})
+	}
+	t.Setenv("ALLOWED_IMAGE_REGISTRIES", "ghcr.io/acme,registry.example.com:5000/team")
+	registries, err := AllowedImageRegistries()
+	if err != nil || len(registries) != 2 {
+		t.Fatalf("AllowedImageRegistries() = %v, %v", registries, err)
+	}
+}
+
+func TestRuntimeBuilderProviderAndAliases(t *testing.T) {
+	clear := []string{
+		"RUNTIME_BUILDER_ENABLED", "RUNTIME_BUILD_PROVIDER",
+		"RUNTIME_IMAGE_REGISTRY", "RUNTIME_BUILD_REGISTRY",
+		"RUNTIME_IMAGE_PREFIX", "RUNTIME_BUILD_IMAGE_PREFIX",
+		"RUNTIME_HARNESS_BASE", "ALLOWED_IMAGE_REGISTRIES",
+		"RUNTIME_BUILD_PLATFORM_REPOSITORY", "RUNTIME_BUILD_WORKFLOW_REF",
+		"RUNTIME_BUILD_WORKFLOW_FILE", "RUNTIME_BUILD_CONFIG_REPOSITORY",
+		"RUNTIME_BUILD_CONFIG_REPOSITORIES", "RUNTIME_BUILD_APP_SECRET",
+		"RUNTIME_BUILD_ALLOWED_PRINCIPALS", "RUNTIME_BUILD_CONCURRENCY",
+		"RUNTIME_BUILD_TIMEOUT", "RUNTIME_BUILD_POLL_INTERVAL",
+	}
+	setEnv := func(t *testing.T, env map[string]string) {
+		t.Helper()
+		for _, name := range clear {
+			t.Setenv(name, "")
+		}
+		for name, value := range env {
+			t.Setenv(name, value)
+		}
+	}
+	validBase := "registry.internal.example.com:5000/team/harness-base@sha256:" + strings.Repeat("a", 64)
+
+	t.Run("disabled defaults to none and template defaults", func(t *testing.T) {
+		setEnv(t, map[string]string{})
+		cfg, err := RuntimeBuilder()
+		if err != nil {
+			t.Fatalf("RuntimeBuilder() error: %v", err)
+		}
+		if cfg.Enabled || cfg.Provider != "none" || cfg.Registry != "ghcr.io" || cfg.ImagePrefix != "agentarchdev/agentarch/runtimes" {
+			t.Fatalf("RuntimeBuilder() = %+v", cfg)
+		}
+	})
+
+	t.Run("enabled omitted provider normalizes to github", func(t *testing.T) {
+		setEnv(t, map[string]string{"RUNTIME_BUILDER_ENABLED": "true", "RUNTIME_HARNESS_BASE": validBase})
+		cfg, err := RuntimeBuilder()
+		if err != nil {
+			t.Fatalf("RuntimeBuilder() error: %v", err)
+		}
+		if !cfg.Enabled || cfg.Provider != "github" || !cfg.EffectiveEnabled() {
+			t.Fatalf("RuntimeBuilder() = %+v", cfg)
+		}
+		if cfg.HarnessBase != validBase {
+			t.Fatalf("harness base = %q", cfg.HarnessBase)
+		}
+	})
+
+	t.Run("provider uppercase normalized", func(t *testing.T) {
+		setEnv(t, map[string]string{"RUNTIME_BUILDER_ENABLED": "true", "RUNTIME_BUILD_PROVIDER": " GitHub "})
+		cfg, err := RuntimeBuilder()
+		if err != nil || cfg.Provider != "github" {
+			t.Fatalf("RuntimeBuilder() = %+v, %v", cfg, err)
+		}
+	})
+
+	t.Run("enabled true provider none fails closed", func(t *testing.T) {
+		setEnv(t, map[string]string{"RUNTIME_BUILDER_ENABLED": "true", "RUNTIME_BUILD_PROVIDER": "none"})
+		_, err := RuntimeBuilder()
+		const want = `invalid RUNTIME_BUILD_PROVIDER "none": runtimeBuilder.enabled=true requires provider=github`
+		if err == nil || err.Error() != want {
+			t.Fatalf("RuntimeBuilder() error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("disabled provider none accepted", func(t *testing.T) {
+		setEnv(t, map[string]string{"RUNTIME_BUILDER_ENABLED": "false", "RUNTIME_BUILD_PROVIDER": "none"})
+		cfg, err := RuntimeBuilder()
+		if err != nil || cfg.Enabled || cfg.Provider != "none" || cfg.EffectiveEnabled() {
+			t.Fatalf("RuntimeBuilder() = %+v, %v", cfg, err)
+		}
+	})
+
+	t.Run("unknown provider rejected", func(t *testing.T) {
+		setEnv(t, map[string]string{"RUNTIME_BUILD_PROVIDER": "gitlab"})
+		if _, err := RuntimeBuilder(); err == nil || !strings.Contains(err.Error(), "RUNTIME_BUILD_PROVIDER") {
+			t.Fatalf("RuntimeBuilder() error = %v, want provider error", err)
+		}
+	})
+
+	t.Run("canonical wins over empty legacy", func(t *testing.T) {
+		setEnv(t, map[string]string{
+			"RUNTIME_IMAGE_REGISTRY": "registry.example.com:5000",
+			"RUNTIME_IMAGE_PREFIX":   "team",
+		})
+		cfg, err := RuntimeBuilder()
+		if err != nil || cfg.Registry != "registry.example.com:5000" || cfg.ImagePrefix != "team" {
+			t.Fatalf("RuntimeBuilder() = %+v, %v", cfg, err)
+		}
+	})
+
+	t.Run("legacy alias accepted", func(t *testing.T) {
+		setEnv(t, map[string]string{
+			"RUNTIME_BUILD_REGISTRY":     "registry.example.com:5000",
+			"RUNTIME_BUILD_IMAGE_PREFIX": "team",
+		})
+		cfg, err := RuntimeBuilder()
+		if err != nil || cfg.Registry != "registry.example.com:5000" || cfg.ImagePrefix != "team" {
+			t.Fatalf("RuntimeBuilder() = %+v, %v", cfg, err)
+		}
+	})
+
+	t.Run("equal aliases accepted", func(t *testing.T) {
+		setEnv(t, map[string]string{
+			"RUNTIME_IMAGE_REGISTRY":     "registry.example.com:5000",
+			"RUNTIME_BUILD_REGISTRY":     "registry.example.com:5000",
+			"RUNTIME_IMAGE_PREFIX":       "team",
+			"RUNTIME_BUILD_IMAGE_PREFIX": "team",
+		})
+		cfg, err := RuntimeBuilder()
+		if err != nil || cfg.Registry != "registry.example.com:5000" || cfg.ImagePrefix != "team" {
+			t.Fatalf("RuntimeBuilder() = %+v, %v", cfg, err)
+		}
+	})
+
+	t.Run("registry alias conflict rejected", func(t *testing.T) {
+		setEnv(t, map[string]string{
+			"RUNTIME_IMAGE_REGISTRY": "registry-a.example.com",
+			"RUNTIME_BUILD_REGISTRY": "registry-b.example.com",
+		})
+		if _, err := RuntimeBuilder(); err == nil || !strings.Contains(err.Error(), "RUNTIME_IMAGE_REGISTRY") || !strings.Contains(err.Error(), "RUNTIME_BUILD_REGISTRY") {
+			t.Fatalf("RuntimeBuilder() error = %v, want alias conflict", err)
+		}
+	})
+
+	t.Run("prefix alias conflict rejected", func(t *testing.T) {
+		setEnv(t, map[string]string{
+			"RUNTIME_IMAGE_PREFIX":       "team-a",
+			"RUNTIME_BUILD_IMAGE_PREFIX": "team-b",
+		})
+		if _, err := RuntimeBuilder(); err == nil || !strings.Contains(err.Error(), "RUNTIME_IMAGE_PREFIX") || !strings.Contains(err.Error(), "RUNTIME_BUILD_IMAGE_PREFIX") {
+			t.Fatalf("RuntimeBuilder() error = %v, want alias conflict", err)
+		}
+	})
+
+	t.Run("malformed harness base rejected", func(t *testing.T) {
+		setEnv(t, map[string]string{"RUNTIME_HARNESS_BASE": "ghcr.io/agentarchdev/agentarch/harness-base:latest"})
+		if _, err := RuntimeBuilder(); err == nil || !strings.Contains(err.Error(), "invalid RUNTIME_HARNESS_BASE") {
+			t.Fatalf("RuntimeBuilder() error = %v, want invalid harness base", err)
+		}
+	})
+
+	t.Run("malformed allow-list rejected", func(t *testing.T) {
+		setEnv(t, map[string]string{"ALLOWED_IMAGE_REGISTRIES": "ghcr.io/acme/"})
+		if _, err := RuntimeBuilder(); err == nil || !strings.Contains(err.Error(), "ALLOWED_IMAGE_REGISTRIES") {
+			t.Fatalf("RuntimeBuilder() error = %v, want allow-list error", err)
+		}
+	})
+}
+
 func TestPolicyCeilings(t *testing.T) {
 	t.Setenv("POLICY_MAX_TIMEOUT_SECONDS", "")
 	t.Setenv("POLICY_MAX_BUDGET_USD", "")

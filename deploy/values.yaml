@@ -461,6 +461,18 @@ control-plane:
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
+  # Runtime image registries and pull secrets. Always rendered regardless of
+  # runtimeBuilder.enabled. Shipped canonical and legacy registry keys are
+  # empty; the chart helper owns the built-in defaults ghcr.io and
+  # agentarchdev/agentarch/runtimes (Rule F1). Legacy aliases remain accepted:
+  # factory.allowedImageRegistries, runtimeBuilder.registry/imagePrefix.
+  runtimeRegistries:
+    allowedHosts: []
+    defaultRegistry: ""
+    defaultImagePrefix: ""
+    # Kubernetes Secret names merged with images.pullSecrets only on the
+    # runtime SandboxTemplate pod spec. Names only; never secret values.
+    pullSecrets: []
   # Team-owned factory definitions. Allow-lists fail closed.
   factory:
     sourceDir: ""
@@ -518,11 +530,16 @@ control-plane:
   # is read from Kubernetes, never rendered into the ConfigMap or values.
   runtimeBuilder:
     enabled: false
+    # "" normalizes to github when enabled=true, else none. enabled=true with
+    # provider=none fails closed at chart render and process startup.
+    provider: ""
     platformRepository: agentarchdev/agentarch
     workflowRef: main
     workflowFile: runtime-build.yml
-    registry: ghcr.io
-    imagePrefix: agentarchdev/agentarch/runtimes
+    # Legacy aliases for control-plane.runtimeRegistries; shipped empty so the
+    # shared registry helper owns the built-in defaults.
+    registry: ""
+    imagePrefix: ""
     # Optional alias for control-plane.factory.runtimeHarnessBase. When both
     # are set they must match; effective RUNTIME_HARNESS_BASE is shared.
     harnessBase: ""

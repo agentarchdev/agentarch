@@ -166,6 +166,230 @@ images.prefix is inserted after the registry.
 {{- end }}
 
 {{/*
+Runtime registry configuration. The canonical control-plane.runtimeRegistries
+block and the legacy aliases (factory.allowedImageRegistries,
+runtimeBuilder.registry / imagePrefix) resolve to one effective value for the
+ConfigMap and chart validation. Shipped values.yaml leaves both raw sides empty
+and the built-in defaults live here (Rule F1).
+*/}}
+{{- define "agentarch.runtimeImageRegistry" -}}
+{{- $cp := (index .Values "control-plane") | default dict -}}
+{{- $rr := $cp.runtimeRegistries | default dict -}}
+{{- $builder := $cp.runtimeBuilder | default dict -}}
+{{- $canonical := trim (toString ($rr.defaultRegistry | default "")) -}}
+{{- $legacy := trim (toString ($builder.registry | default "")) -}}
+{{- if and $canonical $legacy (ne $canonical $legacy) -}}
+{{- fail "control-plane.runtimeRegistries.defaultRegistry and control-plane.runtimeBuilder.registry are both set and differ; configure one" -}}
+{{- end -}}
+{{- if $canonical }}{{ $canonical }}{{ else if $legacy }}{{ $legacy }}{{ else }}ghcr.io{{ end -}}
+{{- end }}
+
+{{- define "agentarch.runtimeImagePrefix" -}}
+{{- $cp := (index .Values "control-plane") | default dict -}}
+{{- $rr := $cp.runtimeRegistries | default dict -}}
+{{- $builder := $cp.runtimeBuilder | default dict -}}
+{{- $canonical := trim (toString ($rr.defaultImagePrefix | default "")) -}}
+{{- $legacy := trim (toString ($builder.imagePrefix | default "")) -}}
+{{- if and $canonical $legacy (ne $canonical $legacy) -}}
+{{- fail "control-plane.runtimeRegistries.defaultImagePrefix and control-plane.runtimeBuilder.imagePrefix are both set and differ; configure one" -}}
+{{- end -}}
+{{- if $canonical }}{{ $canonical }}{{ else if $legacy }}{{ $legacy }}{{ else }}agentarchdev/agentarch/runtimes{{ end -}}
+{{- end }}
+
+{{/* Returns the effective allowedHosts list comma-joined. */}}
+{{- define "agentarch.runtimeAllowedHosts" -}}
+{{- $cp := (index .Values "control-plane") | default dict -}}
+{{- $rr := $cp.runtimeRegistries | default dict -}}
+{{- $factory := $cp.factory | default dict -}}
+{{- $canonical := list -}}
+{{- range $entry := ($rr.allowedHosts | default (list)) -}}
+{{- $canonical = append $canonical (trim (toString $entry)) -}}
+{{- end -}}
+{{- $legacy := list -}}
+{{- range $entry := ($factory.allowedImageRegistries | default (list)) -}}
+{{- $legacy = append $legacy (trim (toString $entry)) -}}
+{{- end -}}
+{{- if and $canonical $legacy -}}
+{{- $canonicalSet := list -}}
+{{- range $entry := $canonical -}}{{- $canonicalSet = append $canonicalSet (lower $entry) -}}{{- end -}}
+{{- $legacySet := list -}}
+{{- range $entry := $legacy -}}{{- $legacySet = append $legacySet (lower $entry) -}}{{- end -}}
+{{- if ne (join "," (sortAlpha (uniq $canonicalSet))) (join "," (sortAlpha (uniq $legacySet))) -}}
+{{- fail "control-plane.runtimeRegistries.allowedHosts and control-plane.factory.allowedImageRegistries are both set and differ; configure one" -}}
+{{- end -}}
+{{- end -}}
+{{- if $canonical -}}
+{{- join "," $canonical -}}
+{{- else -}}
+{{- join "," $legacy -}}
+{{- end -}}
+{{- end }}
+
+{{/* Returns the effective builder provider: none | github. */}}
+{{- define "agentarch.runtimeBuilderProvider" -}}
+{{- $cp := (index .Values "control-plane") | default dict -}}
+{{- $builder := $cp.runtimeBuilder | default dict -}}
+{{- $enabled := $builder.enabled | default false -}}
+{{- $provider := lower (trim (toString ($builder.provider | default ""))) -}}
+{{- if not $provider -}}
+{{- if $enabled -}}{{- $provider = "github" -}}{{- else -}}{{- $provider = "none" -}}{{- end -}}
+{{- end -}}
+{{- if not (has $provider (list "none" "github")) -}}
+{{- fail (printf "control-plane.runtimeBuilder.provider must be \"\", \"none\", or \"github\" (got %q)" $provider) -}}
+{{- end -}}
+{{- if and $enabled (eq $provider "none") -}}
+{{- fail "control-plane.runtimeBuilder.enabled=true requires provider=github; set enabled=false or provider=github" -}}
+{{- end -}}
+{{- $provider -}}
+{{- end }}
+
+{{/*
+Merged pull-secret names for the runtime SandboxTemplate: images.pullSecrets
+plus control-plane.runtimeRegistries.pullSecrets, deduplicated, comma-joined.
+Names only; the chart never creates or renders Secret values.
+*/}}
+{{- define "agentarch.runtimePullSecretNames" -}}
+{{- $cp := (index .Values "control-plane") | default dict -}}
+{{- $rr := $cp.runtimeRegistries | default dict -}}
+{{- $names := list -}}
+{{- range $list := list ((.Values.images | default dict).pullSecrets | default list) ($rr.pullSecrets | default list) -}}
+{{- range $secret := $list -}}
+{{- $name := "" -}}
+{{- if kindIs "map" $secret -}}{{- $name = toString ($secret.name | default "") -}}{{- else -}}{{- $name = toString $secret -}}{{- end -}}
+{{- if and $name (not (has $name $names)) -}}{{- $names = append $names $name -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $names -}}
+{{- end }}
+
+{{/* Validation helpers shared by _validate.tpl and registry/harness rules. */}}
+{{- define "agentarch.validateRegistryHost" -}}
+{{- $host := lower (toString .host) -}}
+{{- $name := .name | default "registry host" -}}
+{{- if not $host -}}
+{{- fail (printf "%s must not be empty" $name) -}}
+{{- end -}}
+{{- if contains "://" $host -}}
+{{- fail (printf "%s must be a registry host without a scheme (got %q)" $name $host) -}}
+{{- end -}}
+{{- $hostname := $host -}}
+{{- if contains ":" $host -}}
+{{- $parts := splitList ":" $host -}}
+{{- if ne (len $parts) 2 -}}
+{{- fail (printf "%s has a malformed port (got %q)" $name $host) -}}
+{{- end -}}
+{{- $port := index $parts 1 -}}
+{{- if not (regexMatch "^[0-9]+$" $port) -}}
+{{- fail (printf "%s port must be an integer between 1 and 65535 (got %q)" $name $host) -}}
+{{- end -}}
+{{- $number := int $port -}}
+{{- if or (lt $number 1) (gt $number 65535) -}}
+{{- fail (printf "%s port must be an integer between 1 and 65535 (got %q)" $name $host) -}}
+{{- end -}}
+{{- $hostname = index $parts 0 -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$" $hostname) -}}
+{{- fail (printf "%s is not a valid registry host (got %q)" $name $host) -}}
+{{- end -}}
+{{- end }}
+
+{{- define "agentarch.validateRepositoryPath" -}}
+{{- $path := lower (toString .path) -}}
+{{- $name := .name | default "repository path" -}}
+{{- if not $path -}}
+{{- fail (printf "%s must not be empty" $name) -}}
+{{- end -}}
+{{- if or (hasPrefix "/" $path) (hasSuffix "/" $path) (contains "//" $path) -}}
+{{- fail (printf "%s must not contain empty components or a trailing slash (got %q)" $name $path) -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$" $path) -}}
+{{- fail (printf "%s must match [a-z0-9]+([._-][a-z0-9]+)*(/...)* (got %q)" $name $path) -}}
+{{- end -}}
+{{- end }}
+
+{{/* Validates one registry allow-list entry under the shared §1.3 contract. */}}
+{{- define "agentarch.validateRegistryEntry" -}}
+{{- $raw := toString .entry -}}
+{{- $entry := trim $raw -}}
+{{- $source := .source | default "registry allow-list entry" -}}
+{{- if not $entry -}}
+{{- fail (printf "%s must not be empty" $source) -}}
+{{- end -}}
+{{- if regexMatch "[[:space:]]" $entry -}}
+{{- fail (printf "%s %q must not contain whitespace" $source $entry) -}}
+{{- end -}}
+{{- if contains "://" $entry -}}
+{{- fail (printf "%s %q must be a registry host or host/path prefix, not a URL" $source $entry) -}}
+{{- end -}}
+{{- if or (hasPrefix "/" $entry) (hasSuffix "/" $entry) (contains "//" $entry) -}}
+{{- fail (printf "%s %q must not contain empty path components or a trailing slash" $source $entry) -}}
+{{- end -}}
+{{- $lower := lower $entry -}}
+{{- if contains "/" $lower -}}
+{{- $parts := splitList "/" $lower -}}
+{{- include "agentarch.validateRegistryHost" (dict "host" (index $parts 0) "name" (printf "%s %q host" $source $entry)) -}}
+{{- include "agentarch.validateRepositoryPath" (dict "path" (join "/" (rest $parts)) "name" (printf "%s %q path" $source $entry)) -}}
+{{- else -}}
+{{- include "agentarch.validateRegistryHost" (dict "host" $lower "name" (printf "%s %q host" $source $entry)) -}}
+{{- end -}}
+{{- end }}
+
+{{- define "agentarch.validateHarnessBase" -}}
+{{- $value := toString .value -}}
+{{- $name := .name -}}
+{{- if regexMatch "^[^@]+@sha256:(0{64}|f{64})$" $value -}}
+{{- fail (printf "%s must not be an all-zero/all-f placeholder digest" $name) -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?/[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*@sha256:[a-f0-9]{64}$" $value) -}}
+{{- fail (printf "%s must be a digest-pinned repository reference <registry>[:port]/<path>@sha256:<64 lowercase hex> (got %q)" $name $value) -}}
+{{- end -}}
+{{- $repo := index (splitList "@" $value) 0 -}}
+{{- $parts := splitList "/" $repo -}}
+{{- include "agentarch.validateRegistryHost" (dict "host" (index $parts 0) "name" (printf "%s registry host" $name)) -}}
+{{- end }}
+
+{{/*
+Shared §1.3 matcher used by chart validation: a bare entry matches the registry
+host exactly; a host/path entry matches the host and full repository at a
+boundary. Returns "true" when allowed, otherwise empty.
+*/}}
+{{- define "agentarch.runtimeRegistryAllowed" -}}
+{{- $registry := lower (trim (toString .registry)) -}}
+{{- $repository := lower (trim (toString .repository)) -}}
+{{- $allowed := false -}}
+{{- range $raw := .allowed -}}
+{{- $entry := trimSuffix "/" (lower (trim (toString $raw))) -}}
+{{- if and $entry (not $allowed) -}}
+{{- if contains "/" $entry -}}
+{{- $parts := splitList "/" $entry -}}
+{{- $entryHost := index $parts 0 -}}
+{{- if and (eq $entryHost $registry) (or (eq $repository $entry) (hasPrefix (printf "%s/" $entry) $repository)) -}}
+{{- $allowed = true -}}
+{{- end -}}
+{{- else if eq $entry $registry -}}
+{{- $allowed = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $allowed -}}true{{- end -}}
+{{- end }}
+
+{{- define "agentarch.validatePullSecrets" -}}
+{{- $source := .source -}}
+{{- range $secret := (.list | default (list)) -}}
+{{- $name := "" -}}
+{{- if kindIs "map" $secret -}}
+{{- $name = toString ($secret.name | default "") -}}
+{{- else -}}
+{{- $name = toString $secret -}}
+{{- end -}}
+{{- if or (not $name) (gt (len $name) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $name)) -}}
+{{- fail (printf "%s entries must be Kubernetes Secret names (got %q)" $source $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Subchart-derived Service names. Keep these in sync with the upstream fullname
 helpers so a Service name can change only through the subchart's own override
 values, never through a second hidden name.
