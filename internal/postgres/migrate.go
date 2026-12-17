@@ -129,6 +129,9 @@ func GrantRuntime(ctx context.Context, db DB, role string) error {
 			// The durable run store needs full row lifecycle: Discard and
 			// idempotency release delete rows, and updates replace records.
 			`GRANT SELECT, INSERT, UPDATE, DELETE ON runs, run_keys, run_idempotency, run_create_locks TO ` + quotedRole,
+			// Runtime build records and the single-row base state are
+			// read/written by the control-plane worker and API.
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON runtime_builds, runtime_base_state TO ` + quotedRole,
 		}
 		for _, stmt := range stmts {
 			if _, err := tx.Exec(ctx, stmt); err != nil {

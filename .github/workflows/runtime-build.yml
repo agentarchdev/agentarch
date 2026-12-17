@@ -1,0 +1,135 @@
+name: runtime-build
+
+# Platform-hosted runtime builder. The control plane dispatches this workflow
+# with eight non-secret inputs; the recipe travels as base64 content only. The
+# job-scoped GITHUB_TOKEN is used for GHCR login and optional keyless cosign
+# signing, never passed to BuildKit or the recipe. No config-repo token or
+# control-plane secret reaches this workflow.
+run-name: runtime-build-${{ inputs.build_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Runtime build record id (rb_<uuid>)
+        required: true
+      runtime_name:
+        description: Runtime name from the recipe
+        required: true
+      recipe_b64:
+        description: Base64 recipe content at the requested commit
+        required: true
+      recipe_digest:
+        description: sha256 digest of the recipe content
+        required: true
+      base_image:
+        description: Platform harness base repository
+        required: true
+      base_digest:
+        description: Platform harness base digest
+        required: true
+      platforms:
+        description: Comma-separated OCI platforms
+        required: true
+      image_repository:
+        description: Platform-controlled image repository
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: runtime-build-${{ inputs.runtime_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: runtime-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BUILD_CPUS: "2"
+      BUILD_MEMORY: "4g"
+      BUILD_DISK_GB: "10"
+      STAGE_TIMEOUT: "1800"
+    steps:
+      # Trusted platform code only: the recipe is never checked out into the
+      # build context. The checked-out ref is the platform workflow ref.
+      - name: Check out the platform repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build the recipe validator and context generator
+        run: go build -o /tmp/runtime-build-context ./cmd/runtime-build-context
+
+      - name: Set up QEMU for arm64
+        if: contains(inputs.platforms, 'linux/arm64')
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Install cosign
+        # Signing is best effort; a missing installer leaves the image
+        # unsigned and the build script records signature_status=unsigned.
+        continue-on-error: true
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Build, push and verify the runtime image
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          RUNTIME_NAME: ${{ inputs.runtime_name }}
+          RECIPE_B64: ${{ inputs.recipe_b64 }}
+          RECIPE_DIGEST: ${{ inputs.recipe_digest }}
+          BASE_IMAGE: ${{ inputs.base_image }}
+          BASE_DIGEST: ${{ inputs.base_digest }}
+          PLATFORMS: ${{ inputs.platforms }}
+          IMAGE_REPOSITORY: ${{ inputs.image_repository }}
+          GENCONTEXT_BIN: /tmp/runtime-build-context
+          RESULT_DIR: dist
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh ./runtimes/builder/build.sh
+
+      - name: Upload the runtime build result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runtime-build-result
+          path: dist/runtime-build-result.json
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Write the job summary
+        if: always()
+        run: |
+          {
+            echo "### runtime build ${{ inputs.build_id }}"
+            echo
+            echo "- runtime: \`${{ inputs.runtime_name }}\`"
+            echo "- platforms: \`${{ inputs.platforms }}\`"
+            echo "- image repository: \`${{ inputs.image_repository }}\`"
+            if [ -f dist/runtime-build-result.json ]; then
+              python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          with open("dist/runtime-build-result.json", encoding="utf-8") as fh:
+              doc = json.load(fh)
+          print("- status: `%s`" % doc.get("status", "failed"))
+          if doc.get("image_digest"):
+              print("- image digest: `%s`" % doc["image_digest"])
+          if doc.get("signature_status"):
+              print("- signature: `%s`" % doc["signature_status"])
+          failure = doc.get("failure")
+          if failure:
+              print("- failure: `%s/%s` %s" % (failure.get("stage", ""), failure.get("reason", ""), failure.get("message", "")))
+          PY
+            else
+              echo "- result artifact: missing"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

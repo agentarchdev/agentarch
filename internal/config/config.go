@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/agentarchdev/agentarch/internal/runtimebuild"
 )
 
 // DefaultControlPlanePort is the control-plane HTTP port when PORT is unset.
@@ -856,6 +858,74 @@ func nonEmptyDefault(name, def string) (string, error) {
 		return "", fmt.Errorf("invalid %s %q: must not contain whitespace", name, raw)
 	}
 	return raw, nil
+}
+
+// RuntimeBuilder returns the platform-hosted runtime builder configuration.
+// Every value is non-secret; the agentarch-builder App credential is read from
+// a Kubernetes Secret named by RUNTIME_BUILD_APP_SECRET, never from the
+// environment or chart values.
+func RuntimeBuilder() (runtimebuild.Config, error) {
+	cfg := runtimebuild.Config{}
+	rawEnabled := strings.TrimSpace(os.Getenv("RUNTIME_BUILDER_ENABLED"))
+	if rawEnabled != "" {
+		enabled, err := strconv.ParseBool(rawEnabled)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid RUNTIME_BUILDER_ENABLED %q: must be true or false", rawEnabled)
+		}
+		cfg.Enabled = enabled
+	}
+	cfg.PlatformRepository = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_PLATFORM_REPOSITORY"))
+	cfg.WorkflowRef = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_WORKFLOW_REF"))
+	cfg.WorkflowFile = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_WORKFLOW_FILE"))
+	cfg.Registry = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_REGISTRY"))
+	cfg.ImagePrefix = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_IMAGE_PREFIX"))
+	cfg.ConfigRepository = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_CONFIG_REPOSITORY"))
+	cfg.AppSecret = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_APP_SECRET"))
+	harnessBase, err := RuntimeHarnessBase()
+	if err != nil {
+		return cfg, err
+	}
+	cfg.HarnessBase = harnessBase
+	registries, err := AllowedImageRegistries()
+	if err != nil {
+		return cfg, err
+	}
+	cfg.AllowedRegistries = registries
+	repositories, err := listSetting("RUNTIME_BUILD_CONFIG_REPOSITORIES")
+	if err != nil {
+		return cfg, err
+	}
+	cfg.ConfigRepositories = repositories
+	principals, err := listSetting("RUNTIME_BUILD_ALLOWED_PRINCIPALS")
+	if err != nil {
+		return cfg, err
+	}
+	cfg.AllowedPrincipals = principals
+	if raw := strings.TrimSpace(os.Getenv("RUNTIME_BUILD_CONCURRENCY")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value <= 0 {
+			return cfg, fmt.Errorf("invalid RUNTIME_BUILD_CONCURRENCY %q: must be a positive integer", raw)
+		}
+		cfg.Concurrency = value
+	}
+	if raw := strings.TrimSpace(os.Getenv("RUNTIME_BUILD_TIMEOUT")); raw != "" {
+		value, err := time.ParseDuration(raw)
+		if err != nil || value <= 0 {
+			return cfg, fmt.Errorf("invalid RUNTIME_BUILD_TIMEOUT %q: must be a positive duration such as 45m", raw)
+		}
+		if value > runtimebuild.MaxBuildTimeout {
+			value = runtimebuild.MaxBuildTimeout
+		}
+		cfg.BuildTimeout = value
+	}
+	if raw := strings.TrimSpace(os.Getenv("RUNTIME_BUILD_POLL_INTERVAL")); raw != "" {
+		value, err := time.ParseDuration(raw)
+		if err != nil || value <= 0 {
+			return cfg, fmt.Errorf("invalid RUNTIME_BUILD_POLL_INTERVAL %q: must be a positive duration such as 10s", raw)
+		}
+		cfg.PollInterval = value
+	}
+	return cfg.Normalize(), nil
 }
 
 func serviceToken(name string) (string, error) {
