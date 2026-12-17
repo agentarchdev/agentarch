@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi factory-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -201,6 +201,19 @@ acceptance:
 # ledger/evidence/production-core-install-<timestamp>.md.
 acceptance-production: helm-deps
 	bash scripts/acceptance/prod-core-install.sh
+
+# Run the published coding-harness image (the digest pinned in
+# factory/catalog.yaml) with Docker against a fresh, small, non-AgentArch Go
+# repository. A local bare origin and fake GitHub API replace GitHub, and a
+# fake harness replaces opencode, so no model is called. The container has the
+# production constraints: uid 65534, read-only root, writable /tmp and HOME,
+# and no chart mask; the module cache and proxy path use the chart's unchanged
+# egress allow-list. It asserts the gate passes, the commit/pull request
+# contains only the requested file (no chart archives or wrapper commit), and
+# follow-up runs reuse the branch and pull request. Needs Docker and network
+# access to the module proxy, GitHub, and the image registry on first run.
+second-repo-harness:
+	go run ./scripts/acceptance/second-repo --root .
 
 verify: lint test openapi factory-validate helm-lint helm-template chart-render-matrix egress-policy
 

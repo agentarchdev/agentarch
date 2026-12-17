@@ -278,6 +278,39 @@ widen these rules. `make egress-policy` checks the rendered shape, and
 `make check-egress-live` checks the installed objects, including that the
 controller's policy is gone.
 
+## Continuous second-repository check
+
+`make second-repo-harness` (and the `second-repo-harness` job in
+`.github/workflows/ci.yml`) runs the published, digest-pinned coding-harness
+image with Docker against a fresh, small, non-AgentArch Go repository. A local
+bare origin replaces GitHub, a fake GitHub REST server replaces the API, and a
+fake harness replaces `opencode`, so no model is called. The check is described
+in `scripts/acceptance/second-repo/README.md`.
+
+It runs the container with the production constraints — uid 65534, read-only
+root filesystem, writable `/tmp` and a fresh writable `$HOME` per run — and
+without any chart mask, so the baked archives in `/opt/agentarch/charts` stay
+visible. The container reaches the internet only through the digest-pinned
+egress proxy with the chart's unchanged `egressProxy.hosts` allow-list. The
+fixture repository's gate builds and tests against `github.com/google/go-cmp`
+v0.7.0, which is absent from the baked module cache, so the gate must download
+it through the image's `GOPROXY` (local seed, then `proxy.golang.org|direct`)
+into the per-run module cache under `/home/agent/go/pkg/mod`, with
+`GOSUMDB=sum.golang.org` still enabled. The check asserts:
+
+- the gate passes and the wrapper opens a draft pull request;
+- the commit and pull request contain only the requested file, with no
+  `deploy/charts/*.tgz` artifact and no wrapper commit, and `main` is unchanged;
+- a follow-up run on the linked branch fast-forwards one commit with only the
+  follow-up file and reuses the existing pull request;
+- a no-change follow-up prints `agentarch-run: stopped no_change`, pushes
+  nothing, and makes no GitHub call.
+
+The golden-set evaluation runner still masks the baked charts for its matrix;
+this check deliberately does not, because it covers the chart-injection and
+module-cache defects that previously surfaced only on a real cluster at the
+image boundary.
+
 ## What has been proven, and what remains
 
 One live run has exercised the path end to end:
