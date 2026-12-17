@@ -1193,7 +1193,9 @@ type fakeModelGateway struct {
 }
 
 func startFakeModelGateway(review string) (*fakeModelGateway, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	// Listen on all interfaces: on Linux host.docker.internal resolves to the
+	// bridge gateway address, while Docker Desktop maps it to loopback.
+	listener, err := net.Listen("tcp", ":0")
 	if err != nil {
 		return nil, fmt.Errorf("listen for fake model gateway: %w", err)
 	}
