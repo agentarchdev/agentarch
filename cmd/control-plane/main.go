@@ -54,6 +54,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/runtimebuild"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 	"github.com/agentarchdev/agentarch/internal/sandbox/k8s"
 	runworkflow "github.com/agentarchdev/agentarch/internal/workflow"
@@ -638,6 +639,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	runtimeBuilderConfig, err := config.RuntimeBuilder()
+	if err != nil {
+		return err
+	}
 
 	temporalOptions, err := temporalTLS.ClientOptions(temporalHostPort, temporalNamespace)
 	if err != nil {
@@ -929,6 +934,76 @@ func run(logger *slog.Logger) error {
 		logger.Warn("board route index has no routes; board deliveries will be ignored as unrouted")
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// The platform-hosted runtime builder. The API process validates and
+	// records requests; only the WORKFLOW_WORKER process dispatches, polls and
+	// proposes pins. The builder App credential is read from its Secret on
+	// demand and never enters the dispatched build.
+	runtimeBuilderStore := runtimebuild.NewPostgresStore(dbPool)
+	runtimeBuilderTokens := &runtimebuild.AppTokenSource{
+		Credentials: runtimebuild.K8sCredentialProvider{
+			Client: factoryClient, Namespace: namespace, SecretName: runtimeBuilderConfig.AppSecret,
+		},
+		Tokens:             githubapp.New(lessonAPIURL, nil),
+		PlatformRepository: runtimeBuilderConfig.PlatformRepository,
+		Label:              fmt.Sprintf("Secret %s/%s", namespace, runtimeBuilderConfig.AppSecret),
+	}
+	runtimeBuilderConfigClient := runtimebuild.NewConfigClient(lessonAPIURL, nil, runtimeBuilderTokens)
+	runtimeBuilderActions := runtimebuild.NewActionsClient(lessonAPIURL, nil, runtimeBuilderTokens,
+		runtimeBuilderConfig.PlatformRepository, runtimeBuilderConfig.WorkflowFile, runtimeBuilderConfig.WorkflowRef)
+	runtimeBuilderActions.BuildTimeout = runtimeBuilderConfig.BuildTimeout
+	runtimeBuilderProposer := &runtimebuild.PinProposer{GitHub: runtimeBuilderConfigClient}
+	runtimeBuilderHost, _ := os.Hostname()
+	if runtimeBuilderHost == "" {
+		runtimeBuilderHost = "unknown"
+	}
+	runtimeBuilderSvc := runtimebuild.NewService(runtimeBuilderConfig, runtimeBuilderStore,
+		runtimeBuilderConfigClient, runtimeBuilderActions, runtimeBuilderProposer,
+		fmt.Sprintf("control-plane-%s-%d", runtimeBuilderHost, os.Getpid()))
+	// Only the WORKFLOW_WORKER process dispatches builds, polls runs and
+	// finalizes pin proposals.
+	runtimeBuilderSvc.Worker = runWorker
+	if runtimeBuilderConfig.Enabled {
+		logger.Info("runtime builder configured",
+			"platform_repository", runtimeBuilderConfig.PlatformRepository,
+			"workflow_ref", runtimeBuilderConfig.WorkflowRef,
+			"workflow_file", runtimeBuilderConfig.WorkflowFile,
+			"registry", runtimeBuilderConfig.Registry,
+			"image_prefix", runtimeBuilderConfig.ImagePrefix,
+			"harness_base", runtimeBuilderConfig.HarnessBase,
+			"concurrency", runtimeBuilderConfig.Concurrency,
+			"worker", runWorker)
+	}
+	if runWorker && runtimeBuilderConfig.Enabled {
+		go func() {
+			ticker := time.NewTicker(runtimeBuilderConfig.PollInterval)
+			defer ticker.Stop()
+			run := func() {
+				if err := runtimeBuilderSvc.RunOnce(ctx); err != nil {
+					logger.Error("runtime builder worker tick failed", "error", err)
+				}
+				if _, failure := runtimeBuilderSvc.BaseUpdate(ctx, runtimebuild.BaseUpdateRequest{}); failure != nil {
+					logger.Error("runtime builder base sweep failed", "error", failure)
+				}
+			}
+			// Detect a configured base change at startup before the first tick.
+			run()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					run()
+				}
+			}
+		}()
+		logger.Info("runtime builder worker started", "poll_interval", runtimeBuilderConfig.PollInterval.String())
+	} else if runtimeBuilderConfig.Enabled {
+		logger.Info("runtime builder worker disabled: WORKFLOW_WORKER is false; API validates and records builds only")
+	}
+
 	mux := httpapi.New(httpapi.Deps{
 		Store:                   store,
 		Projection:              projection,
@@ -959,6 +1034,7 @@ func run(logger *slog.Logger) error {
 		Claims:                  claimStore,
 		IssueCards:              claimStore,
 		Decisions:               decisions,
+		RuntimeBuilds:           runtimeBuilderSvc,
 	})
 
 	// The public half of the claims key, for any workload that verifies a
@@ -1004,9 +1080,6 @@ func run(logger *slog.Logger) error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	metricsEnabled := metricsAddr != ""
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	// Both durable record families are kept for 90 days. Pruning is best
 	// effort: a failed pass logs and leaves the records for the next hour.

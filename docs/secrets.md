@@ -84,7 +84,14 @@ runs `/migrate --runtime-role agentarch_runtime` from the pinned
 `factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564`
 (v0.4.0, whose embedded migrations are `0001`–`0004` including
 `0004_runs_store.sql`), applies the schema migrations idempotently, and grants
-the runtime role its privileges. On a host process such as the acceptance, run
+the runtime role its privileges. **Runtime builder migration prerequisite:**
+migration `0005_runtime_builds.sql` adds `runtime_builds` and
+`runtime_base_state`. The published `v0.4.0` migration image embeds only
+`0001`–`0004`, so before enabling `control-plane.runtimeBuilder.enabled=true`
+you must upgrade `database.migrate.image` (and the factoryctl image used for
+out-of-band migrations) to a build that includes `0005`, or apply `0005` with
+`cmd/migrate` from this tree; otherwise runtime build routes fail against a
+missing table. On a host process such as the acceptance, run
 the same command before starting the control plane:
 
 ```sh
@@ -160,6 +167,47 @@ uses the new key without a pod restart. Revoke the old App key in GitHub after
 the rollout. The platform owner owns this procedure; the App must remain
 installed only on `agentarch-config` and must not be granted administrator or
 ruleset-bypass access.
+
+### Runtime builder App credential
+
+The platform-hosted runtime builder uses a dedicated GitHub App,
+`agentarch-builder`, separate from the coding, board and lesson Apps. Its
+Secret lives in the control-plane namespace (the chart's `SANDBOX_NAMESPACE`
+and release namespace), is named by `control-plane.runtimeBuilder.appSecret`
+(default `agentarch-builder`), and is created out of band or by
+`scripts/install/prepare-secrets.sh --builder-secret agentarch-builder`. The
+chart never renders it and no values file contains a key. Files for the helper
+live under `~/.secure/agentarch/builder/`:
+
+| Key | File | Meaning |
+| --- | --- | --- |
+| `app_id` | `builder/app_id` | GitHub App ID (positive integer) |
+| `private_key` | `builder/private_key` | RSA private key in PEM form |
+| `platform_installation_id` | `builder/platform_installation_id` | Installation ID on `agentarchdev/agentarch` with `Actions: read and write` and `Metadata: read` |
+| `config_installation_id` | `builder/config_installation_id` | Installation ID on the configuration repository with `Contents: read and write`, `Pull requests: read and write`, and `Metadata: read` |
+
+The App needs two installations because the two token scopes are deliberately
+disjoint: the platform-repo token dispatches, reads, cancels and downloads
+workflow artifacts under `actions` only, and the config-repo token reads
+recipes at an exact commit and opens/updates/closes normal non-draft pin pull
+requests under `contents` and `pull_requests`. The App must not be granted
+`workflows`, `secrets`, `administration`, merge, review/approve, or ruleset
+bypass permissions; the code has no merge, approve, push-to-default-branch or
+tag-push path, and a missing permission fails with a bounded dispatch or pin
+error instead of widening scope. The build workflow receives only recipe
+content/digests and its ephemeral `GITHUB_TOKEN`; it never receives the
+`agentarch-builder` key or that App's installation token.
+
+Every credential failure names the Secret and missing/invalid key without
+echoing its value, for example `Secret control-plane/agentarch-builder has no
+"private_key"` or `invalid "app_id": must be a positive integer`. Credentials
+are read from the Kubernetes API and installation tokens are minted per
+operation (not cached across calls), so updating the Secret and revoking the
+old key takes effect on the next call without a pod restart. Create the App
+and installations yourself; this repository does not create or install it and
+has no live credential for tests. Fake-provider tests cover the Secret keys,
+RSA/PEM validation, exact permission maps and token scoping; a live dispatch
+and pin PR require the operator's App.
 
 MCP credentials follow the same rule. The tree names a slot, never a Secret, and
 the platform reads the token from the Secret

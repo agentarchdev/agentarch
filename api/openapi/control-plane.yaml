@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AgentArch control plane
-  version: 0.2.0
+  version: 0.3.0
   description: |
     Frozen Phase 1 contract for the AgentArch control plane. The service is the
     sole owner of run identity, LiteLLM virtual-key minting and revocation, and
@@ -22,6 +22,8 @@ tags:
     description: Service-to-service lifecycle calls.
   - name: hooks
     description: Inbound board deliveries, authenticated by provider signature.
+  - name: runtime-builds
+    description: Platform-hosted runtime image builds and pin proposals.
   - name: decisions
     description: Read-only append-only decision history.
 paths:
@@ -329,6 +331,331 @@ paths:
           description: Missing or invalid signature.
         '503':
           description: The deployment has no webhook secret configured.
+  /v1/runtime-builds:
+    post:
+      operationId: createRuntimeBuild
+      summary: Request a runtime image build
+      description: |
+        Validates the recipe at the requested configuration-repository commit,
+        validates the platform harness base and image registry, and records a
+        queued build. Returns the same build for a replay with the same
+        Idempotency-Key and body; a different body with the same key, or another
+        active build for the same runtime, returns 409. An identical build
+        content key returns the existing build with 202 instead of spending a
+        second build. The platform never runs recipe setup in the control plane
+        and never writes the configuration repository default branch.
+      tags:
+        - runtime-builds
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Client-generated key that makes retries safe (1-255 chars).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuntimeBuildCreate'
+      responses:
+        '202':
+          description: Build queued or replayed.
+          headers:
+            Location:
+              description: Canonical URI of the build record.
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeBuild'
+        '403':
+          description: The authenticated principal is not in the builder allow-list.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Idempotency-Key reuse with a different body, or another active build for the runtime.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Request shape, recipe, base, platform, registry or fetch validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Runtime builder is disabled or not configured.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    get:
+      operationId: listRuntimeBuilds
+      summary: List runtime builds
+      description: |
+        Returns bounded, newest-first build records, optionally filtered by
+        runtime name and status. Follow next_cursor as the cursor query
+        parameter for the next page.
+      tags:
+        - runtime-builds
+      parameters:
+        - name: runtime
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - queued
+              - dispatching
+              - building
+              - pinning
+              - succeeded
+              - failed
+              - canceled
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        '200':
+          description: One page of build records.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeBuildList'
+        '422':
+          description: Invalid status, limit or pagination cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Runtime builder is disabled.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/runtime-builds/{build_id}:
+    get:
+      operationId: getRuntimeBuild
+      summary: Get a runtime build
+      tags:
+        - runtime-builds
+      parameters:
+        - $ref: '#/components/parameters/BuildID'
+      responses:
+        '200':
+          description: The build record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeBuild'
+        '404':
+          description: No build with that id.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Runtime builder is disabled.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/runtime-builds/{build_id}/cancel:
+    post:
+      operationId: cancelRuntimeBuild
+      summary: Request cancellation of a runtime build
+      description: |
+        Marks a queued build canceled. For a dispatched build it asks GitHub to
+        cancel the workflow run and stops polling; late artifacts are ignored.
+        Terminal states return 409. The pin state is never mutated by cancel.
+      tags:
+        - runtime-builds
+      parameters:
+        - $ref: '#/components/parameters/BuildID'
+      responses:
+        '200':
+          description: Cancellation requested or completed; returns the build record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeBuild'
+        '403':
+          description: The authenticated principal is not in the builder allow-list.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: No build with that id.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The build is already terminal and cannot be canceled.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Runtime builder is disabled.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/runtime-builds/{build_id}/pin:
+    post:
+      operationId: retryRuntimeBuildPin
+      summary: Re-emit the pin pull request
+      description: |
+        Re-emits the pin pull request for a build whose image digest was
+        verified but whose pin proposal failed. Reuses the stored digest and
+        never rebuilds. Idempotent when the pin pull request is already open.
+      tags:
+        - runtime-builds
+      parameters:
+        - $ref: '#/components/parameters/BuildID'
+      responses:
+        '200':
+          description: Updated build record with the pin outcome.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeBuild'
+        '403':
+          description: The authenticated principal is not in the builder allow-list.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: No build with that id.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The build has no verified image with a failed pin to retry.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Runtime builder is disabled.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/internal/runtime-builds/base-updates:
+    post:
+      operationId: runtimeBuildBaseUpdates
+      summary: Run the harness base-change sweep
+      description: |
+        Internal endpoint used by deployment tooling and tests to trigger or
+        retry the base-change sweep. With no body or dry_run=true it reports
+        affected recipes without writing build records or advancing
+        runtime_base_state. Otherwise affected pinned recipes get a
+        trigger=base_update build record; runtime_base_state advances only
+        when no retryable recipe skip remains, so a later sweep retries
+        skipped recipes.
+      tags:
+        - internal
+      security:
+        - internalAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuntimeBuildBaseUpdateRequest'
+      responses:
+        '200':
+          description: Sweep report.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeBuildBaseUpdateReport'
+        '401':
+          description: Missing or invalid internal service token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: The requested base digest does not match the configured platform base.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Runtime builder is disabled or not configured.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/internal/runtime-builds/{build_id}/poll:
+    post:
+      operationId: pollRuntimeBuild
+      summary: Force one poll cycle for a runtime build
+      description: |
+        Internal endpoint used by tests and operations to force one worker
+        poll/dispatch cycle and return the named build's latest record. Normal
+        polling is automatic in the WORKFLOW_WORKER process.
+      tags:
+        - internal
+      security:
+        - internalAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BuildID'
+      responses:
+        '200':
+          description: Latest build record after the poll cycle.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeBuild'
+        '401':
+          description: Missing or invalid internal service token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: No build with that id.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Runtime builder is disabled.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
 components:
   securitySchemes:
     bearerAuth:
@@ -348,6 +675,14 @@ components:
       schema:
         type: string
         format: uuid
+    BuildID:
+      name: build_id
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^rb_[-a-f0-9]{36}$'
+        description: Runtime build id (rb_<uuid>).
   schemas:
     Run:
       type: object
@@ -788,6 +1123,385 @@ components:
             The approver's own words. A rejection records
             `rejected by an approver: <reason>`; an approval is not part of the
             run record today.
+    RuntimeBuildCreate:
+      type: object
+      additionalProperties: false
+      required:
+        - commit
+        - runtime
+      properties:
+        repository:
+          type: string
+          description: Platform-configured configuration repository; defaults to the deployment's configured config repository.
+        commit:
+          type: string
+          pattern: '^[a-fA-F0-9]{40}$'
+          description: Full 40-hex commit SHA to read the recipe from.
+        runtime:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+          description: Runtime name; must match the recipe name and file stem.
+        recipe_path:
+          type: string
+          default: runtimes/<runtime>.yaml
+          description: Canonical recipe path runtimes/<runtime>.yaml. Must stay under runtimes/ and end with .yaml.
+        platforms:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            enum:
+              - linux/amd64
+              - linux/arm64
+          description: Requested platform subset; defaults to the recipe platforms, then amd64 + arm64. Must include linux/amd64.
+        trigger:
+          type: string
+          enum:
+            - request
+          readOnly: true
+          description: Server-controlled trigger. Users may only send request; base_update comes only from the base-change sweep.
+    RuntimeBuild:
+      type: object
+      additionalProperties: false
+      description: One durable runtime build record and its pin outcome.
+      required:
+        - id
+        - status
+        - stage
+        - recipe
+        - base
+        - platforms
+        - image
+        - pin
+        - trigger
+        - requested_by
+        - stage_history
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          pattern: '^rb_[-a-f0-9]{36}$'
+        status:
+          type: string
+          enum:
+            - queued
+            - dispatching
+            - building
+            - pinning
+            - succeeded
+            - failed
+            - canceled
+        stage:
+          type: string
+          enum:
+            - queued
+            - validation
+            - recipe_fetch
+            - dispatch
+            - runner
+            - base
+            - setup
+            - build
+            - push
+            - manifest
+            - poll
+            - pin
+            - sign
+            - complete
+        recipe:
+          $ref: '#/components/schemas/RuntimeBuildRecipe'
+        base:
+          $ref: '#/components/schemas/RuntimeBuildBase'
+        platforms:
+          $ref: '#/components/schemas/RuntimeBuildPlatforms'
+        image:
+          $ref: '#/components/schemas/RuntimeBuildImage'
+        provenance_ref:
+          type: string
+        sbom_ref:
+          type: string
+        signature:
+          type: string
+          enum:
+            - signed
+            - unsigned
+            - failed
+        signature_ref:
+          type: string
+        failure:
+          $ref: '#/components/schemas/RuntimeBuildFailure'
+        logs_ref:
+          type: string
+          description: Workflow run URL holding the full log.
+        logs_excerpt:
+          type: string
+          description: Bounded scrubbed excerpt of the build log.
+        pin:
+          $ref: '#/components/schemas/RuntimeBuildPin'
+        trigger:
+          type: string
+          enum:
+            - request
+            - base_update
+        previous_base_digest:
+          type: string
+          pattern: '^sha256:[a-f0-9]{64}$'
+        requested_by:
+          $ref: '#/components/schemas/RuntimeBuildRequestedBy'
+        stage_history:
+          type: array
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/RuntimeBuildStageEvent'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        terminal_at:
+          type: string
+          format: date-time
+    RuntimeBuildRecipe:
+      type: object
+      additionalProperties: false
+      required:
+        - repository
+        - commit
+        - path
+        - name
+        - digest
+      properties:
+        repository:
+          type: string
+        commit:
+          type: string
+          pattern: '^[a-f0-9]{40}$'
+        path:
+          type: string
+        name:
+          type: string
+        digest:
+          type: string
+          pattern: '^sha256:[a-f0-9]{64}$'
+    RuntimeBuildBase:
+      type: object
+      additionalProperties: false
+      required:
+        - image
+        - digest
+      properties:
+        image:
+          type: string
+        digest:
+          type: string
+          pattern: '^sha256:[a-f0-9]{64}$'
+    RuntimeBuildPlatforms:
+      type: object
+      additionalProperties: false
+      required:
+        - requested
+      properties:
+        requested:
+          type: array
+          items:
+            type: string
+        actual:
+          type: array
+          items:
+            type: string
+    RuntimeBuildImage:
+      type: object
+      additionalProperties: false
+      properties:
+        reference:
+          type: string
+          description: Digest-pinned image reference (<repository>@sha256:<64 hex>).
+        digest:
+          type: string
+          pattern: '^sha256:[a-f0-9]{64}$'
+        platform_digests:
+          type: object
+          additionalProperties:
+            type: string
+            pattern: '^sha256:[a-f0-9]{64}$'
+    RuntimeBuildFailure:
+      type: object
+      additionalProperties: false
+      required:
+        - stage
+        - reason
+      properties:
+        stage:
+          type: string
+          enum:
+            - validation
+            - recipe_fetch
+            - dispatch
+            - runner
+            - base
+            - setup
+            - build
+            - push
+            - manifest
+            - poll
+            - pin
+            - sign
+        reason:
+          type: string
+          minLength: 1
+          description: Bounded failure reason code from the runtime builder taxonomy.
+        step:
+          type: integer
+          minimum: 0
+          description: Zero-based setup command index for setup_failed.
+        platform:
+          type: string
+          description: Requested platform for a platform-specific build or manifest failure.
+        message:
+          type: string
+          maxLength: 512
+          description: Scrubbed bounded failure summary; never a raw log or credential.
+    RuntimeBuildPin:
+      type: object
+      additionalProperties: false
+      required:
+        - state
+        - superseded
+      properties:
+        state:
+          type: string
+          enum:
+            - none
+            - pending
+            - open
+            - merged
+            - superseded
+            - failed
+            - closed
+        repository:
+          type: string
+        branch:
+          type: string
+        pr_url:
+          type: string
+          format: uri
+        pr_number:
+          type: integer
+          minimum: 1
+        superseded:
+          type: boolean
+    RuntimeBuildRequestedBy:
+      type: object
+      additionalProperties: false
+      properties:
+        subject:
+          type: string
+          description: Verified principal subject (OIDC sub) or system actor; never a token.
+        login:
+          type: string
+          description: Verified principal login when present.
+    RuntimeBuildStageEvent:
+      type: object
+      additionalProperties: false
+      required:
+        - stage
+        - at
+      properties:
+        stage:
+          type: string
+        at:
+          type: string
+          format: date-time
+        detail:
+          type: string
+          maxLength: 200
+    RuntimeBuildList:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuntimeBuild'
+        next_cursor:
+          type: string
+    RuntimeBuildBaseUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        base_digest:
+          type: string
+          pattern: '^sha256:[a-f0-9]{64}$'
+          description: Optional assertion; must equal the configured platform harness base digest.
+        dry_run:
+          type: boolean
+          description: Report affected recipes without writing build records or advancing base state.
+    RuntimeBuildBaseUpdateAction:
+      type: object
+      additionalProperties: false
+      required:
+        - runtime
+        - action
+      properties:
+        runtime:
+          type: string
+        previous_base_digest:
+          type: string
+        build_id:
+          type: string
+        status:
+          type: string
+        action:
+          type: string
+          enum:
+            - would_create
+            - created
+            - existing
+    RuntimeBuildBaseUpdateSkipped:
+      type: object
+      additionalProperties: false
+      required:
+        - runtime
+        - reason
+      properties:
+        runtime:
+          type: string
+        reason:
+          type: string
+    RuntimeBuildBaseUpdateReport:
+      type: object
+      additionalProperties: false
+      required:
+        - base_digest
+        - dry_run
+        - changed
+        - affected
+        - skipped
+      properties:
+        base_digest:
+          type: string
+          pattern: '^sha256:[a-f0-9]{64}$'
+        previous_digest:
+          type: string
+        dry_run:
+          type: boolean
+        changed:
+          type: boolean
+        applied_at:
+          type: string
+          format: date-time
+        affected:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuntimeBuildBaseUpdateAction'
+        skipped:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuntimeBuildBaseUpdateSkipped'
     Problem:
       type: object
       description: RFC 9457 problem details.

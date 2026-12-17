@@ -628,4 +628,71 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- if eq (toString ($cp.workflowWorker | default false)) "true" -}}
 {{- /* A separate worker Deployment automatically disables the API worker; no failure needed. */ -}}
 {{- end -}}
+{{- $builder := $cp.runtimeBuilder | default dict -}}
+{{- $builderHarness := $builder.harnessBase | default "" -}}
+{{- $factoryHarness := $cpFactory.runtimeHarnessBase | default "" -}}
+{{- if and $builderHarness $factoryHarness (ne $builderHarness $factoryHarness) -}}
+{{- fail "control-plane.runtimeBuilder.harnessBase and control-plane.factory.runtimeHarnessBase are both set and differ; configure one shared harness base" -}}
+{{- end -}}
+{{- if $builder.enabled -}}
+{{- $registry := trimSuffix "/" (toString ($builder.registry | default "ghcr.io")) -}}
+{{- $imagePrefix := trimSuffix "/" (trim (toString ($builder.imagePrefix | default "agentarchdev/agentarch/runtimes"))) -}}
+{{- $platformRepo := toString ($builder.platformRepository | default "agentarchdev/agentarch") -}}
+{{- if not (regexMatch "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" $platformRepo) -}}
+{{- fail "control-plane.runtimeBuilder.platformRepository must be owner/repo when runtimeBuilder.enabled=true" -}}
+{{- end -}}
+{{- $configRepo := toString ($builder.configRepository | default "agentarchdev/agentarch-config") -}}
+{{- if not (regexMatch "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" $configRepo) -}}
+{{- fail "control-plane.runtimeBuilder.configRepository must be owner/repo when runtimeBuilder.enabled=true" -}}
+{{- end -}}
+{{- range $repo := ($builder.configRepositories | default (list)) -}}
+{{- if not (regexMatch "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" (toString $repo)) -}}
+{{- fail (printf "control-plane.runtimeBuilder.configRepositories entries must be owner/repo (got %q)" (toString $repo)) -}}
+{{- end -}}
+{{- end -}}
+{{- if not $builder.workflowRef -}}
+{{- fail "control-plane.runtimeBuilder.workflowRef is required when runtimeBuilder.enabled=true" -}}
+{{- end -}}
+{{- if not $builder.workflowFile -}}
+{{- fail "control-plane.runtimeBuilder.workflowFile is required when runtimeBuilder.enabled=true" -}}
+{{- end -}}
+{{- $appSecret := toString ($builder.appSecret | default "agentarch-builder") -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $appSecret) -}}
+{{- fail "control-plane.runtimeBuilder.appSecret must be a Kubernetes Secret name when runtimeBuilder.enabled=true" -}}
+{{- end -}}
+{{- if lt (int ($builder.concurrency | default 1)) 1 -}}
+{{- fail "control-plane.runtimeBuilder.concurrency must be at least 1" -}}
+{{- end -}}
+{{- $effectiveHarness := $builderHarness | default $factoryHarness -}}
+{{- if not $effectiveHarness -}}
+{{- fail "control-plane.runtimeBuilder.enabled=true requires a live harness base: set control-plane.factory.runtimeHarnessBase (or control-plane.runtimeBuilder.harnessBase) to the digest in runtimes/harness-base.yaml" -}}
+{{- end -}}
+{{- if not (regexMatch "^ghcr\\.io/agentarchdev/agentarch/harness-base@sha256:[a-f0-9]{64}$" (toString $effectiveHarness)) -}}
+{{- fail "control-plane.runtimeBuilder harness base must be ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 lowercase hex> when runtimeBuilder.enabled=true" -}}
+{{- end -}}
+{{- if regexMatch "^ghcr\\.io/agentarchdev/agentarch/harness-base@sha256:(0{64}|f{64})$" (toString $effectiveHarness) -}}
+{{- fail "control-plane.runtimeBuilder harness base must not be an all-zero/all-f placeholder digest" -}}
+{{- end -}}
+{{- $registryHost := first (splitList "/" (lower $registry)) -}}
+{{- $imageRepo := lower (printf "%s/%s/runtime" $registry $imagePrefix) -}}
+{{- $allowed := $cpFactory.allowedImageRegistries | default (list) -}}
+{{- $registryAllowed := false -}}
+{{- range $entry := $allowed -}}
+{{- $norm := lower (trimSuffix "/" (trim (toString $entry))) -}}
+{{- if or (eq $norm $registryHost) (eq $norm (lower $registry)) (hasPrefix (printf "%s/" $norm) $imageRepo) -}}
+{{- $registryAllowed = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $registryAllowed -}}
+{{- fail (printf "control-plane.runtimeBuilder.registry %q must be included in control-plane.factory.allowedImageRegistries when runtimeBuilder.enabled=true" $registry) -}}
+{{- end -}}
+{{- $workerEnabled := ($cp.worker | default dict).enabled | default false -}}
+{{- $workflowWorker := true -}}
+{{- if hasKey $cp "workflowWorker" -}}
+{{- $workflowWorker = $cp.workflowWorker -}}
+{{- end -}}
+{{- if and (not $workerEnabled) (not $workflowWorker) -}}
+{{- fail "control-plane.runtimeBuilder.enabled=true requires a workflow worker: enable control-plane.worker.enabled or set control-plane.workflowWorker=true" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}

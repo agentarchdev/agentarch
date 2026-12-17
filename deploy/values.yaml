@@ -510,6 +510,29 @@ control-plane:
         tag: ""
         digest: sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564
         pullPolicy: IfNotPresent
+  # Platform-hosted runtime builder (git image builds via a workflow in the
+  # platform repository). Disabled by default. Enabling requires a live
+  # control-plane.factory.runtimeHarnessBase (or runtimeBuilder.harnessBase),
+  # the builder registry in factory.allowedImageRegistries, and the
+  # agentarch-builder App Secret in the release namespace. The App credential
+  # is read from Kubernetes, never rendered into the ConfigMap or values.
+  runtimeBuilder:
+    enabled: false
+    platformRepository: agentarchdev/agentarch
+    workflowRef: main
+    workflowFile: runtime-build.yml
+    registry: ghcr.io
+    imagePrefix: agentarchdev/agentarch/runtimes
+    # Optional alias for control-plane.factory.runtimeHarnessBase. When both
+    # are set they must match; effective RUNTIME_HARNESS_BASE is shared.
+    harnessBase: ""
+    configRepository: agentarchdev/agentarch-config
+    configRepositories: []
+    concurrency: 1
+    buildTimeout: 45m
+    pollInterval: 10s
+    allowedPrincipals: []
+    appSecret: agentarch-builder
   board:
     provider: ""
     apiURL: https://api.github.com

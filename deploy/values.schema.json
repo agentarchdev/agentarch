@@ -484,6 +484,29 @@
             }
           }
         },
+        "runtimeBuilder": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "platformRepository": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+            "workflowRef": { "type": "string", "minLength": 1 },
+            "workflowFile": { "type": "string", "minLength": 1 },
+            "registry": { "type": "string", "minLength": 1 },
+            "imagePrefix": { "type": "string", "minLength": 1 },
+            "harnessBase": { "type": "string" },
+            "configRepository": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+            "configRepositories": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" }
+            },
+            "concurrency": { "type": "integer", "minimum": 1 },
+            "buildTimeout": { "type": "string", "pattern": "^[0-9]+(s|m|h)$" },
+            "pollInterval": { "type": "string", "pattern": "^[0-9]+(s|m|h)$" },
+            "allowedPrincipals": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "appSecret": { "type": "string", "minLength": 1 }
+          }
+        },
         "board": {
           "type": "object",
           "properties": {

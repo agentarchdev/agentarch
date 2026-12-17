@@ -170,6 +170,21 @@ expected_env = {
     "FACTORY_SOURCE_DIR": "",
     "GIT_REPOSITORIES": "platform=acme/platform",
     "GITHUB_BOARD_LOGINS": "",
+    "ALLOWED_IMAGE_REGISTRIES": "ghcr.io",
+    "RUNTIME_HARNESS_BASE": "",
+    "RUNTIME_BUILDER_ENABLED": "false",
+    "RUNTIME_BUILD_PLATFORM_REPOSITORY": "agentarchdev/agentarch",
+    "RUNTIME_BUILD_WORKFLOW_REF": "main",
+    "RUNTIME_BUILD_WORKFLOW_FILE": "runtime-build.yml",
+    "RUNTIME_BUILD_REGISTRY": "ghcr.io",
+    "RUNTIME_BUILD_IMAGE_PREFIX": "agentarchdev/agentarch/runtimes",
+    "RUNTIME_BUILD_CONFIG_REPOSITORY": "agentarchdev/agentarch-config",
+    "RUNTIME_BUILD_CONFIG_REPOSITORIES": "",
+    "RUNTIME_BUILD_CONCURRENCY": "1",
+    "RUNTIME_BUILD_TIMEOUT": "45m",
+    "RUNTIME_BUILD_POLL_INTERVAL": "10s",
+    "RUNTIME_BUILD_ALLOWED_PRINCIPALS": "",
+    "RUNTIME_BUILD_APP_SECRET": "agentarch-builder",
 }
 for key, value in expected_env.items():
     assert data.get(key) == value, f"ConfigMap {key}={data.get(key)!r}, want {value!r}"
@@ -973,6 +988,46 @@ assert any(d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") =
 PY
 pass "local in-cluster render with database.migrate.enabled=false omits the migrate Job"
 
+# Runtime builder: disabled by default, and enabled renders only non-secret
+# ConfigMap values (the App credential stays in the Kubernetes Secret).
+HARNESS_BASE="ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25"
+render "$tmp/runtime-builder.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.enabled=true \
+  --set control-plane.factory.runtimeHarnessBase="$HARNESS_BASE" \
+  --set control-plane.runtimeBuilder.allowedPrincipals[0]=alice \
+  --set control-plane.runtimeBuilder.allowedPrincipals[1]=login:bob \
+  --set control-plane.runtimeBuilder.configRepositories[0]=acme/other-config \
+  --set control-plane.runtimeBuilder.concurrency=2 \
+  --set control-plane.runtimeBuilder.buildTimeout=30m \
+  --set control-plane.runtimeBuilder.pollInterval=5s
+python3 - "$tmp/runtime-builder.yaml" "$HARNESS_BASE" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+harness = sys.argv[2]
+cm = next(d for d in docs if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "agentarch-control-plane")
+data = cm["data"]
+for key, value in {
+    "RUNTIME_HARNESS_BASE": harness,
+    "RUNTIME_BUILDER_ENABLED": "true",
+    "RUNTIME_BUILD_ALLOWED_PRINCIPALS": "alice,login:bob",
+    "RUNTIME_BUILD_CONFIG_REPOSITORIES": "acme/other-config",
+    "RUNTIME_BUILD_CONCURRENCY": "2",
+    "RUNTIME_BUILD_TIMEOUT": "30m",
+    "RUNTIME_BUILD_POLL_INTERVAL": "5s",
+    "RUNTIME_BUILD_APP_SECRET": "agentarch-builder",
+}.items():
+    assert data.get(key) == value, f"runtime builder ConfigMap {key}={data.get(key)!r}, want {value!r}"
+assert "private_key" not in data and "app_id" not in data, "builder App credential leaked into ConfigMap"
+workers = [d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name", "").endswith(("-worker", "-control-plane"))]
+assert len(workers) >= 2
+PY
+# runtimeBuilder.harnessBase is an alias that feeds the shared RUNTIME_HARNESS_BASE.
+render "$tmp/runtime-builder-alias.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.enabled=true \
+  --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE"
+grep -q "RUNTIME_HARNESS_BASE: \"$HARNESS_BASE\"" "$tmp/runtime-builder-alias.yaml" || fail "runtimeBuilder.harnessBase alias did not feed RUNTIME_HARNESS_BASE"
+pass "runtime builder render keeps App credentials in the Secret and emits non-secret ConfigMap values"
+
 # Fail-fast cases.
 for mode in helm argocd flux; do
   expect_fail_local "local chart-managed devSecrets with $mode migration hook" \
@@ -1016,5 +1071,14 @@ expect_fail "tunnel enabled without token key" --set tunnel.enabled=true --set t
 expect_fail "tunnel enabled without production image digest" --set tunnel.enabled=true --set tunnel.existingSecret=tunnel-secret --set tunnel.image.digest=
 expect_fail "tunnel replicas below one" --set tunnel.enabled=true --set tunnel.existingSecret=tunnel-secret --set tunnel.replicas=0
 expect_fail_local "local tunnel enabled without existing Secret" --set tunnel.enabled=true
+expect_fail "runtime builder enabled without a live harness base" --set control-plane.runtimeBuilder.enabled=true
+expect_fail "runtime builder placeholder harness base" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase=ghcr.io/agentarchdev/agentarch/harness-base@sha256:0000000000000000000000000000000000000000000000000000000000000000
+expect_fail "runtime builder harness base mismatch with factory" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set control-plane.factory.runtimeHarnessBase=ghcr.io/agentarchdev/agentarch/harness-base@sha256:1111111111111111111111111111111111111111111111111111111111111111
+expect_fail "runtime builder registry not in allowedImageRegistries" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set-json 'control-plane.factory.allowedImageRegistries=[]'
+expect_fail "runtime builder without workflow worker" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set control-plane.worker.enabled=false --set control-plane.workflowWorker=false
+expect_fail "runtime builder invalid platform repository" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set control-plane.runtimeBuilder.platformRepository=not-a-repo
+expect_fail "runtime builder invalid app Secret name" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set control-plane.runtimeBuilder.appSecret=Bad_Secret
+expect_fail "runtime builder invalid timeout schema" --set control-plane.runtimeBuilder.buildTimeout=soon
+expect_fail "runtime builder concurrency below one" --set control-plane.runtimeBuilder.concurrency=0
 
 echo "chart-render-matrix: all checks passed"

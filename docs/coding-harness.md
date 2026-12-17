@@ -417,9 +417,14 @@ What that does **not** prove:
   workflow-permission refusal; recovery requires a fresh run on the current
   base branch.
 - **No runtime image is pinned from the first recipe yet.** The harness-base
-  image `0.1.0` is published and pinned, but the Go/Helm recipe has not been
-  built and pinned by the runtime builder. The catalogue's Go/Helm bundles
-  continue to run the pinned `0.6.0` coding and verify images until a runtime
-  pin merges and a snapshot publishes.
+  image `0.1.0` is published and pinned, and the platform runtime builder is
+  implemented (`POST /v1/runtime-builds`, `.github/workflows/runtime-build.yml`,
+  `runtimes/builder/build.sh`), but the Go/Helm recipe has not been built and
+  pinned by a live builder deployment. The builder validates the recipe and
+  base digest, runs setup commands and a multi-arch digest-only build on
+  ephemeral GitHub-hosted runners with no platform secrets, and opens a
+  reviewed pin PR through the separate `agentarch-builder` App. The catalogue's
+  Go/Helm bundles continue to run the pinned `0.6.0` coding and verify images
+  until a runtime pin merges and a snapshot publishes.
 - Cosign signing is optional in the image workflow. Digest pinning is the
   supply-chain control; a signature, when present, is an extra.

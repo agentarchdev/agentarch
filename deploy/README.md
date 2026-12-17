@@ -76,12 +76,17 @@ bash scripts/install/prepare-secrets.sh \
 # rerun the same arguments without --dry-run
 ```
 
+Add `--builder-secret agentarch-builder` only when enabling the runtime builder
+and its `builder/` credential files are in place (see
+[Secret contract](#secret-contract)); the helper requires those four files when
+the flag is passed.
+
 The helper creates/updates the control-plane Secret (`databaseUrl`,
 `migrationDatabaseUrl`, `litellmMasterKey`, `internalToken`, `claimsPrivateKey`,
 `githubWebhookSecret`, and optional feature keys from
 [Secret contract](#secret-contract)), per-workspace
 `agentarch-git-<workspace>` and `agentarch-board-<workspace>` App credentials,
-and optional tunnel/TLS/pull/factory-git/lesson Secrets. It is idempotent and
+and optional tunnel/TLS/pull/factory-git/lesson/runtime-builder Secrets. It is idempotent and
 non-destructive by default (existing Secrets and keys are kept; `--rotate`
 overwrites supplied keys only), validates all inputs before writing, never
 prints or passes secret values in argv, and uses temporary files mode `0600`
@@ -169,6 +174,17 @@ production. `devSecrets` exists only for the local profile and is rejected when
 | `caBundle` | when `caBundle.enabled` and using `existingSecret` | mounted as `/etc/agentarch/ca/ca-bundle.crt` with `SSL_CERT_FILE`/`SSL_CERT_DIR` |
 | `devAuthToken` | dev profile only | `CONTROL_PLANE_DEV_AUTH_TOKEN`; never rendered in production |
 
+The optional runtime builder GitHub App credential is a separate Secret in the
+release namespace, named by `control-plane.runtimeBuilder.appSecret` (default
+`agentarch-builder`), with keys `app_id`, `private_key`,
+`platform_installation_id`, and `config_installation_id`. The chart never
+creates or renders it; `scripts/install/prepare-secrets.sh --builder-secret
+agentarch-builder` prepares it from `builder/` files. The platform-repo
+installation needs `Actions: read/write` + `Metadata: read`; the config-repo
+installation needs `Contents: read/write`, `Pull requests: read/write` +
+`Metadata: read`. Full contract, rotation and least-privilege boundary are in
+[docs/secrets.md › Runtime builder App credential](../docs/secrets.md#runtime-builder-app-credential).
+
 Temporal TLS can use a dedicated Secret via `temporal.tls.existingSecret`
 (and API key via `temporal.apiKey.existingSecret`), with configurable key
 names (`caKey`, `certKey`, `keyKey`, `apiKey.key`). CA bundle can use a
@@ -213,6 +229,19 @@ referenced with `secretKeyRef` or mounted files. The fixed names are:
   `FACTORY_WORKSPACES`, `ALLOWED_IMAGE_REGISTRIES`, `RUNTIME_HARNESS_BASE`,
   `MCP_ALLOWED_HOSTS`, `POLICY_MAX_TIMEOUT_SECONDS`, `POLICY_MAX_BUDGET_USD`,
   `GIT_REPOSITORIES`.
+- Runtime builder: `RUNTIME_BUILDER_ENABLED`,
+  `RUNTIME_BUILD_PLATFORM_REPOSITORY`, `RUNTIME_BUILD_WORKFLOW_REF`,
+  `RUNTIME_BUILD_WORKFLOW_FILE`, `RUNTIME_BUILD_REGISTRY`,
+  `RUNTIME_BUILD_IMAGE_PREFIX`, `RUNTIME_BUILD_CONFIG_REPOSITORY`,
+  `RUNTIME_BUILD_CONFIG_REPOSITORIES`, `RUNTIME_BUILD_CONCURRENCY`,
+  `RUNTIME_BUILD_TIMEOUT`, `RUNTIME_BUILD_POLL_INTERVAL`,
+  `RUNTIME_BUILD_ALLOWED_PRINCIPALS`, `RUNTIME_BUILD_APP_SECRET`. These are
+  non-secret ConfigMap values; the App credential stays in the Kubernetes
+  Secret named by `RUNTIME_BUILD_APP_SECRET`. `RUNTIME_HARNESS_BASE` is shared
+  with factory validation and comes from
+  `control-plane.factory.runtimeHarnessBase` or the
+  `control-plane.runtimeBuilder.harnessBase` alias (they must match if both
+  are set).
 - Migration Job: `MIGRATION_DATABASE_URL`.
 - CA trust when `caBundle.enabled`: `SSL_CERT_FILE=/etc/agentarch/ca/ca-bundle.crt`
   and `SSL_CERT_DIR=/etc/agentarch/ca` on the control-plane, worker, migration
@@ -533,6 +562,18 @@ traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contr
 | `control-plane.factory.syncJob.enabled` | `false` | Render a one-shot `factoryctl sync` Job with a git-sync init container (alternative to `gitSync`, mutually exclusive, for GitOps). |
 | `control-plane.factory.syncJob.backoffLimit` / `activeDeadlineSeconds` | `2` / `600` | Sync Job retry/deadline. |
 | `control-plane.factory.syncJob.image` | digest-pinned factoryctl | Factoryctl image with digest required in production. |
+| `control-plane.runtimeBuilder.enabled` | `false` | Enable the platform-hosted runtime builder API and worker. Requires a live harness base, `registry` in `factory.allowedImageRegistries`, a workflow worker (`worker.enabled` or `workflowWorker: true`), and the builder App Secret. |
+| `control-plane.runtimeBuilder.platformRepository` | `agentarchdev/agentarch` | `owner/repo` hosting the build workflow. |
+| `control-plane.runtimeBuilder.workflowRef` / `workflowFile` | `main` / `runtime-build.yml` | Workflow ref and file dispatched by the control plane. |
+| `control-plane.runtimeBuilder.registry` / `imagePrefix` | `ghcr.io` / `agentarchdev/agentarch/runtimes` | Derived image path `<registry>/<imagePrefix>/<runtime>`; registry must be allowed by `factory.allowedImageRegistries`. |
+| `control-plane.runtimeBuilder.harnessBase` | `""` | Alias for `factory.runtimeHarnessBase`; feeds the single shared `RUNTIME_HARNESS_BASE`. Set one of them to the digest in `runtimes/harness-base.yaml`. |
+| `control-plane.runtimeBuilder.configRepository` | `agentarchdev/agentarch-config` | Default configured config repository (`owner/repo`) the builder reads recipes from and opens pin PRs against. |
+| `control-plane.runtimeBuilder.configRepositories` | `[]` | Additional configured config repositories (`owner/repo`). |
+| `control-plane.runtimeBuilder.concurrency` | `1` | Maximum active builds dispatched by the worker (at least 1). |
+| `control-plane.runtimeBuilder.buildTimeout` | `45m` | Build timeout passed to validation/dispatch; the server caps it at `60m`. |
+| `control-plane.runtimeBuilder.pollInterval` | `10s` | Worker polling cadence for queued builds, active workflows and base sweeps. |
+| `control-plane.runtimeBuilder.allowedPrincipals` | `[]` | Comma-joined `RUNTIME_BUILD_ALLOWED_PRINCIPALS` allow-list for the user build routes. Empty denies real principals; `*` is an explicit allow-all opt-in. |
+| `control-plane.runtimeBuilder.appSecret` | `agentarch-builder` | Kubernetes Secret name (in the release namespace) holding the builder App keys; never a values/ConfigMap credential. |
 | `control-plane.board.provider` / `apiURL` | `""` / `https://api.github.com` | Board provider settings (`BOARD_PROVIDER`, `BOARD_API_URL`). |
 | `control-plane.githubBoardLogins` | `""` | Comma-separated bot logins excluded from human review (`GITHUB_BOARD_LOGINS`). |
 | `control-plane.grafanaURL` | `""` | Optional dashboard link (`GRAFANA_URL`). |
@@ -614,7 +655,9 @@ custom release/namespace, CA bundle, Temporal mTLS, Collector external exporter
 scrubbing, registry/pull secrets, external proxy, migration hook modes, worker
 split, Ingress/TLS, helm test templates, the optional tunnel off/on (digest,
 secretRef, security context, probes, no chart-created Secret, no secret in
-NOTES, fail-fast missing Secret/key/digest), the local profile and fail-fast
+NOTES, fail-fast missing Secret/key/digest), the runtime builder disabled
+default and enabled ConfigMap/Secret separation with fail-fast harness-base,
+registry, allow-list and worker cases, the local profile and fail-fast
 missing/mutually-exclusive values.
 
 `helm test <release> -n <namespace>` runs two secret-free smoke pods: API
@@ -735,6 +778,17 @@ prefer digests for production.
 
 ## Known limits and boundaries
 
+- **Runtime builder rollout prerequisite:** migration
+  `0005_runtime_builds.sql` creates `runtime_builds` and
+  `runtime_base_state`. The published `factoryctl` v0.4.0 migration image
+  embeds only `0001`–`0004`; before enabling
+  `control-plane.runtimeBuilder.enabled=true`, override
+  `database.migrate.image` with a `factoryctl`/migrate image built from this
+  commit or newer (or run `cmd/migrate` from this tree), and ensure the build
+  workflow exists in the platform repository at the configured ref. Live
+  GitHub App credentials, a live workflow dispatch, a live registry push and a
+  real Docker multi-arch build are operator-provided and not exercised by the
+  cluster-free test suite.
 - The control-plane image (`0.2.0`, multi-arch `linux/amd64`/`linux/arm64`,
   `nonroot`, entrypoint `/control-plane`) is published by
   `.github/workflows/control-plane-image.yml` and pinned by digest in

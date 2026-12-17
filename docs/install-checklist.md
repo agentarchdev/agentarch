@@ -25,7 +25,7 @@ contract.
 | --- | --- | --- |
 | Platform workloads | Control-plane API and optional worker Deployments, Service, ConfigMap, ServiceAccount/RBAC, migration Job, PodDisruptionBudgets, probes | Kubernetes cluster and namespace; external PostgreSQL database and runtime role (the migration Job grants privileges but does not create the role/database) |
 | Run runtime | `SandboxTemplate`, run default-deny `NetworkPolicy`, optional bundled egress proxy, agent-sandbox controller/CRDs (unless disabled) | Run image catalogue, workspace repositories, egress host allow-list and external endpoint CIDRs |
-| Secrets | References only: `secretKeyRef` and mounted Secret items; never a production Secret | Pre-created control-plane Secret, per-workspace git/board Secrets, optional tunnel/TLS/pull/git-sync/lesson Secrets, and their rotation (the pre-install helper prepares them) |
+| Secrets | References only: `secretKeyRef` and mounted Secret items; never a production Secret | Pre-created control-plane Secret, per-workspace git/board Secrets, optional tunnel/TLS/pull/git-sync/lesson/builder App Secrets, and their rotation (the pre-install helper prepares them) |
 | GitHub integration | Webhook routes `/v1/hooks/github` and `/v1/hooks/github/pull`, HMAC verification, card/PR/lesson workflows | Creating and installing the GitHub Apps, permissions, event subscriptions, webhook URL/secret, App private keys, and project access |
 | Configuration | Git-sync or one-shot sync Job, snapshot publication, validation flags | Configuration repository (scaffold with `factoryctl init`), workspace definitions, `factoryctl board-init` for the project board, CODEOWNERS, CI workflow |
 | Edge and tunnel | Optional in-cluster cloudflared Deployment reading an existing Secret key, optional Ingress object | Cloudflare tunnel, DNS route, public hostname/service binding, Cloudflare TLS/body/header behavior, and Ingress controller/TLS certificate |
@@ -247,6 +247,27 @@ Store its files under `~/.secure/agentarch/lessons/` and pass
 `--lessons-secret agentarch-lessons` to the helper in step 5. Skip this App if
 you do not need draft lesson pull requests.
 
+### Optional runtime builder App (`agentarch-builder`)
+
+The platform-hosted runtime builder (disabled by default) needs a dedicated
+App with two installations:
+
+- **Platform repository** (`agentarchdev/agentarch` or your fork): `Actions:
+  read and write` and `Metadata: read`, installation ID stored as
+  `builder/platform_installation_id`.
+- **Configuration repository**: `Contents: read and write`, `Pull requests:
+  read and write`, and `Metadata: read`, installation ID stored as
+  `builder/config_installation_id`.
+
+Grant no `Workflows`, `Secrets`, `Administration`, merge, review/approve or
+ruleset-bypass permission. Store `builder/app_id`, `builder/private_key`,
+`builder/platform_installation_id`, and `builder/config_installation_id` under
+`~/.secure/agentarch/` and pass `--builder-secret agentarch-builder` to the
+helper in step 5. The resulting `agentarch-builder` Secret lives in the release
+namespace and is read lazily by the control plane; it is never placed in chart
+values or the build job. Skip this App until you enable the builder. See
+[secrets.md › Runtime builder App credential](secrets.md#runtime-builder-app-credential).
+
 ## 3. Prepare the configuration repository and workspace board
 
 The platform reads team definitions from a Git configuration repository (or
@@ -314,6 +335,17 @@ Set at least:
 - Run networking and egress: `networkPolicy.external.gateway` and
   `networkPolicy.external.collector` CIDRs/selectors and ports;
   `egressProxy` bundled or external settings; `sandbox.initImage` digest.
+- Runtime builder (optional, off by default): `control-plane.runtimeBuilder.enabled:
+  true`, a live `control-plane.factory.runtimeHarnessBase` (or
+  `control-plane.runtimeBuilder.harnessBase`) equal to the published digest in
+  `runtimes/harness-base.yaml`, `control-plane.runtimeBuilder.allowedPrincipals`
+  set to the operators allowed to request builds, `registry` present in
+  `control-plane.factory.allowedImageRegistries`, and `appSecret:
+  agentarch-builder`. Keep a workflow worker enabled (`worker.enabled` or
+  `workflowWorker: true`). Migration `0005_runtime_builds.sql` is required; the
+  published `v0.4.0` `database.migrate.image` predates it, so override it with
+  a build containing `0005` (or apply `cmd/migrate` from this tree) before
+  enabling the builder.
 - Edge and tunnel: `tunnel.enabled`, `tunnel.existingSecret`, `tunnel.tokenKey`,
   `tunnel.replicas`, image digest and scheduling; and/or `ingress.enabled`,
   `ingress.className`, `ingress.host`, `ingress.annotations` (keep the 1 MiB
@@ -378,6 +410,10 @@ pull/<secret-name>/.dockerconfigjson   when --pull-secret <secret-name> is used
 factory-git/username, password         when --factory-git-secret is used (HTTPS)
   or factory-git/sshKey (+ knownHosts) when using SSH instead
 lessons/app_id, installation_id, private_key  when --lessons-secret is used
+builder/app_id                         when --builder-secret is used
+builder/private_key                    when --builder-secret is used
+builder/platform_installation_id       when --builder-secret is used
+builder/config_installation_id         when --builder-secret is used
 ```
 
 Run the helper in plan mode first, then apply the same arguments without
@@ -394,6 +430,7 @@ bash scripts/install/prepare-secrets.sh \
   --pull-secret registry-credentials \
   --factory-git-secret agentarch-factory-git \
   --lessons-secret agentarch-lessons \
+  --builder-secret agentarch-builder \
   --dry-run
 ```
 
@@ -409,7 +446,7 @@ The helper:
   refuses to write Secrets into a missing namespace otherwise);
 - creates the control-plane Secret and each workspace's
   `agentarch-git-<workspace>` and `agentarch-board-<workspace>` Secrets, plus
-  the optional tunnel/TLS/pull/factory-git/lessons Secrets;
+  the optional tunnel/TLS/pull/factory-git/lessons/builder Secrets;
 - validates every required input, the namespace, and the matching board
   `webhook_secret` before writing anything, naming every missing input. It
   requires `migrationDatabaseUrl` and `githubWebhookSecret` unconditionally,

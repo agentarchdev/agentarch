@@ -22,6 +22,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/runtimebuild"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
 
@@ -124,6 +125,9 @@ type Deps struct {
 	// Decisions is the append-only decision ledger. Nil disables the read
 	// route and drops decision writes.
 	Decisions DecisionStore
+	// RuntimeBuilds serves the platform-hosted runtime builder API. Nil
+	// leaves the runtime build routes answering 503.
+	RuntimeBuilds *runtimebuild.Service
 }
 
 // New builds the run API router. Register /healthz and /version on the
@@ -167,6 +171,28 @@ func New(d Deps) *http.ServeMux {
 	))
 	mux.Handle("POST /v1/internal/runs/{run_id}/revoke", instrument(
 		d.Metrics, "revokeRun", requireAuth(d.InternalAuth, http.HandlerFunc(h.revokeRun)),
+	))
+	// Platform-hosted runtime builder routes.
+	mux.Handle("POST /v1/runtime-builds", instrument(
+		d.Metrics, "createRuntimeBuild", requireAuth(d.UserAuth, http.HandlerFunc(h.createRuntimeBuild)),
+	))
+	mux.Handle("GET /v1/runtime-builds", instrument(
+		d.Metrics, "listRuntimeBuilds", requireAuth(d.UserAuth, http.HandlerFunc(h.listRuntimeBuilds)),
+	))
+	mux.Handle("GET /v1/runtime-builds/{build_id}", instrument(
+		d.Metrics, "getRuntimeBuild", requireAuth(d.UserAuth, http.HandlerFunc(h.getRuntimeBuild)),
+	))
+	mux.Handle("POST /v1/runtime-builds/{build_id}/cancel", instrument(
+		d.Metrics, "cancelRuntimeBuild", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRuntimeBuild)),
+	))
+	mux.Handle("POST /v1/runtime-builds/{build_id}/pin", instrument(
+		d.Metrics, "retryRuntimeBuildPin", requireAuth(d.UserAuth, http.HandlerFunc(h.retryRuntimeBuildPin)),
+	))
+	mux.Handle("POST /v1/internal/runtime-builds/base-updates", instrument(
+		d.Metrics, "runtimeBuildBaseUpdates", requireAuth(d.InternalAuth, http.HandlerFunc(h.runtimeBuildBaseUpdates)),
+	))
+	mux.Handle("POST /v1/internal/runtime-builds/{build_id}/poll", instrument(
+		d.Metrics, "pollRuntimeBuild", requireAuth(d.InternalAuth, http.HandlerFunc(h.pollRuntimeBuild)),
 	))
 	// The board's inbound surface. It is authenticated by the provider's HMAC
 	// over the raw body, not by the user bearer, so it is registered outside

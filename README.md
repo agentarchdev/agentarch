@@ -215,6 +215,33 @@ Upgrading an existing install or runtime image from the old name? The
   an explicit one (`model_source=request`). An in-flight run keeps its version.
   See [docs/team-config.md](docs/team-config.md).
 
+**Runtime recipes and platform-hosted builds**
+
+- A configuration repository can declare a strict `runtimes/<name>.yaml` recipe
+  on top of the published generic harness base pinned in
+  `runtimes/harness-base.yaml`. A recipe alone is not selectable: activation
+  requires a matching digest-pinned `runtimes/pins/<name>.yaml` produced by the
+  platform builder and merged as a reviewed pull request. See
+  [docs/runtimes.md](docs/runtimes.md).
+- The control plane exposes `/v1/runtime-builds` (create/list/read/cancel/pin
+  retry plus internal base-update and poll routes) and a worker that dispatches
+  the platform repository's `.github/workflows/runtime-build.yml`, polls the
+  run, ingests the bounded result artifact, and opens a normal pin PR through
+  the separate least-privilege `agentarch-builder` GitHub App. Builds run
+  `runtimes/builder/build.sh` on ephemeral GitHub-hosted runners, push
+  multi-arch digests only (never mutable tags), record max provenance and an
+  SBOM, and attempt keyless cosign signing best-effort. The builder is disabled
+  by default in the chart (`control-plane.runtimeBuilder.enabled`); enabling it
+  requires the `agentarch-builder` Secret, a live harness base, the builder
+  registry in `allowedImageRegistries`, and migration `0005` (see
+  [deploy/README.md](deploy/README.md) and [docs/secrets.md](docs/secrets.md)).
+- The builder's cluster-free tests cover request validation/API, Postgres and
+  in-memory stores, fake GitHub HTTP dispatch/poll/artifact/pin clients, the
+  workflow contract, and the runner script's stub build/failure/redaction
+  paths. Live GitHub App credentials, a live workflow dispatch and a real
+  multi-arch Docker build remain operator-provided and are not exercised in
+  CI.
+
 **Chart and tooling**
 
 - `deploy/` is the single runnable `agentarch` chart. Its production defaults

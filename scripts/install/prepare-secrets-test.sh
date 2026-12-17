@@ -158,6 +158,10 @@ CANARY_LESSONS_APP='LEAKCANARY-lessons-app-id-22'
 CANARY_LESSONS_INSTALL='LEAKCANARY-lessons-install-id-23'
 CANARY_LESSONS_PEM='LEAKCANARY-lessons-private-key-24'
 CANARY_TEMPORAL_CA='LEAKCANARY-temporal-ca-25'
+CANARY_BUILDER_APP='LEAKCANARY-builder-app-id-26'
+CANARY_BUILDER_PEM='LEAKCANARY-builder-private-key-27'
+CANARY_BUILDER_PLATFORM_INSTALL='LEAKCANARY-builder-platform-install-28'
+CANARY_BUILDER_CONFIG_INSTALL='LEAKCANARY-builder-config-install-29'
 ALL_CANARIES=(
   "$CANARY_DB_URL" "$CANARY_DB_URL_NEW" "$CANARY_MIGRATION" "$CANARY_LITELLM"
   "$CANARY_INTERNAL" "$CANARY_CLAIMS" "$CANARY_WEBHOOK" "$CANARY_PULL_WEBHOOK"
@@ -165,7 +169,8 @@ ALL_CANARIES=(
   "$CANARY_BOARD_PEM" "$CANARY_BOARD_APP_ID" "$CANARY_BOARD_INSTALL" "$CANARY_TUNNEL"
   "$CANARY_TLS_CRT" "$CANARY_TLS_KEY" "$CANARY_PULL" "$CANARY_GIT_USER"
   "$CANARY_GIT_PASS" "$CANARY_LESSONS_APP" "$CANARY_LESSONS_INSTALL"
-  "$CANARY_LESSONS_PEM" "$CANARY_TEMPORAL_CA"
+  "$CANARY_LESSONS_PEM" "$CANARY_TEMPORAL_CA" "$CANARY_BUILDER_APP"
+  "$CANARY_BUILDER_PEM" "$CANARY_BUILDER_PLATFORM_INSTALL" "$CANARY_BUILDER_CONFIG_INSTALL"
 )
 
 put_secret() {
@@ -201,6 +206,10 @@ populate_fixtures() {
   put_secret lessons/app_id "$CANARY_LESSONS_APP"
   put_secret lessons/installation_id "$CANARY_LESSONS_INSTALL"
   put_secret lessons/private_key "$CANARY_LESSONS_PEM"
+  put_secret builder/app_id "$CANARY_BUILDER_APP"
+  put_secret builder/private_key "$CANARY_BUILDER_PEM"
+  put_secret builder/platform_installation_id "$CANARY_BUILDER_PLATFORM_INSTALL"
+  put_secret builder/config_installation_id "$CANARY_BUILDER_CONFIG_INSTALL"
 }
 
 standard_args() {
@@ -214,6 +223,7 @@ standard_args() {
     --pull-secret registry-credentials
     --factory-git-secret agentarch-factory-git
     --lessons-secret agentarch-lessons
+    --builder-secret agentarch-builder
   )
 }
 
@@ -355,6 +365,7 @@ for expected in \
   "plan: secret/registry-credentials (create)" \
   "plan: secret/agentarch-factory-git (create)" \
   "plan: secret/agentarch-lessons (create)" \
+  "plan: secret/agentarch-builder (create)" \
   "plan: namespace/agentarch (create)" \
   "dry-run: no cluster writes performed"; do
   grep -Fq -- "$expected" "$OUT" || fail "dry-run output missing: $expected"
@@ -413,6 +424,11 @@ assert_tmp_clean
 [ "$(secret_key_value agentarch registry-credentials .dockerconfigjson)" = "$CANARY_PULL" ] || fail "pull Secret value mismatch"
 [ "$(secret_keys agentarch agentarch-factory-git)" = "password,username" ] || fail "factory git Secret keys unexpected"
 [ "$(secret_keys agentarch agentarch-lessons)" = "app_id,installation_id,private_key" ] || fail "lessons Secret keys unexpected"
+[ "$(secret_keys agentarch agentarch-builder)" = "app_id,config_installation_id,platform_installation_id,private_key" ] || fail "builder Secret keys unexpected"
+[ "$(secret_key_value agentarch agentarch-builder app_id)" = "$CANARY_BUILDER_APP" ] || fail "builder app_id mismatch"
+[ "$(secret_key_value agentarch agentarch-builder private_key)" = "$CANARY_BUILDER_PEM" ] || fail "builder private_key mismatch"
+[ "$(secret_key_value agentarch agentarch-builder platform_installation_id)" = "$CANARY_BUILDER_PLATFORM_INSTALL" ] || fail "builder platform_installation_id mismatch"
+[ "$(secret_key_value agentarch agentarch-builder config_installation_id)" = "$CANARY_BUILDER_CONFIG_INSTALL" ] || fail "builder config_installation_id mismatch"
 if secret_keys agentarch agentarch-control-plane | grep -q devAuthToken; then
   fail "production helper must not create a devAuthToken key"
 fi
@@ -444,7 +460,7 @@ run_helper "${STANDARD_ARGS[@]}"
 assert_output_clean
 assert_tmp_clean
 unchanged_count="$(grep -c '^unchanged: secret/' "$OUT" || true)"
-[ "$unchanged_count" -eq 8 ] || fail "expected 8 unchanged Secrets, got $unchanged_count: $(cat "$OUT")"
+[ "$unchanged_count" -eq 9 ] || fail "expected 9 unchanged Secrets, got $unchanged_count: $(cat "$OUT")"
 pass "second rerun is a no-op for all Secrets"
 
 # ===========================================================================

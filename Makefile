@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi factory-validate recipe-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi runtime-builder-test factory-validate recipe-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -145,6 +145,14 @@ install-helper-test:
 	bash -n scripts/install/prepare-secrets-test.sh
 	bash scripts/install/prepare-secrets-test.sh
 
+# The host-free builder runner script is exercised with stub docker/timeout/
+# cosign/context-generator binaries: stage failure mapping, result JSON, log
+# redaction and digest-only push arguments.
+runtime-builder-test:
+	bash -n scripts/runtime-builder-test.sh
+	sh -n runtimes/builder/build.sh
+	bash scripts/runtime-builder-test.sh
+
 # The cross-field contract lives in deploy/templates/_validate.tpl and
 # deploy/values.schema.json. The matrix lints both supported profiles, renders
 # feature combinations (CA bundle, Temporal mTLS, external Collector exporter,
@@ -240,7 +248,7 @@ factory-sync-live: helm-deps
 second-repo-harness:
 	go run ./scripts/acceptance/second-repo --root .
 
-verify: lint test openapi factory-validate recipe-validate install-helper-test helm-lint helm-template chart-render-matrix egress-policy
+verify: lint test openapi runtime-builder-test factory-validate recipe-validate install-helper-test helm-lint helm-template chart-render-matrix egress-policy
 
 # ==============================================================================
 # Observability is optional and local. `make verify` never resolves or lints
