@@ -265,9 +265,10 @@ control-plane:
       - platform
     allowedImageRegistries:
       - ghcr.io
-    # Current platform harness base digest for runtimes/ recipes; empty refuses
-    # any tree that declares a runtime recipe. Never set the all-zero/all-f
-    # placeholder; leave empty until the base image is published.
+    # Current platform harness base digest for runtimes/ recipes (see
+    # runtimes/harness-base.yaml); empty refuses any tree that declares a
+    # runtime recipe. Never set an all-zero/all-f placeholder. When set, the
+    # syncJob factoryctl image must support --harness-base.
     runtimeHarnessBase: ""
     mcpAllowedHosts: []
     git:

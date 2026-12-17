@@ -468,11 +468,13 @@ control-plane:
     workspaces: []
     allowedImageRegistries: []
     # Current platform harness base: <repository>@sha256:<64 hex>, for example
-    # ghcr.io/agentarchdev/agentarch/harness-base@sha256:<digest>. Recipes must
+    # ghcr.io/agentarchdev/agentarch/harness-base@sha256:<digest> (see
+    # runtimes/harness-base.yaml). Recipes must
     # build from exactly this base; empty refuses any recipe tree. Never set
-    # this to the all-zero/all-f placeholder from runtimes/harness-base.yaml:
-    # leave it empty until the base image is published. When set, syncJob also
-    # passes --harness-base, so its factoryctl image must support that flag.
+    # this to an all-zero/all-f placeholder. The base image 0.1.0 is published
+    # and pinned in runtimes/harness-base.yaml; setting it here also makes
+    # syncJob pass --harness-base, so its factoryctl image must support that
+    # flag (the default v0.4.0 image predates it).
     runtimeHarnessBase: ""
     mcpAllowedHosts: []
     policyMaxTimeoutSeconds: 86400

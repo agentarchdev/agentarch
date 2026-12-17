@@ -4,7 +4,7 @@
 # live under the writable per-run $HOME and modules fetch through the egress
 # proxy.
 name: go-helm
-base: ghcr.io/agentarchdev/agentarch/harness-base@sha256:0000000000000000000000000000000000000000000000000000000000000000
+base: ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25
 setup:
   - |
     apt-get update \

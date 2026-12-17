@@ -697,7 +697,7 @@ func RuntimeHarnessBase() (string, error) {
 		return "", fmt.Errorf("invalid RUNTIME_HARNESS_BASE: must not contain whitespace")
 	}
 	if usesPlaceholderHarnessDigest(raw) {
-		return "", fmt.Errorf("invalid RUNTIME_HARNESS_BASE: uses the placeholder harness base digest; leave it unset until the harness base image is published")
+		return "", fmt.Errorf("invalid RUNTIME_HARNESS_BASE: uses the placeholder harness base digest; set the published digest from runtimes/harness-base.yaml")
 	}
 	return raw, nil
 }

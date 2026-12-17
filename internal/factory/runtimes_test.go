@@ -616,8 +616,8 @@ func TestHarnessBaseManifestPlaceholderAndRecipeMatch(t *testing.T) {
 		t.Fatalf("LoadHarnessBaseManifest() error: %v", err)
 	}
 	if manifest.Reference() != testHarnessBase() {
-		// The shipped manifest is a zero placeholder until publish; only the
-		// shape is asserted here, not the specific digest.
+		// The shipped manifest pins the published digest, not the test digest;
+		// only the shape is asserted here.
 		if !strings.HasPrefix(manifest.Reference(), PlatformHarnessBaseRepository+"@sha256:") {
 			t.Fatalf("manifest reference = %q", manifest.Reference())
 		}
@@ -716,13 +716,12 @@ func TestShippedGoHelmRecipeValidatesAgainstManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadHarnessBaseManifest() error: %v", err)
 	}
-	if !IsPlaceholderHarnessBase(manifest.Reference()) {
-		t.Fatalf("shipped manifest = %q, want the pre-publication placeholder", manifest.Reference())
+	if IsPlaceholderHarnessBase(manifest.Reference()) {
+		t.Fatalf("shipped manifest = %q, want a published non-placeholder digest", manifest.Reference())
 	}
 	recipe, digest, err := LoadRecipe("../../runtimes/recipes/go-helm.yaml", RecipeValidationOptions{
-		HarnessBase:                 manifest.Reference(),
-		ExpectedName:                "go-helm",
-		AllowPlaceholderHarnessBase: true,
+		HarnessBase:  manifest.Reference(),
+		ExpectedName: "go-helm",
 	})
 	if err != nil {
 		t.Fatalf("shipped go-helm recipe invalid: %v", err)

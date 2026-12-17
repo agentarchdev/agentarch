@@ -177,16 +177,15 @@ under `runtimes/` installs a workspace's toolchain on that base, and the agent's
 recipe, `runtimes/recipes/go-helm.yaml`, converts the previous Go/Helm
 toolchain into setup, env and default gate/verify commands.
 
-This base is defined here but **not yet published**; `runtimes/harness-base.yaml`
-and the first recipe carry an all-zero placeholder digest until the
-orchestrator publishes the base, pins its digest and sets
-`RUNTIME_HARNESS_BASE`. Never configure the placeholder as a live
-`RUNTIME_HARNESS_BASE`, `--harness-base` or chart `runtimeHarnessBase`; the
-loader rejects it and live settings stay empty until publication. The
-catalogue bundles and their pinned `0.6.0` images above are unchanged in this
-change, so current runs keep the existing image until the new base and pins are
-published. The recipe schema, base-digest enforcement, pin activation,
-snapshots and local validation are documented in
+The base image is published as `0.1.0`
+(`ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25`)
+and pinned in `runtimes/harness-base.yaml` and the first recipe. No runtime
+image has been built and pinned from the Go/Helm recipe yet, so the catalogue
+bundles and their pinned `0.6.0` images above remain what current runs use.
+Never configure an all-zero/all-`f` placeholder as a live `RUNTIME_HARNESS_BASE`,
+`--harness-base` or chart `runtimeHarnessBase`; the loader rejects it. The
+recipe schema, base-digest enforcement, pin activation, snapshots and local
+validation are documented in
 [Runtime recipes and the platform harness base](runtimes.md).
 
 ## The GitHub App
@@ -417,10 +416,10 @@ What that does **not** prove:
   when the model did not touch workflows. The wrapper returns the named
   workflow-permission refusal; recovery requires a fresh run on the current
   base branch.
-- **The generic base and its first recipe are not live yet.** The harness-base
-  image was built locally and its contract is covered by tests, but no image
-  has been published, no recipe pin exists, and `runtimes/harness-base.yaml`
-  carries the placeholder digest. The catalogue's Go/Helm bundles continue to
-  run the pinned `0.6.0` coding and verify images.
+- **No runtime image is pinned from the first recipe yet.** The harness-base
+  image `0.1.0` is published and pinned, but the Go/Helm recipe has not been
+  built and pinned by the runtime builder. The catalogue's Go/Helm bundles
+  continue to run the pinned `0.6.0` coding and verify images until a runtime
+  pin merges and a snapshot publishes.
 - Cosign signing is optional in the image workflow. Digest pinning is the
   supply-chain control; a signature, when present, is an extra.

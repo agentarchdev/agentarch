@@ -225,10 +225,13 @@ func TestShippedGoHelmRecipeMatchesTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read shipped recipe: %v", err)
 	}
-	// The shipped recipe carries the all-zero pre-publication placeholder from
-	// the base manifest; rendering uses a real live base and must match apart
-	// from that placeholder.
-	rendered = strings.Replace(rendered, testScaffoldHarnessBase, testPlaceholderBase, 1)
+	// The shipped recipe carries the published base from the base manifest;
+	// rendering uses a test live base and must match apart from that digest.
+	manifest, err := factory.LoadHarnessBaseManifest(filepath.Join(root, "runtimes", "harness-base.yaml"))
+	if err != nil {
+		t.Fatalf("load shipped harness base manifest: %v", err)
+	}
+	rendered = strings.Replace(rendered, testScaffoldHarnessBase, manifest.Reference(), 1)
 	if rendered != string(disk) {
 		t.Fatal("runtimes/recipes/go-helm.yaml differs from the scaffold template; keep them in sync")
 	}
