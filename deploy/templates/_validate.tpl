@@ -629,14 +629,35 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- /* A separate worker Deployment automatically disables the API worker; no failure needed. */ -}}
 {{- end -}}
 {{- $builder := $cp.runtimeBuilder | default dict -}}
+{{- $runtimeRegistries := $cp.runtimeRegistries | default dict -}}
+{{- include "agentarch.validatePullSecrets" (dict "source" "images.pullSecrets" "list" ($images.pullSecrets | default (list))) -}}
+{{- include "agentarch.validatePullSecrets" (dict "source" "control-plane.runtimeRegistries.pullSecrets" "list" ($runtimeRegistries.pullSecrets | default (list))) -}}
+{{- $effectiveProvider := include "agentarch.runtimeBuilderProvider" . -}}
+{{- $runtimeRegistry := include "agentarch.runtimeImageRegistry" . -}}
+{{- $runtimeImagePrefix := include "agentarch.runtimeImagePrefix" . -}}
+{{- include "agentarch.validateRegistryHost" (dict "host" $runtimeRegistry "name" "effective runtime image registry") -}}
+{{- include "agentarch.validateRepositoryPath" (dict "path" $runtimeImagePrefix "name" "effective runtime image prefix") -}}
+{{- $runtimeAllowedCsv := include "agentarch.runtimeAllowedHosts" . -}}
+{{- $runtimeAllowed := list -}}
+{{- if $runtimeAllowedCsv -}}
+{{- $runtimeAllowed = splitList "," $runtimeAllowedCsv -}}
+{{- end -}}
+{{- range $entry := $runtimeAllowed -}}
+{{- include "agentarch.validateRegistryEntry" (dict "entry" $entry "source" "control-plane.runtimeRegistries.allowedHosts / control-plane.factory.allowedImageRegistries entry") -}}
+{{- end -}}
 {{- $builderHarness := $builder.harnessBase | default "" -}}
 {{- $factoryHarness := $cpFactory.runtimeHarnessBase | default "" -}}
 {{- if and $builderHarness $factoryHarness (ne $builderHarness $factoryHarness) -}}
 {{- fail "control-plane.runtimeBuilder.harnessBase and control-plane.factory.runtimeHarnessBase are both set and differ; configure one shared harness base" -}}
 {{- end -}}
+{{- $effectiveHarness := trim (toString ($builderHarness | default $factoryHarness)) -}}
+{{- if $effectiveHarness -}}
+{{- include "agentarch.validateHarnessBase" (dict "value" $effectiveHarness "name" "control-plane.runtimeBuilder harness base") -}}
+{{- end -}}
+{{- if and $builder.enabled (eq $effectiveProvider "none") -}}
+{{- fail "control-plane.runtimeBuilder.enabled=true requires provider=github; set enabled=false or provider=github" -}}
+{{- end -}}
 {{- if $builder.enabled -}}
-{{- $registry := trimSuffix "/" (toString ($builder.registry | default "ghcr.io")) -}}
-{{- $imagePrefix := trimSuffix "/" (trim (toString ($builder.imagePrefix | default "agentarchdev/agentarch/runtimes"))) -}}
 {{- $platformRepo := toString ($builder.platformRepository | default "agentarchdev/agentarch") -}}
 {{- if not (regexMatch "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" $platformRepo) -}}
 {{- fail "control-plane.runtimeBuilder.platformRepository must be owner/repo when runtimeBuilder.enabled=true" -}}
@@ -663,28 +684,13 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- if lt (int ($builder.concurrency | default 1)) 1 -}}
 {{- fail "control-plane.runtimeBuilder.concurrency must be at least 1" -}}
 {{- end -}}
-{{- $effectiveHarness := $builderHarness | default $factoryHarness -}}
 {{- if not $effectiveHarness -}}
 {{- fail "control-plane.runtimeBuilder.enabled=true requires a live harness base: set control-plane.factory.runtimeHarnessBase (or control-plane.runtimeBuilder.harnessBase) to the digest in runtimes/harness-base.yaml" -}}
 {{- end -}}
-{{- if not (regexMatch "^ghcr\\.io/agentarchdev/agentarch/harness-base@sha256:[a-f0-9]{64}$" (toString $effectiveHarness)) -}}
-{{- fail "control-plane.runtimeBuilder harness base must be ghcr.io/agentarchdev/agentarch/harness-base@sha256:<64 lowercase hex> when runtimeBuilder.enabled=true" -}}
-{{- end -}}
-{{- if regexMatch "^ghcr\\.io/agentarchdev/agentarch/harness-base@sha256:(0{64}|f{64})$" (toString $effectiveHarness) -}}
-{{- fail "control-plane.runtimeBuilder harness base must not be an all-zero/all-f placeholder digest" -}}
-{{- end -}}
-{{- $registryHost := first (splitList "/" (lower $registry)) -}}
-{{- $imageRepo := lower (printf "%s/%s/runtime" $registry $imagePrefix) -}}
-{{- $allowed := $cpFactory.allowedImageRegistries | default (list) -}}
-{{- $registryAllowed := false -}}
-{{- range $entry := $allowed -}}
-{{- $norm := lower (trimSuffix "/" (trim (toString $entry))) -}}
-{{- if or (eq $norm $registryHost) (eq $norm (lower $registry)) (hasPrefix (printf "%s/" $norm) $imageRepo) -}}
-{{- $registryAllowed = true -}}
-{{- end -}}
-{{- end -}}
-{{- if not $registryAllowed -}}
-{{- fail (printf "control-plane.runtimeBuilder.registry %q must be included in control-plane.factory.allowedImageRegistries when runtimeBuilder.enabled=true" $registry) -}}
+{{- $imageRepo := printf "%s/%s/runtime" $runtimeRegistry $runtimeImagePrefix -}}
+{{- $registryAllowed := include "agentarch.runtimeRegistryAllowed" (dict "registry" $runtimeRegistry "repository" $imageRepo "allowed" $runtimeAllowed) -}}
+{{- if ne $registryAllowed "true" -}}
+{{- fail (printf "control-plane.runtimeBuilder.registry %q must be included in control-plane.runtimeRegistries.allowedHosts (or legacy control-plane.factory.allowedImageRegistries) when runtimeBuilder.enabled=true" $runtimeRegistry) -}}
 {{- end -}}
 {{- $workerEnabled := ($cp.worker | default dict).enabled | default false -}}
 {{- $workflowWorker := true -}}

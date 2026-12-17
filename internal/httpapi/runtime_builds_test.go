@@ -372,6 +372,7 @@ func TestRuntimeBuildCancelPinAndInternalRoutes(t *testing.T) {
 }
 
 func TestRuntimeBuildDisabledServiceReturns503(t *testing.T) {
+	const disabledMessage = "runtime builder is not enabled in this deployment"
 	for _, tc := range []struct {
 		name string
 		h    *harness
@@ -380,6 +381,13 @@ func TestRuntimeBuildDisabledServiceReturns503(t *testing.T) {
 		{"disabled non-nil service", func() *harness {
 			cfg := testRuntimeBuildConfig([]string{"*"})
 			cfg.Enabled = false
+			h, _ := newRuntimeBuildHarnessWithConfig(t, cfg)
+			return h
+		}()},
+		{"provider none effective disabled", func() *harness {
+			cfg := testRuntimeBuildConfig([]string{"*"})
+			cfg.Enabled = true
+			cfg.Provider = runtimebuild.ProviderNone
 			h, _ := newRuntimeBuildHarnessWithConfig(t, cfg)
 			return h
 		}()},
@@ -403,9 +411,37 @@ func TestRuntimeBuildDisabledServiceReturns503(t *testing.T) {
 					token = internalToken
 				}
 				rec := h.do(t, route.method, route.path, token, "", "idem")
-				if rec.Code != http.StatusServiceUnavailable {
-					t.Fatalf("%s %s status = %d, want 503; body %s", route.method, route.path, rec.Code, rec.Body.String())
+				assertProblem(t, rec, http.StatusServiceUnavailable)
+				body := decode(t, rec)
+				if body["detail"] != disabledMessage {
+					t.Fatalf("%s %s detail = %v, want %q; body %s", route.method, route.path, body["detail"], disabledMessage, rec.Body.String())
 				}
+				if body["status"] != float64(http.StatusServiceUnavailable) {
+					t.Fatalf("%s %s problem status = %v; body %s", route.method, route.path, body["status"], rec.Body.String())
+				}
+				if _, hasTitle := body["title"]; !hasTitle {
+					t.Fatalf("%s %s problem has no title: %s", route.method, route.path, rec.Body.String())
+				}
+			}
+
+			// Authentication still runs before the disabled-route check.
+			for _, path := range []string{"/v1/runtime-builds", "/v1/runtime-builds/rb_x"} {
+				rec := h.do(t, "GET", path, "", "", "")
+				assertProblem(t, rec, http.StatusUnauthorized)
+			}
+			createUnauth := h.do(t, "POST", "/v1/runtime-builds", "", validRuntimeBuildBody("workbench"), "idem")
+			assertProblem(t, createUnauth, http.StatusUnauthorized)
+			for _, route := range []struct {
+				method string
+				path   string
+			}{
+				{"POST", "/v1/internal/runtime-builds/base-updates"},
+				{"POST", "/v1/internal/runtime-builds/rb_x/poll"},
+			} {
+				rec := h.do(t, route.method, route.path, userToken, "", "")
+				assertProblem(t, rec, http.StatusUnauthorized)
+				rec = h.do(t, route.method, route.path, "", "", "")
+				assertProblem(t, rec, http.StatusUnauthorized)
 			}
 		})
 	}

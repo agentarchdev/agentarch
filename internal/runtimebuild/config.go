@@ -25,6 +25,11 @@ const (
 	DefaultAppSecret          = "agentarch-builder"
 	MaxBuildsPageSize         = 100
 	DefaultBuildsPageSize     = 50
+	// ProviderNone means AgentArch does not dispatch, poll, propose pins or
+	// sweep bases; prebuilt images are validated by factory loading only.
+	ProviderNone = "none"
+	// ProviderGitHub is the existing platform-hosted GitHub Actions builder.
+	ProviderGitHub = "github"
 )
 
 // Config is the runtime builder's platform configuration. It is populated from
@@ -32,6 +37,7 @@ const (
 // deploy/templates.
 type Config struct {
 	Enabled            bool
+	Provider           string
 	PlatformRepository string
 	WorkflowRef        string
 	WorkflowFile       string
@@ -51,6 +57,14 @@ type Config struct {
 
 // Normalize fills defaults and normalizes derived values.
 func (c Config) Normalize() Config {
+	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
+	if c.Provider == "" {
+		if c.Enabled {
+			c.Provider = ProviderGitHub
+		} else {
+			c.Provider = ProviderNone
+		}
+	}
 	if strings.TrimSpace(c.PlatformRepository) == "" {
 		c.PlatformRepository = DefaultPlatformRepository
 	}
@@ -163,34 +177,47 @@ func (c Config) ImageRepositoryFor(runtime string) string {
 	return c.Registry + "/" + c.ImagePrefix + "/" + runtime
 }
 
-// ImageRegistryAllowed checks the derived image repository's registry against
+// EffectiveEnabled reports whether the runtime builder is active in this
+// deployment: explicitly enabled and backed by the GitHub provider. A disabled
+// builder or provider=none fails closed for every build route and worker tick.
+func (c Config) EffectiveEnabled() bool {
+	c = c.Normalize()
+	return c.Enabled && c.Provider == ProviderGitHub
+}
+
+// ImageRegistryAllowed checks the derived image repository against
 // ALLOWED_IMAGE_REGISTRIES. Empty fails closed, matching the factory loader's
 // snapshot validation.
 func (c Config) ImageRegistryAllowed(imageRepository string) bool {
 	return RegistryAllowed(c.Registry, imageRepository, c.AllowedRegistries)
 }
 
-// RegistryAllowed reports whether a registry (or image repository) is in the
-// allow-list. An entry may name a registry host or a host/path prefix.
+// RegistryAllowed reports whether an image repository is in the allow-list
+// under the shared factory §1.3 contract: a bare entry matches the registry
+// host exactly, and a host/path entry matches the host plus repository path at
+// a boundary. registry is retained for callers of the TASK-156 signature; the
+// repository carries the authoritative host.
 func RegistryAllowed(registry, imageRepository string, allowed []string) bool {
 	if len(allowed) == 0 {
 		return false
 	}
-	registry = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(registry)), "/")
-	if at := strings.Index(registry, "/"); at >= 0 {
-		registry = registry[:at]
+	if factory.RepositoryAllowed(imageRepository, allowed) {
+		return true
 	}
-	imageRepository = strings.ToLower(strings.TrimSpace(imageRepository))
-	for _, entry := range allowed {
-		entry = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(entry)), "/")
-		if entry == "" {
-			continue
-		}
-		if entry == registry {
-			return true
-		}
-		if strings.HasPrefix(imageRepository, entry+"/") || imageRepository == entry {
-			return true
+	// Accept a repository passed without an explicit registry host, for
+	// example "<prefix>/<runtime>" intended under registry.
+	first := imageRepository
+	if at := strings.Index(imageRepository, "/"); at >= 0 {
+		first = imageRepository[:at]
+	}
+	hostless := !strings.ContainsAny(first, ".:") && !strings.EqualFold(first, "localhost")
+	if hostless {
+		if host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(registry)), "/"); host != "" {
+			if at := strings.Index(host, "/"); at >= 0 {
+				host = host[:at]
+			}
+			candidate := host + "/" + strings.TrimLeft(imageRepository, "/")
+			return factory.RepositoryAllowed(candidate, allowed)
 		}
 	}
 	return false

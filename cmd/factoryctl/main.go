@@ -106,7 +106,10 @@ func runValidateRecipe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "factoryctl validate-recipe: --file is required")
 		return 2
 	}
-	options, err := load.options(nil)
+	options, err := load.optionsWith(factory.HarnessBaseManifestOptions{
+		AllowPlaceholderHarnessBase: strings.TrimSpace(*load.harnessBase) == "" &&
+			strings.TrimSpace(*load.harnessBasePin) != "",
+	}, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "factoryctl validate-recipe: %v\n", err)
 		return 2
@@ -369,15 +372,24 @@ func addLoadFlags(flags *flag.FlagSet) (*loadFlags, error) {
 }
 
 func (l loadFlags) options(workspaces []string) (factory.LoadOptions, error) {
+	return l.optionsWith(factory.HarnessBaseManifestOptions{}, workspaces)
+}
+
+func (l loadFlags) optionsWith(manifestOptions factory.HarnessBaseManifestOptions, workspaces []string) (factory.LoadOptions, error) {
 	registries, err := parseListFlag("--allowed-registries", *l.registries)
 	if err != nil {
 		return factory.LoadOptions{}, err
+	}
+	for _, entry := range registries {
+		if err := factory.ValidateRegistryEntry(entry); err != nil {
+			return factory.LoadOptions{}, fmt.Errorf("invalid --allowed-registries entry %q: %v", entry, err)
+		}
 	}
 	hosts, err := parseListFlag("--mcp-hosts", *l.mcpHosts)
 	if err != nil {
 		return factory.LoadOptions{}, err
 	}
-	harnessBase, err := factory.ResolveHarnessBase(*l.harnessBase, *l.harnessBasePin)
+	harnessBase, err := factory.ResolveHarnessBaseWithOptions(*l.harnessBase, *l.harnessBasePin, manifestOptions)
 	if err != nil {
 		return factory.LoadOptions{}, err
 	}

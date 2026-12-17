@@ -965,8 +965,9 @@ func run(logger *slog.Logger) error {
 	// Only the WORKFLOW_WORKER process dispatches builds, polls runs and
 	// finalizes pin proposals.
 	runtimeBuilderSvc.Worker = runWorker
-	if runtimeBuilderConfig.Enabled {
+	if runtimeBuilderConfig.EffectiveEnabled() {
 		logger.Info("runtime builder configured",
+			"provider", runtimeBuilderConfig.Provider,
 			"platform_repository", runtimeBuilderConfig.PlatformRepository,
 			"workflow_ref", runtimeBuilderConfig.WorkflowRef,
 			"workflow_file", runtimeBuilderConfig.WorkflowFile,
@@ -976,7 +977,7 @@ func run(logger *slog.Logger) error {
 			"concurrency", runtimeBuilderConfig.Concurrency,
 			"worker", runWorker)
 	}
-	if runWorker && runtimeBuilderConfig.Enabled {
+	if runWorker && runtimeBuilderConfig.EffectiveEnabled() {
 		go func() {
 			ticker := time.NewTicker(runtimeBuilderConfig.PollInterval)
 			defer ticker.Stop()
@@ -1000,7 +1001,7 @@ func run(logger *slog.Logger) error {
 			}
 		}()
 		logger.Info("runtime builder worker started", "poll_interval", runtimeBuilderConfig.PollInterval.String())
-	} else if runtimeBuilderConfig.Enabled {
+	} else if runtimeBuilderConfig.EffectiveEnabled() {
 		logger.Info("runtime builder worker disabled: WORKFLOW_WORKER is false; API validates and records builds only")
 	}
 

@@ -173,10 +173,13 @@ expected_env = {
     "ALLOWED_IMAGE_REGISTRIES": "ghcr.io",
     "RUNTIME_HARNESS_BASE": "",
     "RUNTIME_BUILDER_ENABLED": "false",
+    "RUNTIME_BUILD_PROVIDER": "none",
     "RUNTIME_BUILD_PLATFORM_REPOSITORY": "agentarchdev/agentarch",
     "RUNTIME_BUILD_WORKFLOW_REF": "main",
     "RUNTIME_BUILD_WORKFLOW_FILE": "runtime-build.yml",
+    "RUNTIME_IMAGE_REGISTRY": "ghcr.io",
     "RUNTIME_BUILD_REGISTRY": "ghcr.io",
+    "RUNTIME_IMAGE_PREFIX": "agentarchdev/agentarch/runtimes",
     "RUNTIME_BUILD_IMAGE_PREFIX": "agentarchdev/agentarch/runtimes",
     "RUNTIME_BUILD_CONFIG_REPOSITORY": "agentarchdev/agentarch-config",
     "RUNTIME_BUILD_CONFIG_REPOSITORIES": "",
@@ -1009,6 +1012,11 @@ data = cm["data"]
 for key, value in {
     "RUNTIME_HARNESS_BASE": harness,
     "RUNTIME_BUILDER_ENABLED": "true",
+    "RUNTIME_BUILD_PROVIDER": "github",
+    "RUNTIME_IMAGE_REGISTRY": "ghcr.io",
+    "RUNTIME_BUILD_REGISTRY": "ghcr.io",
+    "RUNTIME_IMAGE_PREFIX": "agentarchdev/agentarch/runtimes",
+    "RUNTIME_BUILD_IMAGE_PREFIX": "agentarchdev/agentarch/runtimes",
     "RUNTIME_BUILD_ALLOWED_PRINCIPALS": "alice,login:bob",
     "RUNTIME_BUILD_CONFIG_REPOSITORIES": "acme/other-config",
     "RUNTIME_BUILD_CONCURRENCY": "2",
@@ -1027,6 +1035,121 @@ render "$tmp/runtime-builder-alias.yaml" agentarch deploy -n prod -f "$prod" \
   --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE"
 grep -q "RUNTIME_HARNESS_BASE: \"$HARNESS_BASE\"" "$tmp/runtime-builder-alias.yaml" || fail "runtimeBuilder.harnessBase alias did not feed RUNTIME_HARNESS_BASE"
 pass "runtime builder render keeps App credentials in the Secret and emits non-secret ConfigMap values"
+
+# Runtime registry aliases and provider normalization (F1/F6).
+render "$tmp/legacy-registry.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.registry=registry.legacy.example.com:5000 \
+  --set control-plane.runtimeBuilder.imagePrefix=legacy/runtimes
+render "$tmp/canonical-registry.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.registry= \
+  --set control-plane.runtimeBuilder.imagePrefix= \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set control-plane.runtimeRegistries.defaultRegistry=registry.canonical.example.com:5000 \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=canonical/runtimes \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["registry.canonical.example.com:5000"]'
+render "$tmp/equal-registry.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeRegistries.defaultRegistry=registry.equal.example.com \
+  --set control-plane.runtimeBuilder.registry=registry.equal.example.com \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=equal/runtimes \
+  --set control-plane.runtimeBuilder.imagePrefix=equal/runtimes
+python3 - "$tmp/legacy-registry.yaml" "$tmp/canonical-registry.yaml" "$tmp/equal-registry.yaml" <<'PY'
+import sys, yaml
+
+def cm(path):
+    docs = [d for d in yaml.safe_load_all(open(path)) if isinstance(d, dict)]
+    return next(d for d in docs if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "agentarch-control-plane")["data"]
+
+cases = [
+    (cm(sys.argv[1]), "registry.legacy.example.com:5000", "legacy/runtimes"),
+    (cm(sys.argv[2]), "registry.canonical.example.com:5000", "canonical/runtimes"),
+    (cm(sys.argv[3]), "registry.equal.example.com", "equal/runtimes"),
+]
+for data, registry, prefix in cases:
+    assert data["RUNTIME_IMAGE_REGISTRY"] == registry, data["RUNTIME_IMAGE_REGISTRY"]
+    assert data["RUNTIME_BUILD_REGISTRY"] == registry, data["RUNTIME_BUILD_REGISTRY"]
+    assert data["RUNTIME_IMAGE_PREFIX"] == prefix, data["RUNTIME_IMAGE_PREFIX"]
+    assert data["RUNTIME_BUILD_IMAGE_PREFIX"] == prefix, data["RUNTIME_BUILD_IMAGE_PREFIX"]
+    assert data["RUNTIME_BUILD_PROVIDER"] == "none", data["RUNTIME_BUILD_PROVIDER"]
+assert cm(sys.argv[2])["ALLOWED_IMAGE_REGISTRIES"] == "registry.canonical.example.com:5000"
+PY
+pass "runtime registry legacy, canonical and equal aliases render both env names"
+
+render "$tmp/provider-github.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.enabled=true \
+  --set control-plane.runtimeBuilder.provider=github \
+  --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE"
+render "$tmp/provider-none.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.enabled=false \
+  --set control-plane.runtimeBuilder.provider=none
+grep -q 'RUNTIME_BUILD_PROVIDER: "github"' "$tmp/provider-github.yaml" || fail "provider=github did not render"
+grep -q 'RUNTIME_BUILD_PROVIDER: "none"' "$tmp/provider-none.yaml" || fail "provider=none did not render"
+pass "runtime builder provider github/none render values"
+
+# Pull secrets merge onto the runtime SandboxTemplate only and deduplicate.
+render "$tmp/runtime-pull-secrets.yaml" agentarch deploy -n prod -f "$prod" \
+  --set images.pullSecrets[0]=shared-pull \
+  --set images.pullSecrets[1].name=image-only \
+  --set control-plane.runtimeRegistries.pullSecrets[0]=runtime-only \
+  --set control-plane.runtimeRegistries.pullSecrets[1].name=shared-pull \
+  --set control-plane.runtimeRegistries.pullSecrets[2].name=runtime-two
+python3 - "$tmp/runtime-pull-secrets.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+def named(kind, name):
+    return next(d for d in docs if d.get("kind") == kind and d.get("metadata", {}).get("name") == name)
+sandbox = named("SandboxTemplate", "agent-run")["spec"]["podTemplate"]["spec"]
+assert sandbox.get("imagePullSecrets") == [
+    {"name": "shared-pull"},
+    {"name": "image-only"},
+    {"name": "runtime-only"},
+    {"name": "runtime-two"},
+], sandbox.get("imagePullSecrets")
+for name in ("agentarch-control-plane", "agentarch-control-plane-worker", "agentarch-control-plane-factory-sync"):
+    pod = named("Deployment", name)["spec"]["template"]["spec"]
+    assert pod.get("imagePullSecrets") == [{"name": "shared-pull"}, {"name": "image-only"}], f"{name} pull secrets: {pod.get('imagePullSecrets')}"
+    assert "runtime-only" not in yaml.safe_dump(pod), f"runtime pull secret leaked onto {name}"
+text = open(sys.argv[1]).read()
+assert "runtime-only" in text and "shared-pull" in text
+assert "private_key" not in text
+PY
+pass "runtimeRegistries.pullSecrets merge and deduplicate on SandboxTemplate only"
+
+# Harness base validation accepts arbitrary digest-pinned registries (not only GHCR).
+INTERNAL_HARNESS="registry.internal.example.com:5000/team/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25"
+render "$tmp/internal-harness.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.enabled=true \
+  --set control-plane.factory.runtimeHarnessBase="$INTERNAL_HARNESS"
+grep -q "RUNTIME_HARNESS_BASE: \"$INTERNAL_HARNESS\"" "$tmp/internal-harness.yaml" || fail "internal registry harness base did not render"
+pass "internal registry harness base renders"
+
+# Chart allow-list matcher matrix (shared §1.3 contract).
+render "$tmp/allow-host-path.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.enabled=true \
+  --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set control-plane.runtimeRegistries.defaultRegistry=ghcr.io \
+  --set control-plane.runtimeBuilder.registry=ghcr.io \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=acme \
+  --set control-plane.runtimeBuilder.imagePrefix=acme \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["ghcr.io/acme"]'
+render "$tmp/allow-port-path.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.enabled=true \
+  --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set control-plane.runtimeBuilder.registry= \
+  --set control-plane.runtimeBuilder.imagePrefix= \
+  --set control-plane.runtimeRegistries.defaultRegistry=registry.example.com:5000 \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=team \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["registry.example.com:5000/team"]'
+render "$tmp/allow-bare-port.yaml" agentarch deploy -n prod -f "$prod" \
+  --set control-plane.runtimeBuilder.enabled=true \
+  --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set control-plane.runtimeBuilder.registry= \
+  --set control-plane.runtimeBuilder.imagePrefix= \
+  --set control-plane.runtimeRegistries.defaultRegistry=registry.example.com:5000 \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["registry.example.com:5000"]'
+pass "chart registry allow-list accepts host/path prefix and :port forms"
 
 # Fail-fast cases.
 for mode in helm argocd flux; do
@@ -1080,5 +1203,67 @@ expect_fail "runtime builder invalid platform repository" --set control-plane.ru
 expect_fail "runtime builder invalid app Secret name" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set control-plane.runtimeBuilder.appSecret=Bad_Secret
 expect_fail "runtime builder invalid timeout schema" --set control-plane.runtimeBuilder.buildTimeout=soon
 expect_fail "runtime builder concurrency below one" --set control-plane.runtimeBuilder.concurrency=0
+expect_fail "runtime builder enabled with provider=none" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.provider=none
+grep -q 'control-plane.runtimeBuilder.enabled=true requires provider=github; set enabled=false or provider=github' "$tmp/unexpected.err" || fail "provider=none failure message is not exact"
+expect_fail "runtime registry canonical/legacy conflict" \
+  --set control-plane.runtimeRegistries.defaultRegistry=registry.canonical.example.com \
+  --set control-plane.runtimeBuilder.registry=registry.legacy.example.com
+expect_fail "runtime prefix canonical/legacy conflict" \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=canonical/runtimes \
+  --set control-plane.runtimeBuilder.imagePrefix=legacy/runtimes
+expect_fail "runtime allowedHosts canonical/legacy conflict" \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["ghcr.io"]' \
+  --set-json 'control-plane.factory.allowedImageRegistries=["quay.io"]'
+expect_fail "runtime allowedHosts trailing slash" \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["ghcr.io/acme/"]'
+expect_fail "runtime allowedHosts malformed port" \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["ghcr.io:99999"]'
+expect_fail "runtime allowedHosts scheme" \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["https://ghcr.io"]'
+expect_fail "harness base tag rejected while builder disabled" \
+  --set control-plane.factory.runtimeHarnessBase=registry.internal.example.com:5000/team/harness-base:latest
+expect_fail "harness base malformed port rejected while builder disabled" \
+  --set control-plane.factory.runtimeHarnessBase=registry.internal.example.com:0/team/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25
+expect_fail "harness base placeholder rejected while builder disabled" \
+  --set control-plane.factory.runtimeHarnessBase=registry.internal.example.com:5000/team/harness-base@sha256:0000000000000000000000000000000000000000000000000000000000000000
+expect_fail "runtime pull secret invalid name" \
+  --set control-plane.runtimeRegistries.pullSecrets[0]=Bad_Secret
+expect_fail "images pull secret invalid name" \
+  --set images.pullSecrets[0]=Bad_Secret
+expect_fail "runtime allow-list rejects hostless path entry" \
+  --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["ghcr.io/other"]'
+expect_fail "runtime allow-list rejects prefix boundary acme-evil" \
+  --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=acme \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["ghcr.io/acme-evil"]'
+expect_fail "runtime allow-list rejects host prefix ghcr.io.evil" \
+  --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=acme \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["ghcr.io.evil/acme"]'
+expect_fail "runtime allow-list :port entry rejects host without port" \
+  --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" \
+  --set control-plane.runtimeRegistries.defaultRegistry=registry.example.com:5000 \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=team \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["registry.example.com/team"]'
+expect_fail "runtime allow-list :port entry rejects another port" \
+  --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" \
+  --set control-plane.runtimeRegistries.defaultRegistry=registry.example.com:5000 \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=team \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["registry.example.com:50000/team"]'
+expect_fail "runtime allow-list :port entry rejects other path" \
+  --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" \
+  --set control-plane.runtimeRegistries.defaultRegistry=registry.example.com:5000 \
+  --set control-plane.runtimeRegistries.defaultImagePrefix=team \
+  --set-json 'control-plane.factory.allowedImageRegistries=[]' \
+  --set-json 'control-plane.runtimeRegistries.allowedHosts=["registry.example.com:5000/other"]'
 
 echo "chart-render-matrix: all checks passed"

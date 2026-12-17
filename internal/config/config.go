@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/runtimebuild"
 )
 
@@ -684,7 +685,16 @@ const (
 // registries a team-pinned runtime image may come from. Empty means the
 // platform has not narrowed registries; the digest rule still applies.
 func AllowedImageRegistries() ([]string, error) {
-	return listSetting("ALLOWED_IMAGE_REGISTRIES")
+	values, err := listSetting("ALLOWED_IMAGE_REGISTRIES")
+	if err != nil {
+		return nil, err
+	}
+	for _, value := range values {
+		if err := factory.ValidateRegistryEntry(value); err != nil {
+			return nil, fmt.Errorf("invalid ALLOWED_IMAGE_REGISTRIES entry %q: %v", value, err)
+		}
+	}
+	return values, nil
 }
 
 // RuntimeHarnessBase returns RUNTIME_HARNESS_BASE: the platform's current
@@ -874,16 +884,46 @@ func RuntimeBuilder() (runtimebuild.Config, error) {
 		}
 		cfg.Enabled = enabled
 	}
+	rawProvider := strings.ToLower(strings.TrimSpace(os.Getenv("RUNTIME_BUILD_PROVIDER")))
+	switch rawProvider {
+	case "", runtimebuild.ProviderNone, runtimebuild.ProviderGitHub:
+	default:
+		return cfg, fmt.Errorf("invalid RUNTIME_BUILD_PROVIDER %q: must be %q or %q",
+			rawProvider, runtimebuild.ProviderNone, runtimebuild.ProviderGitHub)
+	}
+	if rawProvider == "" {
+		if cfg.Enabled {
+			rawProvider = runtimebuild.ProviderGitHub
+		} else {
+			rawProvider = runtimebuild.ProviderNone
+		}
+	}
+	if cfg.Enabled && rawProvider == runtimebuild.ProviderNone {
+		return cfg, fmt.Errorf("invalid RUNTIME_BUILD_PROVIDER %q: runtimeBuilder.enabled=true requires provider=%s",
+			runtimebuild.ProviderNone, runtimebuild.ProviderGitHub)
+	}
+	cfg.Provider = rawProvider
 	cfg.PlatformRepository = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_PLATFORM_REPOSITORY"))
 	cfg.WorkflowRef = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_WORKFLOW_REF"))
 	cfg.WorkflowFile = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_WORKFLOW_FILE"))
-	cfg.Registry = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_REGISTRY"))
-	cfg.ImagePrefix = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_IMAGE_PREFIX"))
+	registry, err := envAliasPair("RUNTIME_IMAGE_REGISTRY", "RUNTIME_BUILD_REGISTRY")
+	if err != nil {
+		return cfg, err
+	}
+	cfg.Registry = registry
+	imagePrefix, err := envAliasPair("RUNTIME_IMAGE_PREFIX", "RUNTIME_BUILD_IMAGE_PREFIX")
+	if err != nil {
+		return cfg, err
+	}
+	cfg.ImagePrefix = imagePrefix
 	cfg.ConfigRepository = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_CONFIG_REPOSITORY"))
 	cfg.AppSecret = strings.TrimSpace(os.Getenv("RUNTIME_BUILD_APP_SECRET"))
 	harnessBase, err := RuntimeHarnessBase()
 	if err != nil {
 		return cfg, err
+	}
+	if err := factory.ValidateConfiguredHarnessBase(harnessBase); err != nil {
+		return cfg, fmt.Errorf("invalid RUNTIME_HARNESS_BASE: %v", err)
 	}
 	cfg.HarnessBase = harnessBase
 	registries, err := AllowedImageRegistries()
@@ -926,6 +966,22 @@ func RuntimeBuilder() (runtimebuild.Config, error) {
 		cfg.PollInterval = value
 	}
 	return cfg.Normalize(), nil
+}
+
+// envAliasPair resolves a canonical env name and its legacy alias. Both
+// non-empty values must be equal; the canonical value wins (which equals the
+// legacy value when both are set). Empty means the caller's default applies.
+func envAliasPair(canonicalName, legacyName string) (string, error) {
+	canonical := strings.TrimSpace(os.Getenv(canonicalName))
+	legacy := strings.TrimSpace(os.Getenv(legacyName))
+	if canonical != "" && legacy != "" && canonical != legacy {
+		return "", fmt.Errorf("invalid runtime builder configuration: %s %q and %s %q are both set and differ; configure one",
+			canonicalName, canonical, legacyName, legacy)
+	}
+	if canonical != "" {
+		return canonical, nil
+	}
+	return legacy, nil
 }
 
 func serviceToken(name string) (string, error) {

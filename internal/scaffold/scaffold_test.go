@@ -355,7 +355,7 @@ func TestRenderRuntimeRequiresPublishedHarnessBase(t *testing.T) {
 		"missing":          "",
 		"zero placeholder": "ghcr.io/agentarchdev/agentarch/harness-base@sha256:" + strings.Repeat("0", 64),
 		"f placeholder":    "ghcr.io/agentarchdev/agentarch/harness-base@sha256:" + strings.Repeat("f", 64),
-		"other repo":       "ghcr.io/other/harness-base@sha256:" + strings.Repeat("a", 64),
+		"tag reference":    "ghcr.io/other/harness-base:latest",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Render(Options{Dir: t.TempDir(), Workspace: "ws", Runtime: "go-helm", HarnessBase: base})

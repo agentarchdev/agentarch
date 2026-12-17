@@ -17,8 +17,9 @@ const (
 	DefaultSweepLease = 5 * time.Minute
 )
 
-// ErrDisabled is returned by read methods when runtimeBuilder.enabled=false.
-var ErrDisabled = errors.New("runtime builder is disabled in this deployment")
+// ErrDisabled is returned by read methods when the runtime builder is not
+// effectively enabled (runtimeBuilder.enabled=false or provider=none).
+var ErrDisabled = errors.New("runtime builder is not enabled in this deployment")
 
 // Service owns runtime build creation, cancellation, pin retries, the base
 // update sweep and the worker's dispatch/poll/pin loop. The API process calls
@@ -57,14 +58,14 @@ func NewService(cfg Config, store Store, reader ConfigRepositoryReader, builder 
 	}
 }
 
-func (s *Service) enabled() bool { return s.cfg().Enabled }
+func (s *Service) enabled() bool { return s.cfg().EffectiveEnabled() }
 
 // Enabled reports whether the runtime builder is enabled in this deployment.
 func (s *Service) Enabled() bool { return s.enabled() }
 
 func disabledFailure() *FailureError {
 	return &FailureError{Status: http.StatusServiceUnavailable, Stage: StageValidation,
-		Reason: "bad_request", Message: "runtime builder is disabled in this deployment"}
+		Reason: "bad_request", Message: ErrDisabled.Error()}
 }
 
 func workerDisabledFailure() *FailureError {
@@ -91,7 +92,7 @@ func (s *Service) cfg() Config { return s.Config.Normalize() }
 // Create validates and persists a queued build request.
 func (s *Service) Create(ctx context.Context, req CreateRequest, requestedBy RequestedBy, idempotencyKey string) (Build, *FailureError) {
 	cfg := s.cfg()
-	if !cfg.Enabled {
+	if !cfg.EffectiveEnabled() {
 		return Build{}, disabledFailure()
 	}
 	if !cfg.Configured() {
@@ -631,7 +632,7 @@ func (s *Service) finalizePin(ctx context.Context, build Build) (Build, *Failure
 // reports affected recipes without writing records or advancing state.
 func (s *Service) BaseUpdate(ctx context.Context, req BaseUpdateRequest) (BaseUpdateReport, *FailureError) {
 	cfg := s.cfg()
-	if !cfg.Enabled {
+	if !cfg.EffectiveEnabled() {
 		return BaseUpdateReport{}, disabledFailure()
 	}
 	if !cfg.Configured() {
@@ -724,16 +725,23 @@ func (s *Service) BaseUpdate(ctx context.Context, req BaseUpdateRequest) (BaseUp
 			report.Skipped = append(report.Skipped, BaseUpdateSkipped{Runtime: name, Reason: "recipe_name_mismatch"})
 			continue
 		}
-		baseImage, oldDigest := splitReference(header.Base)
-		if baseImage != factory.PlatformHarnessBaseRepository {
-			report.Skipped = append(report.Skipped, BaseUpdateSkipped{Runtime: name, Reason: "base_not_harness"})
-			continue
-		}
-		if factory.IsPlaceholderHarnessBase(header.Base) {
+		headerBase := strings.TrimSpace(header.Base)
+		if factory.IsPlaceholderHarnessBase(headerBase) {
 			report.Skipped = append(report.Skipped, BaseUpdateSkipped{Runtime: name, Reason: "placeholder_base"})
 			continue
 		}
-		if oldDigest == splitDigest(newBase) {
+		baseRef, parseErr := factory.ParseImageReference(headerBase)
+		configuredRef, configuredErr := factory.ParseImageReference(newBase)
+		if parseErr != nil || configuredErr != nil {
+			report.Skipped = append(report.Skipped, BaseUpdateSkipped{Runtime: name, Reason: "recipe_invalid"})
+			continue
+		}
+		if baseRef.Repository != configuredRef.Repository {
+			report.Skipped = append(report.Skipped, BaseUpdateSkipped{Runtime: name, Reason: "base_not_harness"})
+			continue
+		}
+		oldDigest := baseRef.Digest
+		if oldDigest == configuredRef.Digest {
 			report.Skipped = append(report.Skipped, BaseUpdateSkipped{Runtime: name, Reason: "current_base"})
 			continue
 		}

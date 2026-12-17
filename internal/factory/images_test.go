@@ -155,6 +155,77 @@ func TestLoadWithoutRuntimeImagesNeedsNoAllowList(t *testing.T) {
 	}
 }
 
+func TestRepositoryAllowedSharedContractMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		repository string
+		allowed    []string
+		want       bool
+	}{
+		{"host path accepts descendant", "ghcr.io/acme/runtimes/x", []string{"ghcr.io/acme"}, true},
+		{"host path rejects other namespace", "ghcr.io/other/runtimes/x", []string{"ghcr.io/acme"}, false},
+		{"host path rejects sibling prefix acme-evil", "ghcr.io/acme-evil/runtimes/x", []string{"ghcr.io/acme"}, false},
+		{"host path rejects sibling prefix acme2", "ghcr.io/acme2/runtimes/x", []string{"ghcr.io/acme"}, false},
+		{"host path rejects host prefix ghcr.io.evil", "ghcr.io.evil/acme/runtimes/x", []string{"ghcr.io/acme"}, false},
+		{"port host path accepts descendant", "registry.example.com:5000/team/runtimes/x", []string{"registry.example.com:5000/team"}, true},
+		{"port host path rejects host without port", "registry.example.com/team/runtimes/x", []string{"registry.example.com:5000/team"}, false},
+		{"port host path rejects other path", "registry.example.com:5000/other/runtimes/x", []string{"registry.example.com:5000/team"}, false},
+		{"port host path rejects other port", "registry.example.com:50000/team/runtimes/x", []string{"registry.example.com:5000/team"}, false},
+		{"bare port host matches exactly", "registry.example.com:5000/acme/x", []string{"registry.example.com:5000"}, true},
+		{"bare host with port entry rejects other port", "registry.example.com:5000/acme/x", []string{"registry.example.com:5001"}, false},
+		{"bare host with port entry rejects host without port", "registry.example.com/acme/x", []string{"registry.example.com:5000"}, false},
+		{"case insensitive host and path", "GHCR.IO/Acme/Runtimes/X", []string{"GHCR.IO/ACME"}, true},
+		{"docker.io default bare host", "busybox", []string{"docker.io"}, true},
+		{"empty list fails closed", "ghcr.io/acme/x", nil, false},
+		{"empty entry never matches", "ghcr.io/acme/x", []string{""}, false},
+		{"trailing slash entry trimmed by matcher", "ghcr.io/acme/x", []string{"ghcr.io/acme/"}, true},
+		{"malformed entry skipped", "ghcr.io/acme/x", []string{"https://ghcr.io/acme"}, false},
+		{"entry host must match explicitly with path", "registry.example.com:5000/team/x", []string{"registry.example.com/team"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RepositoryAllowed(tc.repository, tc.allowed); got != tc.want {
+				t.Fatalf("RepositoryAllowed(%q, %v) = %v, want %v", tc.repository, tc.allowed, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadRuntimeImageAllowListMatrix(t *testing.T) {
+	img := func(repo string) string { return repo + "@sha256:" + testDigest }
+	for _, tc := range []struct {
+		name    string
+		image   string
+		allowed []string
+		wantErr string
+	}{
+		{"host path accepts descendant", img("ghcr.io/acme/runtimes/x"), []string{"ghcr.io/acme"}, ""},
+		{"host path rejects other namespace", img("ghcr.io/other/runtimes/x"), []string{"ghcr.io/acme"}, "not allowed"},
+		{"host path rejects acme-evil", img("ghcr.io/acme-evil/runtimes/x"), []string{"ghcr.io/acme"}, "not allowed"},
+		{"port host path accepts descendant", img("registry.example.com:5000/team/runtimes/x"), []string{"registry.example.com:5000/team"}, ""},
+		{"port host path rejects host without port", img("registry.example.com/team/runtimes/x"), []string{"registry.example.com:5000/team"}, "not allowed"},
+		{"port host path rejects other port", img("registry.example.com:50000/team/runtimes/x"), []string{"registry.example.com:5000/team"}, "not allowed"},
+		{"bare docker.io default", img("busybox"), []string{"docker.io"}, ""},
+		{"malformed allow-list entry rejected", img("ghcr.io/acme/x"), []string{"https://ghcr.io/acme"}, "invalid registry allow-list entry"},
+		{"trailing slash allow-list entry rejected", img("ghcr.io/acme/x"), []string{"ghcr.io/acme/"}, "trailing slash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := writeTree(t, workspaceFiles(map[string]string{
+				"ws/runtime.yaml": "images:\n  stub-shell: " + tc.image + "\n",
+			}))
+			_, err := Load(root, LoadOptions{AllowedRegistries: tc.allowed})
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Load() unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Load() error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // A runtime image change versions the workspace through the resolved agent.
 func TestRuntimeImageChangeMovesTheDigest(t *testing.T) {
 	digest := func(image string) string {
