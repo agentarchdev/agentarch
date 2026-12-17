@@ -19,8 +19,7 @@ Enabling the control-plane workload renders them from the top-level
 
 CI enforces the convention: the `guard` job fails if the `local-dev` marker
 appears anywhere outside `deploy/values-local.yaml`, `scripts/dev/bootstrap-secrets.sh`,
-and `docs/` (which includes the archived illustrative values under
-`docs/design/illustrative-chart/`). The script is the local profile in shell
+and `docs/`. The script is the local profile in shell
 form: it writes the same DEV ONLY literals into the cluster's Secrets because
 the local install disables the workload that would render them, and it is
 never part of a shared-environment install.
@@ -43,7 +42,7 @@ would.
 | `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, `databaseUrl`, `migrationDatabaseUrl`, and optional `claimsPrivateKey`, `githubWebhookSecret`, `githubPullWebhookSecret`, `temporalApiKey`, `temporalTlsCa`, `temporalTlsCert`, and `temporalTlsKey` | The master key, internal token, dev bearer, and local Postgres URLs are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. The optional Temporal keys supply API-key and TLS/mTLS material for external Temporal; see Control-plane environment below. LiteLLM mounts the master key from here. `databaseUrl` is the runtime-role Postgres URL (`agentarch_runtime`); `migrationDatabaseUrl` is the owner/admin URL used only by `cmd/migrate` and the chart's pre-install/pre-upgrade hook. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true`. `githubWebhookSecret` signs deliveries on the unified App route `POST /v1/hooks/github` (board and pull events); `githubPullWebhookSecret` signs deliveries on the dedicated pull route `POST /v1/hooks/github/pull`. Both are absent in local development, where acceptance supplies them directly. The routes read separate keys so the dedicated pull route can be rotated or disabled without the unified route; an App with one webhook URL can use the same secret value for both. |
 | `agentarch-litellm-upstream` | `OPENAI_COMPATIBLE_KEY`, `OPENAI_COMPATIBLE_URL`, `LITELLM_SALT_KEY` | The first run reads the upstream OpenAI-compatible key and URL from the environment or `dev/.env.local`; the salt is generated. Never committed. |
 | `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
-| `agentarch-lessons` | `app_id`, `installation_id`, `private_key` | Platform-owned lesson publisher App. Absent in local development; the publisher then records a `failed` publish outcome naming the missing credential, and no draft PR is opened. Shared environments create it before P7 publishing. |
+| `agentarch-lessons` | `app_id`, `installation_id`, `private_key` | Platform-owned lesson publisher App. Absent in local development; the publisher then records a `failed` publish outcome naming the missing credential, and no draft PR is opened. Shared environments create it before lesson publishing. |
 
 The optional chart-managed Cloudflare tunnel reads its token from a
 pre-created Secret referenced by `tunnel.existingSecret` (key
@@ -65,7 +64,7 @@ The optional `claimsPrivateKey` is the exception to "generated once": when it
 is absent the binary generates an ephemeral P-256 key at startup, which is what
 local development uses, so every restart invalidates tokens signed by the
 previous one. With `AGENTARCH_ENV=production` an absent key is a startup error
-instead (`cmd/control-plane/main.go:195-238`).
+instead (`cmd/control-plane/main.go`).
 
 ### Database URLs and the runtime role
 
@@ -169,7 +168,7 @@ with `422` before a key is minted; an empty `token` fails the run when the
 adapter renders `mcp.json`, rather than starting an unauthenticated server.
 
 The run-runtime Role grants the same seven verbs on ConfigMaps as on Secrets
-(`deploy/templates/rbac.yaml:49-84`): Secrets because every run's Secret carries
+(`deploy/templates/rbac.yaml`): Secrets because every run's Secret carries
 an ownerReference to its Sandbox and the adapter reads MCP credential Secrets,
 ConfigMaps because the factory sync writes one immutable snapshot per version
 plus a pointer per workspace and a pre-pinning run may read the fallback
@@ -177,10 +176,6 @@ mapping. That ConfigMap grant is namespace-wide rather than per-name because a
 snapshot's name embeds a content digest the sync computes; `resourceNames`
 cannot scope an object that does not exist yet. The sync's code, not RBAC,
 bounds creation to `agentarch-factory-*` objects.
-
-The board pair is re-applied on every run, like `agentarch-control-plane`: the
-stub accepts any token, so there is nothing to preserve. A workspace's objects
-are named `agentarch-board-<workspace_id>` in the platform namespace. The
 
 ## Control-plane environment
 
@@ -335,7 +330,7 @@ bash scripts/dev/key-lifecycle.sh
 
 ## Migration path
 
-Phase 1 keeps chart-managed Secrets for local development and a pre-created Secret for shared environments. As the platform moves toward production, adopt one of:
+Local development uses chart-managed Secrets and shared environments use a pre-created Secret. As the platform moves toward production, adopt one of:
 
 1. **External Secrets Operator.** Sync a Vault (or cloud secret manager) path into the Kubernetes Secret named by top-level `existingSecret`. The chart does not change; only the `ExternalSecret` resource is added alongside it.
 2. **Vault Agent Injector.** Annotate the pod to render secrets into a memory volume and read them as files. This requires changing the Deployment to mount the volume, but keeps secrets out of the Kubernetes API.

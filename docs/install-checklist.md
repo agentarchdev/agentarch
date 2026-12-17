@@ -4,7 +4,8 @@ This is the single flow for a fresh production-style AgentArch install. All
 non-secret settings are rendered from one values file at install time; the
 steps below prepare the things the Helm chart cannot create: external services,
 GitHub Apps, a configuration repository and board, and the pre-created
-Kubernetes Secrets. After the single `helm install`, verification is read-only.
+Kubernetes Secrets. After the single `helm install`, the smoke checks read no
+Secret values; `helm test` does create short-lived smoke pods (see step 7).
 
 The chart installs the platform workloads and validates their values. It
 cannot create your GitHub Apps, pre-create Secrets, populate a configuration
@@ -229,7 +230,7 @@ the target repositories. Record the App ID, installation ID, and private key.
 After step 3 creates the project board, give the App access to that project and
 use real issues as cards: a draft issue cannot be commented on, so a draft card
 fails at handoff; see
-[board-smoke.md](board-smoke.md#create-the-app-and-give-it-access).
+[board-integration.md](board-integration.md#create-the-app-and-give-it-access).
 
 The per-App key shape and the board credential contract are documented in
 [deploy/README.md](../deploy/README.md#secret-contract) and
@@ -261,8 +262,8 @@ to onboard:
    (workspace id, board columns, members/approver, agents, instructions), add a
    workspace `CODEOWNERS` entry, and validate the tree with
    `factoryctl validate` before pushing. See
-   [team-config.md](team-config.md) and
-   [workspace-template.md](workspace-template.md).
+   [team-config.md](team-config.md) and its
+   [starter workspace template](team-config.md#starter-workspace-template).
 2. In the workspace `factory.yaml`, set `runtime` and model defaults allowed by
    the platform `catalog.yaml`, `board:` with `provider: github`, quoted
    `project_number`, `success_column`, and `failure_column`, and `policy:`
@@ -350,11 +351,11 @@ helper and the chart Secret contract:
 
 ```text
 control-plane/databaseUrl              required
-control-plane/migrationDatabaseUrl     required (when database.migrate.enabled)
+control-plane/migrationDatabaseUrl     required by the helper (chart: when database.migrate.enabled)
 control-plane/litellmMasterKey         required
 control-plane/internalToken            required
 control-plane/claimsPrivateKey         required (PEM P-256 key in production)
-control-plane/githubWebhookSecret      required (unified webhook route)
+control-plane/githubWebhookSecret      required by the helper (chart: optional; unified webhook route)
 control-plane/githubPullWebhookSecret  optional (dedicated pull route)
 control-plane/temporalApiKey           optional (Temporal API key)
 control-plane/temporalTlsCa            optional (Temporal TLS CA)
@@ -410,7 +411,10 @@ The helper:
   `agentarch-git-<workspace>` and `agentarch-board-<workspace>` Secrets, plus
   the optional tunnel/TLS/pull/factory-git/lessons Secrets;
 - validates every required input, the namespace, and the matching board
-  `webhook_secret` before writing anything, naming every missing input;
+  `webhook_secret` before writing anything, naming every missing input. It
+  requires `migrationDatabaseUrl` and `githubWebhookSecret` unconditionally,
+  even where the chart marks the first as needed only when migrations run and
+  the second as optional;
 - is idempotent and non-destructive: existing Secrets and keys are kept,
   missing keys are added, and unmanaged keys are untouched. Supplied values
   overwrite existing keys only with explicit `--rotate`;
@@ -456,8 +460,9 @@ validation rejects the dev profile and bundled dev services.
 
 ## 7. Configuration sync and read-only smoke verification
 
-Run these read-only checks after the install. Use a scratch resource only in
-the optional end-to-end validation below.
+Run these checks after the install. They read no Secret values, but `helm test`
+creates short-lived smoke pods in the release namespace. Use scratch resources
+only in the optional end-to-end validation below.
 
 1. **Install and chart checks**
 
@@ -469,7 +474,7 @@ the optional end-to-end validation below.
    ```
 
    All Deployments roll out, the migration Job succeeds, and `helm test`
-   passes both secret-free smoke pods (`helm test` does not read Secrets).
+   creates and passes both secret-free smoke pods (it does not read Secrets).
 
 2. **API and auth**
 

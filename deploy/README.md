@@ -6,7 +6,7 @@ default-deny run NetworkPolicy, the optional egress proxy, optional Ingress,
 the optional off-by-default Cloudflare tunnel, the migration Job, and the
 optional agent-sandbox controller and CRDs. The one fresh-install flow for the manual parts the chart cannot do
 (external services, GitHub Apps, configuration repository and board,
-pre-install namespace and Secrets, tunnel DNS, read-only smoke verification)
+pre-install namespace and Secrets, tunnel DNS, smoke verification)
 is in [docs/install-checklist.md](../docs/install-checklist.md). All
 non-secret settings are rendered from one values file at install; only the
 pre-created Secrets and external prerequisites are prepared before the single
@@ -21,9 +21,6 @@ PostgreSQL, Temporal, Gateway API/agentgateway and Tempo are disabled and are
 rejected in production; they are available only through the explicit local
 profile (`values-local.yaml`) or a deliberate add-on profile.
 
-The root-level illustrative `Chart.yaml` and `values-local.yaml` are no longer
-installable charts. They are archived under
-[`docs/design/illustrative-chart/`](../docs/design/illustrative-chart/README.md).
 Use `deploy/` (or the published OCI chart) for every install.
 
 ## Requirements
@@ -88,8 +85,11 @@ and optional tunnel/TLS/pull/factory-git/lesson Secrets. It is idempotent and
 non-destructive by default (existing Secrets and keys are kept; `--rotate`
 overwrites supplied keys only), validates all inputs before writing, never
 prints or passes secret values in argv, and uses temporary files mode `0600`
-outside the repository. To use External Secrets instead, sync the same names
-and keys and skip the helper.
+outside the repository. Note that the helper requires `migrationDatabaseUrl`
+and `githubWebhookSecret` input files unconditionally, even though the chart
+marks `migrationDatabaseUrl` required only when `database.migrate.enabled` and
+`githubWebhookSecret` optional when the unified webhook route is unused. To use
+External Secrets instead, sync the same names and keys and skip the helper.
 
 4. Install or upgrade in one pass. Prefer the immutable OCI chart digest:
 
@@ -123,8 +123,10 @@ The same command works for a local chart after editing the example. No
 Makefile targets, host-run processes, tunnel or out-of-band Gateway API steps
 are needed for a production install. `NOTES.txt` prints the resulting endpoints
 and the Secret key names needed for enabled features, never their values.
-After the rollout, verify config sync and run the read-only smoke checks in
+After the rollout, verify config sync and run the smoke checks in
 [docs/install-checklist.md](../docs/install-checklist.md#7-configuration-sync-and-read-only-smoke-verification).
+Those checks do not read Secrets, but `helm test` creates short-lived smoke
+pods (and the optional end-to-end validation writes scratch resources).
 
 ### Published artifacts
 
@@ -154,11 +156,11 @@ production. `devSecrets` exists only for the local profile and is rejected when
 | Key | Required | Used by |
 | --- | --- | --- |
 | `databaseUrl` | yes | control plane runtime database URL (`DATABASE_URL`) |
-| `migrationDatabaseUrl` | yes when `database.migrate.enabled` | migration Job (`MIGRATION_DATABASE_URL`) |
+| `migrationDatabaseUrl` | yes when `database.migrate.enabled` (the pre-install helper requires it unconditionally) | migration Job (`MIGRATION_DATABASE_URL`) |
 | `internalToken` | yes | `INTERNAL_SERVICE_TOKEN` internal API calls |
 | `litellmMasterKey` | yes | `LITELLM_MASTER_KEY` LiteLLM management calls |
 | `claimsPrivateKey` | yes | mounted at `/etc/agentarch/claims/claims-private-key.pem`; production sets `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` and never the inline env |
-| `githubWebhookSecret` | optional | unified GitHub webhook route (`GITHUB_WEBHOOK_SECRET`) |
+| `githubWebhookSecret` | optional (the pre-install helper requires it unconditionally) | unified GitHub webhook route (`GITHUB_WEBHOOK_SECRET`) |
 | `githubPullWebhookSecret` | optional | dedicated pull webhook route (`GITHUB_PULL_WEBHOOK_SECRET`) |
 | `tunnelToken` | optional, when `tunnel.enabled=true` | cloudflared tunnel token read by the chart-managed tunnel Deployment (`tunnel.existingSecret`/`tunnel.tokenKey`); never rendered, logged, or passed in argv |
 | `temporalApiKey` | optional | `TEMPORAL_API_KEY` via `secretKeyRef`; never logged |

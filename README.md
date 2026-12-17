@@ -8,8 +8,7 @@ the workflow revokes the key when the run reaches a terminal state. A run can
 optionally hand its outcome to a GitHub Projects card: move it, comment on it,
 and read both changes back. Card-started runs coordinate through durable
 Postgres claims and an append-only decision ledger, and can hand a coding
-result to an independent verify stage. The wider target platform is described
-by the design documents at the root; it is not what `deploy/` installs.
+result to an independent verify stage. `deploy/` is the runnable chart.
 
 Upgrading an existing install or runtime image from the old name? The
 `AGENTO_*` pod variables became `AGENTARCH_*` as a breaking change; see
@@ -34,11 +33,11 @@ Upgrading an existing install or runtime image from the old name? The
   `running`. In the normal path the workflow revokes the key at the terminal
   state; run records, virtual keys, and idempotency outcomes live in durable
   Postgres, with the remaining crash-before-persist window documented in
-  [docs/run-api.md](docs/run-api.md#retention-scale-and-durability). The key's lifetime is startup plus the execution
-  window plus four minutes: a three-minute margin for create and scheduling
-  before the readiness clock starts, and one minute so the revoke still
-  authenticates after the pod's deadline (`internal/runs/lifetime.go`); an
-  approval gate adds its window.
+  [docs/run-api.md](docs/run-api.md#retention-scale-and-durability). The key's
+  lifetime is startup plus the execution window plus four minutes: a
+  three-minute margin for create and scheduling before the readiness clock
+  starts, and one minute so the revoke still authenticates after the pod's
+  deadline (`internal/runs/lifetime.go`); an approval gate adds its window.
 - Create applies the workspace's `policy:` defaults and caps and refuses an
   over-cap request with `422` instead of clamping it. Each run records the
   effective `timeout_seconds`, `budget_usd`, and its snapshot's
@@ -68,13 +67,13 @@ Upgrading an existing install or runtime image from the old name? The
   `projects_v2_item` and `issue_comment` deliveries to board intake,
   `pull_request` and `pull_request_review` deliveries to pull-request intake,
   and `check_run` deliveries to bounded pull-request feedback ingress; other
-  verified events return 202. Board deliveries deduplicate by delivery
-  id, resolve the project to the workspace whose published squad owns the
-  board, and wake that card's Temporal workflow. The card workflow maps
-  columns through `squad.yaml` (`leader`, `agent`, `verify`, `human`, `none`,
-  with optional success/failure destinations), validates verify-agent bindings
-  and action edges, enforces human gates and rework attempt caps, and can opt
-  into child cards and runs. Card work holds a durable Postgres claim with a
+  verified events return 202. Board deliveries deduplicate by delivery id,
+  resolve the project to the workspace whose published squad owns the board,
+  and wake that card's Temporal workflow. The card workflow maps columns
+  through `squad.yaml` (`leader`, `agent`, `verify`, `human`, `none`, with
+  optional success/failure destinations), validates verify-agent bindings and
+  action edges, enforces human gates and rework attempt caps, and can opt into
+  child cards and runs. Card work holds a durable Postgres claim with a
   workflow/run holder and fencing token; a second create for a live card is
   refused with `409 card_claimed`, and a stale holder's board mutation fails
   naming the stale token without moving or commenting on the card. Duplicate
@@ -94,25 +93,18 @@ Upgrading an existing install or runtime image from the old name? The
   and a card-owned pull-request link whose branch and original run match. A
   started follow-up and terminal skips consume the head; transient busy,
   unavailable, or refused skips post their marked stop comment but leave the
-  head retryable so a later delivery can try again. Closed, merged, stale,
-  capped, no-change, failed, canceled, timed-out, budget-exhausted, and
-  workflow-error updates consume the head and stop with one marked card
-  comment and one marked PR comment and no queue; ledger entries
+  head retryable. Closed, merged, stale, capped, no-change, failed, canceled,
+  timed-out, budget-exhausted, and workflow-error updates consume the head and
+  stop with one marked card comment and one marked PR comment. Ledger entries
   `pr_feedback_recorded`, `pr_fix_started`, `pr_fix_skipped`, and
   `pr_fix_stopped` carry deterministic delivery-scoped trigger/start/skip ids
   and a deterministic per-linked-PR/head stop ledger id, while stop comment
-  markers are run-scoped. The coding
-  wrapper receives the linked branch as `AGENTARCH_BRANCH` and bounded
-  feedback as an untrusted `AGENTARCH_FEEDBACK` task section, keeps its guards,
-  commits on top, pushes fast-forward only, reuses the open PR, and frames its
-  markers with a fresh nonce. The App must subscribe to `check_run` with
-  `Checks: read` and `Issues: write` is needed for the marked PR comments;
-  platform comments never retrigger. The coding-harness image pinned in
-  `factory/catalog.yaml` is the `0.6.0` multi-arch digest built from commit
-  `091c582` by `runtime-image.yml` workflow_dispatch run `49941715888`, which
-  includes follow-up mode, nonce-framed markers, the writable per-run Go
-  module cache, AgentArch-only baked chart injection cleanup, and the
-  case-insensitive workflows-permission push refusal mapping. See
+  markers are run-scoped. The coding wrapper receives the linked branch as
+  `AGENTARCH_BRANCH` and bounded feedback as an untrusted `AGENTARCH_FEEDBACK`
+  task section, keeps its guards, commits on top, pushes fast-forward only,
+  reuses the open PR, and frames its markers with a fresh nonce. The App must
+  subscribe to `check_run` with `Checks: read`, and `Issues: write` is needed
+  for the marked PR comments; platform comments never retrigger. See
   [docs/run-api.md](docs/run-api.md#pull-request-feedback-auto-fix) and
   [docs/coding-harness.md](docs/coding-harness.md).
 - Card and workflow ledger reads are served by
@@ -130,25 +122,18 @@ Upgrading an existing install or runtime image from the old name? The
   rejection signals for human review requests, dismissals, and unmerged closes
   joined to coding runs, and start the lesson or retirement workflow; only the
   unified route also signals bounded auto-fix from a human changes-requested
-  review. The
-  lesson turn makes one tool-free model call through a capped ephemeral key and
-  can open one draft lesson PR in the configuration repository through the
-  separate `agentarch-lessons` App; it has no ready, approve, merge, or label
-  path. See [docs/run-api.md](docs/run-api.md) and
+  review. The lesson turn makes one tool-free model call through a capped
+  ephemeral key and can open one draft lesson PR in the configuration
+  repository through the separate `agentarch-lessons` App; it has no ready,
+  approve, merge, or label path. See [docs/run-api.md](docs/run-api.md) and
   [docs/squad.md](docs/squad.md).
 - `cmd/board-stub` is an in-memory GitHub Projects endpoint used by the
   acceptance (it also serves the deterministic GitHub REST surface the
   pull-request and PR-feedback checks need, including marked PR comments). It
   drives the real adapter and workflows but not GitHub.
-- `cmd/board-smoke` performs the outbound handoff once against a live project.
-  A live run with a static token at `2026-12-11T21:09Z` proved the GraphQL
-  shapes and both read-backs. On 2026-12-15 an App credential pilot and the
-  live App-path capture verified the `agentarch-coding` App against project 1
-  (scratch issue create/add, Status read/move, App-authored comment, cleanup),
-  and the board Secret `agentarch-board-agentarch-live` was migrated to App
-  fields (`app_id`, `installation_id`, `private_key`, `webhook_secret`, no
-  `token`). See [docs/board-smoke.md](docs/board-smoke.md); the live records
-  are kept under `ledger/evidence/`.
+- `cmd/board-smoke` performs the outbound handoff once against a live project;
+  the App credential contract, live check procedure, and known limits are in
+  [docs/board-integration.md](docs/board-integration.md).
 
 **Team-owned configuration**
 
@@ -183,21 +168,18 @@ Upgrading an existing install or runtime image from the old name? The
   empty `MCP_ALLOWED_HOSTS` approves no host, and
   `POLICY_MAX_TIMEOUT_SECONDS` / `POLICY_MAX_BUDGET_USD` (defaults 86400
   seconds and $50) cap a workspace's policy.
-- Start a new workspace from the copyable starter in `examples/workspace/`:
-  defaults, run policy (approval off, timeout within the verify cap, bounded
-  budgets), squad routing from `Todo` through `Verify` to `Review` with
-  failures parked in `Blocked` and retries routed back through `Verify`,
-  member placeholders, and implementation and verifier agents. The loader
-  validates the starter in CI alongside `factory/`; the copy-and-edit steps
-  are in [Starter workspace template](docs/workspace-template.md).
-- `factoryctl init --dir <config-repo> --workspace <id>` scaffolds a complete
-  configuration repository from templates embedded in the binary: the
-  platform catalogue (or a supplied `--catalog` copied verbatim), the starter
-  workspace folder, `.github/CODEOWNERS`, and a validation workflow calling the
-  reusable `factory-validate` workflow with a pinned image digest. It refuses
-  overwrite unless `--force`, supports `--dry-run` listing, validates the
-  generated tree with the platform loader and limits before success, and
-  prints every placeholder and next step.
+- Start a new workspace from the copyable starter in `examples/workspace/` or
+  scaffold a complete configuration repository with
+  `factoryctl init --dir <config-repo> --workspace <id>`. The starter carries
+  defaults, run policy, squad routing, member placeholders, and implementation
+  and verifier agents; `init` also writes the platform catalogue (or a
+  supplied `--catalog` copied verbatim), `.github/CODEOWNERS`, and a validation
+  workflow calling the reusable `factory-validate` workflow with a pinned image
+  digest. It refuses overwrite unless `--force`, supports `--dry-run`, validates
+  the generated tree with the platform loader and limits before success, and
+  prints every placeholder and next step. See
+  [docs/team-config.md](docs/team-config.md) for the starter, onboarding flow,
+  and validation.
 - `factoryctl board-init --owner <login> --owner-type user|org --title <title>
   --source <config-repo> --workspace <id>` creates or ensures the GitHub
   Projects v2 project for an explicit owner, its `Status` single-select options
@@ -208,9 +190,10 @@ Upgrading an existing install or runtime image from the old name? The
   GitHub. The token comes from `GITHUB_TOKEN` or `--token-env` and is never
   printed; the command reports the project number and the remaining
   `factory.yaml`, Secret, allow-list and factory-sync steps. The pinned
-  `v0.4.0` `factoryctl` image (`sha256:d8b02585…`) includes `init` and
-  `board-init`; older digests such as `v0.3.1` remain valid for `validate` but
-  lack those commands.
+  `v0.4.0` `factoryctl` image
+  (`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564`)
+  includes `init` and `board-init`; older digests remain valid for `validate`
+  but lack those commands.
 - `factoryctl sync` (and the control plane's watcher) publishes each
   allow-listed workspace as an immutable, digest-versioned ConfigMap, its skill
   content as a second immutable ConfigMap when present, and a pointer. The
@@ -219,11 +202,6 @@ Upgrading an existing install or runtime image from the old name? The
   next run with no restart. The snapshots and pointer record the source
   repository and commit they came from, and `factoryctl sync` prints
   `repository@commit`; the digest alone remains the version.
-- A create applies the workspace's `policy:` defaults and caps, refuses an
-  over-cap request with `422` instead of clamping it, and pins the workspace's
-  `board:` mapping, skills ConfigMap and MCP servers into the run. When the
-  policy requires approval, the workflow waits in `waiting_for_approval` for
-  `POST /v1/runs/{run_id}/approval` before the Sandbox exists.
 - `factoryctl board-view` creates or updates a GitHub Projects v2 view from the
   flags you pass it, idempotent by view name. It writes only the view: columns
   are the project's existing `Status` options and are never created by the
@@ -248,22 +226,22 @@ Upgrading an existing install or runtime image from the old name? The
   and agentgateway CRDs are installed separately by `make telemetry-prereqs`.
   An optional off-by-default cloudflared tunnel Deployment can be enabled with
   `tunnel.enabled=true` and a pre-created token Secret; it creates no Secret in
-  production and reads the token only through `secretKeyRef`. The manual
-  install checklist (GitHub Apps, cluster Secrets, configuration repository,
-  tunnel DNS/route, OIDC cutover, smoke checks) is
+  production and reads the token only through `secretKeyRef`. The single
+  fresh-install checklist (GitHub Apps, cluster Secrets via
+  `scripts/install/prepare-secrets.sh`, configuration repository, tunnel
+  DNS/route, OIDC cutover, smoke checks) is
   [docs/install-checklist.md](docs/install-checklist.md).
 - The control-plane API and worker are parent-chart workloads. The
   `control-plane-image.yml` workflow builds and publishes the multi-arch
   control-plane image on `control-plane-v*` tags or manual dispatch. Release
   `0.2.0` of the control-plane image is published from main `dda4e17`: the
   image digest is
-  `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`
-  (workflow run `49830086757`), pinned in `deploy/values-production.example.yaml`.
+  `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`,
+  pinned in `deploy/values-production.example.yaml`.
   The chart is published as
   `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52`
-  (version `0.2.3`, `publish-chart.yml` workflow run `49954111206` on main
-  `4f62e67`, including the optional cloudflared tunnel Deployment and install
-  checklist). Install the chart by digest:
+  (version `0.2.3`, including the optional cloudflared tunnel Deployment and
+  install checklist). Install the chart by digest:
 
   ```sh
   helm upgrade --install agentarch \
@@ -279,20 +257,10 @@ Upgrading an existing install or runtime image from the old name? The
   explicitly). The local profile disables the control-plane workload
   (`control-plane.enabled=false`) and runs the control plane as a host process.
 - `cmd/meta-agent` is a liveness and version stub. The meta-agent
-  self-improvement loop described in the root design documents is design, not
-  implementation; the shipped lesson loop is separate and described above.
+  self-improvement loop is not implemented; the shipped lesson loop is
+  described above.
 - `scripts/acceptance/run-slice.sh`, `scripts/check_openapi.py`, and the
   Makefile targets below are the working test and verification paths.
-
-**Design only**
-
-The root-level `*_*.md` describe the target platform. They name components such
-as Keycloak, Paperclip, Kueue, KEDA, Willow, kagent, Promptfoo, and ArgoCD.
-Those components are not deployed by `deploy/` and are not exercised by
-`make verify` or `make acceptance`. The former root `Chart.yaml` and
-`values-local.yaml` are archived as non-installable examples under
-[docs/design/illustrative-chart](docs/design/illustrative-chart/README.md);
-the local profile the Makefile installs is `deploy/values-local.yaml`.
 
 Board ingress, the squad card workflow (including durable card claims and
 fencing), the question/answer loop, the decision ledger, workspace member
@@ -319,21 +287,19 @@ and exercised by check 25 against the live cluster.
 │                                    # keys, board/{github,githubapp}, boardconfig,
 │                                    # factory, cardclaim, ledger, postgres,
 │                                    # principal, members, metrics
-├── runtimes/verify/                 # Verify runner Dockerfile and Go entrypoint
+├── runtimes/                        # Coding, verify, and egress-proxy images
 ├── deploy/                          # Single runnable chart
 │   ├── charts/agent-sandbox/        # CRD-only dependency (4 CRDs)
 │   ├── templates/                   # Parent control-plane, runtime, policies
 │   ├── values-local.yaml            # Profile used by the local install
 │   └── values-production.example.yaml
 ├── dev/                             # Compose LiteLLM and .env.example
-├── docs/                            # Run API, dev environment, secrets, board
-│   └── design/illustrative-chart/   # Archived root Chart/values examples
+├── docs/                            # Run API, dev environment, secrets, board, config
 ├── factory/                         # Team-owned agent definitions and catalogue
 ├── examples/workspace/              # Copyable starter workspace config
 ├── scripts/                         # Acceptance, render matrix, OpenAPI checks
 ├── ledger/                          # Local evidence records (not committed)
-├── Makefile
-└── *_*.md                           # Target design documents
+└── Makefile
 ```
 
 ## Prerequisites
@@ -409,12 +375,6 @@ bash scripts/dev/inbound-edge.sh status
 bash scripts/dev/inbound-edge.sh stop
 ```
 
-The production edge is configured at
-`https://hooks.agentarch.dev/v1/hooks/github` through the Cloudflare named
-tunnel `agentarch-hooks`. It runs only while started manually (with the
-explicit workspace/repository overrides above on the shared cluster) and is
-stopped between captures; GitHub does not retry deliveries while it is stopped.
-
 `start` builds `cmd/control-plane` from the working tree, port-forwards the
 cluster services, reads the cluster Secret without printing secrets, runs the
 control plane on `:18280` against the cluster-published factory snapshots, and
@@ -429,11 +389,11 @@ board, or the selection yields no board routes; use
 `POLICY_MAX_TIMEOUT_SECONDS`, and `POLICY_MAX_BUDGET_USD` from caller overrides
 or the ConfigMap, falling back to chart defaults; with no ConfigMap on this
 cluster, supply `GIT_REPOSITORIES=<workspace>=<owner>/<repo>` explicitly for
-coding runs. `status` reports processes, health, workspaces, board routes, and
-platform configuration source without printing secrets; `stop` stops only its
-own processes. It is manual only, and GitHub does not retry while the edge is
+coding runs. It is manual only and GitHub does not retry while the edge is
 stopped. Create the named tunnel and DNS route first; see
-[docs/dev-environment.md](docs/dev-environment.md#manual-inbound-edge).
+[docs/dev-environment.md](docs/dev-environment.md#manual-inbound-edge). The
+production path is the chart-managed cloudflared tunnel or Ingress described in
+[docs/install-checklist.md](docs/install-checklist.md).
 
 Tear down the cluster with `make dev-down`. Use `colima delete` when you need to
 remove the VM and all cluster state.
@@ -522,58 +482,32 @@ config versioning across a definition change (8-11); signed board delivery,
 leader plan and child card, human gate, and rework attempt cap (12-15); the
 pull-request rejection signal (including a signed delivery on the unified App
 route), lesson turn and draft PR, lesson publication and selection, and
-card-text/missing-role bounds (16-19); durable card claim
-contention and stale-token fencing (20); card, run, and pull-request ledger
-reads with cursor paging and `factoryctl ledger` (21); principal attribution on
-runs, `runmeta`, and ledger entries, including unknown and non-user actors
-(22); the leader question park, `/answer issue_comment` confirmation, replay
-and refusal, ledger record, and gate survival (23); strict `compute`
-validation for ephemeral, persistent, and unknown fields (24); live verify
-pods against passing and failing pinned commits plus real-bundle validation
-(25); and signed `check_run` plus changes-requested review feedback on the
-unified route starting bounded follow-ups on one linked branch/PR while
-preserving card column, gate, approvals, and attempt, with marked card/PR
-comments, durable dedupe, bot/self-App/closed/merged/stale/busy/cap stops, and
-ledger facts (26). The verify check uses the repository catalogue's
-digest-pinned runner, runs the catalogue checks and model review, and asserts
-verification routing and ledger recording. The board handoff, inbound board,
-pull-request, and PR-feedback checks drive `cmd/board-stub`, not live GitHub;
-lesson turns in checks 16-17 use a local lesson gateway stub, while checks
-18-19 drive leader turns through the in-cluster model gateway. A live check on 2026-12-14 verified GitHub-signed
-pull-request deliveries (a ping, an installation, and an unlinked closed draft
-PR) with the real cluster secret against a temporary host control plane. On
-2026-12-15 a live check delivered real `projects_v2_item` and `issue_comment`
-payloads through a temporary organization webhook, and a live App-path capture
-through the stable edge `https://hooks.agentarch.dev/v1/hooks/github` verified
-the `agentarch-coding` App with events `issues`, `issue_comment`,
-`projects_v2_item`, `pull_request`, and `pull_request_review` and permissions
-including `issues: write`, `repository_projects: write`, and
-`organization_projects: write`. That capture proved App-signed
-`projects_v2_item` move (HTTP 202 and leader question comment authored by
-`agentarch-coding[bot]`), App-signed `issue_comment` `/answer` confirmation and
-refusal (an answer recorded for `member-bolacha`, one `answer_recorded`, board
-`Todo`; a second distinct answer returned 202 with state, ledger, and board
-unchanged, App-bot comments), App-signed `pull_request.opened` acceptance, and
-an App-signed unlinked `COMMENTED` `pull_request_review.submitted` accepted
-and ignored as `review_state` (no rejection, lesson, runmeta, or decisions
-row); scratch cleanup was verified. The full 25-check acceptance then in the
-suite also passed (843 PASS, 0 FAIL); check 26 was added later in the
-pull-request feedback branch and requires the `check_run` App subscription and
-`Issues: write` for marked PR comments; the coding-harness image is pinned to
-the `0.6.0` digest built from `091c582` via run `49941715888`. The true remaining
-limit is that no live
-linked-run rejection, lesson publication turn, or PR-feedback auto-fix has
-been captured; check 16 uses signed synthetic deliveries, including one on the
-unified App route, and check 26 uses signed synthetic `check_run` and review
-deliveries against `cmd/board-stub`. The helper is manual only and the edge is
-stopped when not running; App delivery history remains in GitHub. See
-`ledger/evidence/live-app-path-capture.md` and
-`ledger/evidence/acceptance-20261215T215327Z.md`.
+card-text/missing-role bounds (16-19); durable card claim contention and
+stale-token fencing (20); card, run, and pull-request ledger reads with cursor
+paging and `factoryctl ledger` (21); principal attribution on runs, `runmeta`,
+and ledger entries, including unknown and non-user actors (22); the leader
+question park, `/answer issue_comment` confirmation, replay and refusal, ledger
+record, and gate survival (23); strict `compute` validation for ephemeral,
+persistent, and unknown fields (24); live verify pods against passing and
+failing pinned commits plus real-bundle validation (25); and signed `check_run`
+plus changes-requested review feedback on the unified route starting bounded
+follow-ups on one linked branch/PR while preserving card column, gate,
+approvals, and attempt, with marked card/PR comments, durable dedupe,
+bot/self-App/closed/merged/stale/busy/cap stops, and ledger facts (26). The
+verify check uses the repository catalogue's digest-pinned runner, runs the
+catalogue checks and model review, and asserts verification routing and ledger
+recording. Board handoff, inbound board, pull-request, and PR-feedback checks
+drive `cmd/board-stub`, not live GitHub; lesson turns in checks 16-17 use a
+local lesson gateway stub, while checks 18-19 drive leader turns through the
+in-cluster model gateway.
+
 The transcript is written to
 `ledger/evidence/acceptance-<timestamp>.md`; `KEEP_RESOURCES=1` keeps the run's
 Sandbox and Secret for debugging. On exit without `KEEP_RESOURCES=1`, the
 script deletes only test rows whose card key starts with
-`card-ws-acceptance-`.
+`card-ws-acceptance-`. Live GitHub board and App-path evidence lives under
+`ledger/evidence/`; see
+[docs/board-integration.md](docs/board-integration.md#live-board-smoke-check).
 
 ### Production-profile install acceptance
 
@@ -635,31 +569,14 @@ and `docs/`. It does not run `make dev-up` or the acceptance.
 
 ## Where to read more
 
-- [Install checklist: manual steps for a production install](docs/install-checklist.md)
+- [Install checklist: one-pass production install](docs/install-checklist.md)
 - [Platform Helm chart: values, Secrets, published artifacts](deploy/README.md)
 - [Run API behavior and limits](docs/run-api.md)
-- [Team-owned agent configuration](docs/team-config.md)
-- [Starter workspace template](docs/workspace-template.md)
+- [Team-owned agent configuration, starter, and validator](docs/team-config.md)
 - [Local development environment](docs/dev-environment.md)
 - [Secrets and environment variables](docs/secrets.md)
 - [Upgrading from Agento to AgentArch](docs/upgrade.md)
 - [Squad configuration](docs/squad.md)
-- [Board integration scope and status](docs/board-integration.md)
-- [Live GitHub board smoke check](docs/board-smoke.md)
+- [Board integration and live smoke check](docs/board-integration.md)
 - [Observability stack: metrics, dashboards, logs](docs/observability.md)
-- [Harness support and the current runner](docs/harness-support.md)
-
-## Target design
-
-These documents describe the wider platform. They are not the runnable chart.
-
-- [Factory vision and phase plan](docs/factory-vision.md)
-- [Product requirements](product_requirements_document_prd.md)
-- [System architecture and reference stack](system_architecture_reference_stack.md)
-- [Architecture decision records](architecture_decision_records_adrs.md)
-- [Infrastructure, Helm, and Kubernetes specification](infrastructure_helm_kubernetes_specification.md)
-- [Virtual keys, OTel schema, and analytics specification](virtual_keys_otel_schema_analytics_specification.md)
-- [Meta-agent evaluation and upgrade handoff specification](meta_agent_evaluation_upgrade_handoff_specification.md)
-- [Implementation guide for coding agents](agent_implementation_guide.md)
-- [Archived illustrative chart](docs/design/illustrative-chart/Chart.yaml.example)
-- [Archived illustrative values](docs/design/illustrative-chart/values-local.yaml.example)
+- [Coding harness and the GitHub App](docs/coding-harness.md)

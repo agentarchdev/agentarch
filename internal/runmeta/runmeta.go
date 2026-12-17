@@ -65,7 +65,7 @@ var ErrNotFound = errors.New("runmeta: record not found")
 
 // CardRef names the card a run serves. Provider/Project/Item are the durable
 // reference stored at create. URL is optional because run creation happens
-// before the card is read: P4 resolves the card URL, title and body through
+// before the card is read: the workflow resolves the card URL, title and body through
 // CardReader using these refs and records them on its rejection/evidence
 // records; the create path never invents a URL from the refs.
 type CardRef struct {
