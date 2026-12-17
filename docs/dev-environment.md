@@ -360,6 +360,22 @@ the watcher, so only one pod publishes; API and worker pods keep
 exclusive one-shot `factoryctl sync` alternative. `make acceptance` uses a host
 directory and sets the list for the same code path.
 
+The chart-managed git-sync path has its own live check:
+
+```sh
+make factory-sync-live
+```
+
+It uses the current `kubectl` context (a colima/k3s, kind or k3d cluster) and
+an isolated namespace. Inside that namespace it creates a disposable Postgres
+and a disposable git repository, installs the chart with
+`control-plane.factory.gitSync.enabled=true`, commits a change to the served
+repository, asserts that the chart-managed factory-sync publishes a new pointer
+version, snapshot ConfigMap, commit annotation and agent content with no host
+factory directory and no Deployment patch, then uninstalls the release and
+deletes the namespace. It needs no GitHub credentials or secret material. CI
+runs the same target on a disposable kind cluster.
+
 ## Optional compose LiteLLM
 
 The Phase 3 key-lifecycle stack is separate:

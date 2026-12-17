@@ -63,6 +63,28 @@ jobs:
       - name: Check the run pod's egress policy
         run: make egress-policy
 
+  factory-sync-live:
+    name: factory-sync-live
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.22.0
+      # The rendered chart only proves what the templates say. Install the
+      # chart with control-plane.factory.gitSync.enabled=true on a disposable
+      # cluster and prove a config commit publishes a new snapshot pointer
+      # without a host directory or manual patch.
+      - name: Create disposable kind cluster
+        uses: helm/kind-action@v1
+        with:
+          version: v0.31.0
+          node_image: kindest/node:v1.34.3
+          cluster_name: gitsync-live
+      - run: make helm-deps
+      - name: Live git-sync acceptance
+        run: make factory-sync-live
+
   guard:
     name: guard
     runs-on: ubuntu-latest
