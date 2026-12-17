@@ -325,7 +325,7 @@ migrate_pod = migrate["spec"]["template"]["spec"]
 assert migrate_pod.get("serviceAccountName") == "default", migrate_pod.get("serviceAccountName")
 assert migrate_pod.get("automountServiceAccountToken") is False, migrate_pod.get("automountServiceAccountToken")
 migrate_container = migrate["spec"]["template"]["spec"]["containers"][0]
-assert migrate_container["image"].endswith("@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"), f"migrate image is not the verified v0.3.1 digest with migrations 0001-0004: {migrate_container['image']}"
+assert migrate_container["image"].endswith("@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564"), f"migrate image is not the verified v0.4.0 digest with migrations 0001-0004: {migrate_container['image']}"
 assert migrate_container["env"][0]["name"] == "MIGRATION_DATABASE_URL"
 assert migrate_container["env"][0]["valueFrom"]["secretKeyRef"]["key"] == "migrationDatabaseUrl"
 
@@ -531,7 +531,7 @@ assert [c.get("name") for c in pod.get("initContainers", [])] == ["factory-git-s
 )
 factoryctl = [c for c in pod.get("containers", []) if c.get("name") == "factory-sync"]
 assert len(factoryctl) == 1
-assert factoryctl[0]["image"].endswith("@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7"), f"syncJob factoryctl image is stale: {factoryctl[0]['image']}"
+assert factoryctl[0]["image"].endswith("@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564"), f"syncJob factoryctl image is stale: {factoryctl[0]['image']}"
 assert factoryctl[0]["securityContext"]["readOnlyRootFilesystem"] is True
 factoryctl_mounts = {m["name"]: m for m in factoryctl[0]["volumeMounts"]}
 assert factoryctl_mounts["factory"]["mountPath"] == "/factory", (

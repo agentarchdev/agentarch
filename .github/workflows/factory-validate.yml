@@ -34,10 +34,10 @@ on:
         type: string
         default: .
       validator-image:
-        description: Validator image, ideally pinned by digest. Defaults to the v0.3.1 digest. Set to "source" to build factoryctl from the repository instead of using the image.
+        description: Validator image, ideally pinned by digest. Defaults to the v0.4.0 digest. Set to "source" to build factoryctl from the repository instead of using the image.
         required: false
         type: string
-        default: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7
+        default: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564
       validator-repository:
         description: Repository holding factoryctl. Only used by the source fallback, for example a private mirror.
         required: false

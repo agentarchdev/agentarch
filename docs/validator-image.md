@@ -17,8 +17,9 @@ migration Job, which overrides the command.
 ghcr.io/agentarchdev/agentarch/factoryctl
 ```
 
-- `:0.1.0`, `:0.1.1`, `:0.2.0`, `:0.3.0`, `:0.3.1`, ...: one tag per `v*` release tag.
-- `0.3.1` includes `/migrate` with migrations `0001` through `0004` (`0004_runs_store.sql` adds the durable run/key store tables).
+- `:0.1.0`, `:0.1.1`, `:0.2.0`, `:0.3.0`, `:0.3.1`, `:0.4.0`, ...: one tag per `v*` release tag.
+- `0.4.0` includes `/factoryctl` with `init` and `board-init`, and `/migrate` with migrations `0001` through `0004` (`0004_runs_store.sql` adds the durable run/key store tables; migrations are unchanged since `df13140`).
+- `0.3.1` remains valid for `validate` and `/migrate` but predates `init` and `board-init`.
 - `:latest`: the newest release.
 - `linux/amd64` and `linux/arm64`.
 
@@ -26,7 +27,7 @@ Each release records the manifest digest in its GitHub release notes. Resolve
 it yourself with:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/agentarchdev/agentarch/factoryctl:0.3.1
+docker buildx imagetools inspect ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
 ```
 
 The digest line it prints is what a configuration repository should pin; see
@@ -40,7 +41,7 @@ From the root of the configuration repository (the directory holding
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl:0.3.1 \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0 \
   validate --source /config
 ```
 
@@ -81,7 +82,7 @@ whose runtime images come from `ghcr.io` and `docker.io`:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl:0.3.1 \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0 \
   validate --source /config \
     --policy-max-timeout-seconds 7200 \
     --policy-max-budget-usd 10 \
@@ -104,7 +105,7 @@ Kubernetes client. It is useful to see a tree's snapshot versions in review:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl:0.3.1 \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0 \
   sync --dry-run --source /config --workspaces agentarch
 ```
 
@@ -121,7 +122,7 @@ against exactly the loader that will publish the tree:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7 \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564 \
   validate --source /config
 ```
 
@@ -143,7 +144,7 @@ jobs:
     with:
       source-path: .
       # Pin the release the platform publishes with.
-      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:46cea1e1dce3573c05e5207db856759fa11975210f0d43ad8891645f5bf8d4c7
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564
 ```
 
 Inputs map to the flags above: `policy-max-timeout-seconds`,
@@ -162,7 +163,7 @@ anonymously. Package visibility is a setting on the package, not a property of
 the source repository, so check it if a pull asks for credentials:
 
 ```sh
-docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.3.1
+docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
 ```
 
 On a machine without a prior `docker login`, that command succeeds only when
@@ -177,7 +178,7 @@ the package is public. If it fails with `unauthorized` or `denied`:
 
    ```sh
    echo "$TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
-   docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.3.1
+   docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
    ```
 
    In GitHub Actions, `docker/login-action` with that token does the same; the
@@ -188,8 +189,8 @@ the package is public. If it fails with `unauthorized` or `denied`:
 
    ```sh
    docker buildx imagetools create \
-     --tag registry.example.com/agentarch/factoryctl:0.3.1 \
-     ghcr.io/agentarchdev/agentarch/factoryctl:0.3.1
+     --tag registry.example.com/agentarch/factoryctl:0.4.0 \
+     ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
    ```
 
 4. **Build it from the platform checkout.** The image is two stages and needs
