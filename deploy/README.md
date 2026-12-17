@@ -4,10 +4,14 @@
 plane, its optional separate Temporal worker, the run SandboxTemplate and
 default-deny run NetworkPolicy, the optional egress proxy, optional Ingress,
 the optional off-by-default Cloudflare tunnel, the migration Job, and the
-optional agent-sandbox controller and CRDs. The manual install steps the chart
-cannot do (GitHub Apps, cluster Secrets, configuration repository, tunnel DNS,
-OIDC cutover, smoke verification) are in one place:
-[docs/install-checklist.md](../docs/install-checklist.md).
+optional agent-sandbox controller and CRDs. The one fresh-install flow for the manual parts the chart cannot do
+(external services, GitHub Apps, configuration repository and board,
+pre-install namespace and Secrets, tunnel DNS, read-only smoke verification)
+is in [docs/install-checklist.md](../docs/install-checklist.md). All
+non-secret settings are rendered from one values file at install; only the
+pre-created Secrets and external prerequisites are prepared before the single
+`helm install`. The dev-to-production OIDC section there is an upgrade path for
+an existing dev install only.
 
 The default profile (`values.yaml`) is **production external-only**. It
 requires an existing Kubernetes Secret and external PostgreSQL, Temporal, a
@@ -37,18 +41,57 @@ Use `deploy/` (or the published OCI chart) for every install.
 
 ## Production quickstart
 
-1. Create the namespace and the pre-created Secret (or sync it with External
-   Secrets). The Secret carries `databaseUrl`, `migrationDatabaseUrl`,
-   `litellmMasterKey`, `internalToken`, `claimsPrivateKey`, and optional
-   feature keys listed in [Secret contract](#secret-contract). No secret
-   material belongs in chart values.
+The full fresh-install sequence is in
+[docs/install-checklist.md](../docs/install-checklist.md): prepare external
+services and GitHub Apps, scaffold the configuration repository and board,
+write one complete values file, prepare the namespace and pre-install Secrets,
+then run one `helm install`. The steps below are the chart-side summary.
+
+1. Prepare external PostgreSQL (owner/admin and runtime roles), Temporal,
+   LiteLLM management API, model gateway, OTLP endpoint or scrubbing Collector,
+   and OIDC. Create and install the GitHub Apps as described in
+   [docs/install-checklist.md](../docs/install-checklist.md).
 2. Copy `deploy/values-production.example.yaml` to `values-production.yaml`
-   and replace every example endpoint, Secret name, host and CIDR with your
-   environment's values. The example already pins the published multi-arch
-   control-plane image (`ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`,
+   and replace every example endpoint, Secret name, host, scheduling and CIDR
+   setting with your environment's values. Environment, OIDC, factory sync,
+   tunnel, ingress and scheduling all render from this file at install; they
+   are not post-install edits. The example already pins the published
+   multi-arch control-plane image
+   (`ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`,
    tag `0.2.0`, built from `dda4e17`); keep that digest unless you build or
-   mirror your own image.
-3. Install or upgrade in one pass. Prefer the immutable OCI chart digest:
+   mirror your own image. No secret values belong in chart values.
+3. Prepare the namespace and pre-install Secrets with the helper. Put each
+   secret value in a file mode `0600` under a directory outside the repository
+   (default `~/.secure/agentarch`) using the layout in
+   [docs/install-checklist.md › Pre-install Secrets](../docs/install-checklist.md#5-prepare-the-namespace-and-pre-install-secrets),
+   then run the helper in plan mode and apply:
+
+```sh
+bash scripts/install/prepare-secrets.sh \
+  --namespace agentarch --create-namespace \
+  --secrets-dir ~/.secure/agentarch \
+  --workspace <workspace> \
+  --tunnel-secret agentarch-tunnel \
+  --tls-secret agentarch-tls \
+  --pull-secret registry-credentials \
+  --factory-git-secret agentarch-factory-git \
+  --dry-run
+# rerun the same arguments without --dry-run
+```
+
+The helper creates/updates the control-plane Secret (`databaseUrl`,
+`migrationDatabaseUrl`, `litellmMasterKey`, `internalToken`, `claimsPrivateKey`,
+`githubWebhookSecret`, and optional feature keys from
+[Secret contract](#secret-contract)), per-workspace
+`agentarch-git-<workspace>` and `agentarch-board-<workspace>` App credentials,
+and optional tunnel/TLS/pull/factory-git/lesson Secrets. It is idempotent and
+non-destructive by default (existing Secrets and keys are kept; `--rotate`
+overwrites supplied keys only), validates all inputs before writing, never
+prints or passes secret values in argv, and uses temporary files mode `0600`
+outside the repository. To use External Secrets instead, sync the same names
+and keys and skip the helper.
+
+4. Install or upgrade in one pass. Prefer the immutable OCI chart digest:
 
 ```sh
 helm upgrade --install agentarch \
@@ -80,6 +123,8 @@ The same command works for a local chart after editing the example. No
 Makefile targets, host-run processes, tunnel or out-of-band Gateway API steps
 are needed for a production install. `NOTES.txt` prints the resulting endpoints
 and the Secret key names needed for enabled features, never their values.
+After the rollout, verify config sync and run the read-only smoke checks in
+[docs/install-checklist.md](../docs/install-checklist.md#7-configuration-sync-and-read-only-smoke-verification).
 
 ### Published artifacts
 
@@ -101,9 +146,10 @@ explicitly in your own values file).
 ## Secret contract
 
 `existingSecret` (production: required) names a Secret in the release
-namespace, created by the team or an External Secrets controller. The chart
-never generates credentials in production. `devSecrets` exists only for the
-local profile and is rejected when `environment=production`.
+namespace, created by the team with `scripts/install/prepare-secrets.sh` or an
+External Secrets controller. The chart never generates credentials in
+production. `devSecrets` exists only for the local profile and is rejected when
+`environment=production`.
 
 | Key | Required | Used by |
 | --- | --- | --- |
@@ -717,7 +763,8 @@ prefer digests for production.
   routes the default webhook and API paths and keeps metrics off the Ingress.
 - The optional chart-managed tunnel creates only the cloudflared Deployment.
   Creating the Cloudflare tunnel, DNS route, public hostname/service mapping,
-  tunnel token Secret, and the GitHub App webhook configuration remains
+  tunnel token Secret (the pre-install helper can create it from
+  `tunnel/tunnelToken`), and the GitHub App webhook configuration remains
   manual; the chart never creates or prints the token, and the tunnel token
   Secret is pre-created even in the local profile.
 - No automatic Secret hot reload, automatic rotation, HPA/autoscaling, backup
