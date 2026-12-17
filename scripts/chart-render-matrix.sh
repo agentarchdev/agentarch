@@ -492,6 +492,7 @@ doc = yaml.safe_load(open(sys.argv[1]))
 notes = doc["data"]["notes"]
 assert "Cloudflare tunnel:" in notes and "Enabled: Deployment prod-tunnel" in notes, notes
 assert 'Secret "tunnel-secret" key "cfTunnelToken"' in notes, notes
+assert notes.count("cfTunnelToken") == 1, "dedicated tunnel Secret key must not also be listed under the main Secret heading"
 assert "value never printed" in notes
 assert "local" + "-dev" not in notes, "production NOTES contain a dev credential marker"
 for forbidden in ("TUNNEL_TOKEN=", "secretKeyRef", "valueFrom"):

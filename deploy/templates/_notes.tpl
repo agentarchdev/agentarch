@@ -20,8 +20,8 @@ Secret: pre-created Secret "{{ .Values.existingSecret }}" in namespace {{ .Relea
     databaseUrl, migrationDatabaseUrl, litellmMasterKey, internalToken, claimsPrivateKey
   Optional keys for enabled features:
     githubWebhookSecret, githubPullWebhookSecret
-{{- if .Values.tunnel.enabled }}
-    {{ .Values.tunnel.tokenKey | default "tunnelToken" }} (read by the chart-managed tunnel Deployment from Secret "{{ .Values.tunnel.existingSecret }}")
+{{- if and .Values.tunnel.enabled (eq (toString .Values.tunnel.existingSecret) (toString .Values.existingSecret)) }}
+    {{ .Values.tunnel.tokenKey | default "tunnelToken" }}
 {{- end }}
 {{- if .Values.temporal.tls.enabled }}
     Temporal TLS/mTLS: {{ (.Values.temporal.tls).caKey | default "temporalTlsCa" }}{{ if (.Values.temporal.tls).mtls }}, {{ (.Values.temporal.tls).certKey | default "temporalTlsCert" }}, {{ (.Values.temporal.tls).keyKey | default "temporalTlsKey" }}{{ end }}

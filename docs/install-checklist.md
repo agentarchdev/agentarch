@@ -236,13 +236,17 @@ private-registry pull Secrets configured in `images.pullSecrets`.
 ## 5. Onboard the configuration repository and workspace
 
 1. Create the configuration repository named by
-   `control-plane.factory.gitSync.repository` and copy the platform-owned
-   `factory/catalog.yaml` from the Release commit plus a workspace folder
-   `factory/<workspace>/`. The repository has one tree per company install;
-   start from the copyable starter workspace and onboarding guide in
-   [team-config.md](team-config.md). That tree carries `factory.yaml`, agents,
-   and the optional `squad.yaml`, `members.yaml`, `runtime.yaml`, `mcp.yaml`,
-   `skills/`, and `lessons/` files.
+   `control-plane.factory.gitSync.repository`. Its root is the factory source
+   tree: copy the platform-owned `factory/catalog.yaml` from the Release commit
+   to `catalog.yaml` and copy `examples/workspace/` to `<workspace>/`, then
+   replace the placeholders (workspace id, board columns, members/approver,
+   agents, and instructions) following
+   [workspace-template.md](workspace-template.md) and
+   [team-config.md](team-config.md). The copied workspace has `factory.yaml`,
+   `squad.yaml`, `members.yaml`, and `agents/`, plus the optional `runtime.yaml`,
+   `mcp.yaml`, `skills/`, and `lessons/` files. If you add a workspace to this
+   platform repository's own `factory/` tree instead, the same copy goes under
+   `factory/<workspace>/`.
 2. Add the repository CI workflow that calls
    `agentarchdev/agentarch/.github/workflows/factory-validate.yml` pinned to a
    commit, with the validator image pinned by digest; the exact workflow and
@@ -312,34 +316,43 @@ The chart manages an in-cluster non-root `cloudflared` Deployment reading the
 tunnel token from an existing Secret. It does **not** create the secret, the
 Cloudflare tunnel, DNS, or the public hostname route.
 
-1. On an operator machine, log in to Cloudflare and create a named tunnel (the
-   homelab name is an example; choose your own):
+1. Use the Cloudflare Zero Trust dashboard or API to create a
+   **remotely-managed** tunnel (configuration source Cloudflare), for example
+   `agentarch-hooks`:
 
-   ```sh
-   cloudflared tunnel login
-   cloudflared tunnel create agentarch-hooks
-   cloudflared tunnel route dns agentarch-hooks hooks.example.com
-   cloudflared tunnel token agentarch-hooks
-   ```
+   - In **Zero Trust → Networks → Tunnels → Create a tunnel**, choose
+     **Cloudflared**, name the tunnel, and copy the tunnel token from the
+     connector install command. Do not run the host connector command on your
+     workstation; the chart Deployment runs `cloudflared` in the cluster with
+     that token.
+   - In the tunnel's **Public Hostname** settings, add the webhook hostname
+     (for example `hooks.example.com`) and route it to the in-cluster API
+     Service over HTTP:
 
-   Store the token output in the cluster Secret key (`tunnelToken` by default)
-   without printing it into logs or shell history; use `--from-file` or your
-   secret manager. If the tunnel runs with Cloudflare's remotely managed
-   configuration, configure a public hostname for the tunnel in the Cloudflare
-   dashboard/API with the service pointing at the in-cluster API Service:
+     ```text
+     http://<release>-control-plane.<namespace>.svc:80
+     ```
 
-   ```text
-   http://<release>-control-plane.<namespace>.svc:80
-   ```
+     The default Service port is 80 (`control-plane.service.port`). The
+     dashboard creates the tunnel's DNS route for that hostname; if you manage
+     DNS separately, confirm the hostname resolves to the tunnel's
+     `*.cfargotunnel.com` target.
+   - Store the tunnel token in the cluster Secret key (`tunnelToken` by
+     default) without printing it into logs or shell history; use `--from-file`
+     or your secret manager.
 
-   The default Service port is 80 (`control-plane.service.port`). Do not
-   rewrite paths: the GitHub App posts to `/v1/hooks/github`. Keep TLS at
-   Cloudflare, preserve raw request bodies and the `X-Hub-Signature-256` and
-   `X-GitHub-Delivery` headers, and enforce a 1 MiB body cap at the edge. If
-   your tunnel uses a local `config.yml` instead, point its ingress hostname at
-   the same Service and run the chart Deployment only with a token that matches
-   that tunnel; see [dev-environment.md](dev-environment.md#manual-inbound-edge)
-   for the host-run variant.
+   The chart Deployment runs `cloudflared tunnel --no-autoupdate --metrics
+   0.0.0.0:<port> run` with only `TUNNEL_TOKEN` from the Secret and no
+   configuration file mount or `--config` argument. A locally-managed tunnel
+   created with the CLI default (`cloudflared tunnel create`) requires a host
+   `config.yml` for its ingress rules and cannot be used by the chart
+   Deployment; that local-config path exists only for the host-run
+   [manual inbound edge](dev-environment.md#manual-inbound-edge). Use the
+   dashboard/API remotely-managed tunnel for the chart-managed Deployment.
+
+   Do not rewrite paths: the GitHub App posts to `/v1/hooks/github`. Keep TLS
+   at Cloudflare, preserve raw request bodies and the `X-Hub-Signature-256` and
+   `X-GitHub-Delivery` headers, and enforce a 1 MiB body cap at the edge.
 2. Enable the tunnel in values:
 
    ```yaml
@@ -450,7 +463,7 @@ workspace and clean up resources you create.
    kubectl -n agentarch port-forward svc/agentarch-control-plane 18080:80 &
    curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/healthz   # 200
    curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/readyz    # 200 when dependencies are healthy
-   curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/v1/runs   # 401 without a token
+   curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:18080/v1/runs   # 401 without a token (GET is 405; the route is POST-only)
    ```
 
    Call an authenticated endpoint with a valid OIDC token and verify success;

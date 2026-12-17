@@ -418,10 +418,15 @@ validation before any resource renders.
 
 The tunnel runs with `runAsNonRoot: true`, UID/GID `65532`, `seccompProfile:
 RuntimeDefault`, `allowPrivilegeEscalation: false`, all capabilities dropped,
-`readOnlyRootFilesystem: true`, and a writable `/tmp` emptyDir. The chart only
-creates the Deployment; Cloudflare DNS, the public hostname/service route, the
-tunnel token Secret, and the GitHub App webhook URL/secret are manual steps
-covered in [docs/install-checklist.md](../docs/install-checklist.md#6-configure-the-tunnel-dns-and-route).
+`readOnlyRootFilesystem: true`, and a writable `/tmp` emptyDir. The Deployment
+is token-only (`TUNNEL_TOKEN`) and mounts no configuration file, so it requires
+a remotely-managed Cloudflare tunnel (dashboard/API) whose public hostname
+routes to the control-plane Service; a locally-managed tunnel with a host
+`config.yml` is supported only by the host-run manual edge. The chart only
+creates the Deployment; Cloudflare tunnel/DNS, the public hostname/service
+route, the tunnel token Secret, and the GitHub App webhook URL/secret are
+manual steps covered in
+[docs/install-checklist.md](../docs/install-checklist.md#6-configure-the-tunnel-dns-and-route).
 The optional Ingress remains the alternative when an external edge terminates
 traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contract).
 

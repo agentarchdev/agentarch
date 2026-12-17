@@ -237,10 +237,10 @@ alternative for a production install is the chart's optional, off-by-default
 `tunnel.enabled` cloudflared Deployment documented in
 [deploy/README.md](../deploy/README.md#cloudflare-tunnel-optional) and
 [install-checklist.md](install-checklist.md#6-configure-the-tunnel-dns-and-route);
-the host helper below remains the manual development/capture path. It is manual only: no
-launchd or other always-on service is installed, and GitHub does not retry a
-delivery while the edge is stopped. The production edge is configured at
-`https://hooks.agentarch.dev/v1/hooks/github` through the named tunnel
+the host helper below remains the manual development/capture path. It is
+manual only: no launchd or other always-on service is installed, and GitHub
+does not retry a delivery while the edge is stopped. The production edge is
+configured at `https://hooks.agentarch.dev/v1/hooks/github` through the named tunnel
 `agentarch-hooks`; on the shared cluster it is started with the explicit
 `FACTORY_WORKSPACES=agentarch-live GIT_REPOSITORIES=agentarch-live=agentarchdev/agentarch`
 command below and is stopped between captures.
