@@ -25,6 +25,9 @@ jobs:
       # The same loader the platform runs. A team sees an invalid definition on
       # its pull request, before it can become a snapshot.
       - run: go run ./cmd/factoryctl validate --source factory
+      # The starter workspace is copyable onboarding config; validate it
+      # against the repository catalogue so it cannot rot.
+      - run: go run ./cmd/factoryctl validate --source examples --catalog factory/catalog.yaml
 
   image:
     name: image
@@ -35,7 +38,8 @@ jobs:
       # change, then run it the way a configuration repository does: a broken
       # image fails here, not on the next release tag.
       - run: docker build --build-arg VERSION=ci -t factoryctl:ci .
-      - run: docker run --rm --network none -v "$PWD/factory:/config:ro" factoryctl:ci validate --source /config
+      - run: docker run --rm --network none -v "$PWD:/repo:ro" factoryctl:ci validate --source /repo/factory
+      - run: docker run --rm --network none -v "$PWD:/repo:ro" factoryctl:ci validate --source /repo/examples --catalog /repo/factory/catalog.yaml
       # The control-plane image is published by control-plane-image.yml; keep
       # its Dockerfile building on every change before a release tag.
       - run: docker build --build-arg VERSION=ci -f deploy/images/control-plane/Dockerfile -t control-plane:ci .
@@ -84,6 +88,23 @@ jobs:
       - run: make helm-deps
       - name: Live git-sync acceptance
         run: make factory-sync-live
+
+  second-repo:
+    name: second-repo-harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      # Runs the published, digest-pinned coding-harness image against a fresh
+      # non-AgentArch Go repository with a fake harness and fake GitHub API.
+      # This covers the read-only module cache/proxy path, absent chart
+      # injection, and the commit/PR shape defects that only appear at the
+      # image boundary.
+      - run: make second-repo-harness
 
   guard:
     name: guard

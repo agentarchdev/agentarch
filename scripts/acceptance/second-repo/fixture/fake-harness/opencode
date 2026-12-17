@@ -1,0 +1,69 @@
+#!/bin/sh
+# Fake opencode for the second-repository coding-harness check. It is mounted
+# over /usr/local/bin/opencode inside the pinned coding-harness image so no
+# model is called. It records the container constraints the check asserts and
+# writes the one requested Go file for the run.
+set -eu
+
+run_id="${AGENTARCH_RUN_ID:?AGENTARCH_RUN_ID is required}"
+diag="/workspace/diag-${run_id}.txt"
+
+charts=0
+for chart in /opt/agentarch/charts/*.tgz; do
+  if [ -e "$chart" ]; then
+    charts=$((charts + 1))
+  fi
+done
+
+{
+  printf 'uid=%s\n' "$(id -u)"
+  if touch /agentarch-root-probe 2>/dev/null; then
+    rm -f /agentarch-root-probe
+    printf 'rootfs=writable\n'
+  else
+    printf 'rootfs=readonly\n'
+  fi
+  if printf 'probe\n' > "$HOME/.home-probe" 2>/dev/null; then
+    printf 'home_writable=yes\n'
+  else
+    printf 'home_writable=no\n'
+  fi
+  printf 'home=%s\n' "$HOME"
+  printf 'gomodcache=%s\n' "${GOMODCACHE:-}"
+  printf 'gocache=%s\n' "${GOCACHE:-}"
+  printf 'goproxy=%s\n' "${GOPROXY:-}"
+  printf 'gosumdb=%s\n' "$(go env GOSUMDB)"
+  printf 'charts_tgz=%s\n' "$charts"
+  if [ -e /opt/agentarch/gomodcache/cache/download/github.com/google/go-cmp ]; then
+    printf 'baked_has_go_cmp=yes\n'
+  else
+    printf 'baked_has_go_cmp=no\n'
+  fi
+  if [ -n "${GIT_TOKEN:-}" ]; then
+    printf 'git_token_set=yes\n'
+  else
+    printf 'git_token_set=no\n'
+  fi
+} > "$diag"
+
+# The no-change follow-up leaves the checkout untouched so the wrapper prints
+# the stopped marker without pushing or calling GitHub.
+if [ "${SECOND_REPO_FAKE_MODE:-change}" = "no_change" ]; then
+  exit 0
+fi
+
+if [ -n "${AGENTARCH_BRANCH:-}" ]; then
+  cat > calc/mul.go <<'EOF'
+package calc
+
+// Multiply returns the product of a and b.
+func Multiply(a, b int) int { return a * b }
+EOF
+else
+  cat > calc/sub.go <<'EOF'
+package calc
+
+// Subtract returns a minus b.
+func Subtract(a, b int) int { return a - b }
+EOF
+fi

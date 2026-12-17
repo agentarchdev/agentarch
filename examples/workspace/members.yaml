@@ -1,0 +1,12 @@
+# Starter member directory. Replace the ids, display names and GitHub logins
+# with your team's; the human Review approver in squad.yaml must appear here
+# as a GitHub login so the gate attributes the person who answers it.
+members:
+  - id: member-maintainer
+    display_name: Replace With Maintainer
+    github_logins:
+      - replace-with-maintainer
+  - id: member-reviewer
+    display_name: Replace With Reviewer
+    github_logins:
+      - replace-with-reviewer
