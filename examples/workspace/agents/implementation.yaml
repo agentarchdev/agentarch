@@ -1,0 +1,7 @@
+agent: implementation
+runtime: coding
+model: deepseek-flash
+instructions: |
+  Replace this with your team's implementation instructions.
+  Describe the repository, the change expected, the checks to run, and how to
+  open or update the pull request. Keep the prompt specific to your workflow.

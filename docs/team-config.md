@@ -16,7 +16,9 @@ one audit trail:
 
 - **Onboarding is a pull request.** A team adds `factory/<workspace>/` and
   merges it. The merge puts the folder in Git; it does not publish anything
-  yet.
+  yet. A copyable starter with safe defaults, squad routing, members and
+  implementation and verifier agents lives at `examples/workspace/`; see
+  [Starter workspace template](workspace-template.md).
 - **CODEOWNERS per folder is ownership.** A team owns its workspace folder;
   the platform owns the catalogue, the loader, the workflow file, and the
   deployment. A change to an already-enabled workspace needs no platform file
@@ -95,6 +97,19 @@ factory/
     └── skills/
         └── <skill>/SKILL.md      optional: workspace skill content
 ```
+
+## Starting a new workspace
+
+Copy `examples/workspace/` as the first version of a new `factory/<workspace>/`
+folder (or the workspace folder at a configuration repository's root) instead
+of assembling the files from the examples below. It ships approval off, a
+900/1200 second timeout window within the verify cap, $5/$20 budgets, a
+`Todo -> Verify -> Review` squad with failures parked in `Blocked` and retries
+routed back through `Verify`, placeholder members, and one `coding` agent and
+one `verify` agent. Replace the board project number, columns, logins,
+approver and instructions as described in
+[Starter workspace template](workspace-template.md). `make factory-validate`
+validates the starter along with the shipped tree.
 
 ## Authoring
 
@@ -908,3 +923,13 @@ approvers and logins in the repository example. The repository fixture keeps
 implied. The public `agentarchdev/agentarch-config` repository is the full
 reference tree, including board, policy, squad, members, lessons and workspace
 skill content.
+
+`examples/workspace/` is the copyable onboarding starter: a complete workspace
+with safe defaults (`approval.required: false`, 900/1200 second timeout within
+the verify cap, $5/$20 budgets), `Todo -> Verify -> Review` routing, failures
+parked in `Blocked`, a `Blocked` retry that returns through `Verify`,
+`limits.max_attempts: 3`, placeholder members and approver, and implementation
+(`coding`) and verifier (`verify`) agents. `make factory-validate` and CI
+validate it against `factory/catalog.yaml` alongside the shipped tree, and a
+Go test pins its safety properties. See
+[Starter workspace template](workspace-template.md).

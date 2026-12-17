@@ -9,6 +9,7 @@
 /.github/workflows/factory-validate.yml @platform-team
 /internal/factory/                     @platform-team
 /cmd/factoryctl/                       @platform-team
+/examples/                             @platform-team
 
 # A team owns its workspace folder.
 /factory/ws-acceptance/                @acceptance-team

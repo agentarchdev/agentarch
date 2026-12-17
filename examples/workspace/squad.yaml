@@ -1,0 +1,33 @@
+# Starter routing: Todo -> implementation -> Verify -> human Review, with every
+# failure parked in Blocked and a Blocked retry sent back through Verify.
+# Replace the column names with your board's Status options and the approver
+# placeholder with a real GitHub login (also listed in members.yaml).
+leader: implementation
+members:
+  - role: implementation
+    agent: implementation
+  - role: verifier
+    agent: verifier
+stages:
+  - column: Todo
+    action: agent
+    role: implementation
+    on_success: Verify
+    on_failure: Blocked
+  - column: Verify
+    action: verify
+    role: verifier
+    on_success: Review
+    # No on_failure here: the workspace failure_column (Blocked) already lands
+    # a failed verify there, and omitting the edge keeps the static graph
+    # acyclic while Blocked retries still route back through Verify.
+  - column: Blocked
+    action: agent
+    role: implementation
+    on_success: Verify
+  - column: Review
+    action: human
+    approvers:
+      - replace-with-reviewer
+limits:
+  max_attempts: 3

@@ -1,0 +1,7 @@
+agent: verifier
+runtime: verify
+model: deepseek-flash
+instructions: |
+  Replace this with your team's verification instructions.
+  Describe what must be checked against the implementation run's pull request
+  and target commit, and what a passing result means for your repository.
