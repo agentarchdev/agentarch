@@ -451,6 +451,10 @@ func (r *harnessRunner) runContainer(ctx context.Context, spec containerSpec) ([
 		"AGENTARCH_GITHUB_API":      r.fake.BaseURL(),
 		"AGENTARCH_CLONE_URL":       "/workspace/origin.git",
 		"AGENTARCH_HARNESS_TIMEOUT": defaultHarnessTimeout,
+		// The fixture's bundled Go gate; the pinned 0.6.0 image still uses its
+		// built-in equivalent until the runtime base image is published.
+		"AGENTARCH_GATE_COMMANDS":   `["go build ./...","make verify"]`,
+		"AGENTARCH_VERIFY_COMMANDS": `["make verify"]`,
 		"SECOND_REPO_FAKE_MODE":     spec.mode,
 		// The chart's egress proxy admits only its allow-list. Keep the fake
 		// GitHub and loopback on the direct path.

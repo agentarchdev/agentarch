@@ -23,12 +23,15 @@ import "github.com/agentarchdev/agentarch/internal/lesson"
 // for Kubernetes' own encoding overhead.
 const MaxInstructionsBytes = 64 * 1024
 
-// Verify bundle checks are platform-owned command lines. The bounds keep a
-// published verify bundle small enough to carry in snapshot state and a pod
-// environment entry.
+// Command lists (coding gate, verify checks, and workspace overrides) are
+// trusted team or platform configuration. The bounds keep a published list
+// small enough to carry in snapshot state and a pod environment entry.
 const (
 	MaxVerifyChecks      = 32
 	MaxVerifyCheckLength = 4096
+	// MaxChecks and MaxCheckLength are the general names for the same bounds.
+	MaxChecks      = MaxVerifyChecks
+	MaxCheckLength = MaxVerifyCheckLength
 )
 
 // MaxNameLength keeps workspace and agent names inside Kubernetes object and
@@ -91,10 +94,14 @@ type Bundle struct {
 	// Resources is the container profile a coding bundle needs. The shell
 	// template's 100m/64Mi cannot run a build or a harness.
 	Resources *Resources `yaml:"resources" json:"resources,omitempty"`
-	// Checks are the commands a verify bundle runs in the read-only checkout.
-	// They are platform-owned and required for kind verify; other bundle kinds
-	// must not carry them.
+	// Checks are the default commands a verify bundle runs in the read-only
+	// checkout. They are platform-owned and required for kind verify; other
+	// bundle kinds must not carry them.
 	Checks []string `yaml:"checks" json:"checks,omitempty"`
+	// GateCommands are a coding bundle's default gate commands. A workspace
+	// may override them with checks.coding.gate; a coding agent must resolve
+	// to a non-empty list. No other bundle kind may carry them.
+	GateCommands []string `yaml:"gate_commands" json:"gate_commands,omitempty"`
 }
 
 // Resources is one bundle's container resource profile. Every field is a
@@ -147,6 +154,29 @@ type Settings struct {
 	// Policy bounds and gates the workspace's runs. Nil keeps today's
 	// behaviour; the platform's ceilings still apply.
 	Policy *Policy `yaml:"policy" json:"policy,omitempty"`
+	// Checks are the workspace's explicit coding gate and verify command
+	// overrides. Omitted lists inherit the runtime bundle's catalogue defaults.
+	// Nil keeps legacy snapshots and their digests unchanged.
+	Checks *WorkspaceChecks `yaml:"checks" json:"checks,omitempty"`
+}
+
+// WorkspaceChecks is the workspace-level completion contract declared in
+// factory.yaml. Coding gate commands and verify acceptance commands are
+// separate lists: the implementing agent runs the gate and sees the verify
+// commands as acceptance criteria, while the verifier runs the verify list in
+// a read-only checkout.
+type WorkspaceChecks struct {
+	// Coding overrides the coding gate commands.
+	Coding *CodingChecks `yaml:"coding" json:"coding,omitempty"`
+	// Verify overrides the verify bundle's check commands.
+	Verify []string `yaml:"verify" json:"verify,omitempty"`
+}
+
+// CodingChecks holds the coding run's gate command override.
+type CodingChecks struct {
+	// Gate is the ordered command list run with sh -c in the checkout after
+	// the harness exits. Explicitly present lists must be non-empty.
+	Gate []string `yaml:"gate" json:"gate,omitempty"`
 }
 
 // BoardSettings is the project and column mapping a workspace declares. It is
@@ -187,6 +217,14 @@ type Agent struct {
 	MaxExecutionSeconds int
 	// Resources is the coding bundle's container profile.
 	Resources *Resources
+	// GateCommands is the effective coding gate list (workspace override or
+	// bundle default). Empty for non-coding agents.
+	GateCommands []string
+	// Checks is the effective verify command list: the verify agent's checks,
+	// or for a coding agent the acceptance (verify) commands rendered into its
+	// prompt. Empty for shell agents and a coding workspace without verify
+	// commands.
+	Checks []string
 	// Bundle is the runtime bundle the agent references.
 	Bundle Bundle
 }

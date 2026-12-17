@@ -102,7 +102,7 @@ func TestFollowUpRunPushesFastForwardAndReusesOpenPullRequest(t *testing.T) {
 	cfg.Branch = branch
 	cfg.Feedback = "Check verify failed; add the missing case."
 	cfg.HarnessCommand = []string{"sh", "-c", `test -z "$GIT_TOKEN" && echo followup > followup.txt`}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 	result, err := Run(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -140,7 +140,7 @@ func TestFollowUpNoChangesStopsWithoutPushOrPullRequestCall(t *testing.T) {
 	cfg.Branch = branch
 	cfg.Feedback = "Please address the timeout."
 	cfg.HarnessCommand = []string{"sh", "-c", "exit 0"}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 	result, err := Run(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -169,7 +169,7 @@ func TestFollowUpRefusesNonFastForwardRewrite(t *testing.T) {
 	cfg := testConfig(t, bare, server.URL)
 	cfg.Branch = branch
 	cfg.HarnessCommand = []string{"sh", "-c", `git reset --hard "$(git rev-list --max-parents=0 HEAD)" && echo rewrite > rewrite.txt && git add rewrite.txt && git commit -m rewrite`}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 	if _, err := Run(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "fast-forward") && !strings.Contains(err.Error(), "not an ancestor") {
 		t.Fatalf("Run error = %v, want not-an-ancestor refusal", err)
 	}

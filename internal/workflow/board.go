@@ -41,6 +41,9 @@ type HandoffRequest struct {
 	PullRequest *handoff.PullRequest `json:"pull_request,omitempty"`
 	// Coding marks a run that implements a card and may open a pull request.
 	Coding bool `json:"coding,omitempty"`
+	// Outcome is the wrapper's structured failure marker, parsed before the
+	// handoff, so the card comment names the stage and bounded reason.
+	Outcome *handoff.RunOutcome `json:"outcome,omitempty"`
 	// Verification carries a verify run's parsed result and identity.
 	Verification  *handoff.Verification `json:"verification,omitempty"`
 	VerifierAgent string                `json:"verifier_agent,omitempty"`
@@ -87,13 +90,14 @@ type HandoffOutcome struct {
 // handoffRequest builds the activity input from the workflow input and the run
 // the workflow ended with. The pull request is copied from the run record, so
 // the comment and the API read agree.
-func handoffRequest(in Input, run runs.Run) HandoffRequest {
+func handoffRequest(in Input, run runs.Run, outcome *handoff.RunOutcome) HandoffRequest {
 	req := HandoffRequest{
 		WorkspaceID:  in.WorkspaceID,
 		Status:       string(run.Status),
 		RunID:        in.RunID,
 		BudgetUSD:    in.BudgetUSD,
 		Coding:       in.Definition.Coding(),
+		Outcome:      outcome,
 		CardKey:      in.CardKey,
 		ClaimID:      in.ClaimID,
 		FencingToken: in.FencingToken,
@@ -176,6 +180,7 @@ func (r HandoffRequest) toHandoff() handoff.Request {
 		RunID:         r.RunID,
 		BudgetUSD:     r.BudgetUSD,
 		Coding:        r.Coding,
+		Outcome:       r.Outcome,
 		PullRequest:   r.PullRequest,
 		Verification:  r.Verification,
 		VerifierAgent: r.VerifierAgent,

@@ -584,6 +584,37 @@ func TestRunWorkflowAgentFailure(t *testing.T) {
 	t.Logf("status history: %v; key delete calls: %d", view.StatusHistory, len(env.keys.deletedKeys()))
 }
 
+func TestRunWorkflowNamedFailureOutcomeBecomesRunErrorAndCardComment(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunFailed)
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+		"agentarch-run: markers-begin outcome-test",
+		"agentarch-run: outcome failed stage gate reason gate failed: make verify: exit status 2",
+		"agentarch-run: markers-end outcome-test",
+	}, "\n")}}
+	fake := withHandoff(env, nil)
+
+	view, err := env.executeWith(t, testInputWithRef(), nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if view.Run.Error == nil || *view.Run.Error != "run failed at stage gate: gate failed: make verify: exit status 2" {
+		t.Fatalf("run error = %v, want the staged gate failure", view.Run.Error)
+	}
+	calls := fake.requests()
+	if len(calls) != 1 || calls[0].Outcome == nil ||
+		calls[0].Outcome.Stage != "gate" ||
+		calls[0].Outcome.Reason != "gate failed: make verify: exit status 2" {
+		t.Fatalf("handoff calls = %+v, want the parsed outcome", calls)
+	}
+	body := handoff.Body(calls[0])
+	if !strings.Contains(body, "- Outcome: **failed** at stage `gate`: gate failed: make verify: exit status 2") {
+		t.Fatalf("card comment = %q, want the outcome line", body)
+	}
+}
+
 func TestRunWorkflowBudgetExhausted(t *testing.T) {
 	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunRunning, sandbox.RunFailed)
 	env.keys.info = litellm.KeyInfo{Spend: 1.5, MaxBudget: 1.5}

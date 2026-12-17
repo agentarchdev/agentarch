@@ -37,12 +37,23 @@ covers the failure and the workaround.
 
 The wrapper clones the repository, materializes the skills the agent selected,
 runs the model through the run's LiteLLM key and the workspace's skills and MCP
-servers, runs `go build ./...` and `make verify`, refuses to touch
-`.github/workflows`, refuses a diff that looks like a credential, pushes
-`agentarch/run-<id>`, and opens a draft pull request. For the AgentArch
-repository only, it temporarily copies the baked chart archives into
-`deploy/charts` for the gate and removes or restores them before staging, so
-target checkouts and pull requests never include injected chart files.
+servers, runs the gate commands injected by the adapter in
+`AGENTARCH_GATE_COMMANDS`, refuses to touch `.github/workflows`, refuses a
+diff that looks like a credential, pushes `agentarch/run-<id>`, and opens a
+draft pull request. It has no built-in repository or language gate: the
+commands come from the workspace's `checks.coding.gate` or the coding bundle's
+`gate_commands`, resolved into the snapshot (see
+[Team-owned agent configuration › Gate and verification commands](team-config.md#gate-and-verification-commands-checks)).
+The task file renders the gate commands and the acceptance commands from
+`AGENTARCH_VERIFY_COMMANDS` as criteria. The wrapper refuses to run when the
+gate list is missing rather than guessing.
+
+The shipped Go catalogue represents AgentArch's gate as configuration: its
+`gate_commands` run `go build ./...` and `make verify`, with an inline shell
+step that only on the AgentArch checkout temporarily copies the image's baked
+chart archives into `deploy/charts` and removes or restores them before staging,
+so target checkouts and pull requests never include injected chart files. The
+wrapper itself has no AgentArch-specific branch.
 
 ### Pull-request follow-up mode
 
@@ -70,8 +81,16 @@ The wrapper surrounds every marker block with
 using a fresh random nonce generated after the harness and gate exit, so
 harness stdout sharing the pod log cannot forge result, pull-request, or stop
 markers. The platform reads only the last complete frame when a frame exists.
-The platform's marked PR comments use a workspace App token narrowed to one
-repository with `issues: write`, `pull_requests: read`, and `metadata: read`.
+The same framed block reports `agentarch-run: outcome succeeded` or, on any
+failure, `agentarch-run: outcome failed stage <stage> reason <bounded reason>`,
+naming the stage (`config`, `setup`, `harness`, `gate`, `guard`, `scan`,
+`commit`, `push`, or `pull-request`). The workflow records the failed outcome
+in the run error and the card handoff comment instead of a generic pod-exit
+message; a log without a valid outcome marker keeps the generic failure. The
+verify wrapper emits the same framed outcome marker with stage `config`,
+`setup`, or `verify`. The platform's marked PR comments use a workspace App
+token narrowed to one repository with `issues: write`, `pull_requests: read`,
+and `metadata: read`.
 
 The skills volume is a manifest (`index.json`) plus content-addressed blobs, not
 a directory per skill. The wrapper reads the index, writes only the selected
@@ -82,7 +101,8 @@ is missing from the index or has no `SKILL.md`.
 
 | Setting | Where | Value |
 | --- | --- | --- |
-| Coding bundle | `factory/catalog.yaml` | `kind: coding`, digest-pinned image, `deepseek-flash`, `max_execution_seconds`, `resources` |
+| Coding bundle | `factory/catalog.yaml` | `kind: coding`, digest-pinned image, `deepseek-flash`, `gate_commands`, `max_execution_seconds`, `resources` |
+| Gate and acceptance commands | workspace `factory.yaml` `checks:`, else catalogue `gate_commands` / verify `checks` | pinned in the snapshot; injected as `AGENTARCH_GATE_COMMANDS` and `AGENTARCH_VERIFY_COMMANDS` |
 | Workspace repository | `GIT_REPOSITORIES` (`control-plane.factory.git.repositories` in `deploy/values.yaml`) | `ws-name=owner/repo` |
 | Network policy | `deploy/values.yaml` → `networkPolicy.enabled` | `true` (default): deny inbound and admit only DNS, the gateway, the Collector and the egress proxy |
 | Egress allow-list | `deploy/values.yaml` → `egressProxy.hosts` | exact hostnames; GitHub and the Go module proxy by default |
@@ -122,15 +142,22 @@ from commit `091c582` by the `runtime-image.yml` `workflow_dispatch` run
 frame, the writable per-run Go module cache with its proxy fallback,
 AgentArch-only baked chart injection cleaned up before staging so target
 commits never include chart archives, and the case-insensitive
-workflows-permission push refusal mapping. To publish a later coding-harness
-runtime image, trigger the
-`runtime-image.yml` `coding-harness` job on a `runtime-v*` tag (or via workflow
-dispatch), replace the digest on the coding bundle's `image:` line in
-`factory/catalog.yaml` with the new multi-arch digest, verify the manifest, and
-run `go run ./cmd/factoryctl validate --source factory` (and `make factory-sync`
-for the local profile). A deployment still pinned to an image older than
-`0.4.0` keeps the first-run wrapper behavior and will not honor the follow-up
-branch, framed markers, or stop marker.
+workflows-permission push refusal mapping. The source wrapper now reads the
+injected gate and acceptance lists and stages its framed outcome markers, but
+the pinned `0.6.0` image predates that contract: it still runs its built-in Go
+gate and ignores `AGENTARCH_GATE_COMMANDS` and the new injection. The catalogue
+therefore carries the equivalent Go and chart recipe in the coding bundle's
+`gate_commands` so current and future images agree. Publishing a base image
+with the injected-command wrapper belongs to the runtime-image phase; until
+then the source wrapper's command injection is covered by its tests and
+acceptance scripts pass the variables for the future image. To publish a later
+coding-harness runtime image, trigger the `runtime-image.yml` `coding-harness`
+job on a `runtime-v*` tag (or via workflow dispatch), replace the digest on the
+coding bundle's `image:` line in `factory/catalog.yaml` with the new multi-arch
+digest, verify the manifest, and run `go run ./cmd/factoryctl validate --source
+factory` (and `make factory-sync` for the local profile). A deployment still
+pinned to an image older than `0.4.0` keeps the first-run wrapper behavior and
+will not honor the follow-up branch, framed markers, or stop marker.
 
 
 ## The GitHub App

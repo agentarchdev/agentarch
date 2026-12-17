@@ -498,11 +498,18 @@ func runeStart(text string, offset int) int {
 	return offset
 }
 
-// WriteMarkers prints the structured markers the platform parses.
+// WriteMarkers prints the structured markers the platform parses. The whole
+// block is framed with a fresh nonce; success and verification failure both
+// carry an outcome marker so the platform can distinguish them from a runner
+// that failed before checking the commit.
 func WriteMarkers(w io.Writer, result Result) {
+	nonce := markerNonce()
+	fmt.Fprintf(w, "%s%s\n", MarkerBeginPrefix, nonce)
 	if result.Passed {
+		fmt.Fprintf(w, "%s%s\n", OutcomePrefix, "succeeded")
 		fmt.Fprintln(w, VerificationPassPrefix)
 	} else {
+		fmt.Fprintf(w, "%s%s\n", OutcomePrefix, FormatFailureOutcome(StageVerify, failureReason(result.Findings)))
 		fmt.Fprintln(w, VerificationFailPrefix)
 	}
 	if result.HeadCommit != "" {
@@ -517,6 +524,7 @@ func WriteMarkers(w io.Writer, result Result) {
 	} else {
 		fmt.Fprintf(w, "%sverification failed at %s\n", ResultPrefix, result.HeadCommit)
 	}
+	fmt.Fprintf(w, "%s%s\n", MarkerEndPrefix, nonce)
 }
 
 // BoundFindings trims optional text until the JSON fits the platform bound.

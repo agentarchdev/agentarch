@@ -49,6 +49,7 @@ never enter the repository. The platform's own release is not a team artifact.
 | Team | No entity; the workspace folder is the unit |
 | Project and board settings | `board:` in `factory.yaml`; the mapping is pinned into a run at create |
 | Per-team run policy | `policy:` in `factory.yaml`; create enforces timeout and budget bounds, and the workflow runs an approval gate |
+| Gate and verification commands | `checks:` in `factory.yaml`, overriding the catalogue defaults; pinned in the snapshot |
 | A runtime image pinned by a team | Yes; `runtime.yaml`, digest-pinned and checked against the platform registry allow-list |
 | Execution compute slot | Yes; `runtime.yaml` `compute.mode`, strict and `ephemeral` only in this slice |
 | Squad and stage routing | Yes; `squad.yaml` maps board columns to leader, agent, verify, human or none stages, optional success/failure destinations, and child-card limits |
@@ -172,7 +173,7 @@ accepted shapes.
 
 | File | Purpose |
 | --- | --- |
-| `factory.yaml` | Defaults (`coding`, `deepseek-flash`), a placeholder `board:` mapping, and a `policy:` with a 900/1200 second timeout window, a $5/$20 budget window, and `approval.required: false` |
+| `factory.yaml` | Defaults (`coding`, `deepseek-flash`), a placeholder `board:` mapping, and a `policy:` with a 900/1200 second timeout window, a $5/$20 budget window, and `approval.required: false`; omits `checks:` and inherits the catalogue's Go gate and verify commands |
 | `squad.yaml` | `Todo` runs the implementation agent and succeeds to `Verify`; `Verify` runs the verifier and succeeds to `Review`; failures land in `Blocked` (explicitly from `Todo`, and through the workspace `failure_column` from `Verify`); a successful `Blocked` retry returns to `Verify`; `Review` is a human gate; `limits.max_attempts: 3` |
 | `members.yaml` | Placeholder stable member ids and GitHub logins, including the `Review` approver |
 | `agents/implementation.yaml` | A `coding` bundle agent with placeholder instructions |
@@ -333,8 +334,9 @@ Rules the loader enforces for an agent:
 ### Workspace settings (`factory.yaml`)
 
 `factory.yaml` sets the defaults an agent inherits when it names nothing, and
-carries the optional `board:` and `policy:` blocks. Every block is optional; a
-file that omits them keeps the behaviour the platform had before they existed.
+carries the optional `board:`, `policy:` and `checks:` blocks. Every block is
+optional; a file that omits them keeps the behaviour the platform had before
+they existed.
 
 ```yaml
 # factory/<workspace>/factory.yaml
@@ -357,6 +359,14 @@ policy:
   approval:
     required: true
     timeout_seconds: 3600        # required when required is true
+
+checks:
+  coding:
+    gate:
+      - npm ci
+      - npm test
+  verify:
+    - npm test
 ```
 
 Rules the loader enforces:
@@ -381,6 +391,51 @@ Rules the loader enforces:
   platform fallback. A supplied value above the workspace max is refused with
   `422`, never clamped, and the effective value is checked against the platform
   ceilings too.
+
+### Gate and verification commands (`checks`)
+
+A workspace may declare the commands its coding agent must pass before pushing
+and the commands an independent verifier runs against the pushed commit:
+
+```yaml
+checks:
+  coding:
+    gate:
+      - npm ci
+      - npm test
+  verify:
+    - npm test
+```
+
+- `checks.coding.gate` is the coding agent's gate. When omitted, a coding
+  bundle's optional catalogue `gate_commands` supplies the default. The shipped
+  Go bundle declares `go build ./...` and `make verify` (with an inline shell
+  step for AgentArch's baked chart archives, scoped to the AgentArch
+  repository); other repositories can override the list here or through their
+  own platform catalogue. A coding workspace with neither a workspace gate nor
+  a catalogue default is refused at publish naming `checks.coding.gate`; the
+  wrapper never invents a gate.
+- `checks.verify` overrides the verify bundle's catalogue `checks` for all
+  verify agents in the workspace. When omitted, verification uses the first
+  verify bundle's `checks`. A verify agent always has a non-empty list.
+- A declared `checks.coding` must carry a non-empty `gate`; a declared
+  `checks.verify` must be non-empty. Every command must be non-blank, at most
+  4,096 characters, and each list holds at most 32 entries. An empty list, a
+  blank command, or an unknown key under `checks` is a publish error naming the
+  field.
+- The resolved lists are pinned in the workspace snapshot with the rest of the
+  resolved agent values, so a later change versions the workspace and cannot
+  alter an in-flight run. The coding agent's effective gate is delivered as
+  `AGENTARCH_GATE_COMMANDS` and the acceptance list as
+  `AGENTARCH_VERIFY_COMMANDS`; the verify runner receives its `checks` as
+  `AGENTARCH_VERIFY_COMMANDS`. Both wrappers refuse a missing required list
+  instead of guessing. Acceptance commands are also rendered as criteria in the
+  coding agent's task file.
+- A catalogue `gate_commands` entry is accepted only on a `kind: coding` bundle
+  and is optional there; `checks` remains required only on `kind: verify` and
+  rejected elsewhere. The verify runner reads workspace overrides through the
+  injected environment, so changing `checks.verify` does not require a new
+  verify image.
 
 The board mapping is pinned into the workflow input at create, so a merge
 during a run cannot move its card to a different column. The platform reads the
@@ -525,8 +580,13 @@ bounded merge-base deepening and parent fallback. It carries `kind: verify`,
 allowed models, a non-empty `checks` list of command lines, positive
 `max_execution_seconds`, and resources requests/limits including
 `limits.ephemeral-storage`. `checks` is required for a `kind: verify` bundle
-and rejected on other kinds, and the platform injects it into the verify pod as
-`AGENTARCH_VERIFY_COMMANDS`; the runner refuses to guess a default command.
+and rejected on other kinds, and `gate_commands` is accepted only on a
+`kind: coding` bundle. The platform injects the effective verify list into the
+verify pod as `AGENTARCH_VERIFY_COMMANDS`; the runner refuses to guess a
+default command. A workspace's `checks.verify` override replaces the bundle
+list for its verify agents, and a coding bundle's `gate_commands` supplies the
+default `checks.coding.gate` (see
+[Gate and verification commands](#gate-and-verification-commands-checks)).
 When the target run recorded a pull request base commit, the adapter also
 injects it as `AGENTARCH_TARGET_BASE_COMMIT` so the review covers the full PR
 diff rather than only the head commit. A workspace adds a verify agent
@@ -1070,6 +1130,8 @@ the version it started with.
 | Skills ConfigMap or MCP credential Secret missing | The create returns 422 naming the missing object before a key is minted. |
 | `runtime.yaml` sets `compute.mode: persistent` or an unknown field | Validation and publish fail, naming the file, field, slice limit or unsupported mode/field; no run can be created from that tree. |
 | Verify stage binds a non-verify agent or verify agent sits on a non-verify stage | Validation and publish fail naming `squad.yaml` and the stage field; no run starts. |
+| Workspace `checks` is empty, blank, oversized, or has an unknown key | Validation and publish fail naming the `checks` field; no snapshot is published. |
+| Coding agent has no gate from `checks.coding.gate` or its bundle's `gate_commands` | Validation and publish fail naming `checks.coding.gate`; the wrapper also refuses to run without its injected gate list. |
 | `on_success`/`on_failure` names a missing, self, non-work failure, or cyclic edge | Validation fails naming the stage field and the column or cycle; the tree publishes nothing. |
 | `members.yaml` repeats an id or login | Validation fails naming the file and field; no snapshot is published. |
 | Pull-request follow-up names a branch outside `agentarch/run-*`, mismatched feedback, or a non-coding agent | The follow-up is refused with `422` (invalid); the card records a skip/stop and posts one marked comment, and no run is queued. |
@@ -1198,7 +1260,8 @@ filesystem.
 
 - **Version.** The digest covers the resolved tree: agents, defaults, the
   platform bundle's image and env, the `board:` mapping, the `policy:` block,
-  the declared MCP servers, and the skill content digests. A catalogue change
+  the resolved `checks` gate and acceptance lists, the declared MCP servers,
+  and the skill content digests. A catalogue change
   that alters an agent's resolved values versions the workspaces that use the
   bundle, even when no team file changed; a change to an allowed model or skill
   no agent uses does not. The digest pins a `secret_key_ref` or MCP credential

@@ -147,9 +147,13 @@ type AgentConfig struct {
 	// MaxExecutionSeconds is the platform-owned cap a coding bundle declares.
 	MaxExecutionSeconds int        `json:"max_execution_seconds,omitempty"`
 	Resources           *Resources `json:"resources,omitempty"`
-	// Checks are the verify bundle's platform-owned commands. They travel to
-	// the verify runner as AGENTARCH_VERIFY_COMMANDS.
+	// Checks are the verify agent's effective commands. A verify run executes
+	// them as AGENTARCH_VERIFY_COMMANDS; a coding run renders them into the
+	// task file as acceptance criteria through the same environment variable.
 	Checks []string `json:"checks,omitempty"`
+	// GateCommands are the coding agent's effective gate commands, injected as
+	// AGENTARCH_GATE_COMMANDS.
+	GateCommands []string `json:"gate_commands,omitempty"`
 	// Lessons are the lessons selected for this run from the pinned snapshot.
 	// They travel to the coding wrapper as the advisory task-file section and
 	// AGENTARCH_LESSONS; they are not part of the public run read.

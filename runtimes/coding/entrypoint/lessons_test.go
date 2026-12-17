@@ -15,14 +15,16 @@ import (
 
 func lessonTestEnv(lessonsJSON string) map[string]string {
 	env := map[string]string{
-		"AGENTARCH_RUN_ID":     "id-1",
-		"AGENTARCH_WORKSPACE":  "agentarch",
-		"AGENTARCH_REPOSITORY": "agentarchdev/agentarch",
-		"AGENTARCH_MODEL":      "deepseek-flash",
-		"OPENAI_BASE_URL":      "http://gateway/v1",
-		"OPENAI_API_KEY":       "key",
-		"GIT_TOKEN":            "token",
-		"AGENTARCH_TASK":       "do the thing",
+		"AGENTARCH_RUN_ID":          "id-1",
+		"AGENTARCH_WORKSPACE":       "agentarch",
+		"AGENTARCH_REPOSITORY":      "agentarchdev/agentarch",
+		"AGENTARCH_MODEL":           "deepseek-flash",
+		"OPENAI_BASE_URL":           "http://gateway/v1",
+		"OPENAI_API_KEY":            "key",
+		"GIT_TOKEN":                 "token",
+		"AGENTARCH_TASK":            "do the thing",
+		"AGENTARCH_GATE_COMMANDS":   `["make verify"]`,
+		"AGENTARCH_VERIFY_COMMANDS": `["make verify"]`,
 	}
 	if lessonsJSON != "" {
 		env["AGENTARCH_LESSONS"] = lessonsJSON
@@ -216,7 +218,7 @@ func TestRunRendersLessonsAndReportsMarkerIDs(t *testing.T) {
 		Text:       "Add the unknown-key test beside the loader change.",
 	}}
 	cfg.HarnessCommand = []string{"sh", "-c", "echo change > lesson.txt"}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 
 	result, err := Run(context.Background(), cfg)
 	if err != nil {

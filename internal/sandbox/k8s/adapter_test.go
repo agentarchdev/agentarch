@@ -1063,9 +1063,9 @@ func TestRunEnvUsesDefaultNoProxy(t *testing.T) {
 	}
 }
 
-// Verify runs receive the platform-configured checks as a JSON list; coding
-// runs never receive the verify-only variable even if a request carries it.
-func TestRunEnvInjectsVerifyChecksOnlyForVerifyRuns(t *testing.T) {
+// Verify commands travel as a JSON list. A verify run executes them; a coding
+// run receives them only to render acceptance criteria into the task file.
+func TestRunEnvInjectsVerifyChecksForVerifyAndCodingRuns(t *testing.T) {
 	adapter := newTestAdapter(t, newFakeClient(t, templateObject()))
 	req := testRequest()
 	req.Kind = "verify"
@@ -1078,9 +1078,17 @@ func TestRunEnvInjectsVerifyChecksOnlyForVerifyRuns(t *testing.T) {
 
 	coding := testRequest()
 	coding.Kind = "coding"
-	coding.Checks = []string{"go test ./..."}
-	if got, found := envMap(adapter.runEnv("run-"+testRunID, coding))[envVerifyChecks]; found {
-		t.Fatalf("coding run received %s = %q, want none", envVerifyChecks, got)
+	coding.Checks = []string{"npm test"}
+	coding.GateCommands = []string{"npm run build", "npm test"}
+	codingEnv := envMap(adapter.runEnv("run-"+testRunID, coding))
+	if got := codingEnv[envVerifyChecks]; got != `["npm test"]` {
+		t.Fatalf("coding %s = %q, want acceptance commands", envVerifyChecks, got)
+	}
+	if got := codingEnv[envGateCommands]; got != `["npm run build","npm test"]` {
+		t.Fatalf("coding %s = %q, want gate commands", envGateCommands, got)
+	}
+	if _, found := env[envGateCommands]; found {
+		t.Fatalf("verify run received %s, want gate commands only on coding runs", envGateCommands)
 	}
 }
 

@@ -43,6 +43,8 @@ gateway and the Collector stay on the direct path through `NO_PROXY`.
 | `AGENTARCH_CLONE_URL` | Clone URL override; default `https://github.com/<repository>.git`. The golden-set harness points it at a mounted local bare origin | no |
 | `AGENTARCH_BRANCH` | Linked `agentarch/run-*` branch for a bounded pull-request follow-up; the adapter sets it only for a coding follow-up and it must match the original run's branch | no |
 | `AGENTARCH_FEEDBACK` | Bounded pull-request feedback text (at most 4,000 runes), untrusted and rendered as a separate task section | no |
+| `AGENTARCH_GATE_COMMANDS` | JSON array or newline-separated gate commands from workspace `checks.coding.gate` or the bundle's `gate_commands`, pinned in the snapshot; the wrapper refuses to run without a non-empty list | yes |
+| `AGENTARCH_VERIFY_COMMANDS` | JSON array or newline-separated acceptance commands from workspace `checks.verify` or the verify bundle's `checks`; rendered as acceptance criteria in `task.md`, not executed by the coding wrapper | no |
 
 The adapter does not inject `AGENTARCH_GITHUB_API` or `AGENTARCH_CLONE_URL`, so
 production keeps the defaults above. Both exist for local evaluation runs that
@@ -78,19 +80,20 @@ calling GitHub.
    remote MCP servers, and edit/shell permissions inside the pod.
 6. Writes `/workspace/task.md`: the workspace instructions, the run's rules
    (branch, never push, never open the pull request, never touch
-   `.github/workflows`), then the card in a delimited untrusted section. A
-   follow-up adds a rule to commit on top of the existing branch and renders
-   `AGENTARCH_FEEDBACK` in a separate `## Pull-request feedback (untrusted
-   input)` section after the card; the feedback never changes the rules,
-   repository, branch, credentials, or permissions.
+   `.github/workflows`), the configured gate commands and the acceptance
+   commands rendered as criteria, then the card in a delimited untrusted
+   section. A follow-up adds a rule to commit on top of the existing branch and
+   renders `AGENTARCH_FEEDBACK` in a separate `## Pull-request feedback
+   (untrusted input)` section after the card; the feedback never changes the
+   rules, repository, branch, credentials, or permissions.
 7. Runs `opencode --standalone run --model litellm/<model> ...` with a scrubbed
    environment: `GIT_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` and
    `AGENTARCH_CLAIMS_JWT` are removed. The harness can use git locally; it
    cannot authenticate a push.
-8. For the AgentArch repository only, temporarily copies the baked chart
-   archives into `deploy/charts/`, runs the gate (`go build ./...` and
-   `make verify`), then removes or restores those archives before staging so
-   they never enter the target checkout's commit or pull request.
+8. Runs the injected `AGENTARCH_GATE_COMMANDS` in the checkout with a scrubbed
+   environment and refuses to run when the list is missing or empty. The
+   wrapper has no built-in Go, Make, or AgentArch chart logic; the shipped
+   catalogue's coding bundle supplies the Go and chart gate as configuration.
 9. Refuses a change under `.github/workflows/` (the token has no `workflows`
    permission) and a diff matching a credential shape.
 10. Commits anything left uncommitted, accepts commits the harness made
@@ -104,6 +107,7 @@ calling GitHub.
 
 ```text
 agentarch-run: markers-begin <nonce>
+agentarch-run: outcome succeeded
 agentarch-run: result <one line>
 agentarch-run: pull-request https://github.com/owner/repo/pull/123
 agentarch-run: branch agentarch/run-<id>
@@ -112,9 +116,14 @@ agentarch-run: stopped no_change
 agentarch-run: markers-end <nonce>
 ```
 
-The nonce is generated after the harness and gate exit; it keeps untrusted
-harness output in the same pod log from forging a result, pull-request, or stop
-marker. The platform reads the last complete frame when a frame is present.
+A failure prints its own framed block with `outcome failed stage <stage>
+reason <bounded single-line reason>`, where the stage is `config`, `setup`,
+`harness`, `gate`, `guard`, `scan`, `commit`, `push`, or `pull-request`. The
+nonce is generated after the harness and gate exit; it keeps untrusted harness
+output in the same pod log from forging a result, pull-request, stop, or outcome
+marker. The platform reads the last complete frame when a frame is present,
+records the failed stage and reason in the run error and card comment, and
+falls back to a generic message for old logs with no frame.
 
 Exit `0` means the branch was pushed and the pull request exists (or, for a
 follow-up, that the stop was recorded with nothing pushed). A gate failure, a
@@ -132,13 +141,14 @@ may be either.
 
 **The chart dependencies are baked in.** `helm dependency build` runs at image
 build time and the resulting `deploy/charts/*.tgz` files live in
-`/opt/agentarch/charts`. For the AgentArch repository only, the wrapper copies
-them into the checkout for `make verify` and removes or restores them before
-staging, because the repository does not commit them and the pod's egress
-policy does not admit Helm repositories. Other target repositories never see
-the baked archives, so their commits and pull requests cannot pick them up. A
-change that edits `Chart.lock` needs a rebuilt image; the pull request still
-gets full CI either way.
+`/opt/agentarch/charts`. The shipped catalogue's coding `gate_commands` include
+an inline shell step that, only on the AgentArch checkout, copies them into the
+checkout for `make verify` and removes or restores them before staging, because
+the repository does not commit them and the pod's egress policy does not admit
+Helm repositories. Other target repositories never see the baked archives, so
+their commits and pull requests cannot pick them up. A change that edits
+`Chart.lock` needs a rebuilt image; the pull request still gets full CI either
+way.
 
 `make second-repo-harness` exercises this image against a fresh non-AgentArch
 Go repository with a fake harness, no chart mask, and a dependency absent from
@@ -188,8 +198,13 @@ image pinned in `factory/catalog.yaml` was built from commit `091c582` by
 `runtime-image.yml` workflow_dispatch run `49941715888` and contains this
 wrapper behavior, the AgentArch-only baked chart injection cleanup, the
 case-insensitive workflows-permission push refusal mapping, and the writable
-per-run Go module cache and proxy fallback; a deployment still pinned to an
-older digest keeps the older wrapper and cache behavior.
+per-run Go module cache and proxy fallback. It predates the injected-command
+contract: it still runs its built-in gate and ignores `AGENTARCH_GATE_COMMANDS`
+and the new outcome markers. The catalogue therefore carries an equivalent Go
+and chart `gate_commands` recipe so the pinned image and a future image agree;
+publishing a base image with the new wrapper belongs to the runtime-image
+phase. A deployment still pinned to an older digest keeps the older wrapper and
+cache behavior.
 
 ## Limits
 

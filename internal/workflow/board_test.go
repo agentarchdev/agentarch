@@ -474,7 +474,7 @@ func TestHandoffRequestCarriesDeterministicOccurredAt(t *testing.T) {
 	in := testInput()
 	at := time.Date(2026, 12, 13, 15, 10, 0, 0, time.UTC)
 	run := runs.Run{ID: testRunID, Status: runs.StatusSucceeded, CreatedAt: at.Add(-time.Minute), UpdatedAt: at}
-	req := handoffRequest(in, run)
+	req := handoffRequest(in, run, nil)
 	if !req.OccurredAt.Equal(at) {
 		t.Fatalf("HandoffRequest.OccurredAt = %s, want %s", req.OccurredAt, at)
 	}

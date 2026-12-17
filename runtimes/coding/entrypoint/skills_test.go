@@ -157,17 +157,18 @@ func TestRenderHarnessConfigRefusesUnmaterializedSkills(t *testing.T) {
 
 func TestConfigSplitsAndDeduplicatesSkillNames(t *testing.T) {
 	env := map[string]string{
-		"AGENTARCH_RUN_ID":     "id-1",
-		"AGENTARCH_WORKSPACE":  "agentarch",
-		"AGENTARCH_REPOSITORY": "agentarchdev/agentarch",
-		"AGENTARCH_MODEL":      "deepseek-flash",
-		"AGENTARCH_CARD_TITLE": "a card",
-		"AGENTARCH_TASK":       "do the work",
-		"OPENAI_BASE_URL":      "http://gateway/v1",
-		"OPENAI_API_KEY":       "sk-test",
-		"GIT_TOKEN":            "ghs-test",
-		"AGENTARCH_SKILLS":     " verify-platform-change, go-testing ,verify-platform-change,",
-		"AGENTARCH_SKILLS_DIR": "/skills",
+		"AGENTARCH_RUN_ID":        "id-1",
+		"AGENTARCH_WORKSPACE":     "agentarch",
+		"AGENTARCH_REPOSITORY":    "agentarchdev/agentarch",
+		"AGENTARCH_MODEL":         "deepseek-flash",
+		"AGENTARCH_CARD_TITLE":    "a card",
+		"AGENTARCH_TASK":          "do the work",
+		"OPENAI_BASE_URL":         "http://gateway/v1",
+		"OPENAI_API_KEY":          "sk-test",
+		"GIT_TOKEN":               "ghs-test",
+		"AGENTARCH_SKILLS":        " verify-platform-change, go-testing ,verify-platform-change,",
+		"AGENTARCH_SKILLS_DIR":    "/skills",
+		"AGENTARCH_GATE_COMMANDS": `["true"]`,
 	}
 	cfg, err := ConfigFromEnv(func(name string) string { return env[name] }, nil)
 	if err != nil {

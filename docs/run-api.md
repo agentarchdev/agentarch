@@ -846,9 +846,14 @@ the linked branch head, keeps the workflow/diff guards and token permissions,
 commits on top without rewriting history, fast-forward pushes the same branch,
 and reuses the open pull request instead of creating one. Feedback cannot select
 a repository, branch, token, or permission. The wrapper frames its result,
-pull-request, branch, commit, and stop markers with a fresh random nonce
-generated after the harness exits; the parser reads only the last complete
-frame when a frame exists. Migration `0003_pr_link_identity.sql` adds
+pull-request, branch, commit, stop, and outcome markers with a fresh random
+nonce generated after the harness exits; the parser reads only the last
+complete frame when a frame exists. The framed `outcome` marker names
+`succeeded` or `failed stage <config|setup|harness|gate|guard|scan|commit|push|pull-request> reason <bounded reason>`;
+the workflow copies a failed outcome into the run error and the card handoff
+comment, while logs without a valid marker keep the generic pod failure. The
+verify wrapper emits the same framed outcome marker with stage `config`,
+`setup`, or `verify`. Migration `0003_pr_link_identity.sql` adds
 `branch` and `original_run_id` to `claim_pull_requests` and backfills existing
 links from their linked run (`original_run_id = run_id`,
 `branch = 'agentarch/run-' || run_id`) so pre-upgrade links keep resolving; the

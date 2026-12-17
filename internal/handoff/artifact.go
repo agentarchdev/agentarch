@@ -50,6 +50,15 @@ const (
 	// stoppedPrefix is a follow-up's no-change stop marker. It means the
 	// branch and open pull request were left unchanged.
 	stoppedPrefix = "agentarch-run: stopped "
+	// outcomePrefix is the wrappers' structured result marker. Success is
+	// `outcome succeeded`; failure is
+	// `outcome failed stage <stage> reason <bounded reason>`.
+	outcomePrefix = "agentarch-run: outcome "
+	// maxOutcomeReasonRunes bounds a failure reason parsed from the marker.
+	maxOutcomeReasonRunes = 400
+	maxOutcomeStageLength = 64
+	outcomeSucceeded      = "succeeded"
+	outcomeFailed         = "failed"
 	// Verification markers from the read-only verify runner.
 	verificationPassPrefix     = "agentarch-run: verification-pass"
 	verificationFailPrefix     = "agentarch-run: verification-fail"
@@ -105,12 +114,36 @@ type Artifact struct {
 	Stopped string
 	// Verification is the verifier runner's pass/fail result and findings.
 	Verification *Verification
+	// Outcome is the wrapper's structured success/failure outcome. Nil for
+	// shell runs and older wrapper images that predate outcome markers.
+	Outcome *RunOutcome
 }
 
 // Verification is the structured result a verify run emitted.
 type Verification struct {
 	Result   string          `json:"result"`
 	Findings json.RawMessage `json:"findings,omitempty"`
+}
+
+// RunOutcome is the structured completion outcome a wrapper emitted. Result
+// is "succeeded" or "failed"; a failure names the stage and a bounded reason
+// so a gate failure is distinguishable from a harness crash, guard refusal,
+// scan hit, or push rejection.
+type RunOutcome struct {
+	Result string `json:"result"`
+	Stage  string `json:"stage,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ErrorMessage formats a failure outcome for the run error field and logs.
+func (o *RunOutcome) ErrorMessage() string {
+	if o == nil || o.Result != outcomeFailed {
+		return ""
+	}
+	if o.Stage == "" {
+		return "run failed: " + o.Reason
+	}
+	return fmt.Sprintf("run failed at stage %s: %s", o.Stage, o.Reason)
 }
 
 // BuildArtifact extracts the final answer and the trace id from one pod log.
@@ -158,7 +191,8 @@ func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Art
 	artifact.Stopped = lastMarker(markerLog, stoppedPrefix)
 	artifact.HeadCommit = lastMarker(markerLog, headCommitPrefix)
 	artifact.BaseCommit = lastMarker(markerLog, baseCommitPrefix)
-	artifact.Verification = verificationFromLog(head, tail)
+	artifact.Verification = verificationFromLog(markerLog)
+	artifact.Outcome = outcomeFromLog(markerLog)
 	if strings.TrimSpace(tail) == "" {
 		artifact.Absent = "the run pod's log is empty"
 		return artifact
@@ -240,23 +274,19 @@ func pullRequestFromLog(head, tail string) *PullRequest {
 	return pull
 }
 
-// verificationFromLog reads the last pass/fail marker and bounded findings.
-func verificationFromLog(head, tail string) *Verification {
+// verificationFromLog reads the last pass/fail marker and bounded findings
+// from the trusted marker scope.
+func verificationFromLog(log string) *Verification {
 	result := ""
-	for _, candidate := range []string{head, tail} {
-		for _, line := range strings.Split(candidate, "\n") {
-			line = strings.TrimSpace(line)
-			if line == verificationPassPrefix {
-				result = "pass"
-			} else if line == verificationFailPrefix {
-				result = "fail"
-			}
+	for _, line := range strings.Split(log, "\n") {
+		line = strings.TrimSpace(line)
+		if line == verificationPassPrefix {
+			result = "pass"
+		} else if line == verificationFailPrefix {
+			result = "fail"
 		}
 	}
-	findingsValue := lastMarker(tail, verificationFindingsPrefix)
-	if findingsValue == "" {
-		findingsValue = lastMarker(head, verificationFindingsPrefix)
-	}
+	findingsValue := lastMarker(log, verificationFindingsPrefix)
 	var findings json.RawMessage
 	if findingsValue != "" && len(findingsValue) <= maxVerificationFindings && json.Valid([]byte(findingsValue)) {
 		findings = json.RawMessage(findingsValue)
@@ -265,6 +295,56 @@ func verificationFromLog(head, tail string) *Verification {
 		return nil
 	}
 	return &Verification{Result: result, Findings: findings}
+}
+
+// outcomeFromLog reads the last valid outcome marker from the trusted marker
+// scope. Malformed or overlong stage/reason values are ignored rather than
+// passed through as text.
+func outcomeFromLog(log string) *RunOutcome {
+	value := lastMarker(log, outcomePrefix)
+	if value == "" {
+		return nil
+	}
+	if value == outcomeSucceeded {
+		return &RunOutcome{Result: outcomeSucceeded}
+	}
+	rest, ok := strings.CutPrefix(value, outcomeFailed+" stage ")
+	if !ok {
+		return nil
+	}
+	stage, reason, ok := strings.Cut(rest, " reason ")
+	if !ok {
+		return nil
+	}
+	stage = strings.TrimSpace(stage)
+	if !validOutcomeStage(stage) {
+		return nil
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil
+	}
+	if utf8.RuneCountInString(reason) > maxOutcomeReasonRunes {
+		runes := []rune(reason)
+		reason = string(runes[:maxOutcomeReasonRunes-3]) + "..."
+	}
+	return &RunOutcome{Result: outcomeFailed, Stage: stage, Reason: reason}
+}
+
+// validOutcomeStage accepts a short lowercase stage token.
+func validOutcomeStage(stage string) bool {
+	if stage == "" || len(stage) > maxOutcomeStageLength {
+		return false
+	}
+	for i, r := range stage {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case i > 0 && (r >= '0' && r <= '9' || r == '-'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // lessonsFromLog reads the last lessons marker and splits its comma-separated

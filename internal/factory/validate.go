@@ -106,6 +106,17 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 			"must be at most %d bytes, got %d", MaxInstructionsBytes, len(raw.Instructions)))
 	}
 
+	kind := bundleKind(bundle)
+	gateCommands := append([]string(nil), bundle.GateCommands...)
+	checks := append([]string(nil), bundle.Checks...)
+	if settings.Checks != nil {
+		if kind == KindCoding && settings.Checks.Coding != nil && settings.Checks.Coding.Gate != nil {
+			gateCommands = append([]string(nil), settings.Checks.Coding.Gate...)
+		}
+		if kind == KindVerify && settings.Checks.Verify != nil {
+			checks = append([]string(nil), settings.Checks.Verify...)
+		}
+	}
 	return Agent{
 		Name:                raw.Agent,
 		Runtime:             runtime,
@@ -114,9 +125,11 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 		Model:               model,
 		Skills:              raw.Skills,
 		Instructions:        raw.Instructions,
-		Kind:                bundleKind(bundle),
+		Kind:                kind,
 		MaxExecutionSeconds: bundle.MaxExecutionSeconds,
 		Resources:           bundle.Resources,
+		GateCommands:        gateCommands,
+		Checks:              checks,
 		Bundle:              bundle,
 	}, errs
 }
@@ -150,6 +163,29 @@ func validateSettings(file string, settings Settings, catalog Catalog, opts Load
 	}
 	errs = append(errs, validateBoard(file, settings.Board)...)
 	errs = append(errs, validatePolicy(file, settings.Policy, opts.maxTimeoutSeconds(), opts.maxBudgetUSD())...)
+	errs = append(errs, validateWorkspaceChecks(file, settings.Checks)...)
+	return errs
+}
+
+// validateWorkspaceChecks checks the explicit command overrides in
+// factory.yaml. A list that is present must be non-empty, bounded, and have no
+// blank command; an omitted list inherits the bundle default.
+func validateWorkspaceChecks(file string, checks *WorkspaceChecks) []error {
+	if checks == nil {
+		return nil
+	}
+	var errs []error
+	if checks.Coding != nil {
+		if checks.Coding.Gate == nil {
+			errs = append(errs, fieldError(file, "checks.coding.gate",
+				"is required when checks.coding is declared"))
+		} else {
+			errs = append(errs, validateCommandList(file, "checks.coding.gate", checks.Coding.Gate, true)...)
+		}
+	}
+	if checks.Verify != nil {
+		errs = append(errs, validateCommandList(file, "checks.verify", checks.Verify, true)...)
+	}
 	return errs
 }
 

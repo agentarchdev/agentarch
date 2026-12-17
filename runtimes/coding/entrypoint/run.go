@@ -42,9 +42,46 @@ var gitCredentialPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),
 }
 
+// Failure stages named by the wrapper's framed outcome marker. The first five
+// distinguish the common causes; setup, commit and pull-request cover the
+// remaining steps so every error path carries a stage.
+const (
+	StageSetup       = "setup"
+	StageHarness     = "harness"
+	StageGate        = "gate"
+	StageGuard       = "guard"
+	StageScan        = "scan"
+	StagePush        = "push"
+	StageCommit      = "commit"
+	StagePullRequest = "pull-request"
+	StageConfig      = "config"
+)
+
+// StageError attaches the failing stage to a wrapper error. Error returns the
+// underlying message unchanged so existing logs and tests keep the step's
+// wording; the main package reads the stage for the framed outcome marker.
+type StageError struct {
+	Stage string
+	Err   error
+}
+
+func (e *StageError) Error() string { return e.Err.Error() }
+func (e *StageError) Unwrap() error { return e.Err }
+
+func atStage(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *StageError
+	if errors.As(err, &existing) {
+		return err
+	}
+	return &StageError{Stage: stage, Err: err}
+}
+
 // Run performs one coding run. It returns after the branch is pushed and the
-// draft pull request exists; every other outcome is an error with the step
-// named.
+// draft pull request exists; every other outcome is a staged error with the
+// step named.
 func Run(ctx context.Context, cfg Config) (Result, error) {
 	if cfg.HTTP == nil {
 		cfg.HTTP = http.DefaultClient
@@ -57,54 +94,54 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	}
 
 	if err := writeGitIdentity(cfg); err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageSetup, err)
 	}
 	baseCommit, err := cloneRepo(ctx, cfg)
 	if err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageSetup, err)
 	}
 	if err := createBranch(ctx, cfg); err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageSetup, err)
 	}
 	followUp := cfg.FollowUp()
 	skillsRoot, err := MaterializeSkills(cfg)
 	if err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageSetup, err)
 	}
 	cfg.SkillsRoot = skillsRoot
 	configPath, err := renderHarnessConfigFile(cfg)
 	if err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageSetup, err)
 	}
 	taskPath, err := writeTaskFile(cfg)
 	if err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageSetup, err)
 	}
 
 	if err := runHarness(ctx, cfg, configPath, taskPath); err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageHarness, err)
 	}
 	if err := runGate(ctx, cfg); err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageGate, err)
 	}
 	if err := stageChanges(ctx, cfg); err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageGuard, err)
 	}
 	if err := guardWorkflowFiles(ctx, cfg, baseCommit); err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageGuard, err)
 	}
 	if err := scanDiff(ctx, cfg, baseCommit); err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageScan, err)
 	}
 
 	if _, err := commitChanges(ctx, cfg); err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageCommit, err)
 	}
 	// A harness may commit on its own; the branch, not the index, is what
 	// matters.
 	ahead, err := branchAhead(ctx, cfg, baseCommit)
 	if err != nil {
-		return Result{}, err
+		return Result{}, atStage(StageCommit, err)
 	}
 	if !ahead {
 		if followUp {
@@ -117,24 +154,24 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 				Stopped:    "no_change",
 			}, nil
 		}
-		return Result{}, errors.New("the run produced no changes; no pull request was opened")
+		return Result{}, atStage(StageHarness, errors.New("the run produced no changes; no pull request was opened"))
 	}
 	if followUp {
 		if err := ensureDescendant(ctx, cfg, baseCommit); err != nil {
-			return Result{}, err
+			return Result{}, atStage(StageGuard, err)
 		}
 	}
 
 	if err := pushBranch(ctx, cfg); err != nil {
-		return Result{}, err
+		return Result{}, atStage(StagePush, err)
 	}
 	headCommit, err := currentHead(ctx, cfg)
 	if err != nil {
-		return Result{}, err
+		return Result{}, atStage(StagePush, err)
 	}
 	pull, err := openPullRequest(ctx, cfg, baseCommit)
 	if err != nil {
-		return Result{}, err
+		return Result{}, atStage(StagePullRequest, err)
 	}
 	return Result{
 		Summary:        resultSummary(cfg),
@@ -263,7 +300,21 @@ func writeTaskFile(cfg Config) (string, error) {
 	fmt.Fprintf(&b, "- Work only in the checkout in this directory, on branch `%s`.\n", cfg.BranchName())
 	b.WriteString("- Never push, never run `git push`, and never open a pull request. The wrapper does both after its gate.\n")
 	b.WriteString("- Never push to `main`, never create a tag, and never edit `.github/workflows`; the run token cannot.\n")
-	b.WriteString("- Run `make verify` locally when you can; the wrapper runs the same gate and will report a failure.\n")
+	if len(cfg.GateCommands) > 0 {
+		b.WriteString("- Your change is accepted only when these gate commands pass in the checkout (the wrapper runs them after you stop, without repository credentials):\n\n")
+		for _, command := range cfg.GateCommands {
+			b.WriteString("      " + strings.ReplaceAll(command, "\n", "\n      ") + "\n")
+		}
+		b.WriteString("\n")
+	}
+	if len(cfg.VerifyCommands) > 0 {
+		b.WriteString("- Independent verification runs these acceptance commands against the pushed commit; self-report is never trusted:\n\n")
+		for _, command := range cfg.VerifyCommands {
+			b.WriteString("      " + strings.ReplaceAll(command, "\n", "\n      ") + "\n")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("- Run the gate and acceptance commands locally when you can; the wrapper reports a failure rather than accepting a claim.\n")
 	b.WriteString("- Commit with a short imperative subject. The wrapper commits anything you leave uncommitted.\n")
 	b.WriteString("- Do not commit anything under `ledger/`, `.agents/`, or `.factory/`.\n")
 	if cfg.FollowUp() {
@@ -509,23 +560,12 @@ func harnessEnv(cfg Config, configPath string) []string {
 	return env
 }
 
-// runGate runs the CI-equivalent checks in the checkout. For the AgentArch
-// repository only, it temporarily copies the baked chart archives into
-// deploy/charts because that repository does not commit them and the pod has
-// no Helm repository access. The copies are removed or restored before the
-// gate returns, so a target checkout and its commit never contain injected
-// chart artifacts.
-func runGate(ctx context.Context, cfg Config) (retErr error) {
-	if cfg.BakedCharts != "" && isAgentArchRepository(cfg.Repository) {
-		cleanup, err := injectBakedCharts(cfg)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if err := cleanup(); err != nil && retErr == nil {
-				retErr = err
-			}
-		}()
+// runGate runs the injected gate commands with sh -c in the checkout. The
+// wrapper has no language, repository, or chart knowledge: any preparation a
+// specific repository needs belongs in its configured command list.
+func runGate(ctx context.Context, cfg Config) error {
+	if len(cfg.GateCommands) == 0 {
+		return errors.New("no gate commands are configured")
 	}
 	for _, command := range cfg.GateCommands {
 		if strings.TrimSpace(command) == "" {
@@ -541,131 +581,6 @@ func runGate(ctx context.Context, cfg Config) (retErr error) {
 		}
 	}
 	return nil
-}
-
-// isAgentArchRepository reports whether the target is the platform's own
-// repository, the only checkout whose offline gate needs the baked charts.
-func isAgentArchRepository(repository string) bool {
-	return strings.EqualFold(strings.TrimSpace(repository), "agentarchdev/agentarch")
-}
-
-type bakedChartBackup struct {
-	path    string
-	existed bool
-	data    []byte
-	mode    os.FileMode
-}
-
-type bakedChartCleanup struct {
-	backups       []bakedChartBackup
-	chartsDir     string
-	deployDir     string
-	chartsExisted bool
-	deployExisted bool
-}
-
-func dirExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
-}
-
-// injectBakedCharts copies the baked .tgz files into a temporary checkout
-// location and returns a cleanup that removes the copies or restores any
-// pre-existing files byte for byte.
-func injectBakedCharts(cfg Config) (func() error, error) {
-	noop := func() error { return nil }
-	entries, err := os.ReadDir(cfg.BakedCharts)
-	if err != nil {
-		return noop, nil
-	}
-	var names []string
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tgz") {
-			continue
-		}
-		names = append(names, entry.Name())
-	}
-	if len(names) == 0 {
-		return noop, nil
-	}
-	chartsDir := filepath.Join(cfg.RepoDir, "deploy", "charts")
-	deployDir := filepath.Join(cfg.RepoDir, "deploy")
-	cleanup := &bakedChartCleanup{
-		chartsDir:     chartsDir,
-		deployDir:     deployDir,
-		chartsExisted: dirExists(chartsDir),
-		deployExisted: dirExists(deployDir),
-	}
-	if err := os.MkdirAll(chartsDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create chart dir: %w", err)
-	}
-	for _, name := range names {
-		destination := filepath.Join(chartsDir, name)
-		backup := bakedChartBackup{path: destination}
-		if info, statErr := os.Stat(destination); statErr == nil {
-			backup.existed = true
-			backup.mode = info.Mode().Perm()
-			data, readErr := os.ReadFile(destination)
-			if readErr != nil {
-				_ = cleanup.restore()
-				return nil, fmt.Errorf("backup chart %s: %w", name, readErr)
-			}
-			backup.data = data
-		} else if !os.IsNotExist(statErr) {
-			_ = cleanup.restore()
-			return nil, fmt.Errorf("inspect chart %s: %w", name, statErr)
-		}
-		cleanup.backups = append(cleanup.backups, backup)
-		source := filepath.Join(cfg.BakedCharts, name)
-		if err := copyFile(source, destination); err != nil {
-			_ = cleanup.restore()
-			return nil, fmt.Errorf("copy chart %s: %w", name, err)
-		}
-	}
-	return cleanup.restore, nil
-}
-
-func (c *bakedChartCleanup) restore() error {
-	var errs []error
-	for _, backup := range c.backups {
-		if backup.existed {
-			if err := os.WriteFile(backup.path, backup.data, backup.mode); err != nil {
-				errs = append(errs, fmt.Errorf("restore chart %s: %w", filepath.Base(backup.path), err))
-				continue
-			}
-			if err := os.Chmod(backup.path, backup.mode); err != nil {
-				errs = append(errs, fmt.Errorf("restore chart %s mode: %w", filepath.Base(backup.path), err))
-			}
-			continue
-		}
-		if err := os.Remove(backup.path); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, fmt.Errorf("remove injected chart %s: %w", filepath.Base(backup.path), err))
-		}
-	}
-	if !c.chartsExisted {
-		_ = os.Remove(c.chartsDir)
-	}
-	if !c.deployExisted {
-		_ = os.Remove(c.deployDir)
-	}
-	return errors.Join(errs...)
-}
-
-func copyFile(source, destination string) error {
-	in, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.Create(destination)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	return out.Close()
 }
 
 // stageChanges stages everything so untracked files count as a change.
@@ -924,7 +839,7 @@ func pullRequestBody(cfg Config, baseCommit string) string {
 		fmt.Fprintf(&b, "- Config version: `%s`\n", version)
 	}
 	fmt.Fprintf(&b, "- Base commit: `%s`\n\n", baseCommit)
-	b.WriteString("Opened as a draft by the AgentArch coding harness. The harness never pushes to `main`; a person reviews and merges. The run's gate (`make verify`) passed before the push.\n")
+	b.WriteString("Opened as a draft by the AgentArch coding harness. The harness never pushes to `main`; a person reviews and merges. The run's configured gate passed before the push.\n")
 	return b.String()
 }
 

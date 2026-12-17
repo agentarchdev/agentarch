@@ -69,6 +69,10 @@ func validateCatalog(file string, catalog Catalog) []error {
 				errs = append(errs, fieldError(file, field+".checks",
 					"is only valid for a verify bundle"))
 			}
+			if len(bundle.GateCommands) > 0 {
+				errs = append(errs, fieldError(file, field+".gate_commands",
+					"is only valid for a coding bundle"))
+			}
 		case KindCoding:
 			errs = append(errs, validateCodingBundle(file, field, bundle)...)
 			if len(bundle.Checks) > 0 {
@@ -77,6 +81,10 @@ func validateCatalog(file string, catalog Catalog) []error {
 			}
 		case KindVerify:
 			errs = append(errs, validateVerifyBundle(file, field, bundle)...)
+			if len(bundle.GateCommands) > 0 {
+				errs = append(errs, fieldError(file, field+".gate_commands",
+					"is only valid for a coding bundle"))
+			}
 		default:
 			errs = append(errs, fieldError(file, field+".kind",
 				"unknown kind %q: want %q, %q or %q", bundle.Kind, KindShell, KindCoding, KindVerify))
@@ -142,31 +150,43 @@ func validateCatalog(file string, catalog Catalog) []error {
 }
 
 // validateCodingBundle checks the bounds a coding bundle must carry. The image
-// is already digest-pinned by the catalogue check above; this adds the cap and
-// the resource profile a harness needs.
+// is already digest-pinned by the catalogue check above; this adds the cap,
+// the resource profile a harness needs, and the optional default gate list.
 func validateCodingBundle(file, field string, bundle Bundle) []error {
-	return validateHarnessBundle(file, field, "coding", bundle)
+	errs := validateHarnessBundle(file, field, "coding", bundle)
+	errs = append(errs, validateCommandList(file, field+".gate_commands", bundle.GateCommands, false)...)
+	return errs
 }
 
 func validateVerifyBundle(file, field string, bundle Bundle) []error {
 	errs := validateHarnessBundle(file, field, "verify", bundle)
-	if len(bundle.Checks) == 0 {
-		return append(errs, fieldError(file, field+".checks",
-			"at least one check is required for a verify bundle"))
+	errs = append(errs, validateCommandList(file, field+".checks", bundle.Checks, true)...)
+	return errs
+}
+
+// validateCommandList checks one ordered command list. When required is true
+// an empty list is an error; otherwise an empty list means "no default".
+func validateCommandList(file, field string, commands []string, required bool) []error {
+	var errs []error
+	if len(commands) == 0 {
+		if required {
+			errs = append(errs, fieldError(file, field, "at least one command is required"))
+		}
+		return errs
 	}
-	if len(bundle.Checks) > MaxVerifyChecks {
-		errs = append(errs, fieldError(file, field+".checks",
-			"must have at most %d checks, got %d", MaxVerifyChecks, len(bundle.Checks)))
+	if len(commands) > MaxChecks {
+		errs = append(errs, fieldError(file, field,
+			"must have at most %d commands, got %d", MaxChecks, len(commands)))
 	}
-	for i, check := range bundle.Checks {
-		checkField := fmt.Sprintf("%s.checks[%d]", field, i)
-		if strings.TrimSpace(check) == "" {
-			errs = append(errs, fieldError(file, checkField, "must not be empty"))
+	for i, command := range commands {
+		commandField := fmt.Sprintf("%s[%d]", field, i)
+		if strings.TrimSpace(command) == "" {
+			errs = append(errs, fieldError(file, commandField, "must not be empty"))
 			continue
 		}
-		if len(check) > MaxVerifyCheckLength {
-			errs = append(errs, fieldError(file, checkField,
-				"must be at most %d bytes, got %d", MaxVerifyCheckLength, len(check)))
+		if len(command) > MaxCheckLength {
+			errs = append(errs, fieldError(file, commandField,
+				"must be at most %d bytes, got %d", MaxCheckLength, len(command)))
 		}
 	}
 	return errs

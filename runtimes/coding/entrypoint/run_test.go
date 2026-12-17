@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,14 +18,15 @@ import (
 
 func TestConfigFromEnvNamesTheMissingVariable(t *testing.T) {
 	env := map[string]string{
-		"AGENTARCH_RUN_ID":     "id-1",
-		"AGENTARCH_WORKSPACE":  "agentarch",
-		"AGENTARCH_REPOSITORY": "agentarchdev/agentarch",
-		"AGENTARCH_MODEL":      "deepseek-flash",
-		"OPENAI_BASE_URL":      "http://gateway/v1",
-		"OPENAI_API_KEY":       "key",
-		"GIT_TOKEN":            "token",
-		"AGENTARCH_TASK":       "do the thing",
+		"AGENTARCH_RUN_ID":        "id-1",
+		"AGENTARCH_WORKSPACE":     "agentarch",
+		"AGENTARCH_REPOSITORY":    "agentarchdev/agentarch",
+		"AGENTARCH_MODEL":         "deepseek-flash",
+		"OPENAI_BASE_URL":         "http://gateway/v1",
+		"OPENAI_API_KEY":          "key",
+		"GIT_TOKEN":               "token",
+		"AGENTARCH_TASK":          "do the thing",
+		"AGENTARCH_GATE_COMMANDS": `["go test ./..."]`,
 	}
 	get := func(name string) string { return env[name] }
 	if _, err := ConfigFromEnv(get, io.Discard); err != nil {
@@ -34,6 +36,36 @@ func TestConfigFromEnvNamesTheMissingVariable(t *testing.T) {
 	_, err := ConfigFromEnv(get, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "AGENTARCH_TASK") {
 		t.Fatalf("missing card body = %v, want the variable named", err)
+	}
+}
+
+func TestConfigFromEnvRequiresInjectedGateCommands(t *testing.T) {
+	env := lessonTestEnv("")
+	delete(env, "AGENTARCH_GATE_COMMANDS")
+	_, err := ConfigFromEnv(func(name string) string { return env[name] }, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "AGENTARCH_GATE_COMMANDS") {
+		t.Fatalf("missing gate commands error = %v, want AGENTARCH_GATE_COMMANDS named", err)
+	}
+	env["AGENTARCH_GATE_COMMANDS"] = "[]"
+	_, err = ConfigFromEnv(func(name string) string { return env[name] }, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "AGENTARCH_GATE_COMMANDS") {
+		t.Fatalf("empty gate commands error = %v, want refusal", err)
+	}
+}
+
+func TestConfigFromEnvReadsGateAndAcceptanceCommands(t *testing.T) {
+	env := lessonTestEnv("")
+	env["AGENTARCH_GATE_COMMANDS"] = `["npm ci","npm test"]`
+	env["AGENTARCH_VERIFY_COMMANDS"] = "npm test\nnpm run lint"
+	cfg, err := ConfigFromEnv(func(name string) string { return env[name] }, io.Discard)
+	if err != nil {
+		t.Fatalf("ConfigFromEnv() error: %v", err)
+	}
+	if len(cfg.GateCommands) != 2 || cfg.GateCommands[0] != "npm ci" || cfg.GateCommands[1] != "npm test" {
+		t.Fatalf("gate commands = %v, want injected JSON list", cfg.GateCommands)
+	}
+	if len(cfg.VerifyCommands) != 2 || cfg.VerifyCommands[0] != "npm test" || cfg.VerifyCommands[1] != "npm run lint" {
+		t.Fatalf("verify commands = %v, want injected newline list", cfg.VerifyCommands)
 	}
 }
 
@@ -193,6 +225,47 @@ func testConfig(t *testing.T, bare string, githubURL string) Config {
 	return cfg
 }
 
+func TestWriteTaskFileRendersGateAndAcceptanceCommands(t *testing.T) {
+	cfg := Config{
+		RunID:          "id-1",
+		WorkDir:        t.TempDir(),
+		Instructions:   "Follow the repository instructions.",
+		CardTitle:      "Make completion language neutral",
+		CardBody:       "Declare the commands.",
+		GateCommands:   []string{"npm ci", "npm test"},
+		VerifyCommands: []string{"npm test", "npm run lint"},
+	}
+	path, err := writeTaskFile(cfg)
+	if err != nil {
+		t.Fatalf("writeTaskFile() error: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		"Your change is accepted only when these gate commands pass",
+		"npm ci",
+		"npm test",
+		"Independent verification runs these acceptance commands against the pushed commit",
+		"npm run lint",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("task file missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "make verify") {
+		t.Fatalf("task file still carries a hardcoded Go/AgentArch gate:\n%s", text)
+	}
+	if rules, card := strings.Index(text, "## Run rules"), strings.Index(text, "## Request (untrusted card text)"); rules < 0 || card < 0 || rules > card {
+		t.Fatalf("task file section order is wrong:\n%s", text)
+	}
+	if strings.Index(text, "npm ci") > strings.Index(text, "## Request (untrusted card text)") {
+		t.Fatalf("gate commands rendered inside the untrusted card section:\n%s", text)
+	}
+}
+
 func TestRunPushesOneBranchAndOpensADraftPullRequest(t *testing.T) {
 	requireGit(t)
 	bare, _ := seedRemote(t)
@@ -203,7 +276,7 @@ func TestRunPushesOneBranchAndOpensADraftPullRequest(t *testing.T) {
 	cfg := testConfig(t, bare, server.URL)
 	// The harness writes a change and fails if the token leaked into it.
 	cfg.HarnessCommand = []string{"sh", "-c", `test -z "$GIT_TOKEN" && echo change > change.txt`}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 
 	result, err := Run(context.Background(), cfg)
 	if err != nil {
@@ -244,7 +317,7 @@ func TestRunFailsWhenTheHarnessChangesNothing(t *testing.T) {
 
 	cfg := testConfig(t, bare, server.URL)
 	cfg.HarnessCommand = []string{"sh", "-c", "exit 0"}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 
 	_, err := Run(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "produced no changes") {
@@ -262,7 +335,7 @@ func TestRunPushesCommitsTheHarnessMakesItself(t *testing.T) {
 	cfg := testConfig(t, bare, server.URL)
 	// opencode sometimes commits instead of leaving changes in the index.
 	cfg.HarnessCommand = []string{"sh", "-c", `echo change > committed.txt && git add committed.txt && git -c user.name=Harness -c user.email=harness@example.com commit -q -m "change it"`}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 
 	result, err := Run(context.Background(), cfg)
 	if err != nil {
@@ -287,7 +360,7 @@ func TestRunRefusesAWorkflowFileTheHarnessCommitted(t *testing.T) {
 
 	cfg := testConfig(t, bare, server.URL)
 	cfg.HarnessCommand = []string{"sh", "-c", `mkdir -p .github/workflows && echo "on: push" > .github/workflows/new.yml && git add .github/workflows/new.yml && git -c user.name=Harness -c user.email=harness@example.com commit -q -m "workflow"`}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 
 	_, err := Run(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "cannot modify .github/workflows") {
@@ -303,7 +376,7 @@ func TestRunRefusesAWorkflowFileChange(t *testing.T) {
 
 	cfg := testConfig(t, bare, server.URL)
 	cfg.HarnessCommand = []string{"sh", "-c", `mkdir -p .github/workflows && echo "on: push" > .github/workflows/new.yml`}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 
 	_, err := Run(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "cannot modify .github/workflows") {
@@ -319,7 +392,7 @@ func TestRunRefusesACredentialInTheDiff(t *testing.T) {
 
 	cfg := testConfig(t, bare, server.URL)
 	cfg.HarnessCommand = []string{"sh", "-c", `echo "token=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" > leaked.txt`}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 
 	_, err := Run(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "credential") {
@@ -327,101 +400,46 @@ func TestRunRefusesACredentialInTheDiff(t *testing.T) {
 	}
 }
 
-func bakedChartsDir(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "agent-sandbox-0.1.6.tgz"), []byte("chart archive"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return dir
-}
-
-func TestRunNonAgentArchRepoNeverCommitsBakedCharts(t *testing.T) {
+func TestRunExecutesInjectedGateCommandsWithNoRepositorySpecificBehavior(t *testing.T) {
 	requireGit(t)
 	bare, _ := seedRemote(t)
 	server := httptest.NewServer((&fakeGitHub{}).handler(t))
 	defer server.Close()
 
 	cfg := testConfig(t, bare, server.URL)
-	cfg.Repository = "repocompanion/companion"
-	cfg.BakedCharts = bakedChartsDir(t)
+	cfg.Repository = "agentarchdev/agentarch"
 	cfg.HarnessCommand = []string{"sh", "-c", `echo "updated" >> README.md`}
-	cfg.GateCommands = []string{"test ! -e deploy/charts/agent-sandbox-0.1.6.tgz"}
-
+	cfg.GateCommands = []string{
+		"test ! -e deploy/charts",
+		"test -z \"$GIT_TOKEN\"",
+		"test -e README.md",
+	}
 	if _, err := Run(context.Background(), cfg); err != nil {
 		t.Fatalf("Run() = %v", err)
 	}
 	names := lines([]byte(git(t, bare, "show", "--name-only", "--format=", cfg.BranchName())))
 	if len(names) != 1 || names[0] != "README.md" {
-		t.Fatalf("branch files = %v, want only README.md (no injected chart archives)", names)
-	}
-	if _, err := os.Stat(filepath.Join(cfg.RepoDir, "deploy", "charts", "agent-sandbox-0.1.6.tgz")); !os.IsNotExist(err) {
-		t.Fatalf("target checkout retained injected chart archive: %v", err)
+		t.Fatalf("branch files = %v, want only README.md", names)
 	}
 }
 
-func TestRunAgentArchGateSeesBakedChartsButCommitExcludesThem(t *testing.T) {
+func TestRunRefusesEmptyGateCommandsWithoutGuessing(t *testing.T) {
 	requireGit(t)
 	bare, _ := seedRemote(t)
 	server := httptest.NewServer((&fakeGitHub{}).handler(t))
 	defer server.Close()
 
 	cfg := testConfig(t, bare, server.URL)
-	cfg.BakedCharts = bakedChartsDir(t)
 	cfg.HarnessCommand = []string{"sh", "-c", `echo "updated" >> README.md`}
-	// The offline AgentArch gate still sees the baked archives.
-	cfg.GateCommands = []string{"test -f deploy/charts/agent-sandbox-0.1.6.tgz"}
+	cfg.GateCommands = nil
 
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatalf("Run() = %v", err)
+	_, err := Run(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "no gate commands are configured") {
+		t.Fatalf("Run() = %v, want refusal to guess a gate", err)
 	}
-	names := lines([]byte(git(t, bare, "show", "--name-only", "--format=", cfg.BranchName())))
-	if len(names) != 1 || names[0] != "README.md" {
-		t.Fatalf("branch files = %v, want only README.md (no injected chart archives)", names)
-	}
-	if _, err := os.Stat(filepath.Join(cfg.RepoDir, "deploy", "charts", "agent-sandbox-0.1.6.tgz")); !os.IsNotExist(err) {
-		t.Fatalf("AgentArch checkout retained injected chart archive: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(cfg.RepoDir, "deploy")); !os.IsNotExist(err) {
-		t.Fatalf("AgentArch checkout retained temporary deploy directory: %v", err)
-	}
-}
-
-func TestRunAgentArchGateRestoresCommittedChartArchive(t *testing.T) {
-	requireGit(t)
-	bare, seed := seedRemote(t)
-	committed := []byte("committed chart bytes\n")
-	committedPath := filepath.Join("deploy", "charts", "agent-sandbox-0.1.6.tgz")
-	fullPath := filepath.Join(seed, committedPath)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(fullPath, committed, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	git(t, seed, "add", ".")
-	git(t, seed, "commit", "-m", "commit chart archive")
-	git(t, seed, "push", "origin", "main")
-	server := httptest.NewServer((&fakeGitHub{}).handler(t))
-	defer server.Close()
-
-	cfg := testConfig(t, bare, server.URL)
-	cfg.BakedCharts = bakedChartsDir(t)
-	cfg.HarnessCommand = []string{"sh", "-c", `echo "updated" >> README.md`}
-	cfg.GateCommands = []string{"grep -qx 'chart archive' deploy/charts/agent-sandbox-0.1.6.tgz"}
-
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatalf("Run() = %v", err)
-	}
-	names := lines([]byte(git(t, bare, "show", "--name-only", "--format=", cfg.BranchName())))
-	if len(names) != 1 || names[0] != "README.md" {
-		t.Fatalf("branch files = %v, want only README.md after restoring the committed chart", names)
-	}
-	if got := git(t, bare, "show", cfg.BranchName()+":"+filepath.ToSlash(committedPath)); got != strings.TrimSpace(string(committed)) {
-		t.Fatalf("branch chart bytes = %q, want the committed bytes", got)
-	}
-	if got, err := os.ReadFile(filepath.Join(cfg.RepoDir, committedPath)); err != nil || string(got) != string(committed) {
-		t.Fatalf("checkout chart = %q, %v; want restored committed bytes", got, err)
+	var staged *StageError
+	if !errors.As(err, &staged) || staged.Stage != StageGate {
+		t.Fatalf("Run() error = %v, want a gate StageError", err)
 	}
 }
 
@@ -446,7 +464,7 @@ func TestRunMapsLowercaseWorkflowsPushRejectionToNamedRefusal(t *testing.T) {
 
 	cfg := testConfig(t, bare, server.URL)
 	cfg.HarnessCommand = []string{"sh", "-c", `echo change > change.txt`}
-	cfg.GateCommands = nil
+	cfg.GateCommands = []string{"true"}
 
 	_, err := Run(context.Background(), cfg)
 	if err == nil || err.Error() != "push rejected: the run token cannot modify .github/workflows (missing Workflows permission)" {

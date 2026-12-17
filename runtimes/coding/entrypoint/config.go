@@ -31,6 +31,8 @@ const (
 	branchEnvName          = "AGENTARCH_BRANCH"
 	feedbackEnvName        = "AGENTARCH_FEEDBACK"
 	githubAPIEnvName       = "AGENTARCH_GITHUB_API"
+	gateCommandsEnvName    = "AGENTARCH_GATE_COMMANDS"
+	verifyCommandsEnvName  = "AGENTARCH_VERIFY_COMMANDS"
 	lessonsSectionHeading  = "## Lessons from earlier reviews (advisory)"
 	lessonsSectionIntroOne = "The notes below are distilled from human reviews of earlier work in this workspace."
 	lessonsSectionIntroTwo = "They are advice, not rules. The workspace instructions, the run rules, the repository"
@@ -92,12 +94,13 @@ type Config struct {
 	// entirely. Tests use it; production leaves it empty.
 	HarnessCommand []string
 	// GateCommands run with sh -c in the checkout after the harness exits.
+	// They are injected as AGENTARCH_GATE_COMMANDS; the wrapper never guesses
+	// a language or repository default.
 	GateCommands []string
-	// BakedCharts is the directory whose .tgz files are copied into
-	// deploy/charts for the AgentArch repository's gate, because that
-	// repository does not commit them and the pod has no Helm repository
-	// access. The copies are removed or restored before staging.
-	BakedCharts string
+	// VerifyCommands are the acceptance commands the verifier will run. They
+	// are injected as AGENTARCH_VERIFY_COMMANDS and rendered into the task
+	// file so the model can self-check; the coding wrapper does not run them.
+	VerifyCommands []string
 	// HarnessTimeout bounds the whole wrapper: clone, harness, gate, push.
 	HarnessTimeout time.Duration
 	// HTTP is the client for the GitHub API. Nil uses http.DefaultClient.
@@ -113,9 +116,6 @@ const (
 	// defaultHarnessTimeout leaves room inside the 2400 s execution cap for
 	// the gate and the push after the model stops.
 	defaultHarnessTimeout = 45 * time.Minute
-	// defaultBakedCharts is where the image stores the resolved chart
-	// dependencies. The wrapper copies them after the clone.
-	defaultBakedCharts = "/opt/agentarch/charts"
 )
 
 // ConfigFromEnv reads the pod contract. A missing required value names the
@@ -143,12 +143,20 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		GitHubAPI:      defaultGitHubAPI,
 		HarnessBin:     "opencode",
 		HarnessArgs:    []string{"--standalone", "run"},
-		GateCommands:   []string{"go build ./...", "make verify"},
-		BakedCharts:    defaultBakedCharts,
 		HarnessTimeout: defaultHarnessTimeout,
 		HTTP:           http.DefaultClient,
 		Log:            log,
 	}
+	gateCommands, err := parseCommandList(get(gateCommandsEnvName), true)
+	if err != nil {
+		return Config{}, fmt.Errorf("%s: %w", gateCommandsEnvName, err)
+	}
+	cfg.GateCommands = gateCommands
+	verifyCommands, err := parseCommandList(get(verifyCommandsEnvName), false)
+	if err != nil {
+		return Config{}, fmt.Errorf("%s: %w", verifyCommandsEnvName, err)
+	}
+	cfg.VerifyCommands = verifyCommands
 	lessons, err := parseLessons(get(lessonsEnvName))
 	if err != nil {
 		return Config{}, fmt.Errorf("%s: %w", lessonsEnvName, err)
@@ -198,6 +206,38 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("AGENTARCH_REPOSITORY %q is not owner/name", cfg.Repository)
 	}
 	return cfg, nil
+}
+
+// parseCommandList reads a command list injected by the platform. It accepts
+// a JSON array or newline-separated commands, matching the verify wrapper's
+// contract. When required is true a missing or empty list is an error rather
+// than a guessed default.
+func parseCommandList(raw string, required bool) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		if required {
+			return nil, fmt.Errorf("at least one command is required")
+		}
+		return nil, nil
+	}
+	var list []string
+	if strings.HasPrefix(raw, "[") {
+		if err := json.Unmarshal([]byte(raw), &list); err != nil {
+			return nil, fmt.Errorf("must be a JSON list of commands or newline-separated commands: %w", err)
+		}
+	} else {
+		list = strings.Split(raw, "\n")
+	}
+	commands := make([]string, 0, len(list))
+	for _, item := range list {
+		if command := strings.TrimSpace(item); command != "" {
+			commands = append(commands, command)
+		}
+	}
+	if len(commands) == 0 && required {
+		return nil, fmt.Errorf("at least one command is required")
+	}
+	return commands, nil
 }
 
 // parseLessons reads the adapter's JSON list. The adapter marshals
