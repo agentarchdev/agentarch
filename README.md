@@ -223,6 +223,12 @@ Upgrading an existing install or runtime image from the old name? The
   and CRDs, and pulls agentgateway, LiteLLM, Temporal, Tempo, and the
   OpenTelemetry Collector only for explicit dev/add-on profiles. Gateway API
   and agentgateway CRDs are installed separately by `make telemetry-prereqs`.
+  An optional off-by-default cloudflared tunnel Deployment can be enabled with
+  `tunnel.enabled=true` and a pre-created token Secret; it creates no Secret in
+  production and reads the token only through `secretKeyRef`. The manual
+  install checklist (GitHub Apps, cluster Secrets, configuration repository,
+  tunnel DNS/route, OIDC cutover, smoke checks) is
+  [docs/install-checklist.md](docs/install-checklist.md).
 - The control-plane API and worker are parent-chart workloads. The
   `control-plane-image.yml` workflow builds and publishes the multi-arch
   control-plane image on `control-plane-v*` tags or manual dispatch. Release
@@ -605,6 +611,8 @@ and `docs/`. It does not run `make dev-up` or the acceptance.
 
 ## Where to read more
 
+- [Install checklist: manual steps for a production install](docs/install-checklist.md)
+- [Platform Helm chart: values, Secrets, published artifacts](deploy/README.md)
 - [Run API behavior and limits](docs/run-api.md)
 - [Team-owned agent configuration](docs/team-config.md)
 - [Starter workspace template](docs/workspace-template.md)

@@ -69,13 +69,13 @@ pass "helm lint production example and local profile"
 python3 - <<'PY'
 import pathlib, yaml
 chart = yaml.safe_load(pathlib.Path("deploy/Chart.yaml").read_text())
-assert chart["version"] == "0.2.2", f"deploy/Chart.yaml version is {chart['version']!r}, want '0.2.2'"
+assert chart["version"] == "0.2.3", f"deploy/Chart.yaml version is {chart['version']!r}, want '0.2.3'"
 digest = "sha256:d5296208d4061bf4827ea52540988ec6f460f11209c28cc169b3953ac4409550"
 for path in ("README.md", "deploy/README.md", "deploy/values-production.example.yaml"):
     text = pathlib.Path(path).read_text()
     assert digest in text, f"{path} does not pin the published chart 0.2.2 digest {digest}"
 PY
-pass "chart 0.2.2 version and published chart 0.2.2 digest pins"
+pass "chart 0.2.3 version and published chart 0.2.2 digest pins"
 
 if helm template agentarch deploy >"$tmp/default.yaml" 2>"$tmp/default.err"; then
   fail "bare production defaults rendered without required production values"
@@ -399,6 +399,106 @@ for test in tests:
     assert "secretKeyRef" not in serialized and "secret:" not in serialized, "helm test reads a Secret"
 PY
 pass "production external profile (custom release/namespace, secrets, probes, PDB, worker split, NetworkPolicy, Ingress, tests)"
+
+# ---------------------------------------------------------------------------
+# Optional Cloudflare tunnel: off by default, digest-pinned non-root
+# Deployment reading an existing Secret key when enabled, no chart-created
+# Secret in production, no secret values in NOTES, and strict fail-fast.
+# ---------------------------------------------------------------------------
+python3 - "$tmp/prod.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+assert not any(d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "prod-tunnel" for d in docs), "tunnel Deployment rendered while disabled by default"
+assert not any(c.get("name") == "cloudflared" for d in docs if d.get("kind") in ("Deployment", "StatefulSet", "Job") for c in d.get("spec", {}).get("template", {}).get("spec", {}).get("containers", []) or []), "cloudflared container rendered while tunnel disabled"
+assert not any(d.get("kind") == "Secret" for d in docs), "production render chart-creates a Secret"
+PY
+pass "tunnel disabled by default renders no tunnel Deployment or Secret"
+
+render "$tmp/tunnel.yaml" prod deploy -n platform -f "$prod" \
+  --set tunnel.enabled=true \
+  --set tunnel.existingSecret=tunnel-secret \
+  --set tunnel.tokenKey=cfTunnelToken \
+  --set tunnel.replicas=3 \
+  --set tunnel.metricsPort=2100 \
+  --set tunnel.topologySpread.enabled=true \
+  --set-json 'tunnel.nodeSelector={"kubernetes.io/os":"linux"}' \
+  --set-json 'tunnel.tolerations=[{"key":"dedicated","operator":"Exists","effect":"NoSchedule"}]' \
+  --set-json 'tunnel.affinity={"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/arch","operator":"In","values":["amd64"]}]}]}}}'
+python3 - "$tmp/tunnel.yaml" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+assert not any(d.get("kind") == "Secret" for d in docs), "chart must never create the tunnel Secret in production"
+tunnel = next(d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "prod-tunnel")
+assert tunnel["metadata"]["namespace"] == "platform"
+assert tunnel["spec"]["replicas"] == 3
+pod = tunnel["spec"]["template"]["spec"]
+assert "helm.sh/chart" not in tunnel["spec"]["template"]["metadata"].get("labels", {})
+assert pod.get("automountServiceAccountToken") is False
+pod_sc = pod["securityContext"]
+assert pod_sc.get("runAsNonRoot") is True and pod_sc.get("runAsUser") == 65532 and pod_sc.get("runAsGroup") == 65532
+assert pod_sc.get("seccompProfile", {}).get("type") == "RuntimeDefault"
+container = pod["containers"][0]
+assert container["name"] == "cloudflared"
+assert container["image"] == "cloudflare/cloudflared@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344", container["image"]
+args = container["args"]
+assert args[0] == "tunnel" and "--no-autoupdate" in args and "run" in args, args
+assert args[args.index("--metrics") + 1] == "0.0.0.0:2100", args
+assert not any("tunnel-secret" in a or "cfTunnelToken" in a for a in args), "tunnel Secret name/key must not be in argv"
+env = {e["name"]: e for e in container["env"]}
+token = env["TUNNEL_TOKEN"]
+assert "value" not in token, "tunnel token must never be an inline env value"
+assert token["valueFrom"]["secretKeyRef"] == {"name": "tunnel-secret", "key": "cfTunnelToken"}, token
+ports = {p["name"]: p["containerPort"] for p in container["ports"]}
+assert ports["metrics"] == 2100
+assert container["readinessProbe"]["httpGet"]["path"] == "/ready"
+assert container["readinessProbe"]["httpGet"]["port"] == "metrics"
+assert container["livenessProbe"]["tcpSocket"]["port"] == "metrics", "liveness must not restart-loop on a tunnel connection outage"
+csc = container["securityContext"]
+assert csc.get("readOnlyRootFilesystem") is True and csc.get("allowPrivilegeEscalation") is False
+assert csc.get("runAsNonRoot") is True and csc.get("runAsUser") == 65532 and csc.get("runAsGroup") == 65532
+assert "ALL" in csc.get("capabilities", {}).get("drop", [])
+volumes = {v["name"]: v for v in pod.get("volumes", [])}
+assert volumes.get("tmp", {}).get("emptyDir") == {}, "cloudflared needs a writable /tmp emptyDir with a read-only root filesystem"
+assert {m["name"]: m["mountPath"] for m in container["volumeMounts"]}["tmp"] == "/tmp"
+assert pod.get("nodeSelector") == {"kubernetes.io/os": "linux"}
+assert pod.get("tolerations") == [{"key": "dedicated", "operator": "Exists", "effect": "NoSchedule"}]
+assert pod.get("affinity", {}).get("nodeAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution")
+assert pod.get("topologySpreadConstraints"), "tunnel topology spread not rendered"
+assert pod["topologySpreadConstraints"][0]["topologyKey"] == "kubernetes.io/hostname"
+PY
+pass "tunnel enabled renders digest-pinned non-root Deployment with secretRef, probes, read-only root and scheduling"
+
+# Render NOTES.md through a temporary chart copy so no cluster is required and
+# assert the secret name/key names are shown without any secret values.
+notes_chart="$tmp/notes-chart"
+cp -R deploy "$notes_chart"
+cat > "$notes_chart/templates/zz-notes.yaml" <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notes-render
+data:
+  notes: |
+{{ include "agentarch.notes" . | indent 4 }}
+EOF
+helm template prod "$notes_chart" -n platform -f "$prod" \
+  --set tunnel.enabled=true \
+  --set tunnel.existingSecret=tunnel-secret \
+  --set tunnel.tokenKey=cfTunnelToken \
+  --show-only templates/zz-notes.yaml >"$tmp/tunnel-notes.yaml"
+python3 - "$tmp/tunnel-notes.yaml" <<'PY'
+import sys, yaml
+doc = yaml.safe_load(open(sys.argv[1]))
+notes = doc["data"]["notes"]
+assert "Cloudflare tunnel:" in notes and "Enabled: Deployment prod-tunnel" in notes, notes
+assert 'Secret "tunnel-secret" key "cfTunnelToken"' in notes, notes
+assert notes.count("cfTunnelToken") == 1, "dedicated tunnel Secret key must not also be listed under the main Secret heading"
+assert "value never printed" in notes
+assert "local" + "-dev" not in notes, "production NOTES contain a dev credential marker"
+for forbidden in ("TUNNEL_TOKEN=", "secretKeyRef", "valueFrom"):
+    assert forbidden not in notes, f"NOTES contain secret material marker {forbidden}"
+PY
+pass "tunnel NOTES name the existing Secret and key without secret values"
 
 # Disabling the optional agent-sandbox controller disables its CRDs too, for a
 # cluster that already provides the controller and CRDs.
@@ -911,5 +1011,10 @@ expect_fail "duplicate external proxy peer locations" --set egressProxy.enabled=
 expect_fail "sandbox.initImage malformed tag and digest" --set 'sandbox.initImage=busybox:1.36:2@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662'
 expect_fail "sandbox.initImage without repository" --set 'sandbox.initImage=@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662'
 expect_fail "sandbox.initImage malformed digest" --set 'sandbox.initImage=busybox@sha256:xyz'
+expect_fail "tunnel enabled without existing Secret" --set tunnel.enabled=true
+expect_fail "tunnel enabled without token key" --set tunnel.enabled=true --set tunnel.existingSecret=tunnel-secret --set tunnel.tokenKey=
+expect_fail "tunnel enabled without production image digest" --set tunnel.enabled=true --set tunnel.existingSecret=tunnel-secret --set tunnel.image.digest=
+expect_fail "tunnel replicas below one" --set tunnel.enabled=true --set tunnel.existingSecret=tunnel-secret --set tunnel.replicas=0
+expect_fail_local "local tunnel enabled without existing Secret" --set tunnel.enabled=true
 
 echo "chart-render-matrix: all checks passed"

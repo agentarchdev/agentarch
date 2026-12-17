@@ -45,6 +45,14 @@ would.
 | `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
 | `agentarch-lessons` | `app_id`, `installation_id`, `private_key` | Platform-owned lesson publisher App. Absent in local development; the publisher then records a `failed` publish outcome naming the missing credential, and no draft PR is opened. Shared environments create it before P7 publishing. |
 
+The optional chart-managed Cloudflare tunnel reads its token from a
+pre-created Secret referenced by `tunnel.existingSecret` (key
+`tunnel.tokenKey`, default `tunnelToken`). The chart never creates that Secret
+in any profile and never prints the token; for production, create it out of
+band or through External Secrets and see
+[deploy/README.md](../deploy/README.md#cloudflare-tunnel-optional) and
+[install-checklist.md](install-checklist.md#6-configure-the-tunnel-dns-and-route).
+
 The provider Secret is created only when missing, so re-running the install keeps
 the running deployment's credentials stable. The first run needs
 `OPENAI_COMPATIBLE_KEY`; copy `dev/.env.example` to `dev/.env.local` and fill it in.

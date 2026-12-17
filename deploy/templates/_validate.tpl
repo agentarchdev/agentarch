@@ -83,6 +83,7 @@ in the release is rendered (000-validate.yaml calls this template).
 
 {{- $cp := (index .Values "control-plane") | default dict -}}
 {{- $imageRefPattern := "^([a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:[0-9]+)?/)?[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$" -}}
+{{- $tunnel := .Values.tunnel | default dict -}}
 {{- $sandbox := .Values.sandbox | default dict -}}
 {{- $temporal := .Values.temporal | default dict -}}
 {{- $litellm := .Values.litellm | default dict -}}
@@ -490,6 +491,33 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- end -}}
 {{- if not ($ingress.paths | default list) -}}
 {{- fail "ingress.paths must not be empty when ingress.enabled=true" -}}
+{{- end -}}
+{{- end -}}
+
+{{- if $tunnel.enabled -}}
+{{- if not $tunnel.existingSecret -}}
+{{- fail "tunnel.existingSecret is required when tunnel.enabled=true: the chart never creates the tunnel Secret; create a Secret with the cloudflared tunnel token or use External Secrets" -}}
+{{- end -}}
+{{- if not $tunnel.tokenKey -}}
+{{- fail "tunnel.tokenKey is required when tunnel.enabled=true" -}}
+{{- end -}}
+{{- $tunnelImage := $tunnel.image | default dict -}}
+{{- if not $tunnelImage.repository -}}
+{{- fail "tunnel.image.repository is required when tunnel.enabled=true" -}}
+{{- end -}}
+{{- if $isProd -}}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" (toString ($tunnelImage.digest | default ""))) -}}
+{{- fail "tunnel.image.digest must be a sha256 digest when environment=production" -}}
+{{- end -}}
+{{- else if and (not $tunnelImage.digest) (not $tunnelImage.tag) -}}
+{{- fail "tunnel.image needs a tag or digest when tunnel.enabled=true" -}}
+{{- end -}}
+{{- if lt (int ($tunnel.replicas | default 1)) 1 -}}
+{{- fail "tunnel.replicas must be at least 1" -}}
+{{- end -}}
+{{- $tunnelPort := int ($tunnel.metricsPort | default 2000) -}}
+{{- if or (lt $tunnelPort 1) (gt $tunnelPort 65535) -}}
+{{- fail "tunnel.metricsPort must be between 1 and 65535" -}}
 {{- end -}}
 {{- end -}}
 

@@ -318,6 +318,45 @@ ingress:
     - path: /v1
       pathType: Prefix
 
+# Optional Cloudflare tunnel for inbound GitHub webhooks (off by default).
+# When enabled the chart runs cloudflared as a non-root Deployment and reads
+# the tunnel token from a pre-created Secret; it never creates that Secret.
+# With tunnel.enabled=false no tunnel Deployment is rendered. See
+# docs/install-checklist.md and deploy/README.md#cloudflare-tunnel-optional.
+tunnel:
+  enabled: false
+  # Pre-created Secret in the release namespace holding the tunnel token.
+  # Required when tunnel.enabled=true. May be the same Secret as
+  # existingSecret, or a dedicated one.
+  existingSecret: ""
+  # Secret key containing the cloudflared tunnel token (TUNNEL_TOKEN).
+  tokenKey: tunnelToken
+  image:
+    repository: cloudflare/cloudflared
+    # Multi-arch (linux/amd64, linux/arm64) digest for the official
+    # cloudflare/cloudflared:2026.11.0 image.
+    tag: "2026.11.0"
+    digest: sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344
+    pullPolicy: IfNotPresent
+  replicas: 2
+  # cloudflared metrics listener port (/ready and /metrics on the pod).
+  metricsPort: 2000
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  topologySpread:
+    enabled: false
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 # Run SandboxTemplate (Phase 4 runtime). The image is the instrumented stub
 # runner; production defaults are digest-pinned. initImage is rendered as
 # SANDBOX_INIT_IMAGE for the egress-settle init container; production requires

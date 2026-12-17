@@ -314,6 +314,11 @@ busybox:1.36
 {{- include "agentarch.image" (dict "root" . "image" ($gitSync.image | default dict)) -}}
 {{- end }}
 
+{{- define "agentarch.tunnelImage" -}}
+{{- $tunnel := .Values.tunnel | default dict -}}
+{{- include "agentarch.image" (dict "root" . "image" ($tunnel.image | default dict)) -}}
+{{- end }}
+
 {{- define "agentarch.testsImage" -}}
 {{- include "agentarch.image" (dict "root" . "image" ((.Values.tests | default dict).image | default dict)) -}}
 {{- end }}
