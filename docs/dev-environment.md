@@ -55,11 +55,11 @@ colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.
 
 ## Why Kubernetes 1.34
 
-ADR-008 fixes the v1 runtime at `agent-sandbox` with a Kubernetes 1.34 floor. Colima's k3s `v1.34.3+k3s1` satisfies that floor and keeps the local profile aligned with the chart's `kubeVersion`. `kagent` plus Agent Substrate requires Kubernetes 1.37+, so the local cluster cannot exercise that mode until Colima ships a newer k3s.
+The `agent-sandbox` v1 runtime has a Kubernetes 1.34 floor. Colima's k3s `v1.34.3+k3s1` satisfies that floor and keeps the local profile aligned with the chart's `kubeVersion`. `kagent` plus Agent Substrate requires Kubernetes 1.37+, so the local cluster cannot exercise that mode until Colima ships a newer k3s.
 
-`--kubernetes-disable=traefik` removes the bundled ingress controller. agentgateway plus the Gateway API provides ingress in Phase 1, and two controllers competing for the same ports causes confusing failures.
+`--kubernetes-disable=traefik` removes the bundled ingress controller. agentgateway plus the Gateway API provides ingress in the local profile, and two controllers competing for the same ports causes confusing failures.
 
-The Phase 7 smoke test ran on this exact version (`v1.34.3+k3s1`): the
+The local smoke test ran on this exact version (`v1.34.3+k3s1`): the
 agent-sandbox dependency and umbrella installed, a run Sandbox reached
 `Ready=True`, the pod completed a real model call through agentgateway and
 emitted its own OTLP span, `GET` walked `pending → running → succeeded`, the
@@ -160,7 +160,7 @@ kubectl -n observability port-forward svc/agentarch-observability-grafana 13001:
 The control plane only serves metrics when `METRICS_ADDR` is set; the
 observability chart's local values point Prometheus at the Colima host gateway
 `192.168.5.2:9090`, so the acceptance's host control plane is scraped without
-a pod. Five dashboards are provisioned automatically; the components, metrics,
+a pod. Six dashboards are provisioned automatically; the components, metrics,
 log pipeline, checks, and measured footprint are in
 [observability.md](observability.md).
 
@@ -383,7 +383,7 @@ runs the same target on a disposable kind cluster.
 
 ## Optional compose LiteLLM
 
-The Phase 3 key-lifecycle stack is separate:
+The compose key-lifecycle stack is separate:
 
 ```sh
 make dev-litellm

@@ -49,7 +49,7 @@ ARG VERSION=dev
 LABEL org.opencontainers.image.title="factoryctl" \
       org.opencontainers.image.description="Validator for an AgentArch configuration tree" \
       org.opencontainers.image.source="https://github.com/agentarchdev/agentarch" \
-      org.opencontainers.image.url="https://github.com/agentarchdev/agentarch/blob/main/docs/validator-image.md" \
+      org.opencontainers.image.url="https://github.com/agentarchdev/agentarch/blob/main/docs/team-config.md#validator-image" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="Apache-2.0"
 

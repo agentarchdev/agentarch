@@ -119,8 +119,8 @@ jobs:
           # The bootstrap script is the local profile in shell form: it writes
           # the same DEV ONLY literals into the cluster's Secrets, because the
           # local install disables the subchart that would render them. It is
-          # never part of a shared-environment install. The archived root
-          # illustrative values live under docs/ and are design history only.
+          # never part of a shared-environment install. Documentation under
+          # docs/ is excluded because it describes the convention.
           hits=$(grep -rIl --exclude-dir=.git --exclude-dir=.factory --exclude-dir=.agents -- "$marker" . \
             | grep -v '^./deploy/values-local.yaml$' \
             | grep -v '^./scripts/dev/bootstrap-secrets.sh$' \

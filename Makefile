@@ -48,7 +48,7 @@ factory-sync:
 # The validator as a container image. `factoryctl-image-check` is the same
 # smoke test the publish workflow runs: build, then validate this repository's
 # own tree with the image a configuration repository would pull. Both stages
-# are pinned; see docs/validator-image.md.
+# are pinned; see docs/team-config.md (Validator image).
 FACTORYCTL_IMAGE ?= ghcr.io/agentarchdev/agentarch/factoryctl:dev
 factoryctl-image:
 	docker build --build-arg VERSION=dev -t $(FACTORYCTL_IMAGE) .

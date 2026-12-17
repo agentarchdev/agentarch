@@ -53,14 +53,11 @@ effective values once, before any key is minted:
   `default_seconds` or `default`; publish rejects a max without its default and
   names the missing field. A ceiling with no stated default would let a silent
   request fall back to `RUN_KEY_TTL` (possibly above the team's max) or, for
-  budget, to an uncapped key. A team that sets a ceiling states the value it
-  wants when the request is silent.
+  budget, to an uncapped key.
 - A supplied value above the workspace's `max_seconds` / `max` is refused with
-  `422`, never clamped: a caller that asked for two hours and silently got one
-  has been lied to. The max binds the effective value whatever produced it, so
-  an older snapshot with a max and no default cannot run over the ceiling
-  either, and a max budget with no default cannot hand out an uncapped key.
-  The message names the workspace and the cap, for example
+  `422`, never clamped. The max binds the effective value whatever produced it,
+  so an older snapshot with a max and no default cannot run over the ceiling
+  either. The message names the workspace and the cap, for example
   `timeout_seconds 7200 exceeds workspace "ws-alpha" policy max_seconds 3600`.
   A silent request with a max budget and no default is
   `budget_usd is required by workspace "ws-alpha" policy max 2; set budget_usd or add budget_usd.default to factory.yaml`.
@@ -70,8 +67,6 @@ effective values once, before any key is minted:
   the effective value too, so a snapshot written by an older release cannot
   grant an unbounded run. A value above the ceiling is
   `timeout_seconds 100000 exceeds the platform ceiling 86400`.
-
-The shape the tree uses is:
 
 ```yaml
 policy:
@@ -122,12 +117,11 @@ with the approver's actor fields. Provider-asserted login, email, and display
 claims do not override the stable subject for `approved_by`. The dev bearer
 token has no subject, so in the dev profile any holder can approve and the run
 records no approver. This is separate from a card gate, which reads the account
-from the board's delivery and records it (see "Card attempt and approval").
+from the board's delivery and records it.
 
 The key's lifetime includes the approval window because the key is minted
 before the run waits: `approval.timeout_seconds + RUN_STARTUP_TIMEOUT +
-timeout_seconds + 4m` (`internal/runs/lifetime.go`). Without it, a long
-approval would expire the key before the pod ever starts.
+timeout_seconds + 4m` (`internal/runs/lifetime.go`).
 
 ## Run provenance
 
@@ -186,8 +180,8 @@ card's life it sits:
 
 Both fields come from the card's own delivery and are never accepted on the
 create body. A run created directly through the API has no card attempt; an
-OIDC-authenticated API approval records the stable subject in `approved_by`
-(see "Approval"), and a direct run that crossed no approval has neither.
+OIDC-authenticated API approval records the stable subject in `approved_by`,
+and a direct run that crossed no approval has neither.
 
 ## Card claims, questions, and verification
 
@@ -204,18 +198,18 @@ the card untouched.
 
 `issue_comment.created` deliveries on `POST /v1/hooks/github`, signed with
 `GITHUB_WEBHOOK_SECRET`, wake the mapped card workflow for
-`/answer <question-id> <option-id> [reason]`. The
-handler looks up the issue node in the Postgres `card_issues` mapping, resolves
-the sender through the workspace `members.yaml`, and ignores comments that are
-not `/answer` commands or map to no card. A leader `ask` decision posts one
-question comment with ordered options, parks the card on `WaitingQuestion`,
-starts no pod or run, and records `question_asked`. A valid `/answer` records
-`answer_recorded` with option, reason, member principal, comment and delivery,
-posts a confirmation comment, clears `WaitingQuestion`, and resumes the same
-leader stage. Duplicate deliveries are deduplicated by the durable delivery
-record; a second distinct answer to the same question gets a refusal comment
-and changes no answer. An answer never moves the card or records an approval,
-and a gate move never clears a pending question or records an answer.
+`/answer <question-id> <option-id> [reason]`. The handler looks up the issue
+node in the Postgres `card_issues` mapping, resolves the sender through the
+workspace `members.yaml`, and ignores comments that are not `/answer` commands
+or map to no card. A leader `ask` decision posts one question comment with
+ordered options, parks the card on `WaitingQuestion`, starts no pod or run, and
+records `question_asked`. A valid `/answer` records `answer_recorded` with
+option, reason, member principal, comment and delivery, posts a confirmation
+comment, clears `WaitingQuestion`, and resumes the same leader stage. Duplicate
+deliveries are deduplicated by the durable delivery record; a second distinct
+answer to the same question gets a refusal comment and changes no answer. An
+answer never moves the card or records an approval, and a gate move never
+clears a pending question or records an answer.
 
 A verify stage (`action: verify`) starts a verifier run for the stage's role.
 The target is the card's latest implementing run with a linked pull request and
@@ -267,13 +261,12 @@ RunWorkflow(ctx, in)
 The two watch activities poll the runtime adapter's `Status` every two
 seconds and record a heartbeat on every poll. `WaitReady` covers scheduling,
 image pull, and node provisioning; it is bounded by `RUN_STARTUP_TIMEOUT`, not
-by the run's `timeout_seconds`. `AwaitFinished` starts after `running`, so the
-execution budget counts from Ready. The adapter's condition mapping
-(`Finished`, then `Suspended`, then `Ready`) stays the single source of truth;
-an informer would duplicate it and pull client-go into the workflow package.
-Because the loop is inside one activity per phase, workflow history stays at
-two activity pairs regardless of run length. A worker restart retries the
-activity and it re-watches from the current Sandbox state.
+by the run's `timeout_seconds`. `AwaitFinished` starts after `running`. The
+adapter's condition mapping (`Finished`, then `Suspended`, then `Ready`) stays
+the single source of truth; because the loop is inside one activity per phase,
+workflow history stays at two activity pairs regardless of run length. A
+worker restart retries the activity and it re-watches from the current Sandbox
+state.
 
 `CreateRun` is one attempt, not a retrying activity: the adapter's create is
 not idempotent at the API-server level, and a retry could leave a second
@@ -286,12 +279,11 @@ runs.
 the key is returned exactly once in the 201 response. Its lifetime is the
 startup budget plus the execution window plus the 3m create/scheduling margin
 plus 1m for the revoke, and the approval window when the workspace has a gate.
-If the workflow cannot be
-started, the handler revokes that key inline and answers 500. Once the key is
-gone it discards the run and its idempotency record, so a retry with the same
-`Idempotency-Key` starts a fresh run instead of replaying one that no workflow
-will finish. If the inline revoke fails, the record stays for a later
-reconciler rather than disappearing with the key.
+If the workflow cannot be started, the handler revokes that key inline and
+answers 500. Once the key is gone it discards the run and its idempotency
+record, so a retry with the same `Idempotency-Key` starts a fresh run instead of
+replaying one that no workflow will finish. If the inline revoke fails, the
+record stays for a later reconciler rather than disappearing with the key.
 
 The key is never put in workflow input, activity arguments, or history. The
 activities read it from the durable Postgres run store by run id, so API
@@ -390,16 +382,14 @@ workspace. A current run does not read that ConfigMap.
 In fallback mode every ConfigMap key must be present and non-empty; every App
 key must be present unless `token` replaces them. A missing object or key is a
 non-retryable failure whose message names the object, and the key when one is
-missing, because only the operator can create it. `webhook_secret` is required
-by this object shape but no outbound call reads it, and the shipped inbound
-routes do not read it either: the unified App route `POST /v1/hooks/github`
-authenticates with the platform-level `GITHUB_WEBHOOK_SECRET`
-(`githubWebhookSecret`) for both board and pull events, and the dedicated
-pull route `POST /v1/hooks/github/pull` with `GITHUB_PULL_WEBHOOK_SECRET`
-(`githubPullWebhookSecret`). In either
-mode the run's `external_ref.board` must equal the
-pinned (or, for fallback, ConfigMap) `project_number`; a card on another
-project is refused rather than moved.
+missing. `webhook_secret` is required by this object shape but no outbound call
+reads it, and the shipped inbound routes do not read it either: the unified App
+route `POST /v1/hooks/github` authenticates with the platform-level
+`GITHUB_WEBHOOK_SECRET` (`githubWebhookSecret`) for both board and pull events,
+and the dedicated pull route `POST /v1/hooks/github/pull` with
+`GITHUB_PULL_WEBHOOK_SECRET` (`githubPullWebhookSecret`). In either mode the
+run's `external_ref.board` must equal the pinned (or, for fallback, ConfigMap)
+`project_number`; a card on another project is refused rather than moved.
 
 A deployment with `BOARD_PROVIDER` empty has no handoff runner. A run that then
 carries an external reference records
@@ -447,7 +437,7 @@ replaces key-shaped strings (`sk-`, `sk_`) in prompt, completion, and tool
 arguments, and nothing else, so a secret pasted into a card or emitted by a
 model is stored in clear. Retention is the deployment's setting
 (`tempo.tempo.retention`, `72h` in the local profile; the bare `tempo.retention`
-key is silently ignored); the content lives as long as the deployment keeps it.
+key is silently ignored).
 
 A coding run is out of scope for these claims: its harness
 (`runtimes/coding/entrypoint/`) emits no `agentarch.run` span and prints no
@@ -470,8 +460,8 @@ needs only `get` on `pods/log` in the control-plane namespace; the chart's
 `agentarch-run-runtime` Role grants exactly that, in addition to the objects the
 run adapter already reads.
 
-To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
-`docs/board-smoke.md` is the runbook.
+To observe GitHub's own semantics by hand, run `cmd/board-smoke`; see
+[External board integration › Live board smoke check](board-integration.md#live-board-smoke-check).
 
 ### Limits
 
@@ -480,41 +470,27 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`;
   side effect, renews it while work is live, and releases it when the card is at
   rest or canceled. A direct API run with an `external_ref` acquires the same
   claim as holder `run:<run_id>` or receives `409 card_claimed` naming the
-  holder; no key is minted and no run is stored on refusal. Every board write,
-  run create, pull-request link, and ledger write verifies the token first, so
-  an expired or taken-over claim is refused. GitHub's own item update still
-  carries no precondition; the platform fences its own writers through the
-  claim.
+  holder. Every board write, run create, pull-request link, and ledger write
+  verifies the token first. GitHub's own item update still carries no
+  precondition; the platform fences its own writers through the claim.
 - **Webhook ingress is limited to board signals, `/answer` comments, and
-  pull-request rejection records.** The unified App route verifies one HMAC,
-  wakes a card workflow for board moves, maps the issue node to a card and
-  wakes it only for a signed `/answer` command, and dispatches pull events to
-  the pull handler; the dedicated pull route keeps its own HMAC check. The
-  pull handler records a rejection signal and starts a lesson or retirement
-  workflow by a deterministic id. None of the handlers reads a card to start a
+  pull-request rejection records.** None of the handlers reads a card to start a
   run, calls GitHub, or creates a pod.
 - **The move and the comment are not atomic, and a retried comment can
   duplicate.** A lost response can leave a comment that the next attempt does
   not see in the first 100 comments. The run id in the body is the marker a
   reader uses to recognise the duplicate.
-- **One project per workspace.** The ConfigMap holds one `project_number`; a
-  workspace that uses several projects is not supported.
+- **One project per workspace.**
 - **GitHub records no audit entry for a project item edit.** The platform's own
-  run `error` and its evidence records are the audit for who moved a card;
-  there is no GitHub audit entry for the edit to consult.
+  run `error` and its evidence records are the audit for who moved a card.
 - **GitHub's filter escaping is unobserved.** This adapter reads by item id and
-  does not filter, so the limit does not bite here; a future lookup that
-  filters on a field value has to settle it first.
-- **Some GitHub App semantics remain unobserved.** A static-token handoff ran
-  against a live project on 2026-12-11 (move, read-back, comment, read-back,
-  restore). On 2026-12-15 an App credential pilot and the live App-path capture
-  verified the `agentarch-coding` App with `agentarch-board-agentarch-live` App
-  fields against project 1 (scratch issue create/add, Status read/move,
-  App-authored comment, cleanup). Concurrent-writer behaviour, read-after-write
-  visibility for comments under an App token, and rate-limit responses are not
-  recorded; the automated check exercises a stub that answers the same GraphQL
-  shapes.
-
+  does not filter.
+- **Some GitHub App semantics remain unobserved.** Concurrent-writer behaviour,
+  read-after-write visibility for comments under an App token, and rate-limit
+  responses are not recorded; the automated check exercises a stub that answers
+  the same GraphQL shapes. See
+  [External board integration](board-integration.md) for the live smoke check
+  and the remaining board limits.
 
 ## Decision ledger
 
@@ -553,9 +529,8 @@ factoryctl ledger --pr owner/repo#42 --url http://127.0.0.1:8080
 Each entry prints as one line with timestamp, kind, actor, links, outcome, and
 why. When the response has a next page, a final `next_cursor=<cursor>` line
 prints after the entry lines. The bearer token is never printed. `--limit` and
-`--cursor` page through larger views. The policy for who may read the ledger is the user bearer; there
-is no mutation endpoint, and the runtime database role has no `UPDATE` or
-`DELETE` privilege on `decisions`.
+`--cursor` page through larger views. There is no mutation endpoint, and the
+runtime database role has no `UPDATE` or `DELETE` privilege on `decisions`.
 
 ## Durable run metadata and pull-request ingress
 
@@ -568,10 +543,9 @@ repository, agent, model, stage, role, claim, attempt, parent, card reference
 mode, `requested_by` principal, budget) and bounded plan context
 (`plan_summary`, `task_titles`, `brief_digest`, `turn_reason`); a verify run
 also records `target_run_id`, `target_commit` and `target_pull_request`; it
-holds no virtual key, token, checkout, card body, or log.
- The card URL is not
+holds no virtual key, token, checkout, card body, or log. The card URL is not
 known when a run is created, so `card_url` is left empty at create and is not
-fabricated from the reference; P4 resolves the card URL, title and body through
+fabricated from the reference; the workflow resolves the card URL, title and body through
 `CardReader` using those refs and records them on its rejection/evidence
 records. Validation applies the shared credential scanner to every stored
 string field, including free text and URLs. A metadata write failure is cleaned
@@ -600,15 +574,12 @@ delivery id. Only the unified route signals automatic follow-ups from a human
 lesson behavior alone. The pull handler accepts and ignores
 unrelated events, other pull actions, `COMMENTED`/`APPROVED` reviews,
 bot/organization authors, merged closes, and pull requests it cannot join. It
-also excludes configured
-platform-owned board logins from the human-reviewer check on submitted reviews,
-dismissals and closed pull requests: `GITHUB_BOARD_LOGINS` is a comma-separated
-list (chart value `githubBoardLogins`, local umbrella default
-`agentarch-board`) because a token-workspace board account appears as GitHub
-type `User`. When the list is empty no login is excluded and only actor type
-and the `[bot]`/`-bot` suffix are refused; a token-board `User` account can then
-be accepted as a reviewer (the same residual described in `docs/squad.md`). It
-does no GitHub network call, model call, or pod work.
+also excludes configured platform-owned board logins from the human-reviewer
+check on submitted reviews, dismissals and closed pull requests:
+`GITHUB_BOARD_LOGINS` is a comma-separated list (chart value
+`githubBoardLogins`, local umbrella default `agentarch-board`). When the list
+is empty no login is excluded and only actor type and the `[bot]`/`-bot` suffix
+are refused. It does no GitHub network call, model call, or pod work.
 
 `pull_request_review/submitted` with `CHANGES_REQUESTED` and a human author, a
 human `pull_request_review/dismissed`, and a human `pull_request/closed` with
@@ -672,7 +643,8 @@ failed turn end the workflow without a publish call.
 
 A valid candidate proceeds to the separate `PublishLesson` activity. It uses
 the `agentarch-lessons` Secret (`app_id`, `installation_id`, `private_key`; see
-`docs/secrets.md`) to mint a GitHub App installation token scoped only to
+[Secrets › Lesson publisher credential](secrets.md#lesson-publisher-credential))
+to mint a GitHub App installation token scoped only to
 `agentarchdev/agentarch-config` with `contents: write`, `pull_requests: write`
 and `metadata: read`. The activity validates the candidate against the current
 default-branch tree (squad roles and stages, active lessons and caps), derives
@@ -692,9 +664,9 @@ after creating the draft PR. A dismissal seen before the write stops publish
 with `rejected` and no branch, file or PR; a dismissal seen after PR creation
 closes the just-created draft with the withdrawal message and records
 `rejected` (or `failed` with the PR number if the close fails), never
-`published`. The PR title is `lesson: <first 60
-characters of the text>`. Its body carries the card URL, workspace, role,
-trigger, run, review URL, reviewer, evidence digest, model, turn key, the
+`published`. The PR title is `lesson: <first 60 characters of the text>`. Its
+body carries the card URL, workspace, role, trigger, run, review URL, reviewer,
+evidence digest, model, turn key, the
 `Generated by the AgentArch lesson turn. A person reviews and merges this.`
 note, lesson id, rejection id, the lesson text and a blockquoted `## Why`
 reviewer reason. A duplicate signature (same role, trigger and normalized text)
@@ -741,35 +713,16 @@ publisher's own pre-write and post-create dismissal checks plus the retirement
 wait bound, not replay healing.
 
 The checked-in pull-delivery fixtures are synthetic/redacted GitHub-shaped
-payloads, not recorded live deliveries. A live check on 2026-12-14 verified
-GitHub-signed deliveries with the real cluster secret against a temporary host
-control plane — a `ping`, an `installation`, and an unlinked closed draft
-`pull_request` — which were HMAC-verified and accepted. A live check on
-2026-12-15 delivered real `projects_v2_item` and `issue_comment` payloads
-through a temporary organization webhook. Later on 2026-12-15 the
-`agentarch-coding` App webhook URL was pointed at the stable edge
-`https://hooks.agentarch.dev/v1/hooks/github` (JSON content type, secret
-matching cluster `githubWebhookSecret` and `githubPullWebhookSecret`) with
-events `issues`, `issue_comment`, `projects_v2_item`, `pull_request`, and
-`pull_request_review` and permissions including `issues: write`,
-`repository_projects: write`, and `organization_projects: write`; a live
-App-path capture through that edge delivered a signed `projects_v2_item` move
-(HTTP 202, leader question comment authored by `agentarch-coding[bot]`), a
-signed `issue_comment` `/answer` (HTTP 202, App-bot confirmation, answer
-recorded for `member-bolacha`, one `answer_recorded`, board `Todo`), and a
-second distinct `/answer` (HTTP 202, App-bot refusal with state, ledger, and
-board unchanged). It also delivered a signed `pull_request.opened` for a
-draft PR (HTTP 202, accepted and ignored) and a signed
-`pull_request_review.submitted` for an unlinked `COMMENTED` review submitted
-after marking the PR ready (GitHub refuses `REQUEST_CHANGES` on one's own PR;
-HTTP 202, accepted and ignored as `review_state`, with no rejection, lesson,
-runmeta, or decisions row); scratch cleanup was verified. That live review was
-`COMMENTED` on an unlinked PR, so no live linked-run rejection or lesson
-publication turn has been captured; check 16 uses signed synthetic deliveries,
-including one posted to the unified App route with `GITHUB_WEBHOOK_SECRET`. The
-helper edge is manual-start and stopped when not running; GitHub does not
-retry while it is stopped, and App delivery history remains in GitHub. See
-`ledger/evidence/live-app-path-capture.md`.
+payloads. Live GitHub-signed `ping`, `installation`, and unlinked closed draft
+`pull_request` deliveries were accepted through a temporary host control plane;
+live App-signed `projects_v2_item`, `issue_comment`, `pull_request.opened`,
+and an unlinked `COMMENTED` `pull_request_review.submitted` (ignored as
+`review_state`) were accepted through the stable
+`https://hooks.agentarch.dev/v1/hooks/github` edge. No live linked-run
+rejection or lesson publication turn has been captured; check 16 uses signed
+synthetic deliveries, including one posted to the unified App route with
+`GITHUB_WEBHOOK_SECRET`. The helper edge is manual-start and stopped when not
+running; GitHub does not retry while it is stopped.
 
 ### Pull-request feedback auto-fix
 
@@ -798,25 +751,24 @@ is ignored. A `check_run` sender may be a bot: GitHub Actions on an App-pushed
 PR reports a bot sender, so sender login/type are recorded rather than treated
 as a human gate. The run metadata must exist, name a card, and match the
 repository. When both `check_run.pull_requests` and
-`check_suite.pull_requests` are empty, the
-handler routes the feedback with pull request number `0` and the managed
-branch and head commit; the card workflow activity performs one bounded
-read-only lookup for the single open same-repository PR at that branch and
-head commit. A missing, closed, fork, or mismatched candidate, or a lookup
-error, is accepted and ignored without touching card state (the head remains
-retryable for a later delivery). Non-completed actions or status, passing or
-neutral conclusions, self or platform App checks, fork-head pulls, stale-head
-checks, pulls with no linked run branch, and unknown or mismatched runs are
-accepted and ignored; a missing delivery id answers `400` and a delivery
-already recorded in the durable delivery store answers `202` without side
-effects. No model or pod call happens in the request.
+`check_suite.pull_requests` are empty, the handler routes the feedback with
+pull request number `0` and the managed branch and head commit; the card
+workflow activity performs one bounded read-only lookup for the single open
+same-repository PR at that branch and head commit. A missing, closed, fork, or
+mismatched candidate, or a lookup error, is accepted and ignored without
+touching card state (the head remains retryable for a later delivery).
+Non-completed actions or status, passing or neutral conclusions, self or
+platform App checks, fork-head pulls, stale-head checks, pulls with no linked
+run branch, and unknown or mismatched runs are accepted and ignored; a missing
+delivery id answers `400` and a delivery already recorded in the durable
+delivery store answers `202` without side effects. No model or pod call happens
+in the request.
 
 On `pull_request_review`, a human `CHANGES_REQUESTED` review still records its
 rejection signal and drives the lesson workflow on both routes. Only the
 unified route additionally signals the linked card workflow with the same
-bounded feedback facts, best-effort, so the dedicated `/v1/hooks/github/pull`
-route keeps its rejection/lesson behavior unchanged. A review whose head
-repository differs from the base repository is ignored at the join.
+bounded feedback facts, best-effort. A review whose head repository differs
+from the base repository is ignored at the join.
 
 The card workflow handles `pr_feedback` before its column and gate logic, like
 `issue_comment`, and never changes `Stage`, `Gate`, `Approvals`, the human
@@ -976,83 +928,89 @@ an upstream provider key, the response line is printed, the key is not, and the
 shell does not use `set -x`.
 
 The claims JWT is mounted but not validated by the gateway in this slice; the
-gateway accepts LiteLLM's virtual key on the `Authorization` header. A real
-agent runner that emits richer `gen_ai.*` spans replaces this shell in a later
-phase; it would consume the same adapter-injected contract.
+gateway accepts LiteLLM's virtual key on the `Authorization` header.
+
+### Harness images and the pod contract
+
+The runtime seam is harness-neutral, and there is no per-run `harness`
+selector: `RunCreate` rejects unknown fields, `image` is not accepted on the
+request, and the image comes from the resolved agent's catalogue bundle (or a
+workspace `runtime.yaml` pin for that bundle). The image is server-side and
+allowlisted.
+
+A team image must run its own entrypoint that reads the injected environment
+contract. The OpenAI-shaped names are literal, not a generic gateway contract:
+`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `AGENTARCH_MODEL`, `AGENTARCH_CLAIMS_JWT`,
+`OTEL_*`, and `AGENTARCH_*`. The gateway's `/v1` route reaches LiteLLM, which
+serves `/v1/chat/completions`, `/v1/messages`, and `/v1/responses`; a harness
+that expects `ANTHROPIC_*`, `CODEX_HOME`, a config file, or a second model needs
+a wrapper entrypoint inside the image to map the environment and write its
+config into a writable `$HOME`/`emptyDir` (the root filesystem stays read-only).
+The run key is scoped to the one model string, so auxiliary model calls must be
+pinned to that same model or a wrapper must avoid them. Any harness still has to
+emit the synthetic `agentarch.run` span (or equivalent) for the run trace and
+card trace link. See
+[Team-owned agent configuration › Runtime image and compute](team-config.md#runtime-image-and-compute-runtimeyaml)
+and [Coding harness](coding-harness.md) for the reference runner.
 
 ## End-to-end acceptance
 
 `make acceptance` runs `scripts/acceptance/run-slice.sh`. The script starts its
 own host control plane on `:18080` against the in-cluster LiteLLM and Temporal,
-creates a run, and records what it observed; the board handoff is the one part
-that runs against a stub, described under check 7. It is re-runnable on a
-cluster where `make telemetry-install` already ran.
+creates runs, and records what it observed. It is re-runnable on a cluster
+where `make telemetry-install` already ran.
 
-Preflight:
-
-- `make telemetry-prereqs` (Gateway API and agentgateway CRDs).
-- `make telemetry-install` (the umbrella; two Helm passes because Temporal's
-  pre-upgrade hook reads the LiteLLM database Secret). It creates the three
-  Secrets the stack mounts through `scripts/dev/bootstrap-secrets.sh`; the
-  first run needs `OPENAI_COMPATIBLE_KEY` (from the environment or
-  `dev/.env.local`), and later runs keep the existing Secrets.
-- Wait for LiteLLM, Tempo, the Collector, Temporal, agentgateway, and the
-  bundled Postgres pod (`agentarch-postgresql-0`).
-- Assert that Tempo answers `/ready` and that the Collector's rendered config
-  names `otlphttp/tempo` before any run starts.
-- Port-forward LiteLLM, Temporal, Tempo, and Postgres on free local ports. The
-  in-cluster LiteLLM is the one agentgateway uses; the optional compose proxy
-  on port 4000 is not involved.
-- Read `migrationDatabaseUrl` and `databaseUrl` from the
-  `agentarch-control-plane` Secret, rewrite them to the forwarded Postgres port
-  without printing them, ensure the `agentarch_runtime` role matches the
-  runtime URL, and run `cmd/migrate --runtime-role agentarch_runtime` with the
-  owner URL. The host control plane receives `DATABASE_URL` and
-  `DATABASE_RUNTIME_ROLE` through a private env file; the owner URL is used
-  only by `cmd/migrate`. The script never records either URL or passes one in a
-  process argument list.
-- Read the `agentarch-board-<workspace_id>` Secret and ConfigMap that
-  `scripts/dev/bootstrap-secrets.sh` writes. The local stub accepts any token;
-  the script fails before starting the control plane if either object is
-  missing.
-- Generate the temporary `ws-acceptance` `members.yaml` and `runtime.yaml`
-  (`compute.mode: ephemeral`) plus the squad, agents, and board mapping the card
-  checks drive. The repository fixture stays unchanged.
+Preflight: `make telemetry-prereqs`; `make telemetry-install` (the umbrella;
+two Helm passes because Temporal's pre-upgrade hook reads the LiteLLM database
+Secret; it creates the Secrets the stack mounts through
+`scripts/dev/bootstrap-secrets.sh`); wait for LiteLLM, Tempo, the Collector,
+Temporal, agentgateway, and `agentarch-postgresql-0`; assert Tempo answers
+`/ready` and the Collector config names `otlphttp/tempo`; port-forward LiteLLM,
+Temporal, Tempo, and Postgres on free local ports; read `databaseUrl` and
+`migrationDatabaseUrl` from the `agentarch-control-plane` Secret, localize them
+to the forward without printing them, run `cmd/migrate --runtime-role
+agentarch_runtime` with the owner URL, and start the host control plane with
+only `DATABASE_URL` and `DATABASE_RUNTIME_ROLE` (the owner URL is never part of
+the serving environment). The script reads the
+`agentarch-board-<workspace_id>` Secret and ConfigMap and fails before starting
+if either is missing. It generates a temporary `ws-acceptance` `members.yaml`,
+`runtime.yaml` (`compute.mode: ephemeral`), squad and agents; the repository
+fixture stays unchanged.
 
 The twenty-six checks, in order:
 
-| # | Result | What the script records |
-| --- | --- | --- |
-| 1 | Create returns a key, a replay is stable, reads hide it | `201` with `sk-` key; replay `201` with the same `id`; `GET` has no `key` field; `Location` |
-| 2 | One Ready Sandbox, env from the run Secret, no provider key | `Ready=True`; `OPENAI_API_KEY`/`AGENTARCH_CLAIMS_JWT` refs; adapter-injected telemetry env; pod spec search for provider key names |
-| 3 | The pod log shows a completion through the gateway | `agentarch-run: calling http://agentgateway...`; completion content, model, token usage; the trace and span ids the pod announced; `agentarch-run-span:` |
-| 4 | `GET` walked `pending → running → succeeded` | status timeline, `pod_name`, null `error` |
-| 5 | The key is gone and a second revoke returns 204 | first and second revoke `204`; `/key/info` `status=deleted`; `/v1/models` `401` |
-| 6 | The run's own trace carries its dimensions and content; five TraceQL filters select it; a fake key reads `[REDACTED]` | run span name and trace id, the four resource dimensions, the key alias, the model, usage tokens, prompt equal to `AGENTARCH_INSTRUCTIONS`, a completion that decodes to non-empty choice content, LiteLLM spans in the same trace, five TraceQL searches that each return the trace, both generations-panel queries with `trace_id` set and unset, then a synthetic fake-key span read back from Tempo with `[REDACTED]` |
-| 7 | Eight handoff scenarios pass; budget exhaustion is not driven | successful run: card `Review`, one comment naming the run, `succeeded`, and `Budget: $0.1000`; canceled run: card `Blocked` and its own comment; failed run from a model the local proxy has no deployment for: card `Blocked`, its own comment, and no `board_move_unconfirmed:`; injected 504 on the move: run stays `succeeded`, `error` carries `board_move_unconfirmed: … HTTP 504`, card `Todo`, no comment; no Secret: error names `Secret control-plane/agentarch-board-ws-nosecret`; a pre-pinning run with no ConfigMap: the fallback error names `ConfigMap control-plane/agentarch-board-ws-unconfigured`; Secret without `private_key` and an absent `Deployed` column: error names the key or the column, card untouched |
-| 8 | A bad definition names its file and field; an undefined agent is rejected before a Sandbox | validator and sync exit 1 naming `unknown_field`; the pointer digest is unchanged; create returns `422` naming the agent, the snapshot, and its version, and the Sandbox count does not change |
-| 9 | A run without `model` uses the agent's default and records `model_source=agent` | `config_version` equals the pointer digest; the pod carries `AGENTARCH_MODEL=deepseek-flash`, `AGENTARCH_CONFIG_VERSION`, `AGENTARCH_INSTRUCTIONS`, and `AGENTARCH_SKILLS`; the read echoes `model_source=agent` |
-| 10 | An explicit model records `model_source=request` | create and read `model_source=request`; the pod's `AGENTARCH_MODEL` is the requested model |
-| 11 | A definition change versions the next run while the first run stays pinned | the pointer moves after the source edit; the second run's `config_version` and instructions are the new ones; the first run still reads its original version; the control plane was not restarted |
-| 12 | A signed board delivery claims one card and starts exactly one run | signed delivery `202`; claim and run ids; replay starts no second run; unsigned `401`; unrouted board `202` |
-| 13 | A leader turn plans one task and materializes one child card and run | plan applied; one board child with marker; child run reaches `succeeded`; redelivery starts no second child |
-| 14 | A human gate requires the named approver and refuses other actors | gate parks the card; strangers and bots refused; named approver passes |
-| 15 | A failed attempt reworks and stops at the attempt cap | failure edge returns the card; rejection reworks; cap records `rework_stop` |
-| 16 | A pull-request review creates one signal and rejection record; ignored events create none | signed review with body and inline comment records run, stage, role, reviewer and reason; replay adds nothing; `COMMENTED`, `APPROVED`, stale head, bot, merged close and unknown run add no signal; commented close records; reasonless close comments once |
-| 17 | A lesson turn produces one candidate and exactly one draft lesson PR | publisher branch has one file; PR body names run, review URL, reviewer, evidence digest, model and turn key; no ready/approve/merge call; poison rejected, noop writes none, `429` fails once with no retry; existing open candidate returns `already_open`; dismissal retires before and after publish |
-| 18 | Lesson files publish a new snapshot and reach leader and coding selection | snapshot digest matches each file; leader turn records the lesson ref and source URL with changed `brief_digest`; matching coding run records `lessons`; conflicting, expired and superseded lessons are omitted and logged |
-| 19 | Card text and missing role cannot start the lesson loop | card text asking to skip tests creates no signal, candidate or PR; a workspace without a squad records `role_unresolved` and proposes nothing |
-| 20 | A signed delivery holds a fenced card claim; a direct run on the same card is refused; a duplicate delivery adds nothing; a stale token refuses the handoff | signed delivery `202` and one run; direct create `409 card_claimed` naming `card:<card-key>`; replay keeps one run and one `intake_resolved`/`claim_acquired`; bumping `card_claims.fencing_token` before handoff records `board_move_unconfirmed: … card claim … is stale (token <n>)` and leaves the card `Todo`, zero moves, zero comments |
-| 21 | `GET /v1/decisions` and `factoryctl ledger` read card, run, and pull-request views in order with pagination and a user bearer | missing bearer `401`; two filters or bad cursor `400`; card page 1 has two oldest-first entries and a `next_cursor`, page 2 repeats none; run view names `run_started`/`run_finished`; PR view names `rejection_recorded`; CLI prints the same views, respects `--limit`, never prints the bearer, and exits 1 with an empty token env |
-| 22 | `members.yaml` maps delivery senders to stable member ids; unknown users and bots keep their fallback reasons | coding run read and runmeta carry `requested_by` `member-acceptance`/`acceptance`/`member_login` and `compute: ephemeral`; coding intake ledger names the member; gate ledger shows `workspace`/`ws-acceptance`/`mallory`/`unknown_user` and `service`/`bot:dependabot[bot]`/`non_user_actor` with no `answer_recorded` |
-| 23 | A leader ask parks a card, a signed `/answer` resumes it once, and a gate move stays separate | question comment lists `fast`/`safe`/`other`; signed `issue_comment` records `other` + reason + member-alice, posts confirmation naming the member, clears `WaitingQuestion`, reaches a second `noop` leader turn with no run or approval; ledger has one `question_asked` and one `answer_recorded`; replay adds no comment/answer; a second distinct answer is refused as already answered; a later gate park keeps the answer and records no approval |
-| 24 | `compute` is strict and ephemeral is pinned | `factoryctl validate` accepts `compute.mode: ephemeral`; `persistent` fails naming `ws-acceptance/runtime.yaml`, `compute.mode`, the slice limit and supported mode; unknown `compute.backend` fails naming the file/field as not found; earlier checks prove the mode reaches the run and runmeta |
-| 25 | A live verify pod checks out the pinned target commit, runs the catalogue checks and an independent model review, records `verification_recorded`, and routes pass/fail | pass and fail cards each get a synthetic implementing target (a shell implementer stage prints the PR/head-commit markers without touching GitHub), then a verify run starts from the repository catalogue's digest-pinned verify image; the pod checks out the exact commit, runs `go test ./runtimes/verify/entrypoint` and `bash -n scripts/acceptance/run-slice.sh`, calls the verifier model, prints no pull-request marker, mints only a read-only token, and records `verification_recorded` naming implementer/verifier models, images, commit, PR, result and findings; pass lands on `Review`, fail lands on `Blocked`; the real verify bundle validates and a verify stage bound to a non-verify agent fails naming `squad.yaml` and `not a verify bundle` |
-| 26 | Signed `check_run` and changes-requested review on the unified route start bounded follow-ups on one linked branch/PR without changing card workflow fields | a card parked at `Review` and approved into coding starts one original coding run, and the check seeds the card-owned `claim_pull_requests` link (branch and original run) that feedback positively verifies; a self-App check run is accepted and ignored; a bot-sender check from an allowed external CI App is accepted, and two distinct deliveries for that busy head each record `coding_busy` and post their own delivery-scoped marked skip comment; stale/closed/merged heads record terminal skips; three heads start three follow-ups on the same branch and PR (the first arrives with empty `pull_requests` arrays and the card activity resolves the linked PR by managed branch/head; the second comes from a signed review that also records the rejection and noop lesson), and a fourth hits the `cap`; a synthetic framed wrapper no-change result on the third follow-up and cancellation of the first two settle each `pr_fixes` record and post `pr_fix_stopped` entries with `no_change`/`canceled` reasons and run-scoped marked card and PR comments; the card's column, gate, approvals, attempt, and stage-run map are unchanged, duplicate/replayed deliveries add no run, ledger entry, or comment, and run metadata plus Sandbox env carry the linked branch and bounded untrusted feedback; the ledger records 9 `pr_feedback_recorded`, 3 `pr_fix_started`, 6 `pr_fix_skipped`, and 3 `pr_fix_stopped` entries with delivery-scoped deterministic trigger/start/skip ids, per-linked-PR/head deterministic stop ledger ids, source/check/review facts, and 12 marked card/PR comments whose bodies are checked for source, full head commit, and disposition |
+| # | Result |
+| --- | --- |
+| 1 | Create returns a key (`201`), a replay is stable with the same id, reads hide the key, `Location` set |
+| 2 | One Ready Sandbox, env from the run Secret, no provider key; adapter-injected telemetry env |
+| 3 | The pod log shows a completion through the gateway, token usage, trace and span ids |
+| 4 | `GET` walked `pending → running → succeeded`, `pod_name`, null `error` |
+| 5 | The key is gone and a second revoke returns 204; `/key/info` `status=deleted`; `/v1/models` 401 |
+| 6 | The run's own trace carries its dimensions and usage; five TraceQL filters select it; a fake key reads `[REDACTED]` |
+| 7 | Eight handoff scenarios pass (success, canceled, failed, injected 504, no Secret, pre-pinning missing ConfigMap, missing key, missing column); budget exhaustion is not driven |
+| 8 | A bad definition names its file and field; an undefined agent is rejected before a Sandbox; create 422; pointer unchanged |
+| 9 | A run without `model` uses the agent default and records `model_source=agent`; pod carries `AGENTARCH_MODEL`, `AGENTARCH_CONFIG_VERSION`, `AGENTARCH_INSTRUCTIONS`, `AGENTARCH_SKILLS` |
+| 10 | An explicit model records `model_source=request`; pod `AGENTARCH_MODEL` is the requested model |
+| 11 | A definition change versions the next run while the first stays pinned; pointer moves; no restart |
+| 12 | A signed board delivery claims one card and starts exactly one run; replay starts no second; unsigned 401; unrouted board 202 |
+| 13 | A leader turn plans one task and materializes one child card and run; redelivery starts no second child |
+| 14 | A human gate requires the named approver and refuses other actors |
+| 15 | A failed attempt reworks and stops at the attempt cap with `rework_stop` |
+| 16 | A pull-request review creates one signal and rejection record; ignored events create none; a signed package for the unified route |
+| 17 | A lesson turn produces one candidate and exactly one draft lesson PR; no ready/approve/merge call; poison/noop/429/already-open/dismissal cases |
+| 18 | Lesson files publish a new snapshot and reach leader and coding selection; conflicting, expired and superseded lessons omitted |
+| 19 | Card text and missing role cannot start the lesson loop |
+| 20 | A signed delivery holds a fenced card claim; a direct run on the same card is refused; a duplicate adds nothing; a stale token refuses handoff |
+| 21 | `GET /v1/decisions` and `factoryctl ledger` read card, run, and pull-request views in order with pagination and a user bearer |
+| 22 | `members.yaml` maps delivery senders to stable member ids; unknown users and bots keep their fallback reasons |
+| 23 | A leader ask parks a card, a signed `/answer` resumes it once, and a gate move stays separate |
+| 24 | `compute` is strict and `ephemeral` is pinned |
+| 25 | A live verify pod checks out the pinned target commit, runs the catalogue checks and an independent model review, records `verification_recorded`, and routes pass/fail |
+| 26 | Signed `check_run` and changes-requested review on the unified route start bounded follow-ups on one linked branch/PR without changing card workflow fields |
 
-The preflight, before the numbered checks, also waits for the six listed
-workspace pointers and asserts that a valid but unlisted folder (`ws-unlisted`)
-never gets one. That assertion is not one of the twenty-six checks.
+The preflight also waits for the six listed workspace pointers and asserts that
+a valid but unlisted folder (`ws-unlisted`) never gets one. That assertion is
+not one of the twenty-six checks.
 
 **Verify image publish and pin.** `factory/catalog.yaml` pins the published
 `0.6.0` verify runner by digest:
@@ -1061,48 +1019,42 @@ It was built from commit `091c582` by the `runtime-image.yml`
 `workflow_dispatch` run `49941715888`, and adds the full PR-base review diff
 (`AGENTARCH_TARGET_BASE_COMMIT` with bounded merge-base deepening and parent
 fallback) on top of real parent/merge/root diff context in the review prompt
-and writable per-run Go caches under `$HOME`.
-The catalogue bundle carries `kind: verify`, `default_model`, allowed models,
-skills, the required `checks` command list, `max_execution_seconds`, and
-resources requests and limits including `limits.ephemeral-storage`. Check 25
-runs that bundle live: a pass commit
-(`a8f6148faa3ce5b4dffe99d1151c58223c1022ed`) and a fail commit
-(`7277e2298e84c90b75c5881d6deb062ce22abf75`) each run a real verify pod and
-assert board routing, findings, the ledger decision, and read-only behavior.
-To publish a new verify runtime image, trigger
+and writable per-run Go caches under `$HOME`. The catalogue bundle carries
+`kind: verify`, `default_model`, allowed models, skills, the required `checks`
+command list, `max_execution_seconds`, and resources requests and limits
+including `limits.ephemeral-storage`. Check 25 runs that bundle live against a
+pass commit and a fail commit and asserts board routing, findings, the ledger
+decision, and read-only behavior. To publish a new verify runtime image, trigger
 `.github/workflows/runtime-image.yml` (`verify-image` job), update the catalogue
 digest, and run `go run ./cmd/factoryctl validate --source factory` (and `make
-factory-sync` for the local profile). A workspace still supplies its own
-verify agent (`runtime: verify`), verifier member, and `stage: {action:
-verify}` with `on_success`/`on_failure`.
+factory-sync` for the local profile).
 
 Check 7 runs the handoff against `cmd/board-stub`, a host process built from
 this tree that answers the same GraphQL shapes the adapter sends to GitHub. It
 also serves the deterministic GitHub REST surface checks 16-17 and 26 need
 (install tokens, pull reviews/comments/files, issue-comment read/post on pulls,
-and the configuration repository). It
-exercises the platform's path, not GitHub's semantics; no live GitHub project
-is involved. Checks 16-17 drive lesson turns through the local lesson gateway
-stub instead of a real model; checks 18-19 drive leader turns through the
-in-cluster model gateway. When the optional observability release is installed, the check
-also port-forwards Grafana and asserts the successful run's comment links
-`<GRAFANA_URL>/explore?left=…` with the `tempo` datasource and the run's trace
-id; without that release it records that the link is unchecked.
+and the configuration repository). It exercises the platform's path, not
+GitHub's semantics; no live GitHub project is involved. Checks 16-17 drive
+lesson turns through the local lesson gateway stub; checks 18-19 drive leader
+turns through the in-cluster model gateway. When the optional observability
+release is installed, the check also port-forwards Grafana and asserts the
+successful run's comment links `<GRAFANA_URL>/explore?left=…` with the `tempo`
+datasource and the run's trace id; without that release it records that the
+link is unchecked.
 
 Check 7 does not drive `budget_exhausted`. The workflow classifies only a
 failed pod as budget exhaustion, and the shell runner makes one model call;
 the proxy allows that first call at zero spend, so the pod succeeds and the run
 ends `succeeded`. The status is unit-tested, and the ordering is checked
-(`ClassifyBudget` runs before the terminal write and the handoff after it, so
-the handoff sees the final status), but no cluster run ends that way. The user
-accepted this gap on 2026-12-11T19:31Z.
+(`ClassifyBudget` runs before the terminal write and the handoff after it), but
+no cluster run ends that way.
 
 The script writes `ledger/evidence/acceptance-<timestamp>.md` with the observed
 values, not only `PASS`, and exits non-zero if any check fails. It never writes
 the run key to the evidence: the evidence records the alias and a key shape
 (`sk-` prefix and length).
 
-Check 6 has two parts, and they use two different traces on purpose:
+Check 6 has two parts, on two different traces on purpose:
 
 - **The run's own trace.** The run pod emits an `agentarch.run` span with the four
   run identifiers, the key alias, the model, the run id, the prompt, the
@@ -1111,12 +1063,12 @@ Check 6 has two parts, and they use two different traces on purpose:
   instruction text and a decoded choice with non-empty content. The check reads
   that trace from Tempo's HTTP API by the id the pod logged and asserts every
   dimension and the usage. It also executes both generations-dashboard queries
-  against that trace, with the `trace_id` variable set and unset.
-  It counts LiteLLM spans in the same trace that carry the alias, which only
-  holds if the runner's `traceparent` survived agentgateway. The trace read by
-  id carries the promise's five dimensions: workspace, project, agent, model
-  (the span attribute `gen_ai.request.model`), and key alias. `spec` is
-  recorded but is not one of the promise's five.
+  against that trace, with the `trace_id` variable set and unset. It counts
+  LiteLLM spans in the same trace that carry the alias, which only holds if the
+  runner's `traceparent` survived agentgateway. The trace read by id carries
+  the promise's five dimensions: workspace, project, agent, model (the span
+  attribute `gen_ai.request.model`), and key alias. `spec` is recorded but is
+  not one of the promise's five.
 - **The redaction clause.** A synthetic span in its own trace, emitted through
   `scripts/dev/emit-span.sh` and the in-cluster Collector, carries a fake `sk-`
   value in `gen_ai.prompt`, `gen_ai.completion`, and `mcp.tool.arguments`. The
@@ -1126,9 +1078,7 @@ Check 6 has two parts, and they use two different traces on purpose:
 
 The attribute names are a contract: `internal/telemetry/attributes.go` names
 them, and `internal/telemetry/attributes_test.go` fails a unit test if one is
-renamed. The Grafana generations dashboard queries the same names. The
-redaction boundary is documented in the telemetry evidence kept outside this
-repository.
+renamed. The Grafana generations dashboard queries the same names.
 
 ## Retention, scale, and durability
 
@@ -1139,8 +1089,7 @@ These are the slice's real limits, not placeholders:
   time does not consume `timeout_seconds`, which starts at `running`. An
   expired startup budget ends `failed` with
   `agent sandbox did not become ready within the <budget> startup budget`;
-  other observation failures keep `could not observe the agent sandbox`. A
-  slow node is therefore a startup problem, not an agent failure.
+  other observation failures keep `could not observe the agent sandbox`.
 - **Temporal retention is three days.** The run workflow is the record; after
   the retention window the query target is gone and `GET /v1/runs/{id}`
   answers 404. Extend retention before relying on older runs.
@@ -1174,9 +1123,7 @@ These are the slice's real limits, not placeholders:
   start, carry its fence token into the persistence transaction, and revalidate
   it immediately before starting the workflow, so a replica that lost the lease
   fails and cleans up instead of storing or starting a second coding run.
-  Lease renewal failures are logged by the control plane; see
-  [Retention, scale, and durability](#retention-scale-and-durability) for the
-  remaining pause-after-validation edge.
+  Lease renewal failures are logged by the control plane.
 - **A crash between mint and persistence can orphan one key.** If the process
   dies after LiteLLM mints a key but before `runs`/`run_keys` commit, the
   pending reservation is recoverable and a retry stores exactly one run, but
@@ -1201,8 +1148,8 @@ These are the slice's real limits, not placeholders:
 - **Connection pool and shutdown.** Each control-plane process opens at most
   10 Postgres connections (`MinConns=1`, `MaxConns=10`, `MaxConnLifetime=1h`);
   replicas and separate workers multiply that, so size Postgres
-  `max_connections` for the process count. Graceful shutdown drains HTTP for
-  up to 10s, stops the Temporal worker, then closes the pool; do not stop
+  `max_connections` for the process count. Graceful shutdown drains HTTP for up
+  to 10s, stops the Temporal worker, then closes the pool; do not stop
   Postgres before the control plane exits. `cmd/migrate` must run with the
   owner role before a new replica starts; the serving process never migrates.
 
@@ -1284,9 +1231,9 @@ The chart also sets `OTEL_EXPORTER_OTLP_ENDPOINT` and
 `TELEMETRY_ALLOW_UNSCRUBBED` in the control-plane ConfigMap. The current
 control plane emits no telemetry of its own and reads neither; the keys are
 reserved for that exporter. Scrubbing is enforced by the Collector on every
-agent span, so the acceptance does not depend on an application-side switch.
-Which of these values come from Secrets or ConfigMaps, and how the Secrets are
-created, is in [secrets.md](secrets.md#control-plane-environment).
+agent span. Which of these values come from Secrets or ConfigMaps, and how the
+Secrets are created, is in
+[Secrets › Control-plane environment](secrets.md#control-plane-environment).
 
 The chart exposes the Temporal client values at the top level as
 `temporal.hostPort`, `temporal.namespace`, `temporal.taskQueue`,

@@ -167,7 +167,7 @@ kube-prometheus-stack:
         memory: 128Mi
 
   grafana:
-    # The five dashboards in dashboards/ are the ones this profile ships.
+    # The six dashboards in dashboards/ are the ones this profile ships.
     defaultDashboardsEnabled: false
     # The chart's helm-test pod has no place in a local stack.
     testFramework:

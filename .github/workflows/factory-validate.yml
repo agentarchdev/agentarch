@@ -20,7 +20,7 @@ name: factory-validate
 # source fallback; a normal caller passes no secrets at all.
 #
 # Pin `validator-image` to a digest for a reproducible review, and match it to
-# the loader that will publish the tree. See docs/validator-image.md.
+# the loader that will publish the tree. See docs/team-config.md (Validator image).
 on:
   workflow_call:
     secrets:

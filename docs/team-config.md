@@ -17,14 +17,11 @@ one audit trail:
 - **Onboarding is a pull request.** A team adds `factory/<workspace>/` and
   merges it. The merge puts the folder in Git; it does not publish anything
   yet. `factoryctl init` scaffolds a valid repository from the starter, or you
-  can copy the starter with safe defaults, squad routing, members and
-  implementation and verifier agents from `examples/workspace/`; see
-  [Starter workspace template](workspace-template.md).
+  can copy `examples/workspace/`; see
+  [Starter workspace template](#starter-workspace-template).
 - **CODEOWNERS per folder is ownership.** A team owns its workspace folder;
   the platform owns the catalogue, the loader, the workflow file, and the
-  deployment. A change to an already-enabled workspace needs no platform file
-  change; a new workspace and a catalogue change do. The split is in
-  [Ownership](#ownership).
+  deployment. See [Ownership](#ownership).
 - **The platform's allow-list is the publish switch.** The platform's
   `control-plane.factory.workspaces` names the workspaces it publishes. A
   merged folder the list does not name is skipped, not fatal, so a definition
@@ -35,11 +32,10 @@ The platform keeps what a team must not control. The catalogue file,
 `factory/catalog.yaml`, is in the tree but platform-owned: a team file may only
 name entries the catalogue declares, and the model allowance and bundle
 environment behind those names come from the platform release, not from the
-team's file. A team
-may pin the image for a catalogue bundle in `runtime.yaml`, but only to a
-digest-pinned image from a registry the platform's `ALLOWED_IMAGE_REGISTRIES`
-names. Credentials stay in Kubernetes Secrets and never enter the repository.
-The platform's own release is not a team artifact.
+team's file. A team may pin the image for a catalogue bundle in `runtime.yaml`,
+but only to a digest-pinned image from a registry the platform's
+`ALLOWED_IMAGE_REGISTRIES` names. Credentials stay in Kubernetes Secrets and
+never enter the repository. The platform's own release is not a team artifact.
 
 ### What the tree expresses today
 
@@ -64,21 +60,21 @@ The platform's own release is not a team artifact.
 
 All the optional shapes ship: `board:`, `policy:`, `runtime.yaml`, `mcp.yaml`,
 `skills/`, `squad.yaml`, `members.yaml`, and `lessons/`. A tree that uses none
-keeps the behaviour it had before they existed. Per-team policy is enforced: create computes the effective timeout and
-budget, refuses an over-cap request with `422`, and the workflow waits for an
-approval decision when the workspace requires one. A `max_seconds` or `max`
-must be paired with its `default_seconds` or `default`: publish rejects a max
-without one, because a silent request would otherwise fall back to the
-platform's timeout or to an uncapped key instead of staying under the team's
-ceiling ([Run API › Policy and approval](run-api.md#policy-and-approval)).
+keeps the behaviour it had before they existed. Per-team policy is enforced:
+create computes the effective timeout and budget, refuses an over-cap request
+with `422`, and the workflow waits for an approval decision when the workspace
+requires one. A `max_seconds` or `max` must be paired with its
+`default_seconds` or `default`: publish rejects a max without one, because a
+silent request would otherwise fall back to the platform's timeout or to an
+uncapped key instead of staying under the team's ceiling
+([Run API › Policy and approval](run-api.md#policy-and-approval)).
 
 Team-pinned runtime images, skill content and MCP servers are part of the
 run's pod contract: a team image runs its own entrypoint, skill content is
 mounted read-only at `/skills`, and MCP configuration reaches the pod only as
 the rendered `mcp.json` in its Secret. The registry allow-list and the MCP host
 allow-list both fail closed: an empty `ALLOWED_IMAGE_REGISTRIES` refuses every
-`runtime.yaml` image, and an empty `MCP_ALLOWED_HOSTS` approves no MCP host, so
-a deployment that enables either capability must name what it trusts.
+`runtime.yaml` image, and an empty `MCP_ALLOWED_HOSTS` approves no MCP host.
 
 The source tree is:
 
@@ -124,7 +120,7 @@ for the generated validation workflow, but lack those two commands.
    placeholder plus the next steps. Placeholders cover workspace id, board
    project and columns, member logins, approver, agent instructions, CODEOWNERS
    handles, and the workflow ref and image digest. See
-   [Scaffold a configuration repository](workspace-template.md#scaffold-a-configuration-repository-with-factoryctl-init).
+   [Scaffold with `factoryctl init`](#scaffold-with-factoryctl-init).
 2. **Fill the placeholders and validate.**
    Replace the board, member, approver and instruction placeholders, then run
    `factoryctl validate --source <config-repo>` (the generated tree already
@@ -159,10 +155,147 @@ for the generated validation workflow, but lack those two commands.
 
 `factoryctl board-view` remains available for adding or updating additional
 named views on an existing project (see
-[External board integration](board-integration.md#creating-a-board-view)). The
-starter workspace in `examples/workspace/` is the single canonical source both
-`init` and manual copies use; `make factory-validate` validates it along with
-the shipped tree.
+[External board integration › Creating a board view](board-integration.md#creating-a-board-view)).
+The starter workspace in `examples/workspace/` is the single canonical source
+both `init` and manual copies use; `make factory-validate` validates it along
+with the shipped tree. `board-init` creates the project, Status options and
+view; `board-view` writes only a view, never columns.
+
+### Starter workspace template
+
+`examples/workspace/` is a copyable, safe starter for a new workspace. It ships
+the defaults, policy, squad routing, member directory, and two agents a new team
+needs, with placeholders to replace for the board, logins, approver, and
+instructions. The platform's CI validates it with the same loader that
+publishes a configuration repository, so the example cannot drift out of the
+accepted shapes.
+
+| File | Purpose |
+| --- | --- |
+| `factory.yaml` | Defaults (`coding`, `deepseek-flash`), a placeholder `board:` mapping, and a `policy:` with a 900/1200 second timeout window, a $5/$20 budget window, and `approval.required: false` |
+| `squad.yaml` | `Todo` runs the implementation agent and succeeds to `Verify`; `Verify` runs the verifier and succeeds to `Review`; failures land in `Blocked` (explicitly from `Todo`, and through the workspace `failure_column` from `Verify`); a successful `Blocked` retry returns to `Verify`; `Review` is a human gate; `limits.max_attempts: 3` |
+| `members.yaml` | Placeholder stable member ids and GitHub logins, including the `Review` approver |
+| `agents/implementation.yaml` | A `coding` bundle agent with placeholder instructions |
+| `agents/verifier.yaml` | A `verify` bundle agent with placeholder instructions |
+
+The starter deliberately leaves `approval.required: false`. A new workspace
+that requires approval before anyone has configured the approvers would
+deadlock its first run. Turn it on with a `timeout_seconds` (at most 3600) once
+the people answering approvals are ready.
+
+The starter's `squad.yaml` has no static success/failure cycle: the loader
+rejects any cycle across `on_success` and `on_failure` edges outright.
+`Todo` fails explicitly to `Blocked`, while `Verify` omits `on_failure` so a
+failed verification still lands in `Blocked` through the workspace
+`failure_column` without forming a static `Verify -> Blocked -> Verify` cycle.
+`Blocked` retry success routes back through `Verify`, and
+`limits.max_attempts: 3` bounds how many times a card can rework.
+
+To add the workspace by hand, copy the directory into the configuration
+repository root, rename it to the workspace id (lowercase letters, digits, dot,
+underscore, or dash, at most 63 characters), and replace every placeholder:
+
+1. **Workspace id.** The folder name is the workspace id. It is the name
+   `POST /v1/runs` and the board route resolve, and the suffix of the
+   platform-owned Secret `agentarch-board-<workspace-id>`.
+2. **Board.** In `factory.yaml`, set `board.project_number` (a quoted string)
+   and `success_column` / `failure_column` to columns in your GitHub Projects
+   v2 project; `squad.yaml` column names must match the project's Status
+   options too. The credential stays in the platform-owned Secret.
+3. **Members and reviewer.** In `members.yaml`, replace the ids, display names
+   and GitHub logins with real people. In `squad.yaml`, replace
+   `replace-with-reviewer` with the login of the person or team allowed to
+   answer the `Review` gate; that login must also appear in `members.yaml`.
+   Keep `limits.max_attempts: 3` unless your team has a reason within the
+   platform ceiling of 8.
+4. **Agents.** Replace the instructions in the two agent files with your
+   repository's expectations. Keep the implementation agent on the `coding`
+   bundle and the verifier on the `verify` bundle; the loader refuses swapped
+   agents. `policy.timeout.max_seconds` is 1200 because the verify runner's
+   execution cap is 1200 seconds; raise the workspace maximum only if your
+   catalogue's verify bundle allows it.
+5. **Ownership and CI.** Add a `CODEOWNERS` rule for `/<workspace-id>/`, and
+   call `.github/workflows/factory-validate.yml` with a digest-pinned validator
+   image (see [In the configuration repository](#in-the-configuration-repository)).
+   `factoryctl init` writes both files.
+
+Then provision the board with `factoryctl board-init` and follow the steps in
+[Starting a new workspace and its board](#starting-a-new-workspace-and-its-board)
+above.
+Validate from the configuration repository root:
+
+```sh
+docker run --rm --network none \
+  -v "$PWD:/config:ro" \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564 \
+  validate --source /config
+```
+
+or, from this platform repository, `go run ./cmd/factoryctl validate --source
+/path/to/config-repo`. `make factory-validate` validates both the shipped
+`factory/` tree and the starter (`go run ./cmd/factoryctl validate --source
+examples --catalog factory/catalog.yaml`); a valid starter prints `factory: 1
+workspace and 2 agents valid`.
+
+### Scaffold with `factoryctl init`
+
+```sh
+factoryctl init --dir ./company-agentarch-config-repo --workspace my-workspace
+```
+
+The command uses the starter workspace and platform catalogue embedded in the
+`factoryctl` binary, so the published CLI or container image works without a
+checkout of this repository. By default `catalog.yaml` is the catalogue shipped
+with the CLI version. Pass `--catalog <path>` to copy a supplied platform
+catalogue verbatim, for example the `factory/catalog.yaml` from the platform
+release you are installing. The generated tree is:
+
+```text
+<dir>/
+├── catalog.yaml                     platform-owned catalogue copied verbatim
+├── <workspace-id>/                  seeded from examples/workspace/
+│   ├── factory.yaml                 defaults, placeholder board mapping, policy
+│   ├── squad.yaml                   routing and placeholder approver
+│   ├── members.yaml                 placeholder member ids and logins
+│   └── agents/
+│       ├── implementation.yaml      placeholder coding instructions
+│       └── verifier.yaml            placeholder verify instructions
+└── .github/
+    ├── CODEOWNERS                   catalogue/platform and workspace/team rules
+    └── workflows/factory.yml        calls the reusable factory-validate workflow
+```
+
+The generated workflow calls
+`agentarchdev/agentarch/.github/workflows/factory-validate.yml` and pins the
+validator image by digest. Replacements and next steps printed by the command
+cover every placeholder:
+
+- workspace id: the folder name is the workspace id (pass `--workspace`; the
+  default is `workspace`);
+- board: `factory.yaml` `board.project_number` (initially `"1"`),
+  `success_column` and `failure_column`, and the matching `squad.yaml` stage
+  column names;
+- members and approver: `members.yaml` logins and display names and the
+  `Review` approver in `squad.yaml` (initially `replace-with-maintainer` and
+  `replace-with-reviewer`);
+- instructions: the placeholder text in both agent files;
+- CODEOWNERS: the `@replace-with-team` and `@platform-team` handles;
+- validation workflow: pin `--validator-ref` to a platform release commit and
+  keep `--validator-image` on the digest that release publishes.
+
+`factoryctl init` refuses an existing non-empty directory or any existing
+generated file unless `--force` is passed; unrelated files are preserved.
+`--dry-run` lists the files it would write without touching the directory. The
+command validates the generated tree with the same loader and platform limits
+`factoryctl validate` applies before reporting success, and it never writes
+secrets. The container image entrypoint is `factoryctl`; mount the parent
+directory and pass the container path:
+
+```sh
+docker run --rm -v "$PWD:/work" \
+  ghcr.io/agentarchdev/agentarch/factoryctl:<release-tag-or-digest> \
+  init --dir /work/company-agentarch-config-repo --workspace my-workspace
+```
 
 ## Authoring
 
@@ -256,7 +389,7 @@ handoff time. A run created before the mapping was pinned falls back to the
 ConfigMap of the same name for one release; the ConfigMap is not the primary
 mapping for a current run.
 
-### Runtime image (`runtime.yaml`)
+### Runtime image and compute (`runtime.yaml`)
 
 A workspace may pin its own image for a catalogue bundle. The map key must name
 a bundle in `catalog.yaml`; the image must be digest-pinned, and its registry
@@ -301,8 +434,9 @@ sandbox adapter still creates the ordinary ephemeral Sandbox.
 
 ### Squad, members, and verification (`squad.yaml`, `members.yaml`)
 
-`squad.yaml` routes a card's board columns. Each stage has a unique `column`
-and `priority`, and one of these actions:
+`squad.yaml` routes a card's board columns. The full stage, gate, rework, child
+and pull-request feedback semantics are in [Squad configuration](squad.md);
+the loader rules and example are here.
 
 ```yaml
 # factory/<workspace>/squad.yaml
@@ -354,26 +488,12 @@ children:
   cycle check, so `Development -> Verify -> Development` is refused and names
   the cycle.
 - `limits.max_attempts` caps rework attempts (default 2, ceiling 8).
-- Pull-request feedback is a non-column card event. A verified failing
-  `check_run` or a human changes-requested review on the unified route starts at
-  most one bounded follow-up coding run for the card without changing its
-  stage, gate, approvals, or attempt, and without adding a stage run. The
-  follow-up reuses the linked original run's role and agent (resolved from the
-  run record or `runmeta`, falling back to the current stage's role and agent,
-  then the first squad member) and must resolve to a `kind: coding` agent; a
-  non-coding result is refused with `422` and recorded as a skip/stop, never
-  queued. The durable per-card cap is three automatic follow-ups, independent
-  of `limits.max_attempts`; feedback is deduplicated durably per `(repository,
-  pull request, head SHA)`. A started follow-up and terminal skips (closed,
-  merged, stale, cap) consume the head; transient skips (busy slot, unavailable
-  PR state, refused start) leave it retryable for a later delivery. A
-  same-repository head and a card-owned pull-request link whose branch and
-  original run match are required. Closed or merged pull requests, stale or
-  changed heads, unavailable state, the cap, a busy workspace coding slot, a
-  refused start, a no-change wrapper result, or a failed, canceled, timed-out,
-  budget-exhausted, or workflow-error follow-up record a skip or stop with one
-  marked card comment and one marked PR comment; no follow-up is queued or
-  polled, and the card settles each follow-up to `succeeded` or `stopped`.
+- Pull-request feedback is a non-column card event handled by the card workflow
+  without changing the card's stage, gate, approvals, attempt, or stage-run
+  map. It can start at most three automatic follow-ups per card on the linked
+  `agentarch/run-*` branch and pull request; the full rules are in
+  [Squad configuration › Pull-request feedback](squad.md#pull-request-feedback)
+  and [Run API › Pull-request feedback auto-fix](run-api.md#pull-request-feedback-auto-fix).
 
 `members.yaml` maps stable member ids to display names and GitHub logins:
 
@@ -401,21 +521,20 @@ by digest to the published `0.6.0` verify runner:
 `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:bf38fc2c139aada70aa981bf3c35989b6023f604b7e5b4ee06627f762f7cbefe`
 (built from commit `091c582` by the `runtime-image.yml` `workflow_dispatch`
 run `49941715888`). The runner computes the full PR-base review diff with
-bounded merge-base deepening and parent fallback.
-It carries `kind: verify`, allowed models, a non-empty `checks` list of command
-lines, positive `max_execution_seconds`, and resources requests/limits
-including `limits.ephemeral-storage`. `checks` is required for a `kind: verify`
-bundle and rejected on other kinds, and the platform injects it into the
-verify pod as `AGENTARCH_VERIFY_COMMANDS`; the runner refuses to guess a
-default command. When the target run recorded a pull request base commit, the
-adapter also injects it as `AGENTARCH_TARGET_BASE_COMMIT` so the review covers
-the full PR diff rather than only the head commit. A workspace adds a verify
-agent (`runtime: verify`), a
-verifier member role, and a verify stage with `on_success`/`on_failure`
-destinations. To publish a new verify runtime image, trigger the
-`runtime-image.yml` `verify-image` job to push and cosign a multi-arch digest,
-then update the catalogue digest and run `go run ./cmd/factoryctl validate
---source factory`.
+bounded merge-base deepening and parent fallback. It carries `kind: verify`,
+allowed models, a non-empty `checks` list of command lines, positive
+`max_execution_seconds`, and resources requests/limits including
+`limits.ephemeral-storage`. `checks` is required for a `kind: verify` bundle
+and rejected on other kinds, and the platform injects it into the verify pod as
+`AGENTARCH_VERIFY_COMMANDS`; the runner refuses to guess a default command.
+When the target run recorded a pull request base commit, the adapter also
+injects it as `AGENTARCH_TARGET_BASE_COMMIT` so the review covers the full PR
+diff rather than only the head commit. A workspace adds a verify agent
+(`runtime: verify`), a verifier member role, and a verify stage with
+`on_success`/`on_failure` destinations. To publish a new verify runtime image,
+trigger the `runtime-image.yml` `verify-image` job to push and cosign a
+multi-arch digest, then update the catalogue digest and run `go run
+./cmd/factoryctl validate --source factory`.
 
 ### MCP servers (`mcp.yaml`)
 
@@ -572,7 +691,7 @@ reusable workflow cannot target a self-hosted runner.
 
 Pin the image by digest so review and publish use the same loader, and set the
 workflow's limit inputs when the deployment narrows a platform ceiling or
-allow-list. [Validator image](validator-image.md) covers the image, how to pin
+allow-list. [Validator image](#validator-image) covers the image, how to pin
 it, the flags behind those inputs, and the source fallback.
 
 ```yaml
@@ -628,7 +747,7 @@ jobs:
 ```
 
 With access allowed and no token against a private validator, the job starts
-and the fallback checkout fails (observed):
+and the fallback checkout fails:
 
 ```text
 remote: Repository not found.
@@ -656,6 +775,157 @@ vendor the module cache or copy the steps; the image path needs neither.
 A tree that would not load fails the pull request with the same file-and-field
 finding `make factory-validate` prints, so the bad definition never reaches the
 platform's allow-list.
+
+### Validator image
+
+`factoryctl` is published as a container image so a configuration repository
+can run the platform's own loader over its tree without cloning the platform,
+installing Go, or holding a token. CI in the configuration repository and a
+developer on a laptop run the same binary at the same version.
+
+The image is a static binary on distroless, running as a non-root user
+(UID/GID 65532), with no shell and no credentials. Its entrypoint is
+`factoryctl`, so its arguments are `factoryctl` arguments. The same image also
+carries `/migrate` for the control-plane chart's pre-install/pre-upgrade
+migration Job, which overrides the command.
+
+```text
+ghcr.io/agentarchdev/agentarch/factoryctl
+```
+
+- `:0.1.0`, `:0.1.1`, `:0.2.0`, `:0.3.0`, `:0.3.1`, `:0.4.0`, ...: one tag per `v*` release tag.
+- `0.4.0` includes `/factoryctl` with `init` and `board-init`, and `/migrate` with migrations `0001` through `0004` (`0004_runs_store.sql` adds the durable run/key store tables; migrations are unchanged since `df13140`).
+- `0.3.1` remains valid for `validate` and `/migrate` but predates `init` and `board-init`.
+- `:latest`: the newest release; `linux/amd64` and `linux/arm64`.
+
+Each release records the manifest digest in its GitHub release notes. Resolve
+it yourself with:
+
+```sh
+docker buildx imagetools inspect ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
+```
+
+Validate a configuration tree from its root (the directory holding
+`catalog.yaml`):
+
+```sh
+docker run --rm --network none \
+  -v "$PWD:/config:ro" \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0 \
+  validate --source /config
+```
+
+A valid tree prints its counts and exits 0 (`factory: 1 workspace and 1 agent
+valid`); an invalid tree names the file and the field and exits 1, writing
+nothing. The mount is read-only and the container runs as a non-root user. Make
+sure the checkout is world-readable; on a host with SELinux, add `:z` to the
+mount (`-v "$PWD:/config:ro,z"`).
+
+`validate` accepts the platform limits the loader applies. Pass them when the
+configuration repository is reviewed against the same limits the control plane
+uses, so review and publish agree.
+
+| Flag | Meaning | When omitted |
+| --- | --- | --- |
+| `--source` | Path to the tree inside the container. | `factory`, relative to `/`; always pass it. |
+| `--policy-max-timeout-seconds` | Ceiling on a workspace's `policy.timeout.max_seconds`. An integer. | `POLICY_MAX_TIMEOUT_SECONDS` in the image (unset), then the loader default, 86400. |
+| `--policy-max-budget-usd` | Ceiling on a workspace's `policy.budget_usd.max`. A number. | `POLICY_MAX_BUDGET_USD` in the image (unset), then the loader default, 50. |
+| `--allowed-registries` | Comma-separated registries a `runtime.yaml` image may come from. `docker.io` is the registry for a reference with no host. | `ALLOWED_IMAGE_REGISTRIES` in the image (unset), an empty list: no team image is allowed. |
+| `--mcp-hosts` | Comma-separated MCP endpoint hosts an `mcp.yaml` may name. | `MCP_ALLOWED_HOSTS` in the image (unset), an empty list: no host is allowed. |
+
+The two allow-lists fail closed: an empty list refuses the definition rather
+than approving everything. A tree that declares no team image or MCP server
+loads either way. List entries may not contain whitespace, and an empty entry
+is an error rather than dropped. A flag sets the limit for that run; the
+process environment can supply the same defaults without a flag, and a flag
+overrides the environment.
+
+```sh
+docker run --rm --network none \
+  -v "$PWD:/config:ro" \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0 \
+  validate --source /config \
+    --policy-max-timeout-seconds 7200 \
+    --policy-max-budget-usd 10 \
+    --allowed-registries ghcr.io,docker.io \
+    --mcp-hosts mcp.example.com
+```
+
+`sync --dry-run` prints the ConfigMaps the platform would write, without a
+Kubernetes client:
+
+```sh
+docker run --rm --network none \
+  -v "$PWD:/config:ro" \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0 \
+  sync --dry-run --source /config --workspaces agentarch
+```
+
+`--workspaces` is the platform's publication allow-list; with no list the
+command publishes nothing. A tree mounted without `.git` reports that snapshots
+record no commit; mount a full clone and the dry run records its origin and
+commit.
+
+**Pin by digest.** A tag can move; a digest cannot. Pin the digest in CI so a
+review validates against exactly the loader that will publish the tree:
+
+```sh
+docker run --rm --network none \
+  -v "$PWD:/config:ro" \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564 \
+  validate --source /config
+```
+
+The reusable workflow's inputs map to the flags above:
+`policy-max-timeout-seconds`, `policy-max-budget-usd`, `allowed-registries`,
+and `mcp-hosts`; leave one unset to use the loader default. To run an
+unreleased commit of the platform instead of a published image, set
+`validator-image: source`; the workflow checks out `validator-repository` at
+`validator-ref` and runs `go run ./cmd/factoryctl` (needs Go and the module
+proxy; `validator-token` is only for a private mirror).
+
+**If GHCR visibility changes.** The image is published from a public repository
+and is intended to be pulled anonymously. Package visibility is a package
+setting, not a property of the source repository. Check it with:
+
+```sh
+docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
+```
+
+On a machine without a prior `docker login`, that succeeds only when the
+package is public. If it fails with `unauthorized` or `denied`:
+
+1. **The package is private.** An organization owner can change it in the
+   package settings
+   (`https://github.com/orgs/agentarchdev/packages/container/agentarch%2Ffactoryctl/settings`)
+   → Danger Zone → Change visibility → Public. Publishing does not set
+   visibility.
+2. **Pull with a credential instead.** Create a token with `read:packages`,
+   log in before running the image, or use `docker/login-action` with that
+   token in GitHub Actions. The token is then a secret the configuration
+   repository must hold; prefer the source fallback or a mirror if a
+   long-lived credential is unwanted.
+3. **Mirror the image.** Copy it to a registry the caller can reach and pass
+   that reference as `validator-image`:
+
+   ```sh
+   docker buildx imagetools create \
+     --tag registry.example.com/agentarch/factoryctl:0.4.0 \
+     ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
+   ```
+
+4. **Build it from the platform checkout.** The image is two stages and needs
+   no private input: `git clone https://github.com/agentarchdev/agentarch.git`,
+   `cd agentarch`, `make factoryctl-image-check`.
+
+`make factoryctl-image` builds the image for the local platform.
+`make factoryctl-image-check` also runs it against this repository's `factory/`
+tree, the same smoke test the publish workflow runs. Override the tag with
+`FACTORYCTL_IMAGE=factoryctl:local`. The publish workflow is
+`.github/workflows/publish-factoryctl.yml`: a `v*` tag builds both
+architectures, pushes the version and `latest` tags, pulls the image back by
+digest, validates this repository's `factory/` tree with it, and records the
+digest in the job summary and release notes.
 
 ## Publish and roll out
 
@@ -722,23 +992,22 @@ wrote configmap/agentarch-factory-ws-acceptance-0123456789ab (version 0123456789
 The commit is read from the checkout, not from a hand-set value. The control
 plane image has no git binary, so the loader reads the files git leaves.
 Verified against `registry.k8s.io/git-sync/git-sync:v4.4.0` with the chart's
-arguments (`--root=/factory --link=source`):
-the sidecar keeps `/factory/.git`,
-makes `/factory/source` a symlink to `.worktrees/<commit>`, and that worktree's
-`.git` file names a gitdir whose `HEAD` is the commit. The repository URL comes
-from the checkout's origin remote. An ordinary checkout is read the same way
-(`HEAD`, then the ref, loose or packed), so running the tool against a source
-subdirectory such as this repository's `factory/` also records its parent
-repository and commit.
+arguments (`--root=/factory --link=source`): the sidecar keeps
+`/factory/.git`, makes `/factory/source` a symlink to `.worktrees/<commit>`,
+and that worktree's `.git` file names a gitdir whose `HEAD` is the commit. The
+repository URL comes from the checkout's origin remote. An ordinary checkout is
+read the same way (`HEAD`, then the ref, loose or packed), so running the tool
+against a source subdirectory such as this repository's `factory/` also records
+its parent repository and commit.
 
 Limits: a mounted volume or copied tree with no `.git` has no checkout to read.
 The sync then prints `source unknown@unknown` and writes no provenance
-annotations rather than inventing a commit; the documentation does not claim
-one. If the checkout exists but the commit cannot be resolved, the repository
-is recorded and the commit is not: the sync prints `<repository>@unknown`.
-Credentials in an HTTP(S) remote are stripped before the URL is recorded.
+annotations rather than inventing a commit. If the checkout exists but the
+commit cannot be resolved, the repository is recorded and the commit is not:
+the sync prints `<repository>@unknown`. Credentials in an HTTP(S) remote are
+stripped before the URL is recorded.
 
-Rollout is two steps, matching how the reference introduces a workspace:
+Rollout is two steps:
 
 1. **Land the definition.** The team's pull request adds
    `factory/<workspace>/`. After it merges the folder is in Git, but the
@@ -971,18 +1240,11 @@ timeout and budget bounds but no approval gate. It deliberately does not carry
 `lessons/`: the acceptance generates the minimal `squad.yaml`, `members.yaml`
 and `runtime.yaml` (`compute.mode: ephemeral`) it drives into a temporary
 source tree, because those files would otherwise claim real board columns,
-approvers and logins in the repository example. The repository fixture keeps
-`runtime.yaml` out so no unpublished image or unproven execution mode is
-implied. The public `agentarchdev/agentarch-config` repository is the full
-reference tree, including board, policy, squad, members, lessons and workspace
-skill content.
+approvers and logins in the repository example. The public
+`agentarchdev/agentarch-config` repository is the full reference tree, including
+board, policy, squad, members, lessons and workspace skill content.
 
-`examples/workspace/` is the copyable onboarding starter: a complete workspace
-with safe defaults (`approval.required: false`, 900/1200 second timeout within
-the verify cap, $5/$20 budgets), `Todo -> Verify -> Review` routing, failures
-parked in `Blocked`, a `Blocked` retry that returns through `Verify`,
-`limits.max_attempts: 3`, placeholder members and approver, and implementation
-(`coding`) and verifier (`verify`) agents. `make factory-validate` and CI
-validate it against `factory/catalog.yaml` alongside the shipped tree, and a
-Go test pins its safety properties. See
-[Starter workspace template](workspace-template.md).
+`examples/workspace/` is the copyable onboarding starter described under
+[Starter workspace template](#starter-workspace-template). `make
+factory-validate` and CI validate it against `factory/catalog.yaml` alongside
+the shipped tree, and a Go test pins its safety properties.

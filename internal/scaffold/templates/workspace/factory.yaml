@@ -1,6 +1,6 @@
 # Starter workspace defaults and run policy. Copy this folder into your
 # configuration repository as <workspace-id>/ and replace the placeholder
-# values described in docs/workspace-template.md.
+# values described in docs/team-config.md.
 # An agent file overrides either default.
 runtime: coding
 model: deepseek-flash

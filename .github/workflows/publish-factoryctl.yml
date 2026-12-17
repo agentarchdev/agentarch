@@ -13,7 +13,7 @@ name: factoryctl-image
 # Visibility: the package inherits nothing from GITHUB_TOKEN. The first
 # publish creates it, and an organization owner must make it public in the
 # package settings before an unauthenticated caller can pull it. See
-# docs/validator-image.md.
+# docs/team-config.md (Validator image).
 
 on:
   push:
@@ -137,7 +137,7 @@ jobs:
             echo "- Digest: \`${IMAGE}@${DIGEST}\`"
             echo "- Platforms: linux/amd64, linux/arm64"
             echo ""
-            echo "See docs/validator-image.md for the ceilings and allow-lists, and for"
+            echo "See docs/team-config.md (Validator image) for the ceilings and allow-lists, and for"
             echo "how to run the image from a configuration repository."
           } > "${notes}"
           if gh release view "${tag}" >/dev/null 2>&1; then
