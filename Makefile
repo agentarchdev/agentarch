@@ -36,10 +36,9 @@ factory-validate:
 	go run ./cmd/factoryctl validate --source factory
 	go run ./cmd/factoryctl validate --source examples --catalog factory/catalog.yaml
 
-# Validate the shipped runtime recipe against the pinned platform harness base.
-# The base manifest is a placeholder zero digest until the harness-base image
-# is published; the check still proves the recipe schema, base repository and
-# digest equality against the manifest.
+# Validate the shipped runtime recipe against the pinned platform harness base
+# manifest. The check proves the recipe schema, base repository and digest
+# equality against the published manifest.
 recipe-validate:
 	go run ./cmd/factoryctl validate-recipe --file runtimes/recipes/go-helm.yaml --harness-base-manifest runtimes/harness-base.yaml
 

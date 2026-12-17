@@ -240,7 +240,7 @@ func validateRecipeBase(file, base, harnessBase string, allowPlaceholder bool) [
 	if !allowPlaceholder {
 		if digest, ok := digestFromReference(harnessBase); ok && isPlaceholderDigest(digest) {
 			return []error{fieldError(file, "base",
-				"the configured platform harness base %s uses a placeholder digest; leave RUNTIME_HARNESS_BASE unset until the base image is published", harnessBase)}
+				"the configured platform harness base %s uses a placeholder digest; set RUNTIME_HARNESS_BASE to the published digest from runtimes/harness-base.yaml", harnessBase)}
 		}
 	}
 	if base == harnessBase {
@@ -296,7 +296,7 @@ func ValidateConfiguredHarnessBase(reference string) error {
 		return nil
 	}
 	if IsPlaceholderHarnessBase(value) {
-		return fmt.Errorf("platform harness base %q uses a placeholder digest; leave RUNTIME_HARNESS_BASE unset until the harness base image is published", value)
+		return fmt.Errorf("platform harness base %q uses a placeholder digest; set RUNTIME_HARNESS_BASE to the published digest from runtimes/harness-base.yaml", value)
 	}
 	if _, err := imageRegistry(value); err != nil {
 		return fmt.Errorf("invalid platform harness base %q: %v", value, err)
@@ -546,8 +546,8 @@ func LoadHarnessBaseManifest(path string) (HarnessBaseManifest, error) {
 // ResolveHarnessBase returns the configured harness base, or the reference in
 // a manifest file when the explicit value is empty. An explicit configured
 // base is validated as live (shape, repository and no placeholder digest); the
-// manifest path is also used for pre-publication recipe validation and may
-// still carry the placeholder until the base is published.
+// manifest path is also used for recipe validation, including pre-publication
+// manifests that may still carry a placeholder until the base is published.
 func ResolveHarnessBase(explicit, manifestPath string) (string, error) {
 	if value := strings.TrimSpace(explicit); value != "" {
 		if err := ValidateConfiguredHarnessBase(value); err != nil {

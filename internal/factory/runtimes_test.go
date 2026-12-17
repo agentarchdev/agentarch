@@ -616,8 +616,8 @@ func TestHarnessBaseManifestPlaceholderAndRecipeMatch(t *testing.T) {
 		t.Fatalf("LoadHarnessBaseManifest() error: %v", err)
 	}
 	if manifest.Reference() != testHarnessBase() {
-		// The shipped manifest is a zero placeholder until publish; only the
-		// shape is asserted here, not the specific digest.
+		// The shipped manifest pins the published digest, not the test digest;
+		// only the shape is asserted here.
 		if !strings.HasPrefix(manifest.Reference(), PlatformHarnessBaseRepository+"@sha256:") {
 			t.Fatalf("manifest reference = %q", manifest.Reference())
 		}
