@@ -58,6 +58,7 @@ func TestVerifyStagePinsTargetAndDestinations(t *testing.T) {
 			},
 			PullRequest: &runs.PullRequest{
 				URL: "https://github.com/agentarchdev/agentarch/pull/42", Number: 42,
+				BaseCommit: "b9880a6f97a51840d6abb0168eea31af35c0dc84",
 				HeadCommit: "abcdef0123456789abcdef0123456789abcdef01",
 			},
 		},
@@ -79,7 +80,8 @@ func TestVerifyStagePinsTargetAndDestinations(t *testing.T) {
 	if req.TargetRunID != runID ||
 		req.TargetCommit != "abcdef0123456789abcdef0123456789abcdef01" ||
 		req.TargetPullRequest == nil || req.TargetPullRequest.URL != "https://github.com/agentarchdev/agentarch/pull/42" ||
-		req.TargetPullRequest.Number != 42 {
+		req.TargetPullRequest.Number != 42 ||
+		req.TargetPullRequest.BaseCommit != "b9880a6f97a51840d6abb0168eea31af35c0dc84" {
 		t.Fatalf("verify targets = %s / %s / %+v", req.TargetRunID, req.TargetCommit, req.TargetPullRequest)
 	}
 	if req.SuccessColumn != "review" || req.FailureColumn != "development" {

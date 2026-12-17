@@ -49,21 +49,22 @@ const (
 	envMCPConfig        = "AGENTARCH_MCP_CONFIG"
 	// Coding runs carry the card as untrusted input and the repository to
 	// clone. The token is mounted as its own key, never a literal value.
-	envTask           = "AGENTARCH_TASK"
-	envCardTitle      = "AGENTARCH_CARD_TITLE"
-	envCardURL        = "AGENTARCH_CARD_URL"
-	envRepository     = "AGENTARCH_REPOSITORY"
-	envRunID          = "AGENTARCH_RUN_ID"
-	envWorkspace      = "AGENTARCH_WORKSPACE"
-	envAgent          = "AGENTARCH_AGENT"
-	envGitToken       = "GIT_TOKEN"
-	envTargetRunID    = "AGENTARCH_TARGET_RUN_ID"
-	envTargetCommit   = "AGENTARCH_TARGET_COMMIT"
-	envTargetPRURL    = "AGENTARCH_TARGET_PR_URL"
-	envTargetPRNumber = "AGENTARCH_TARGET_PR_NUMBER"
-	envVerifyChecks   = "AGENTARCH_VERIFY_COMMANDS"
-	envBranch         = "AGENTARCH_BRANCH"
-	envFeedback       = "AGENTARCH_FEEDBACK"
+	envTask             = "AGENTARCH_TASK"
+	envCardTitle        = "AGENTARCH_CARD_TITLE"
+	envCardURL          = "AGENTARCH_CARD_URL"
+	envRepository       = "AGENTARCH_REPOSITORY"
+	envRunID            = "AGENTARCH_RUN_ID"
+	envWorkspace        = "AGENTARCH_WORKSPACE"
+	envAgent            = "AGENTARCH_AGENT"
+	envGitToken         = "GIT_TOKEN"
+	envTargetRunID      = "AGENTARCH_TARGET_RUN_ID"
+	envTargetCommit     = "AGENTARCH_TARGET_COMMIT"
+	envTargetPRURL      = "AGENTARCH_TARGET_PR_URL"
+	envTargetPRNumber   = "AGENTARCH_TARGET_PR_NUMBER"
+	envTargetBaseCommit = "AGENTARCH_TARGET_BASE_COMMIT"
+	envVerifyChecks     = "AGENTARCH_VERIFY_COMMANDS"
+	envBranch           = "AGENTARCH_BRANCH"
+	envFeedback         = "AGENTARCH_FEEDBACK"
 	// envHome points $HOME at a writable emptyDir. The root filesystem is
 	// read-only, so a harness that writes under the home directory needs one.
 	envHome = "HOME"
@@ -156,6 +157,7 @@ var (
 		envTargetCommit:     true,
 		envTargetPRURL:      true,
 		envTargetPRNumber:   true,
+		envTargetBaseCommit: true,
 		envVerifyChecks:     true,
 		envBranch:           true,
 		envFeedback:         true,
@@ -693,6 +695,7 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 				map[string]any{"name": envTargetCommit, "value": req.TargetCommit},
 				map[string]any{"name": envTargetPRURL, "value": req.TargetPRURL},
 				map[string]any{"name": envTargetPRNumber, "value": fmt.Sprintf("%d", req.TargetPRNumber)},
+				map[string]any{"name": envTargetBaseCommit, "value": req.TargetBaseCommit},
 			)
 			if len(req.Checks) > 0 {
 				if payload, err := json.Marshal(req.Checks); err == nil {

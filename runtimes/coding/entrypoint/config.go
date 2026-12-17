@@ -94,8 +94,9 @@ type Config struct {
 	// GateCommands run with sh -c in the checkout after the harness exits.
 	GateCommands []string
 	// BakedCharts is the directory whose .tgz files are copied into
-	// deploy/charts before the gate, because the repository does not commit
-	// them and the pod has no Helm repository access.
+	// deploy/charts for the AgentArch repository's gate, because that
+	// repository does not commit them and the pod has no Helm repository
+	// access. The copies are removed or restored before staging.
 	BakedCharts string
 	// HarnessTimeout bounds the whole wrapper: clone, harness, gate, push.
 	HarnessTimeout time.Duration

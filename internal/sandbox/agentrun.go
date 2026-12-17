@@ -102,10 +102,11 @@ type RunRequest struct {
 	Feedback string
 	// Verification target fields are injected only for a verify run. The
 	// runner checks this exact commit and never writes to the repository.
-	TargetRunID    string
-	TargetCommit   string
-	TargetPRURL    string
-	TargetPRNumber int
+	TargetRunID      string
+	TargetCommit     string
+	TargetPRURL      string
+	TargetPRNumber   int
+	TargetBaseCommit string
 	// Checks are the verify bundle's platform-owned commands, JSON-encoded
 	// into AGENTARCH_VERIFY_COMMANDS for verify runs.
 	Checks     []string

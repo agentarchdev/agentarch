@@ -28,6 +28,7 @@ func verifyInput() Input {
 	in.TargetCommit = "abcdef0123456789abcdef0123456789abcdef01"
 	in.TargetPullRequest = &runs.PullRequest{
 		URL: "https://github.com/agentarchdev/agentarch/pull/42", Number: 42,
+		BaseCommit: "b9880a6f97a51840d6abb0168eea31af35c0dc84",
 		HeadCommit: in.TargetCommit,
 	}
 	in.Board = &runs.BoardConfig{
@@ -84,6 +85,7 @@ func TestVerifyRunPassRecordsVerificationAndHandsOffSuccess(t *testing.T) {
 	if req.Kind != "verify" || req.GitToken != "ghs_verify_read" || req.Repository != "agentarchdev/agentarch" ||
 		req.TargetRunID != "target-run-1" || req.TargetCommit != "abcdef0123456789abcdef0123456789abcdef01" ||
 		req.TargetPRURL != "https://github.com/agentarchdev/agentarch/pull/42" || req.TargetPRNumber != 42 ||
+		req.TargetBaseCommit != "b9880a6f97a51840d6abb0168eea31af35c0dc84" ||
 		len(req.Checks) != 2 || req.Checks[0] != "make verify" || req.Checks[1] != "go test ./..." {
 		t.Fatalf("verify run request = %+v", req)
 	}

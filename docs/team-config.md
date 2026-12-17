@@ -338,7 +338,10 @@ lines, positive `max_execution_seconds`, and resources requests/limits
 including `limits.ephemeral-storage`. `checks` is required for a `kind: verify`
 bundle and rejected on other kinds, and the platform injects it into the
 verify pod as `AGENTARCH_VERIFY_COMMANDS`; the runner refuses to guess a
-default command. A workspace adds a verify agent (`runtime: verify`), a
+default command. When the target run recorded a pull request base commit, the
+adapter also injects it as `AGENTARCH_TARGET_BASE_COMMIT` so the review covers
+the full PR diff rather than only the head commit. A workspace adds a verify
+agent (`runtime: verify`), a
 verifier member role, and a verify stage with `on_success`/`on_failure`
 destinations. To publish a new verify runtime image, trigger the
 `runtime-image.yml` `verify-image` job to push and cosign a multi-arch digest,

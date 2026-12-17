@@ -265,17 +265,18 @@ func TestRunModelReviewFailureFailsVerification(t *testing.T) {
 
 func TestConfigFromEnvRequiresTargetAndParsesChecks(t *testing.T) {
 	values := map[string]string{
-		envRunID:        "run-1",
-		envWorkspace:    "ws",
-		envAgent:        "verifier",
-		envRepository:   "org/repo",
-		envTargetRunID:  "impl-1",
-		envTargetCommit: "abc123",
-		envModel:        "review-model",
-		envOpenAIBase:   "http://gateway/v1",
-		envOpenAIKey:    "sk-test",
-		envGitToken:     "ghs_test",
-		envChecks:       `["make verify","go test ./..."]`,
+		envRunID:            "run-1",
+		envWorkspace:        "ws",
+		envAgent:            "verifier",
+		envRepository:       "org/repo",
+		envTargetRunID:      "impl-1",
+		envTargetCommit:     "abc123",
+		envTargetBaseCommit: "base456",
+		envModel:            "review-model",
+		envOpenAIBase:       "http://gateway/v1",
+		envOpenAIKey:        "sk-test",
+		envGitToken:         "ghs_test",
+		envChecks:           `["make verify","go test ./..."]`,
 	}
 	cfg, err := ConfigFromEnv(func(k string) string { return values[k] }, io.Discard)
 	if err != nil {
@@ -283,6 +284,9 @@ func TestConfigFromEnvRequiresTargetAndParsesChecks(t *testing.T) {
 	}
 	if len(cfg.Checks) != 2 || cfg.Checks[0] != "make verify" {
 		t.Fatalf("checks = %v, want the configured commands", cfg.Checks)
+	}
+	if cfg.TargetBaseCommit != "base456" {
+		t.Fatalf("TargetBaseCommit = %q, want base456", cfg.TargetBaseCommit)
 	}
 	delete(values, envTargetCommit)
 	if _, err := ConfigFromEnv(func(k string) string { return values[k] }, io.Discard); err == nil ||
@@ -469,6 +473,136 @@ func TestShallowFetchIncludesParentAndReviewPromptHasRealDiff(t *testing.T) {
 	}
 	if !fetched {
 		t.Fatal("no git fetch recorded")
+	}
+}
+
+func TestReviewPromptUsesInjectedPRBaseForMultiCommitPR(t *testing.T) {
+	root := t.TempDir()
+	work := initRepo(t, root)
+	base := writeAndCommit(t, work, "base.txt", "base only\n")
+	writeAndCommit(t, work, "README.md", "docs\nadd make verify note\n")
+	target := writeAndCommit(t, work, "feature.go", "package feature\n\nconst answer = 42\n")
+	bare := bareClone(t, root, work)
+	server, requests := reviewServer(t, http.StatusOK, "no issues found")
+	cfg := verifyConfig(t, bare, target, server.URL, []string{"true"})
+	cfg.HTTP = server.Client()
+	cfg.TargetBaseCommit = base
+	cfg.Task = "Document make verify and implement the feature"
+	rec := &recordingExec{t: t}
+	cfg.Exec = rec.exec
+
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.Passed || result.HeadCommit != target {
+		t.Fatalf("result = %+v, want pass at exact target %s", result, target)
+	}
+	prompt := reviewPrompt(t, *requests)
+	for _, want := range []string{
+		"Document make verify and implement the feature",
+		"PR base ",
+		"README.md",
+		"+add make verify note",
+		"feature.go",
+		"+const answer = 42",
+		"-> head ",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("multi-commit prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "base.txt") {
+		t.Fatalf("multi-commit PR prompt includes base-only file:\n%s", prompt)
+	}
+	fetchedBase := false
+	for _, call := range rec.calls {
+		if len(call) >= 2 && call[0] == "git" && call[1] == "fetch" && strings.Contains(strings.Join(call, " "), base) {
+			fetchedBase = true
+		}
+	}
+	if !fetchedBase {
+		t.Fatalf("git fetch of injected PR base %s recorded in %v", base, rec.calls)
+	}
+}
+
+func TestReviewPromptUsesMergeBaseForAdvancedPRBase(t *testing.T) {
+	root := t.TempDir()
+	work := initRepo(t, root)
+	writeAndCommit(t, work, "base.txt", "base only\n")
+	git(t, work, "checkout", "-q", "-b", "feature")
+	writeAndCommit(t, work, "README.md", "docs\nadd make verify note\n")
+	target := writeAndCommit(t, work, "feature.go", "package feature\n\nconst answer = 42\n")
+	git(t, work, "checkout", "-q", "main")
+	advancedBase := writeAndCommit(t, work, "main-later.txt", "base branch advanced\n")
+	bare := bareClone(t, root, work)
+	server, requests := reviewServer(t, http.StatusOK, "no issues found")
+	cfg := verifyConfig(t, bare, target, server.URL, []string{"true"})
+	cfg.HTTP = server.Client()
+	cfg.TargetBaseCommit = advancedBase
+	cfg.Task = "Document make verify and implement the feature"
+	cfg.Exec = (&recordingExec{t: t}).exec
+
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.Passed || result.HeadCommit != target {
+		t.Fatalf("result = %+v, want pass at exact target %s", result, target)
+	}
+	prompt := reviewPrompt(t, *requests)
+	for _, want := range []string{
+		"merge-base ",
+		"README.md",
+		"+add make verify note",
+		"feature.go",
+		"+const answer = 42",
+		"-> head ",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("advanced-base prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	for _, notWant := range []string{"base.txt", "main-later.txt"} {
+		if strings.Contains(prompt, notWant) {
+			t.Fatalf("advanced-base prompt includes base-only file %q:\n%s", notWant, prompt)
+		}
+	}
+}
+
+func TestReviewPromptFallsBackToParentWhenInjectedBaseUnavailable(t *testing.T) {
+	root := t.TempDir()
+	work := initRepo(t, root)
+	writeAndCommit(t, work, "base.txt", "base only\n")
+	target := writeAndCommit(t, work, "feature.go", "package feature\n\nconst answer = 42\n")
+	bare := bareClone(t, root, work)
+	server, requests := reviewServer(t, http.StatusOK, "no issues found")
+	cfg := verifyConfig(t, bare, target, server.URL, []string{"true"})
+	cfg.HTTP = server.Client()
+	cfg.TargetBaseCommit = strings.Repeat("a", 40)
+	cfg.Task = "Implement the feature request"
+	cfg.Exec = (&recordingExec{t: t}).exec
+
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if !result.Passed || result.HeadCommit != target {
+		t.Fatalf("result = %+v, want pass at exact target %s", result, target)
+	}
+	prompt := reviewPrompt(t, *requests)
+	for _, want := range []string{
+		"parent ",
+		"feature.go",
+		"+const answer = 42",
+		"-> head ",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("fallback prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "base.txt") {
+		t.Fatalf("fallback prompt leaks base.txt:\n%s", prompt)
 	}
 }
 

@@ -87,8 +87,10 @@ calling GitHub.
    environment: `GIT_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` and
    `AGENTARCH_CLAIMS_JWT` are removed. The harness can use git locally; it
    cannot authenticate a push.
-8. Copies the baked chart archives into `deploy/charts/` and runs the gate:
-   `go build ./...` and `make verify`.
+8. For the AgentArch repository only, temporarily copies the baked chart
+   archives into `deploy/charts/`, runs the gate (`go build ./...` and
+   `make verify`), then removes or restores those archives before staging so
+   they never enter the target checkout's commit or pull request.
 9. Refuses a change under `.github/workflows/` (the token has no `workflows`
    permission) and a diff matching a credential shape.
 10. Commits anything left uncommitted, accepts commits the harness made
@@ -130,10 +132,13 @@ may be either.
 
 **The chart dependencies are baked in.** `helm dependency build` runs at image
 build time and the resulting `deploy/charts/*.tgz` files live in
-`/opt/agentarch/charts`. The wrapper copies them into the checkout before
-`make verify`, because the repository does not commit them and the pod's egress
-policy does not admit Helm repositories. A change that edits `Chart.lock`
-needs a rebuilt image; the pull request still gets full CI either way.
+`/opt/agentarch/charts`. For the AgentArch repository only, the wrapper copies
+them into the checkout for `make verify` and removes or restores them before
+staging, because the repository does not commit them and the pod's egress
+policy does not admit Helm repositories. Other target repositories never see
+the baked archives, so their commits and pull requests cannot pick them up. A
+change that edits `Chart.lock` needs a rebuilt image; the pull request still
+gets full CI either way.
 
 The Go module cache for the committed `go.sum` is baked at
 `/opt/agentarch/gomodcache` as a read-only module-proxy seed. The pod's root
@@ -202,3 +207,9 @@ behavior.
   hardening step if it matters.
 - The pod has no Helm repository access by design. A chart-dependency change
   needs a new image.
+- A run clones its base branch once and does not fetch or rebase later. If the
+  base branch advances while the run is active and the new base changes a
+  `.github/workflows/` file, GitHub can reject pushing the stale branch even
+  when the model did not touch workflows. The wrapper returns the named
+  workflow-permission refusal and leaves recovery to a fresh run started
+  against the current base branch.
