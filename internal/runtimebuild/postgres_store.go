@@ -136,21 +136,54 @@ func (s *PostgresStore) getWhere(ctx context.Context, where string, arg any) (Bu
 	return s.scanBuild(row)
 }
 
+func recordIdempotencyKey(ctx context.Context, tx pgx.Tx, key, buildID, requestHash string, now time.Time) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO runtime_build_idempotency (idempotency_key, build_id, request_hash, created_at)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (idempotency_key) DO NOTHING`, key, buildID, requestHash, now); err != nil {
+		return fmt.Errorf("record runtime build idempotency key: %w", err)
+	}
+	return nil
+}
+
 func (s *PostgresStore) CreateBuild(ctx context.Context, prepared PreparedBuild, idempotencyKey string, now time.Time) (Build, bool, error) {
 	var out Build
 	var created bool
 	err := postgres.InTx(ctx, s.db, func(tx pgx.Tx) error {
-		locks := []string{"rb:idem:" + idempotencyKey, "rb:rt:" + prepared.Repository + "\x00" + prepared.Runtime}
+		// Advisory-lock keys must be valid UTF-8 text; Postgres rejects NUL bytes.
+		locks := []string{"rb:idem:" + idempotencyKey, "rb:rt:" + prepared.Repository + "|" + prepared.Runtime}
 		sort.Strings(locks)
 		for _, lock := range locks {
 			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, lock); err != nil {
 				return fmt.Errorf("lock runtime build: %w", err)
 			}
 		}
+		var aliasBuildID, aliasRequestHash string
+		err := tx.QueryRow(ctx, `
+			SELECT build_id, request_hash FROM runtime_build_idempotency
+			WHERE idempotency_key = $1`, idempotencyKey).Scan(&aliasBuildID, &aliasRequestHash)
+		if err == nil {
+			if aliasRequestHash != prepared.RequestHash {
+				return ErrIdempotencyConflict
+			}
+			existing, err := scanTxBuild(ctx, tx, `id = $1`, aliasBuildID)
+			if err == nil {
+				out = existing
+				return nil
+			}
+			if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 		existing, err := scanTxBuild(ctx, tx, `idempotency_key = $1`, idempotencyKey)
 		if err == nil {
 			if existing.RequestHash != prepared.RequestHash {
 				return ErrIdempotencyConflict
+			}
+			if err := recordIdempotencyKey(ctx, tx, idempotencyKey, existing.ID, prepared.RequestHash, now); err != nil {
+				return err
 			}
 			out = existing
 			return nil
@@ -160,6 +193,9 @@ func (s *PostgresStore) CreateBuild(ctx context.Context, prepared PreparedBuild,
 		}
 		existing, err = scanTxBuild(ctx, tx, `content_key = $1`, prepared.ContentKey())
 		if err == nil {
+			if err := recordIdempotencyKey(ctx, tx, idempotencyKey, existing.ID, prepared.RequestHash, now); err != nil {
+				return err
+			}
 			out = existing
 			return nil
 		}
@@ -179,6 +215,9 @@ func (s *PostgresStore) CreateBuild(ctx context.Context, prepared PreparedBuild,
 		if err := insertBuild(ctx, tx, build); err != nil {
 			return err
 		}
+		if err := recordIdempotencyKey(ctx, tx, idempotencyKey, build.ID, prepared.RequestHash, now); err != nil {
+			return err
+		}
 		out = build
 		created = true
 		return nil
@@ -187,6 +226,25 @@ func (s *PostgresStore) CreateBuild(ctx context.Context, prepared PreparedBuild,
 		return Build{}, false, err
 	}
 	return out, created, nil
+}
+
+// MarkPinsSuperseded updates prior build records in repository whose pin PR
+// was closed by a newer pin proposal.
+func (s *PostgresStore) MarkPinsSuperseded(ctx context.Context, repository string, prNumbers []int, now time.Time) error {
+	if len(prNumbers) == 0 {
+		return nil
+	}
+	return postgres.InTx(ctx, s.db, func(tx pgx.Tx) error {
+		for _, number := range prNumbers {
+			if _, err := tx.Exec(ctx, `
+				UPDATE runtime_builds SET pin_state = 'superseded', updated_at = $1
+				WHERE pin_repository = $2 AND pin_pr_number = $3 AND pin_state IN ('open', 'pending')`,
+				now, repository, number); err != nil {
+				return fmt.Errorf("mark superseded pin PR %d: %w", number, err)
+			}
+		}
+		return nil
+	})
 }
 
 func scanTxBuild(ctx context.Context, tx pgx.Tx, where string, args ...any) (Build, error) {

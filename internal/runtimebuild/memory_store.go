@@ -9,10 +9,16 @@ import (
 
 // MemoryStore is an in-memory Store for unit tests and local development. It
 // clones records in and out so callers cannot mutate stored state.
+type memoryIdempotency struct {
+	buildID     string
+	requestHash string
+}
+
 type MemoryStore struct {
 	mu         sync.Mutex
 	builds     map[string]Build
 	order      []string
+	idem       map[string]memoryIdempotency
 	base       BaseState
 	sweepOwner string
 	sweepUntil time.Time
@@ -20,7 +26,7 @@ type MemoryStore struct {
 
 // NewMemoryStore returns an empty store.
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{builds: map[string]Build{}}
+	return &MemoryStore{builds: map[string]Build{}, idem: map[string]memoryIdempotency{}}
 }
 
 func cloneBuild(b Build) Build {
@@ -66,19 +72,19 @@ func cloneBuild(b Build) Build {
 func (m *MemoryStore) CreateBuild(_ context.Context, prepared PreparedBuild, idempotencyKey string, now time.Time) (Build, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	contentKey := prepared.ContentKey()
-	for _, id := range m.order {
-		existing := m.builds[id]
-		if existing.IdempotencyKey != "" && existing.IdempotencyKey == idempotencyKey {
-			if existing.RequestHash != prepared.RequestHash {
-				return Build{}, false, ErrIdempotencyConflict
-			}
+	if alias, ok := m.idem[idempotencyKey]; ok {
+		if alias.requestHash != prepared.RequestHash {
+			return Build{}, false, ErrIdempotencyConflict
+		}
+		if existing, ok := m.builds[alias.buildID]; ok {
 			return cloneBuild(existing), false, nil
 		}
 	}
+	contentKey := prepared.ContentKey()
 	for _, id := range m.order {
 		existing := m.builds[id]
 		if existing.ContentKey == contentKey {
+			m.idem[idempotencyKey] = memoryIdempotency{buildID: existing.ID, requestHash: prepared.RequestHash}
 			return cloneBuild(existing), false, nil
 		}
 	}
@@ -92,6 +98,7 @@ func (m *MemoryStore) CreateBuild(_ context.Context, prepared PreparedBuild, ide
 	build := NewBuildFromPrepared(prepared, idempotencyKey, now)
 	m.builds[build.ID] = cloneBuild(build)
 	m.order = append(m.order, build.ID)
+	m.idem[idempotencyKey] = memoryIdempotency{buildID: build.ID, requestHash: prepared.RequestHash}
 	return cloneBuild(build), true, nil
 }
 
@@ -378,6 +385,32 @@ func (m *MemoryStore) RetryPin(_ context.Context, id, owner string, now time.Tim
 	next.SyncDerived()
 	m.builds[id] = cloneBuild(next)
 	return cloneBuild(next), true, nil
+}
+
+func (m *MemoryStore) MarkPinsSuperseded(_ context.Context, repository string, prNumbers []int, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(prNumbers) == 0 {
+		return nil
+	}
+	wanted := make(map[int]bool, len(prNumbers))
+	for _, number := range prNumbers {
+		wanted[number] = true
+	}
+	for _, id := range m.order {
+		build := m.builds[id]
+		if build.Pin.Repository != repository || build.Pin.PRNumber == 0 || !wanted[build.Pin.PRNumber] {
+			continue
+		}
+		if build.Pin.State != PinOpen && build.Pin.State != PinPending {
+			continue
+		}
+		build.Pin.State = PinSuperseded
+		build.UpdatedAt = now
+		build.SyncDerived()
+		m.builds[id] = cloneBuild(build)
+	}
+	return nil
 }
 
 func (m *MemoryStore) GetBaseState(_ context.Context) (BaseState, error) {

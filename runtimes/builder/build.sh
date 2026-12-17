@@ -13,9 +13,11 @@
 #
 # Environment:
 #   BUILD_ID, RUNTIME_NAME, RECIPE_B64, RECIPE_DIGEST, BASE_IMAGE, BASE_DIGEST,
-#   PLATFORMS, IMAGE_REPOSITORY   workflow dispatch inputs
+#   PLATFORMS, IMAGE_REPOSITORY, TIMEOUT_MINUTES   workflow dispatch inputs
 #   GITHUB_TOKEN, GITHUB_ACTOR    job-scoped runner credential (login only)
 #   BUILD_CPUS, BUILD_MEMORY, BUILD_DISK_GB, STAGE_TIMEOUT   resource bounds
+#   IMAGE_POLICY_FILE             trusted platform push policy (default:
+#                                 runtimes/builder/image-policy.yaml)
 #   RESULT_DIR                    artifact output directory (default: dist)
 #   GENCONTEXT_BIN                prebuilt runtime-build-context binary
 #   AGENTARCH_BUILD_SH_LIB_ONLY=1 source helper functions without running main
@@ -30,10 +32,12 @@ BASE_IMAGE="${BASE_IMAGE:-}"
 BASE_DIGEST="${BASE_DIGEST:-}"
 PLATFORMS="${PLATFORMS:-linux/amd64}"
 IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-}"
+TIMEOUT_MINUTES="${TIMEOUT_MINUTES:-45}"
 BUILD_CPUS="${BUILD_CPUS:-2}"
 BUILD_MEMORY="${BUILD_MEMORY:-4g}"
 BUILD_DISK_GB="${BUILD_DISK_GB:-10}"
-STAGE_TIMEOUT="${STAGE_TIMEOUT:-1800}"
+STAGE_TIMEOUT="${STAGE_TIMEOUT:-}"
+REGISTRY_HOST=""
 RESULT_DIR="${RESULT_DIR:-dist}"
 TMP_ROOT="${RUNNER_TEMP:-/tmp}/agentarch-build-${BUILD_ID:-local}"
 LOG_FILE="$TMP_ROOT/build.log"
@@ -81,59 +85,89 @@ sys.stdout.buffer.write(data)
 
 classify_build_failure() {
     # Reads LOG_FILE and sets FAIL_STAGE/REASON/STEP/PLATFORM/MESSAGE. The
-    # mapping is deterministic and mirrors the spec §6/§8 taxonomy.
-    step_marker=$(grep -o 'agentarch-setup-step [0-9][0-9]*' "$LOG_FILE" 2>/dev/null | tail -n 1 || true)
-    if [ -n "$step_marker" ]; then
-        marker_number=${step_marker##* }
-        FAIL_STAGE="setup"
-        FAIL_REASON="setup_failed"
-        FAIL_STEP=$((marker_number - 1))
-        FAIL_MESSAGE="recipe setup command $marker_number failed"
-        return 0
-    fi
-    if grep -Eqi 'exit code: 137|out of memory|oomkilled|signal: killed' "$LOG_FILE" 2>/dev/null; then
-        FAIL_STAGE="build"
-        FAIL_REASON="memory_limit"
-        FAIL_MESSAGE="build exceeded the memory bound and was killed"
-        return 0
-    fi
-    if grep -Eqi 'no space left on device|enospc|disk quota exceeded' "$LOG_FILE" 2>/dev/null; then
-        FAIL_STAGE="build"
-        FAIL_REASON="disk_exhausted"
-        FAIL_MESSAGE="build ran out of disk space"
-        return 0
-    fi
-    if grep -Eqi 'failed to resolve source metadata|failed to pull|pull access denied|error: failed to solve.*from' "$LOG_FILE" 2>/dev/null; then
-        FAIL_STAGE="base"
-        FAIL_REASON="base_pull_failed"
-        FAIL_MESSAGE="failed to pull the platform harness base image"
-        return 0
-    fi
-    if grep -Eqi 'unauthorized|authentication required|denied: requested access|incorrect username or password' "$LOG_FILE" 2>/dev/null; then
-        if [ "$CURRENT_STAGE" = "push" ] || [ "$CURRENT_STAGE" = "login" ]; then
-            FAIL_STAGE="push"
-            FAIL_REASON="registry_auth_failed"
-            FAIL_MESSAGE="registry authentication failed"
-            return 0
-        fi
-    fi
-    if grep -Eqi 'failed to push|error: failed to solve.*push|unexpected status.*push' "$LOG_FILE" 2>/dev/null; then
-        FAIL_STAGE="push"
-        FAIL_REASON="push_failed"
-        FAIL_MESSAGE="pushing the image to the registry failed"
-        return 0
-    fi
-    failed_platform=$(grep -oE 'platform=linux/(amd64|arm64)' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed 's/^platform=//' || true)
-    if [ -n "$failed_platform" ]; then
-        FAIL_STAGE="build"
-        FAIL_REASON="platform_build_failed"
-        FAIL_PLATFORM="$failed_platform"
-        FAIL_MESSAGE="building for $failed_platform failed"
-        return 0
-    fi
-    FAIL_STAGE="build"
-    FAIL_REASON="build_failed"
-    FAIL_MESSAGE="build failed; see the workflow log"
+    # mapping is deterministic and mirrors the spec §6/§8 taxonomy. Resource,
+    # base and push failures take precedence over setup markers because a
+    # successful setup layer leaves its markers in the log; setup is reported
+    # only when a platform emitted a step marker without its completion marker.
+    parsed=$(python3 - "$LOG_FILE" "$CURRENT_STAGE" "$PLATFORMS" <<'PY'
+import re
+import sys
+
+log_path, current_stage, platforms_csv = sys.argv[1:4]
+try:
+    with open(log_path, encoding="utf-8", errors="replace") as fh:
+        log = fh.read()
+except Exception:
+    log = ""
+platforms = [p.strip() for p in platforms_csv.split(",") if p.strip()]
+
+
+def emit(stage, reason, step="", platform="", message=""):
+    print(stage)
+    print(reason)
+    print(step)
+    print(platform)
+    print(message)
+    raise SystemExit(0)
+
+
+if re.search(r"exit code:\s*137|out of memory|oomkilled|signal: killed", log, re.I):
+    emit("build", "memory_limit", message="build exceeded the memory bound and was killed")
+if re.search(r"no space left on device|enospc|disk quota exceeded", log, re.I):
+    emit("build", "disk_exhausted", message="build ran out of disk space")
+if re.search(r"failed to resolve source metadata|failed to pull|pull access denied|error: failed to solve.*from", log, re.I):
+    emit("base", "base_pull_failed", message="failed to pull the platform harness base image")
+if current_stage in ("push", "login") and re.search(
+    r"unauthorized|authentication required|denied: requested access|incorrect username or password", log, re.I
+):
+    emit("push", "registry_auth_failed", message="registry authentication failed")
+if re.search(r"failed to push|error: failed to solve.*push|unexpected status.*push", log, re.I):
+    emit("push", "push_failed", message="pushing the image to the registry failed")
+
+markers = {}
+for match in re.finditer(r"agentarch-setup-step(?:\s+([a-z0-9]+/[a-z0-9]+))?\s+(\d+)", log):
+    platform = match.group(1) or ""
+    markers.setdefault(platform, []).append(int(match.group(2)))
+complete = set(re.findall(r"agentarch-setup-complete(?:\s+([a-z0-9]+/[a-z0-9]+))?", log))
+incomplete = []
+for platform, steps in markers.items():
+    if platform == "":
+        if not complete:
+            incomplete.append((platform, steps))
+        continue
+    if platform not in complete:
+        incomplete.append((platform, steps))
+for platform in platforms:
+    if platform in markers and platform not in complete:
+        if not any(existing == platform for existing, _ in incomplete):
+            incomplete.append((platform, markers[platform]))
+if incomplete:
+    platform, steps = incomplete[0]
+    step_number = max(steps)
+    emit(
+        "setup",
+        "setup_failed",
+        step=str(step_number - 1),
+        platform=platform,
+        message="recipe setup command %d failed" % step_number,
+    )
+
+platform_match = re.findall(r"platform=(linux/(?:amd64|arm64))", log)
+if platform_match:
+    failed = platform_match[-1]
+    emit("build", "platform_build_failed", platform=failed, message="building for %s failed" % failed)
+emit("build", "build_failed", message="build failed; see the workflow log")
+PY
+)
+    {
+        IFS= read -r FAIL_STAGE
+        IFS= read -r FAIL_REASON
+        IFS= read -r FAIL_STEP
+        IFS= read -r FAIL_PLATFORM
+        IFS= read -r FAIL_MESSAGE
+    } <<EOF
+$parsed
+EOF
     return 0
 }
 
@@ -257,6 +291,58 @@ PY
     exit 1
 }
 
+load_image_policy() {
+    # The push target is bound to trusted platform-repository configuration,
+    # never to an arbitrary dispatch input. The policy file is checked out with
+    # the platform workflow at the trusted workflow ref.
+    policy_file="${IMAGE_POLICY_FILE:-runtimes/builder/image-policy.yaml}"
+    if [ ! -f "$policy_file" ]; then
+        fail "validation" "registry_not_allowed" "" "" "platform image policy is missing: $policy_file"
+    fi
+    parsed=$(python3 - "$policy_file" <<'PY'
+import re
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+except Exception:
+    raise SystemExit(2)
+doc = {}
+for raw in lines:
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    if ":" not in line:
+        raise SystemExit(2)
+    key, value = line.split(":", 1)
+    key = key.strip()
+    value = value.strip()
+    if key not in ("registry", "image_prefix") or key in doc:
+        raise SystemExit(2)
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        value = value[1:-1]
+    doc[key] = value
+if set(doc) != {"registry", "image_prefix"}:
+    raise SystemExit(2)
+if not re.match(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?$", doc["registry"]):
+    raise SystemExit(2)
+if not re.match(r"^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$", doc["image_prefix"]):
+    raise SystemExit(2)
+print(doc["registry"])
+print(doc["image_prefix"])
+PY
+) || fail "validation" "registry_not_allowed" "" "" "platform image policy is invalid"
+    policy_registry=$(printf '%s\n' "$parsed" | sed -n '1p')
+    policy_prefix=$(printf '%s\n' "$parsed" | sed -n '2p')
+    expected="${policy_registry}/${policy_prefix}/${RUNTIME_NAME}"
+    if [ "$IMAGE_REPOSITORY" != "$expected" ]; then
+        fail "validation" "registry_not_allowed" "" "" \
+            "image_repository must match the platform image policy: $expected"
+    fi
+    REGISTRY_HOST="$policy_registry"
+}
+
 validate_inputs() {
     case "$BUILD_ID" in
         rb_*) ;;
@@ -281,6 +367,26 @@ validate_inputs() {
     done
     printf '%s' "$PLATFORMS" | grep -q 'linux/amd64' || \
         fail "validation" "platforms_invalid" "" "" "platforms must include linux/amd64"
+    case "$TIMEOUT_MINUTES" in
+        ''|*[!0-9]*) fail "validation" "bad_request" "" "" "timeout_minutes must be an integer between 1 and 60" ;;
+    esac
+    if [ "$TIMEOUT_MINUTES" -lt 1 ] || [ "$TIMEOUT_MINUTES" -gt 60 ]; then
+        fail "validation" "bad_request" "" "" "timeout_minutes must be an integer between 1 and 60"
+    fi
+    case "$BUILD_DISK_GB" in
+        ''|*[!0-9]*) fail "validation" "bad_request" "" "" "BUILD_DISK_GB must be a positive integer" ;;
+    esac
+    if [ "$BUILD_DISK_GB" -lt 1 ]; then
+        fail "validation" "bad_request" "" "" "BUILD_DISK_GB must be a positive integer"
+    fi
+    if [ -z "$STAGE_TIMEOUT" ]; then
+        stage_timeout=$((TIMEOUT_MINUTES * 60 - 120))
+        if [ "$stage_timeout" -lt 30 ]; then
+            stage_timeout=30
+        fi
+        STAGE_TIMEOUT="$stage_timeout"
+    fi
+    load_image_policy
 }
 
 generate_context() {
@@ -327,30 +433,60 @@ generate_context() {
     CONTEXT_DIR="$context_dir"
 }
 
+run_privileged() {
+    if [ "$(id -u)" = "0" ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo -n "$@"
+    else
+        return 1
+    fi
+}
+
 start_builder() {
     CURRENT_STAGE="builder"
-    # Loopback ext4 image bounds the builder's disk; the container bounds CPU,
-    # memory and pids. Both are best effort where the runner lacks loop or
-    # privileged capabilities, and the job timeout is the final bound.
-    if [ "${BUILDKIT_LOOP_DISK:-1}" = "1" ] && command -v mkfs.ext4 >/dev/null 2>&1; then
-        disk_image="${TMP_ROOT}/builder.ext4"
-        truncate -s "${BUILD_DISK_GB}G" "$disk_image" 2>/dev/null || true
-        if mkfs.ext4 -F -q "$disk_image" >/dev/null 2>&1; then
-            mkdir -p /mnt/agentarch-buildkit 2>/dev/null || true
-            mount -o loop "$disk_image" /mnt/agentarch-buildkit >/dev/null 2>&1 || true
-        fi
+    # The BuildKit container's state root is a loopback ext4 filesystem sized
+    # to BUILD_DISK_GB. The bound is mandatory: fail closed if it cannot be
+    # established. The container also gets the CPU, memory and pids limits.
+    disk_image="${TMP_ROOT}/builder.ext4"
+    disk_mount="${BUILDKIT_DISK_MOUNT:-/mnt/agentarch-buildkit}"
+    if ! run_logged truncate -s "${BUILD_DISK_GB}G" "$disk_image"; then
+        fail "build" "build_failed" "" "" "could not create the bounded BuildKit disk image"
     fi
-    run_logged docker buildx create --name agentarch-builder --driver docker-container --use --bootstrap || {
+    if ! run_logged mkfs.ext4 -F -q "$disk_image"; then
+        fail "build" "build_failed" "" "" "could not format the bounded BuildKit disk image"
+    fi
+    if ! run_logged run_privileged mkdir -p "$disk_mount"; then
+        fail "build" "build_failed" "" "" "could not create the bounded BuildKit mount point"
+    fi
+    if ! run_logged run_privileged mount -o loop "$disk_image" "$disk_mount"; then
+        fail "build" "build_failed" "" "" "could not mount the bounded BuildKit disk; the loop disk bound is required"
+    fi
+    docker rm -f agentarch-buildkit >>"$LOG_FILE" 2>&1 || true
+    if ! run_logged docker run -d --name agentarch-buildkit --privileged \
+        --cpus "$BUILD_CPUS" --memory "$BUILD_MEMORY" --pids-limit 1024 \
+        --mount "type=bind,src=${disk_mount},dst=/var/lib/buildkit" \
+        -p 127.0.0.1:12345:1234 \
+        "${BUILDKIT_IMAGE:-moby/buildkit:buildx-stable-1}" \
+        --addr tcp://0.0.0.0:1234 --root /var/lib/buildkit; then
         classify_build_failure
-        fail "$FAIL_STAGE" "$FAIL_REASON" "$FAIL_STEP" "$FAIL_PLATFORM" "${FAIL_MESSAGE:-failed to start the bounded buildkit builder}"
-    }
-    builder_container="buildx_buildkit_agentarch-builder0"
-    run_logged docker update --cpus "$BUILD_CPUS" --memory "$BUILD_MEMORY" --pids-limit 1024 "$builder_container" || true
+        fail "$FAIL_STAGE" "$FAIL_REASON" "$FAIL_STEP" "$FAIL_PLATFORM" \
+            "${FAIL_MESSAGE:-failed to start the bounded buildkit container}"
+    fi
+    if ! run_logged docker buildx create --name agentarch-builder --driver remote tcp://127.0.0.1:12345 \
+        --timeout 60s --use --bootstrap; then
+        classify_build_failure
+        fail "$FAIL_STAGE" "$FAIL_REASON" "$FAIL_STEP" "$FAIL_PLATFORM" \
+            "${FAIL_MESSAGE:-failed to start the bounded buildkit builder}"
+    fi
 }
 
 registry_login() {
     CURRENT_STAGE="login"
-    registry_host=${IMAGE_REPOSITORY%%/*}
+    registry_host="${REGISTRY_HOST:-}"
+    if [ -z "$registry_host" ]; then
+        fail "validation" "registry_not_allowed" "" "" "platform image policy did not provide a registry host"
+    fi
     actor="${GITHUB_ACTOR:-github-actions}"
     printf '%s' "${GITHUB_TOKEN:-}" | docker login "$registry_host" -u "$actor" --password-stdin >>"$LOG_FILE" 2>&1 || {
         classify_build_failure

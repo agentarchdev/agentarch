@@ -1,7 +1,7 @@
 name: runtime-build
 
 # Platform-hosted runtime builder. The control plane dispatches this workflow
-# with eight non-secret inputs; the recipe travels as base64 content only. The
+# with nine non-secret inputs; the recipe travels as base64 content only. The
 # job-scoped GITHUB_TOKEN is used for GHCR login and optional keyless cosign
 # signing, never passed to BuildKit or the recipe. No config-repo token or
 # control-plane secret reaches this workflow.
@@ -32,7 +32,10 @@ on:
         description: Comma-separated OCI platforms
         required: true
       image_repository:
-        description: Platform-controlled image repository
+        description: Platform-controlled image repository verified against runtimes/builder/image-policy.yaml
+        required: true
+      timeout_minutes:
+        description: Effective build timeout in whole minutes (1-60)
         required: true
 
 permissions:
@@ -48,12 +51,11 @@ jobs:
   build:
     name: runtime-build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
     env:
       BUILD_CPUS: "2"
       BUILD_MEMORY: "4g"
       BUILD_DISK_GB: "10"
-      STAGE_TIMEOUT: "1800"
     steps:
       # Trusted platform code only: the recipe is never checked out into the
       # build context. The checked-out ref is the platform workflow ref.
@@ -92,6 +94,7 @@ jobs:
           BASE_DIGEST: ${{ inputs.base_digest }}
           PLATFORMS: ${{ inputs.platforms }}
           IMAGE_REPOSITORY: ${{ inputs.image_repository }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
           GENCONTEXT_BIN: /tmp/runtime-build-context
           RESULT_DIR: dist
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -108,28 +111,43 @@ jobs:
 
       - name: Write the job summary
         if: always()
+        env:
+          SUMMARY_BUILD_ID: ${{ inputs.build_id }}
+          SUMMARY_RUNTIME_NAME: ${{ inputs.runtime_name }}
+          SUMMARY_PLATFORMS: ${{ inputs.platforms }}
+          SUMMARY_IMAGE_REPOSITORY: ${{ inputs.image_repository }}
         run: |
-          {
-            echo "### runtime build ${{ inputs.build_id }}"
-            echo
-            echo "- runtime: \`${{ inputs.runtime_name }}\`"
-            echo "- platforms: \`${{ inputs.platforms }}\`"
-            echo "- image repository: \`${{ inputs.image_repository }}\`"
-            if [ -f dist/runtime-build-result.json ]; then
-              python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
-          with open("dist/runtime-build-result.json", encoding="utf-8") as fh:
-              doc = json.load(fh)
-          print("- status: `%s`" % doc.get("status", "failed"))
-          if doc.get("image_digest"):
-              print("- image digest: `%s`" % doc["image_digest"])
-          if doc.get("signature_status"):
-              print("- signature: `%s`" % doc["signature_status"])
-          failure = doc.get("failure")
-          if failure:
-              print("- failure: `%s/%s` %s" % (failure.get("stage", ""), failure.get("reason", ""), failure.get("message", "")))
+          import os
+
+          def clean(value):
+              text = "".join(ch if ch.isprintable() else " " for ch in str(value))
+              return text.replace("`", "'")
+
+          print("### runtime build %s" % clean(os.environ.get("SUMMARY_BUILD_ID", "")))
+          print()
+          print("- runtime: `%s`" % clean(os.environ.get("SUMMARY_RUNTIME_NAME", "")))
+          print("- platforms: `%s`" % clean(os.environ.get("SUMMARY_PLATFORMS", "")))
+          print("- image repository: `%s`" % clean(os.environ.get("SUMMARY_IMAGE_REPOSITORY", "")))
+          try:
+              with open("dist/runtime-build-result.json", encoding="utf-8") as fh:
+                  doc = json.load(fh)
+          except Exception:
+              doc = None
+          if doc is None:
+              print("- result artifact: missing")
+          else:
+              print("- status: `%s`" % clean(doc.get("status", "failed")))
+              if doc.get("image_digest"):
+                  print("- image digest: `%s`" % clean(doc["image_digest"]))
+              if doc.get("signature_status"):
+                  print("- signature: `%s`" % clean(doc["signature_status"]))
+              failure = doc.get("failure")
+              if failure:
+                  print("- failure: `%s/%s` %s" % (
+                      clean(failure.get("stage", "")),
+                      clean(failure.get("reason", "")),
+                      clean(failure.get("message", "")),
+                  ))
           PY
-            else
-              echo "- result artifact: missing"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"

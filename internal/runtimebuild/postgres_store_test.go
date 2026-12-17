@@ -65,6 +65,10 @@ func TestPostgresStoreBuildLifecycleAndIdempotency(t *testing.T) {
 	if err != nil || created || sameContent.ID != build.ID {
 		t.Fatalf("content duplicate: created=%v id=%s err=%v", created, sameContent.ID, err)
 	}
+	// The content-duplicate key is bound to its request body too.
+	if _, _, err := store.CreateBuild(ctx, other, "idem-2", now); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("content-duplicate key reuse err=%v, want ErrIdempotencyConflict", err)
+	}
 	// Different content for the same active runtime conflicts.
 	conflict := testPreparedBuild("workbench", "hash-2")
 	conflict.RecipeDigest = "sha256:" + strings.Repeat("b", 64)

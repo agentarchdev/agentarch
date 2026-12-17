@@ -35,25 +35,33 @@ func GenerateDockerfile(recipe factory.Recipe, base BaseRef, recipeDigest, commi
 }
 
 // GenerateSetupScript renders the recipe's ordered setup commands as a
-// portable POSIX shell script. Each command is preceded by a step marker the
-// build script parses to report setup_failed with a step index.
+// portable POSIX shell script. Each command is preceded by a platform-tagged
+// step marker and the script emits a completion marker after the last command,
+// so the build script can distinguish a failed setup layer from a later stage
+// failure that still contains setup markers in the log.
 func GenerateSetupScript(recipe factory.Recipe) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("set -eu\n")
+	b.WriteString("case \"$(uname -m)\" in aarch64|arm64) agentarch_platform=linux/arm64 ;; *) agentarch_platform=linux/amd64 ;; esac\n")
 	for i, command := range recipe.Setup {
-		fmt.Fprintf(&b, "echo \"agentarch-setup-step %d\"\n", i+1)
+		fmt.Fprintf(&b, "echo \"agentarch-setup-step ${agentarch_platform} %d\"\n", i+1)
 		b.WriteString(command)
 		if !strings.HasSuffix(command, "\n") {
 			b.WriteString("\n")
 		}
 	}
+	b.WriteString("echo \"agentarch-setup-complete ${agentarch_platform}\"\n")
 	return b.String()
 }
 
 // SetupStepMarker is the prefix the generated setup script echoes before each
 // command so build logs map failures to a step index.
 const SetupStepMarker = "agentarch-setup-step "
+
+// SetupCompleteMarker is emitted by the setup script after all commands
+// succeed, once per built platform.
+const SetupCompleteMarker = "agentarch-setup-complete "
 
 // dockerfileQuote renders a single-line double-quoted Dockerfile value. It
 // escapes the Dockerfile parser's special characters so no recipe value can

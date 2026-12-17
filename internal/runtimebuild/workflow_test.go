@@ -10,7 +10,7 @@ import (
 	yaml "go.yaml.in/yaml/v3"
 )
 
-// TestRuntimeBuildWorkflowContract keeps the dispatched eight inputs, the
+// TestRuntimeBuildWorkflowContract keeps the dispatched nine inputs, the
 // least-privilege permissions and the pinned actions in lockstep with the
 // ActionsClient.
 func TestRuntimeBuildWorkflowContract(t *testing.T) {
@@ -33,7 +33,7 @@ func TestRuntimeBuildWorkflowContract(t *testing.T) {
 		} `yaml:"concurrency"`
 		Jobs map[string]struct {
 			RunsOn         string            `yaml:"runs-on"`
-			TimeoutMinutes int               `yaml:"timeout-minutes"`
+			TimeoutMinutes string            `yaml:"timeout-minutes"`
 			Env            map[string]string `yaml:"env"`
 			Steps          []struct {
 				Name string            `yaml:"name"`
@@ -55,9 +55,9 @@ func TestRuntimeBuildWorkflowContract(t *testing.T) {
 		t.Fatalf("run-name = %q, want runtime-build-<build_id>", workflow.RunName)
 	}
 
-	wantInputs := DispatchInputs(testBuildForClient())
-	if len(workflow.On.WorkflowDispatch.Inputs) != len(wantInputs) || len(wantInputs) != 8 {
-		t.Fatalf("workflow inputs = %d, DispatchInputs = %d, want exactly 8",
+	wantInputs := DispatchInputs(testBuildForClient(), TimeoutMinutes(DefaultBuildTimeout))
+	if len(workflow.On.WorkflowDispatch.Inputs) != len(wantInputs) || len(wantInputs) != 9 {
+		t.Fatalf("workflow inputs = %d, DispatchInputs = %d, want exactly 9",
 			len(workflow.On.WorkflowDispatch.Inputs), len(wantInputs))
 	}
 	for key := range wantInputs {
@@ -90,20 +90,35 @@ func TestRuntimeBuildWorkflowContract(t *testing.T) {
 	if !ok {
 		t.Fatalf("workflow has no build job")
 	}
-	if job.RunsOn != "ubuntu-latest" || job.TimeoutMinutes != 45 {
-		t.Fatalf("job runs-on/timeout = %q/%d, want ubuntu-latest/45", job.RunsOn, job.TimeoutMinutes)
+	wantTimeout := "${{ fromJSON(inputs.timeout_minutes) }}"
+	if job.RunsOn != "ubuntu-latest" || job.TimeoutMinutes != wantTimeout {
+		t.Fatalf("job runs-on/timeout = %q/%q, want ubuntu-latest/%q", job.RunsOn, job.TimeoutMinutes, wantTimeout)
 	}
 	for key, value := range map[string]string{
-		"BUILD_CPUS": "2", "BUILD_MEMORY": "4g", "BUILD_DISK_GB": "10", "STAGE_TIMEOUT": "1800",
+		"BUILD_CPUS": "2", "BUILD_MEMORY": "4g", "BUILD_DISK_GB": "10",
 	} {
 		if job.Env[key] != value {
 			t.Fatalf("job env %s = %q, want %q", key, job.Env[key], value)
 		}
 	}
+	if _, fixed := job.Env["STAGE_TIMEOUT"]; fixed {
+		t.Fatalf("job env STAGE_TIMEOUT must be derived from the validated timeout_minutes input")
+	}
 
 	pinned := regexp.MustCompile(`^[^@]+@[0-9a-f]{40}$`)
-	sawCheckout, sawBuild, sawUpload := false, false, false
+	sawCheckout, sawBuild, sawUpload, sawSummary := false, false, false, false
 	for _, step := range job.Steps {
+		if step.Run != "" && strings.Contains(step.Run, "${{") {
+			t.Fatalf("step %q interpolates a GitHub expression into a shell script", step.Name)
+		}
+		if step.Name == "Write the job summary" {
+			sawSummary = true
+			for _, key := range []string{"SUMMARY_BUILD_ID", "SUMMARY_RUNTIME_NAME", "SUMMARY_PLATFORMS", "SUMMARY_IMAGE_REPOSITORY"} {
+				if _, ok := step.Env[key]; !ok {
+					t.Fatalf("summary step lacks env %s", key)
+				}
+			}
+		}
 		if step.Uses != "" {
 			if !pinned.MatchString(step.Uses) {
 				t.Fatalf("action %q is not pinned to a 40-hex commit", step.Uses)
@@ -119,6 +134,9 @@ func TestRuntimeBuildWorkflowContract(t *testing.T) {
 			}
 			for key := range wantInputs {
 				envKey := strings.ToUpper(key)
+				if key == "timeout_minutes" {
+					envKey = "TIMEOUT_MINUTES"
+				}
 				if _, ok := step.Env[envKey]; !ok {
 					t.Fatalf("build step lacks input env %s", envKey)
 				}
@@ -143,5 +161,8 @@ func TestRuntimeBuildWorkflowContract(t *testing.T) {
 	}
 	if !sawUpload {
 		t.Fatalf("workflow does not always upload the %s artifact", ArtifactName)
+	}
+	if !sawSummary {
+		t.Fatalf("workflow has no job summary step")
 	}
 }

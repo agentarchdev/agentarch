@@ -404,11 +404,13 @@ The build endpoints are part of the control-plane API and OpenAPI contract:
   `runtimes/<runtime>.yaml` in a platform-configured config repository.
   Omitted `repository` uses the default config repository, omitted
   `recipe_path` uses `runtimes/<runtime>.yaml`, and omitted `platforms` uses
-  both default platforms. The request requires an `Idempotency-Key` header:
+  the recipe's declared platforms, or both defaults when the recipe declares
+  none. The request requires an `Idempotency-Key` header:
   replaying the same key and body returns the same build (`202` with
   `Location`), reusing it with a different body is `409`, and a duplicate
-  identical build under another key returns the existing record. One active
-  build per config repository and runtime is allowed; another is `409`.
+  identical build under another key returns the existing record (with its
+  own idempotency alias so replaying that key also works). One active build
+  per config repository and runtime is allowed; another is `409`.
 - `GET /v1/runtime-builds` lists builds newest first with bounded `runtime`,
   `status` and cursor pagination filters. `GET /v1/runtime-builds/{build_id}`
   returns one record including bounded/scrubbed log text and stage history.
@@ -416,10 +418,17 @@ The build endpoints are part of the control-plane API and OpenAPI contract:
   asks GitHub to cancel a dispatched run; terminal builds return `409`.
 - `POST /v1/runtime-builds/{build_id}/pin` retries the pin pull request for a
   build whose verified image succeeded but whose pin stage failed; it never
-  rebuilds the image.
+  rebuilds the image. On an API process without `WORKFLOW_WORKER=true` it
+  queues the retry for the worker without calling the pin proposer.
 - Internal worker endpoints `POST /v1/internal/runtime-builds/base-updates` and
   `POST /v1/internal/runtime-builds/{build_id}/poll` accept the internal
-  service token only.
+  service token only. A base-update sweep that skips a runtime for a
+  retryable reason (recipe fetch, pin check, active build or build creation
+  failure) leaves the recorded base unchanged so the next sweep retries;
+  permanent skips such as never-pinned or invalid recipes do not block
+  advancing state.
+- A disabled builder answers `503` on every build route, including reads and
+  internal endpoints.
 
 User-facing build routes require an authenticated principal listed in
 `RUNTIME_BUILD_ALLOWED_PRINCIPALS` (chart
@@ -427,7 +436,8 @@ User-facing build routes require an authenticated principal listed in
 real principal in production, while `*` is an explicit allow-all opt-in. The
 API process validates and records requests; only a process with
 `WORKFLOW_WORKER=true` (the chart worker or API with `workflowWorker: true`)
-dispatches, polls, and emits pin PRs.
+dispatches, polls, and emits pin PRs. Pin-retry, read and list routes enforce
+the same allow-list as creation.
 
 Build statuses are `queued`, `dispatching`, `building`, `pinning`,
 `succeeded`, `failed`, and `canceled`. Lifecycle stages are `queued`,
@@ -455,7 +465,9 @@ validates these combinations before rendering. The workflow must exist at
 A successful build reaches `succeeded` only after its pin PR is open (or its
 pin was already open). Merging that PR activates the runtime; closing it
 leaves the recipe unselectable. A later build supersedes and closes the older
-open pin PR for the same runtime. Rollback is a reviewed Git operation: revert
+open pin PR for the same runtime and records the older build's pin state as
+`superseded` (scoped by config repository and PR number). Rollback is a
+reviewed Git operation: revert
 the pin commit to the last known-good pin (only valid while it still matches
 the current recipe digest and base) or merge a new pin from a rebuild of the
 desired recipe. If the current recipe or base has no matching pin, the runtime
@@ -467,7 +479,12 @@ Limits and operational notes:
   the platform repository; an air-gapped or GitHub-less install cannot build
   until an in-cluster/self-hosted `Builder` adapter is added.
 - `linux/arm64` is QEMU-emulated and slower; the workflow bounds CPUs, memory,
-  disk and stage time, and the control plane caps build timeout at one hour.
+  loop-mounted BuildKit state disk and stage time, and the control plane caps
+  build timeout at one hour. The configured `buildTimeout` is passed as the
+  workflow job `timeout_minutes`; `build.sh` derives its stage timeout from it.
+  The workflow checks the requested image repository against the trusted
+  platform `runtimes/builder/image-policy.yaml` and uses that policy's
+  registry host for login, rejecting any other repository.
 - Recipe setup is arbitrary reviewed code. Isolation relies on ephemeral
   GitHub-hosted runners, pinned action commits and the absence of platform
   secrets in the build job; the platform repository is the trust root.

@@ -25,7 +25,7 @@ type runtimeBuildCreate struct {
 }
 
 func (h *handlers) runtimeBuildService(w http.ResponseWriter, r *http.Request) *runtimebuild.Service {
-	if h.deps.RuntimeBuilds == nil {
+	if h.deps.RuntimeBuilds == nil || !h.deps.RuntimeBuilds.Enabled() {
 		writeProblem(w, r, http.StatusServiceUnavailable, "runtime builder is not enabled in this deployment")
 		return nil
 	}
@@ -126,7 +126,15 @@ func (h *handlers) getRuntimeBuild(w http.ResponseWriter, r *http.Request) {
 	if svc == nil {
 		return
 	}
+	if !runtimeBuildsAuthorized(svc, r) {
+		writeProblem(w, r, http.StatusForbidden, "caller is not allowed to read runtime builds")
+		return
+	}
 	build, err := svc.Get(r.Context(), r.PathValue("build_id"))
+	if errors.Is(err, runtimebuild.ErrDisabled) {
+		writeProblem(w, r, http.StatusServiceUnavailable, "runtime builder is not enabled in this deployment")
+		return
+	}
 	if errors.Is(err, runtimebuild.ErrNotFound) {
 		writeProblem(w, r, http.StatusNotFound, "runtime build not found")
 		return
@@ -144,6 +152,10 @@ func (h *handlers) getRuntimeBuild(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) listRuntimeBuilds(w http.ResponseWriter, r *http.Request) {
 	svc := h.runtimeBuildService(w, r)
 	if svc == nil {
+		return
+	}
+	if !runtimeBuildsAuthorized(svc, r) {
+		writeProblem(w, r, http.StatusForbidden, "caller is not allowed to read runtime builds")
 		return
 	}
 	filter := runtimebuild.ListFilter{
@@ -187,6 +199,10 @@ func (h *handlers) cancelRuntimeBuild(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) retryRuntimeBuildPin(w http.ResponseWriter, r *http.Request) {
 	svc := h.runtimeBuildService(w, r)
 	if svc == nil {
+		return
+	}
+	if !runtimeBuildsAuthorized(svc, r) {
+		writeProblem(w, r, http.StatusForbidden, "caller is not allowed to retry runtime build pins")
 		return
 	}
 	build, failure := svc.RetryPin(r.Context(), r.PathValue("build_id"))

@@ -107,13 +107,18 @@ func testRuntimeBuildConfig(allowed []string) runtimebuild.Config {
 
 func newRuntimeBuildHarness(t *testing.T, allowed []string) (*harness, *runtimebuild.Service) {
 	t.Helper()
+	return newRuntimeBuildHarnessWithConfig(t, testRuntimeBuildConfig(allowed))
+}
+
+func newRuntimeBuildHarnessWithConfig(t *testing.T, cfg runtimebuild.Config) (*harness, *runtimebuild.Service) {
+	t.Helper()
 	store := runtimebuild.NewMemoryStore()
 	reader := &runtimeReader{files: map[string][]byte{
 		"runtimes/workbench.yaml": testBuildRecipe("workbench"),
 		"runtimes/other.yaml":     testBuildRecipe("other"),
 	}}
 	svc := runtimebuild.NewService(
-		testRuntimeBuildConfig(allowed), store, reader, fakeBuilder{},
+		cfg, store, reader, fakeBuilder{},
 		&runtimebuild.PinProposer{}, "test-owner",
 	)
 	h := newHarnessWithDeps(t, func(d *httpapi.Deps) {
@@ -247,6 +252,13 @@ func TestRuntimeBuildAuthorizationAllowList(t *testing.T) {
 	assertProblem(t, rec, http.StatusForbidden)
 	rec = denied.do(t, "POST", "/v1/runtime-builds/unknown/cancel", userToken, "", "")
 	assertProblem(t, rec, http.StatusForbidden)
+	// Pin retry and read routes enforce the same allow-list.
+	rec = denied.do(t, "POST", "/v1/runtime-builds/unknown/pin", userToken, "", "")
+	assertProblem(t, rec, http.StatusForbidden)
+	rec = denied.do(t, "GET", "/v1/runtime-builds/unknown", userToken, "", "")
+	assertProblem(t, rec, http.StatusForbidden)
+	rec = denied.do(t, "GET", "/v1/runtime-builds", userToken, "", "")
+	assertProblem(t, rec, http.StatusForbidden)
 
 	// An empty list fails closed outside the dev bearer. The identity verifier
 	// presents a real principal, so even an empty allow-list refuses it.
@@ -360,28 +372,50 @@ func TestRuntimeBuildCancelPinAndInternalRoutes(t *testing.T) {
 }
 
 func TestRuntimeBuildDisabledServiceReturns503(t *testing.T) {
-	h := newHarness(t)
 	for _, tc := range []struct {
-		method string
-		path   string
+		name string
+		h    *harness
 	}{
-		{"POST", "/v1/runtime-builds"},
-		{"GET", "/v1/runtime-builds"},
-		{"GET", "/v1/runtime-builds/rb_x"},
-		{"POST", "/v1/runtime-builds/rb_x/cancel"},
-		{"POST", "/v1/runtime-builds/rb_x/pin"},
-		{"POST", "/v1/internal/runtime-builds/base-updates"},
-		{"POST", "/v1/internal/runtime-builds/rb_x/poll"},
+		{"nil service", newHarness(t)},
+		{"disabled non-nil service", func() *harness {
+			cfg := testRuntimeBuildConfig([]string{"*"})
+			cfg.Enabled = false
+			h, _ := newRuntimeBuildHarnessWithConfig(t, cfg)
+			return h
+		}()},
 	} {
-		token := userToken
-		if strings.HasPrefix(tc.path, "/v1/internal/") {
-			token = internalToken
-		}
-		rec := h.do(t, tc.method, tc.path, token, "", "idem")
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("%s %s status = %d, want 503; body %s", tc.method, tc.path, rec.Code, rec.Body.String())
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.h
+			for _, route := range []struct {
+				method string
+				path   string
+			}{
+				{"POST", "/v1/runtime-builds"},
+				{"GET", "/v1/runtime-builds"},
+				{"GET", "/v1/runtime-builds/rb_x"},
+				{"POST", "/v1/runtime-builds/rb_x/cancel"},
+				{"POST", "/v1/runtime-builds/rb_x/pin"},
+				{"POST", "/v1/internal/runtime-builds/base-updates"},
+				{"POST", "/v1/internal/runtime-builds/rb_x/poll"},
+			} {
+				token := userToken
+				if strings.HasPrefix(route.path, "/v1/internal/") {
+					token = internalToken
+				}
+				rec := h.do(t, route.method, route.path, token, "", "idem")
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Fatalf("%s %s status = %d, want 503; body %s", route.method, route.path, rec.Code, rec.Body.String())
+				}
+			}
+		})
 	}
+}
+
+func TestRuntimeBuildInternalPollRequiresWorkerProcess(t *testing.T) {
+	h, svc := newRuntimeBuildHarness(t, []string{"*"})
+	svc.Worker = false
+	rec := h.do(t, "POST", "/v1/internal/runtime-builds/rb_missing/poll", internalToken, "", "")
+	assertProblem(t, rec, http.StatusServiceUnavailable)
 }
 
 // Ensure the test verifier satisfies the same seam requireAuth uses.

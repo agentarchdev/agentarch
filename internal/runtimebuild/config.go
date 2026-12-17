@@ -134,6 +134,28 @@ func (c Config) ConfigRepositoriesList() []string {
 	return out
 }
 
+// TimeoutMinutes converts a configured build timeout into the whole-minute
+// workflow job timeout, bounded to [1, MaxBuildTimeout].
+func TimeoutMinutes(d time.Duration) int {
+	if d <= 0 {
+		d = DefaultBuildTimeout
+	}
+	if d > MaxBuildTimeout {
+		d = MaxBuildTimeout
+	}
+	minutes := int(d / time.Minute)
+	if d%time.Minute != 0 {
+		minutes++
+	}
+	if minutes < 1 {
+		minutes = 1
+	}
+	if max := int(MaxBuildTimeout / time.Minute); minutes > max {
+		minutes = max
+	}
+	return minutes
+}
+
 // ImageRepositoryFor derives the canonical image repository for a runtime:
 // <registry>/<imagePrefix>/<runtime>.
 func (c Config) ImageRepositoryFor(runtime string) string {

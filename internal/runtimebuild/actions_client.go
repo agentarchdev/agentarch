@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -61,6 +62,9 @@ type ActionsClient struct {
 	PlatformRepository string
 	WorkflowFile       string
 	WorkflowRef        string
+	// BuildTimeout is the platform-configured effective build timeout passed
+	// to the workflow as timeout_minutes.
+	BuildTimeout time.Duration
 }
 
 // NewActionsClient returns a GitHub Actions builder for one platform
@@ -115,9 +119,16 @@ func (c *ActionsClient) tokenFunc() func(context.Context) (string, error) {
 	}
 }
 
-// DispatchInputs builds the exact eight workflow inputs. The recipe travels
-// as base64 only; no credential is included.
-func DispatchInputs(build Build) map[string]string {
+// DispatchInputs builds the exact nine workflow inputs. The recipe travels
+// as base64 only; no credential is included. timeoutMinutes is bounded to the
+// platform maximum so a workflow dispatch can never exceed one hour.
+func DispatchInputs(build Build, timeoutMinutes int) map[string]string {
+	if timeoutMinutes <= 0 {
+		timeoutMinutes = TimeoutMinutes(DefaultBuildTimeout)
+	}
+	if max := TimeoutMinutes(MaxBuildTimeout); timeoutMinutes > max {
+		timeoutMinutes = max
+	}
 	return map[string]string{
 		"build_id":         build.ID,
 		"runtime_name":     build.Recipe.Name,
@@ -127,6 +138,7 @@ func DispatchInputs(build Build) map[string]string {
 		"base_digest":      build.Base.Digest,
 		"platforms":        strings.Join(build.Platforms.Requested, ","),
 		"image_repository": build.ImageRepository,
+		"timeout_minutes":  strconv.Itoa(timeoutMinutes),
 	}
 }
 
@@ -144,7 +156,7 @@ func (c *ActionsClient) Dispatch(ctx context.Context, build Build) (WorkflowRun,
 	}
 	payload := map[string]any{
 		"ref":                ref,
-		"inputs":             DispatchInputs(build),
+		"inputs":             DispatchInputs(build, TimeoutMinutes(c.BuildTimeout)),
 		"return_run_details": true,
 	}
 	body, err := json.Marshal(payload)

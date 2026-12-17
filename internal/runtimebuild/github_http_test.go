@@ -112,6 +112,7 @@ func TestActionsClientDispatchAndQueries(t *testing.T) {
 
 	tokens := &fakeTokens{platform: "platform-token"}
 	client := NewActionsClient(api.URL, api.Client(), tokens, "agentarchdev/agentarch", "runtime-build.yml", "main")
+	client.BuildTimeout = MaxBuildTimeout
 	ctx := context.Background()
 
 	run, err := client.Dispatch(ctx, build)
@@ -125,10 +126,13 @@ func TestActionsClientDispatchAndQueries(t *testing.T) {
 		t.Fatalf("dispatch payload = %+v", dispatch)
 	}
 	inputs, _ := dispatch["inputs"].(map[string]any)
-	if len(inputs) != 8 {
-		t.Fatalf("inputs = %d, want exactly 8: %+v", len(inputs), inputs)
+	if len(inputs) != 9 {
+		t.Fatalf("inputs = %d, want exactly 9: %+v", len(inputs), inputs)
 	}
-	wantInputs := DispatchInputs(build)
+	if inputs["timeout_minutes"] != "60" {
+		t.Fatalf("timeout_minutes = %v, want 60 from the bounded platform timeout", inputs["timeout_minutes"])
+	}
+	wantInputs := DispatchInputs(build, TimeoutMinutes(client.BuildTimeout))
 	for key, want := range wantInputs {
 		if inputs[key] != want {
 			t.Fatalf("input %s = %v, want %v", key, inputs[key], want)

@@ -64,11 +64,16 @@ func testConfig() Config {
 type fakeReader struct {
 	commits       map[string]bool
 	files         map[string][]byte // repo|ref|path
+	readFails     map[string]int    // repo|ref|path -> remaining transient failures
 	defaultBranch string
 }
 
 func newFakeReader() *fakeReader {
-	return &fakeReader{commits: map[string]bool{}, files: map[string][]byte{}, defaultBranch: "main"}
+	return &fakeReader{commits: map[string]bool{}, files: map[string][]byte{}, readFails: map[string]int{}, defaultBranch: "main"}
+}
+
+func (f *fakeReader) failReadOnce(repo, ref, path string) {
+	f.readFails[repo+"|"+ref+"|"+path]++
 }
 
 func (f *fakeReader) put(repo, ref, path string, raw []byte) {
@@ -81,6 +86,11 @@ func (f *fakeReader) markCommit(repo, commit string) {
 }
 
 func (f *fakeReader) ReadRecipe(_ context.Context, repo, commit, path string) ([]byte, error) {
+	key := repo + "|" + commit + "|" + path
+	if remaining := f.readFails[key]; remaining > 0 {
+		f.readFails[key] = remaining - 1
+		return nil, &RecipeReadError{Kind: "fetch_failed", Detail: "transient config-repository read failure"}
+	}
 	if !f.commits[repo+"|"+commit] {
 		return nil, &RecipeReadError{Kind: "commit_not_found", Detail: "commit not found"}
 	}
@@ -571,8 +581,11 @@ func TestGenerateDockerfileAndSetup(t *testing.T) {
 	if !strings.HasPrefix(setup, "#!/bin/sh\nset -eu\n") {
 		t.Fatalf("setup script header: %q", setup)
 	}
-	if !strings.Contains(setup, "echo \"agentarch-setup-step 1\"\napt-get update\n") {
+	if !strings.Contains(setup, "echo \"agentarch-setup-step ${agentarch_platform} 1\"\napt-get update\n") {
 		t.Fatalf("setup script commands:\n%s", setup)
+	}
+	if !strings.HasSuffix(setup, "echo \"agentarch-setup-complete ${agentarch_platform}\"\n") {
+		t.Fatalf("setup script lacks completion marker:\n%s", setup)
 	}
 }
 
@@ -689,6 +702,13 @@ func TestCreateIdempotencyAndConflict(t *testing.T) {
 	if same.ID != build.ID {
 		t.Fatalf("duplicate content returned new build %s vs %s", same.ID, build.ID)
 	}
+	// The content-duplicate key is also bound to its request body: reusing it
+	// with different content is a 409, not a new build.
+	_, failure = svc.Create(ctx, CreateRequest{Commit: testCommit, Runtime: testRuntime, Platforms: []string{"linux/amd64"}},
+		RequestedBy{}, "key-2")
+	if failure == nil || failure.Status != http.StatusConflict {
+		t.Fatalf("content-duplicate key reuse failure = %v", failure)
+	}
 	// Different content for the same runtime while active -> 409.
 	otherRecipe := testRecipeYAML(testRuntime, testBaseRef)
 	otherRecipe = append(otherRecipe, []byte("# v2\n")...)
@@ -716,14 +736,17 @@ func TestWorkerDispatchPollPinSuccess(t *testing.T) {
 		t.Fatalf("dispatched %d times", len(builder.dispatched))
 	}
 	// Inputs must not include a config token or platform secret.
-	inputs := DispatchInputs(got)
-	if len(inputs) != 8 {
+	inputs := DispatchInputs(got, TimeoutMinutes(svc.Config.BuildTimeout))
+	if len(inputs) != 9 {
 		t.Fatalf("dispatch inputs = %v", inputs)
 	}
-	for _, key := range []string{"build_id", "runtime_name", "recipe_b64", "recipe_digest", "base_image", "base_digest", "platforms", "image_repository"} {
+	for _, key := range []string{"build_id", "runtime_name", "recipe_b64", "recipe_digest", "base_image", "base_digest", "platforms", "image_repository", "timeout_minutes"} {
 		if _, ok := inputs[key]; !ok {
 			t.Fatalf("missing input %s", key)
 		}
+	}
+	if inputs["timeout_minutes"] != "45" {
+		t.Fatalf("timeout_minutes = %q, want 45", inputs["timeout_minutes"])
 	}
 	if decoded, _ := base64.StdEncoding.DecodeString(inputs["recipe_b64"]); string(decoded) != string(testRecipeYAML(testRuntime, testBaseRef)) {
 		t.Fatalf("recipe_b64 mismatch")
@@ -1271,6 +1294,292 @@ func TestBaseUpdateSweep(t *testing.T) {
 		if strings.HasPrefix(call, "put:") {
 			t.Fatalf("conflict wrote pin branch: %v", pinGitHub.calls)
 		}
+	}
+}
+
+func TestDisabledServiceGatesAllOperations(t *testing.T) {
+	svc, _, builder, _ := newTestService(t)
+	ctx := context.Background()
+	build := createTestBuild(t, svc, "key-1")
+	svc.Config.Enabled = false
+
+	if _, failure := svc.Create(ctx, CreateRequest{Commit: testCommit, Runtime: testRuntime}, RequestedBy{}, "key-2"); failure == nil || failure.Status != http.StatusServiceUnavailable {
+		t.Fatalf("create disabled failure = %v", failure)
+	}
+	if _, err := svc.Get(ctx, build.ID); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("get disabled err = %v, want ErrDisabled", err)
+	}
+	if _, failure := svc.List(ctx, ListFilter{}); failure == nil || failure.Status != http.StatusServiceUnavailable {
+		t.Fatalf("list disabled failure = %v", failure)
+	}
+	if _, failure := svc.Cancel(ctx, build.ID); failure == nil || failure.Status != http.StatusServiceUnavailable {
+		t.Fatalf("cancel disabled failure = %v", failure)
+	}
+	if _, failure := svc.RetryPin(ctx, build.ID); failure == nil || failure.Status != http.StatusServiceUnavailable {
+		t.Fatalf("pin disabled failure = %v", failure)
+	}
+	if _, failure := svc.PollOnce(ctx, build.ID); failure == nil || failure.Status != http.StatusServiceUnavailable {
+		t.Fatalf("poll disabled failure = %v", failure)
+	}
+	if _, failure := svc.BaseUpdate(ctx, BaseUpdateRequest{}); failure == nil || failure.Status != http.StatusServiceUnavailable {
+		t.Fatalf("base update disabled failure = %v", failure)
+	}
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatalf("disabled RunOnce: %v", err)
+	}
+	if len(builder.dispatched) != 0 {
+		t.Fatalf("disabled service dispatched %d builds", len(builder.dispatched))
+	}
+	stored, err := svc.Store.GetBuild(ctx, build.ID)
+	if err != nil || stored.Status != StatusQueued {
+		t.Fatalf("disabled service mutated build: %+v err=%v", stored, err)
+	}
+}
+
+func TestWorkerProcessGatingPinRetryAndDispatch(t *testing.T) {
+	svc, _, builder, pin := newTestService(t)
+	ctx := context.Background()
+	build := createTestBuild(t, svc, "key-1")
+	svc.Worker = false
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(builder.dispatched) != 0 {
+		t.Fatalf("non-worker service dispatched %d builds", len(builder.dispatched))
+	}
+	if _, failure := svc.PollOnce(ctx, build.ID); failure == nil || failure.Status != http.StatusServiceUnavailable {
+		t.Fatalf("non-worker poll failure = %v", failure)
+	}
+
+	// A worker process drives the build to a failed pin proposal.
+	svc.Worker = true
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := svc.Get(ctx, build.ID)
+	result := successResult(got)
+	pin.createErr = &GitHubError{Method: "POST", Path: "/pulls", StatusCode: 500}
+	builder.setRun(WorkflowRun{ID: got.WorkflowRunID, Status: "completed", Conclusion: "success"})
+	builder.artifacts = []WorkflowArtifact{{ID: 55, Name: ArtifactName}}
+	builder.artifactZip = makeResultZip(t, result)
+	advanceClock(svc, 15*time.Second)
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = svc.Get(ctx, build.ID)
+	if got.Status != StatusFailed || got.Failure == nil || got.Failure.Reason != "pin_pr_failed" {
+		t.Fatalf("expected failed pin build, got %s %+v", got.Status, got.Failure)
+	}
+
+	// A non-worker API retries the pin by queueing it; it must not call the
+	// proposer itself.
+	svc.Worker = false
+	pin.createErr = nil
+	createPRs := func() int {
+		count := 0
+		for _, call := range pin.calls {
+			if strings.HasPrefix(call, "create-pr:") {
+				count++
+			}
+		}
+		return count
+	}
+	before := createPRs()
+	queued, failure := svc.RetryPin(ctx, build.ID)
+	if failure != nil {
+		t.Fatalf("non-worker RetryPin: %v", failure)
+	}
+	if queued.Status != StatusPinning || queued.Pin.State != PinPending {
+		t.Fatalf("non-worker RetryPin state = %+v", queued)
+	}
+	if createPRs() != before {
+		t.Fatalf("non-worker RetryPin invoked the pin proposer")
+	}
+	advanceClock(svc, time.Second)
+	svc.Worker = true
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = svc.Get(ctx, build.ID)
+	if got.Status != StatusSucceeded || got.Pin.State != PinOpen {
+		t.Fatalf("worker did not finalize queued pin retry: %+v", got)
+	}
+	if createPRs() != before+1 {
+		t.Fatalf("worker pin retry create-pr calls = %d, want %d", createPRs(), before+1)
+	}
+}
+
+func TestSupersededPinStateRecorded(t *testing.T) {
+	svc, reader, builder, pin := newTestService(t)
+	ctx := context.Background()
+	build1 := createTestBuild(t, svc, "key-1")
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got1, _ := svc.Get(ctx, build1.ID)
+	builder.setRun(WorkflowRun{ID: got1.WorkflowRunID, Status: "completed", Conclusion: "success"})
+	builder.artifacts = []WorkflowArtifact{{ID: 55, Name: ArtifactName}}
+	builder.artifactZip = makeResultZip(t, successResult(got1))
+	advanceClock(svc, 15*time.Second)
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got1, _ = svc.Get(ctx, build1.ID)
+	if got1.Status != StatusSucceeded || got1.Pin.State != PinOpen || got1.Pin.PRNumber == 0 {
+		t.Fatalf("first build pin = %+v", got1)
+	}
+	oldPR := got1.Pin.PRNumber
+
+	recipe2 := append(testRecipeYAML(testRuntime, testBaseRef), []byte("# v2\n")...)
+	reader.put(testRepo, testCommit, "runtimes/workbench.yaml", recipe2)
+	reader.put(testRepo, "main", "runtimes/workbench.yaml", recipe2)
+	pin.recipeRaw = recipe2
+	build2, failure := svc.Create(ctx, CreateRequest{Commit: testCommit, Runtime: testRuntime},
+		RequestedBy{Subject: "sub-1", Login: "alice"}, "key-2")
+	if failure != nil {
+		t.Fatalf("create build2: %v", failure)
+	}
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got2, _ := svc.Get(ctx, build2.ID)
+	builder.setRun(WorkflowRun{ID: got2.WorkflowRunID, Status: "completed", Conclusion: "success"})
+	builder.artifacts = []WorkflowArtifact{{ID: 56, Name: ArtifactName}}
+	builder.artifactZip = makeResultZip(t, successResult(got2))
+	advanceClock(svc, 15*time.Second)
+	if err := svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got1, _ = svc.Get(ctx, build1.ID)
+	got2, _ = svc.Get(ctx, build2.ID)
+	if got2.Status != StatusSucceeded || got2.Pin.State != PinOpen || got2.Pin.PRNumber == oldPR {
+		t.Fatalf("second build pin = %+v", got2)
+	}
+	if got1.Pin.State != PinSuperseded || !got1.Pin.Superseded {
+		t.Fatalf("old build pin state = %+v, want superseded", got1.Pin)
+	}
+}
+
+func TestBaseUpdateRetriesTransientSkip(t *testing.T) {
+	oldBase := testBaseRef
+	newDigest := "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+	newBase := testHarnessRepo + "@" + newDigest
+	cfg := testConfig()
+	cfg.HarnessBase = newBase
+	reader := newFakeReader()
+	recipe := testRecipeYAML("pinned", oldBase)
+	reader.put(testRepo, "main", "runtimes/pinned.yaml", recipe)
+	reader.put(testRepo, "main", "runtimes/pins/pinned.yaml", []byte("runtime: pinned\n"))
+	svc := NewService(cfg, NewMemoryStore(), reader, newFakeBuilder(), &PinProposer{GitHub: newFakePinGitHub("runtimes/pinned.yaml", recipe)}, "test-owner")
+	svc.Now = func() time.Time { return time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC) }
+	ctx := context.Background()
+	reader.failReadOnce(testRepo, "main", "runtimes/pinned.yaml")
+
+	report, failure := svc.BaseUpdate(ctx, BaseUpdateRequest{})
+	if failure != nil {
+		t.Fatalf("first sweep: %v", failure)
+	}
+	if len(report.Affected) != 0 || len(report.Skipped) != 1 || report.Skipped[0].Reason != "recipe_fetch_failed" {
+		t.Fatalf("first sweep report = %+v", report)
+	}
+	state, _ := svc.Store.GetBaseState(ctx)
+	if state.CurrentBaseDigest != "" {
+		t.Fatalf("base advanced despite retryable skip: %+v", state)
+	}
+
+	report, failure = svc.BaseUpdate(ctx, BaseUpdateRequest{})
+	if failure != nil {
+		t.Fatalf("retry sweep: %v", failure)
+	}
+	if len(report.Affected) != 1 || report.Affected[0].Runtime != "pinned" || report.Affected[0].Action != "created" {
+		t.Fatalf("retry sweep report = %+v", report)
+	}
+	state, _ = svc.Store.GetBaseState(ctx)
+	if state.CurrentBaseDigest != newDigest {
+		t.Fatalf("base state after retry = %+v", state)
+	}
+}
+
+func TestBaseUpdateRetriesAfterActiveBuild(t *testing.T) {
+	oldDigest := testBaseDigest
+	oldBase := testBaseRef
+	newDigest := "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+	newBase := testHarnessRepo + "@" + newDigest
+	cfg := testConfig()
+	cfg.HarnessBase = newBase
+	reader := newFakeReader()
+	recipe := testRecipeYAML("pinned", oldBase)
+	reader.put(testRepo, "main", "runtimes/pinned.yaml", recipe)
+	reader.put(testRepo, "main", "runtimes/pins/pinned.yaml", []byte("runtime: pinned\n"))
+	svc := NewService(cfg, NewMemoryStore(), reader, newFakeBuilder(), &PinProposer{GitHub: newFakePinGitHub("runtimes/pinned.yaml", recipe)}, "test-owner")
+	svc.Now = func() time.Time { return time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC) }
+	ctx := context.Background()
+
+	prepared := testPreparedBuild("pinned", "active-old-request")
+	prepared.Repository = testRepo
+	prepared.RecipeCommit = "main"
+	prepared.RecipePath = RecipeFileName("pinned")
+	prepared.RecipeDigest = factory.RecipeDigest(recipe)
+	prepared.RecipeYAML = string(recipe)
+	prepared.BaseImage = testHarnessRepo
+	prepared.BaseDigest = oldDigest
+	prepared.ImageRepository = cfg.ImageRepositoryFor("pinned")
+	prepared.Trigger = TriggerRequest
+	oldBuild, created, err := svc.Store.CreateBuild(ctx, prepared, "old-build", svc.Now())
+	if err != nil || !created {
+		t.Fatalf("seed active build: created=%v err=%v", created, err)
+	}
+
+	report, failure := svc.BaseUpdate(ctx, BaseUpdateRequest{})
+	if failure != nil {
+		t.Fatalf("first sweep: %v", failure)
+	}
+	if len(report.Affected) != 0 || len(report.Skipped) != 1 || report.Skipped[0].Reason != "active_build" {
+		t.Fatalf("first sweep report = %+v", report)
+	}
+	state, _ := svc.Store.GetBaseState(ctx)
+	if state.CurrentBaseDigest != "" {
+		t.Fatalf("base advanced while an active build blocked the recipe: %+v", state)
+	}
+
+	if _, err := svc.Store.CancelBuild(ctx, oldBuild.ID, svc.Now()); err != nil {
+		t.Fatalf("cancel old build: %v", err)
+	}
+	report, failure = svc.BaseUpdate(ctx, BaseUpdateRequest{})
+	if failure != nil {
+		t.Fatalf("retry sweep: %v", failure)
+	}
+	if len(report.Affected) != 1 || report.Affected[0].Runtime != "pinned" || report.Affected[0].Action != "created" {
+		t.Fatalf("retry sweep report = %+v", report)
+	}
+	state, _ = svc.Store.GetBaseState(ctx)
+	if state.CurrentBaseDigest != newDigest {
+		t.Fatalf("base state after active build finished = %+v", state)
+	}
+}
+
+func TestTimeoutMinutesBounds(t *testing.T) {
+	cases := []struct {
+		in   time.Duration
+		want int
+	}{
+		{0, 45},
+		{time.Second, 1},
+		{30 * time.Minute, 30},
+		{45*time.Minute + time.Second, 46},
+		{MaxBuildTimeout, 60},
+		{90 * time.Minute, 60},
+	}
+	for _, tc := range cases {
+		if got := TimeoutMinutes(tc.in); got != tc.want {
+			t.Fatalf("TimeoutMinutes(%v) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+	if got := DispatchInputs(testBuildForClient(), 999)["timeout_minutes"]; got != "60" {
+		t.Fatalf("clamped timeout_minutes = %q, want 60", got)
+	}
+	if got := DispatchInputs(testBuildForClient(), 0)["timeout_minutes"]; got != "45" {
+		t.Fatalf("default timeout_minutes = %q, want 45", got)
 	}
 }
 

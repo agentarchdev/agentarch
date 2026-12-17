@@ -67,6 +67,18 @@ CREATE UNIQUE INDEX runtime_builds_active_runtime
 CREATE INDEX runtime_builds_created ON runtime_builds (created_at DESC, id DESC);
 CREATE INDEX runtime_builds_runtime_status ON runtime_builds (runtime_name, status);
 
+-- Every Idempotency-Key that resolved to a build, including content-duplicate
+-- keys that returned an existing record. A later reuse of any such key with a
+-- different request body is a conflict instead of creating a new build.
+CREATE TABLE runtime_build_idempotency (
+    idempotency_key text PRIMARY KEY,
+    build_id text NOT NULL REFERENCES runtime_builds(id) ON DELETE CASCADE,
+    request_hash text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX runtime_build_idempotency_build ON runtime_build_idempotency (build_id);
+
 -- Single-row platform harness base state. last_seen_digest is the configured
 -- base the last sweep observed; applied_at records when current_base_digest
 -- was accepted, so a base change triggers exactly one sweep across restarts.

@@ -546,6 +546,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RuntimeBuild'
+        '403':
+          description: The authenticated principal is not in the builder allow-list.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '404':
           description: No build with that id.
           content:
@@ -573,7 +579,9 @@ paths:
         retry the base-change sweep. With no body or dry_run=true it reports
         affected recipes without writing build records or advancing
         runtime_base_state. Otherwise affected pinned recipes get a
-        trigger=base_update build record.
+        trigger=base_update build record; runtime_base_state advances only
+        when no retryable recipe skip remains, so a later sweep retries
+        skipped recipes.
       tags:
         - internal
       security:

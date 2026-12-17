@@ -50,27 +50,6 @@ func ContentKeyForBuild(b Build) string {
 		b.Base.Digest, strings.Join(platforms, ","), b.Trigger)
 }
 
-// RequestHashFor derives the idempotency request hash from the public body
-// fields, normalizing omitted optional values to their defaults.
-func RequestHashFor(req CreateRequest, cfg Config) string {
-	cfg = cfg.Normalize()
-	repository := strings.TrimSpace(req.Repository)
-	if repository == "" {
-		repository = cfg.ConfigRepository
-	}
-	recipePath := strings.TrimSpace(req.RecipePath)
-	if recipePath == "" && strings.TrimSpace(req.Runtime) != "" {
-		recipePath = RecipeFileName(strings.TrimSpace(req.Runtime))
-	}
-	platforms := append([]string(nil), req.Platforms...)
-	if len(platforms) == 0 {
-		platforms = append(platforms, factory.DefaultRuntimePlatforms...)
-	}
-	platforms = normalizePlatforms(platforms)
-	return NewRequestHash(repository, strings.ToLower(strings.TrimSpace(req.Commit)),
-		strings.TrimSpace(req.Runtime), recipePath, strings.Join(platforms, ","))
-}
-
 // ValidateCreate performs the synchronous request validation before any
 // GitHub call or write, fetches and validates the recipe, and returns the
 // prepared build.

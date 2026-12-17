@@ -17,6 +17,9 @@ const (
 	DefaultSweepLease = 5 * time.Minute
 )
 
+// ErrDisabled is returned by read methods when runtimeBuilder.enabled=false.
+var ErrDisabled = errors.New("runtime builder is disabled in this deployment")
+
 // Service owns runtime build creation, cancellation, pin retries, the base
 // update sweep and the worker's dispatch/poll/pin loop. The API process calls
 // the request-facing methods; only the WORKFLOW_WORKER process runs Tick.
@@ -30,6 +33,10 @@ type Service struct {
 	Owner       string
 	LeaseTTL    time.Duration
 	AppSecret   string
+	// Worker reports whether this process may dispatch builds, poll runs and
+	// propose pins. The API process sets it from WORKFLOW_WORKER; service
+	// construction defaults it to true for tests and worker processes.
+	Worker bool
 }
 
 // NewService returns a service with defaults applied.
@@ -46,7 +53,23 @@ func NewService(cfg Config, store Store, reader ConfigRepositoryReader, builder 
 		Now:         func() time.Time { return time.Now().UTC() },
 		Owner:       owner,
 		LeaseTTL:    DefaultLeaseTTL,
+		Worker:      true,
 	}
+}
+
+func (s *Service) enabled() bool { return s.cfg().Enabled }
+
+// Enabled reports whether the runtime builder is enabled in this deployment.
+func (s *Service) Enabled() bool { return s.enabled() }
+
+func disabledFailure() *FailureError {
+	return &FailureError{Status: http.StatusServiceUnavailable, Stage: StageValidation,
+		Reason: "bad_request", Message: "runtime builder is disabled in this deployment"}
+}
+
+func workerDisabledFailure() *FailureError {
+	return &FailureError{Status: http.StatusServiceUnavailable, Stage: StageValidation,
+		Reason: "bad_request", Message: "runtime builder worker is not enabled in this process"}
 }
 
 func (s *Service) now() time.Time {
@@ -69,8 +92,7 @@ func (s *Service) cfg() Config { return s.Config.Normalize() }
 func (s *Service) Create(ctx context.Context, req CreateRequest, requestedBy RequestedBy, idempotencyKey string) (Build, *FailureError) {
 	cfg := s.cfg()
 	if !cfg.Enabled {
-		return Build{}, &FailureError{Status: http.StatusServiceUnavailable, Stage: StageValidation,
-			Reason: "bad_request", Message: "runtime builder is disabled in this deployment"}
+		return Build{}, disabledFailure()
 	}
 	if !cfg.Configured() {
 		return Build{}, &FailureError{Status: http.StatusServiceUnavailable, Stage: StageValidation,
@@ -102,11 +124,17 @@ func (s *Service) Create(ctx context.Context, req CreateRequest, requestedBy Req
 
 // Get returns one build record.
 func (s *Service) Get(ctx context.Context, id string) (Build, error) {
+	if !s.enabled() {
+		return Build{}, ErrDisabled
+	}
 	return s.Store.GetBuild(ctx, id)
 }
 
 // List returns bounded, filtered build records.
 func (s *Service) List(ctx context.Context, filter ListFilter) (BuildList, *FailureError) {
+	if !s.enabled() {
+		return BuildList{}, disabledFailure()
+	}
 	normalized, failure := NormalizeListFilter(filter)
 	if failure != nil {
 		return BuildList{}, failure
@@ -126,6 +154,9 @@ func (s *Service) List(ctx context.Context, filter ListFilter) (BuildList, *Fail
 // dispatched build also asks GitHub to cancel the workflow run. Terminal
 // builds return a 409 failure. Pin state is never mutated.
 func (s *Service) Cancel(ctx context.Context, id string) (Build, *FailureError) {
+	if !s.enabled() {
+		return Build{}, disabledFailure()
+	}
 	now := s.now()
 	build, err := s.Store.CancelBuild(ctx, id, now)
 	if err != nil {
@@ -140,7 +171,7 @@ func (s *Service) Cancel(ctx context.Context, id string) (Build, *FailureError) 
 		return Build{}, &FailureError{Status: http.StatusInternalServerError, Stage: StageValidation,
 			Reason: "bad_request", Message: "cancel runtime build failed"}
 	}
-	if build.CancelPending && build.WorkflowRunID != 0 && s.Builder != nil {
+	if build.CancelPending && build.WorkflowRunID != 0 && s.Builder != nil && s.Worker {
 		if err := s.Builder.CancelRun(ctx, build.WorkflowRunID); err == nil {
 			_ = s.Store.ClearCancelPending(ctx, build.ID, now)
 			build.CancelPending = false
@@ -153,8 +184,16 @@ func (s *Service) Cancel(ctx context.Context, id string) (Build, *FailureError) 
 // proposal failed. It reuses the stored digest, never rebuilds, and is
 // idempotent for a build whose pin is already open.
 func (s *Service) RetryPin(ctx context.Context, id string) (Build, *FailureError) {
+	if !s.enabled() {
+		return Build{}, disabledFailure()
+	}
 	now := s.now()
 	lease := s.leaseTTL()
+	if !s.Worker {
+		// Leave the lease expired so a worker process claims the pin attempt on
+		// its next tick; the API process never finalizes pins.
+		lease = 0
+	}
 	build, retried, err := s.Store.RetryPin(ctx, id, s.Owner, now, lease)
 	if err != nil {
 		switch {
@@ -166,6 +205,9 @@ func (s *Service) RetryPin(ctx context.Context, id string) (Build, *FailureError
 				Reason: "pin_pr_failed", Message: "runtime build has no verified image with a failed pin to retry"}
 		case errors.Is(err, ErrLeaseLost):
 			current, getErr := s.Get(ctx, id)
+			if errors.Is(getErr, ErrDisabled) {
+				return Build{}, disabledFailure()
+			}
 			if getErr != nil {
 				return Build{}, &FailureError{Status: http.StatusInternalServerError, Stage: StagePin,
 					Reason: "pin_pr_failed", Message: "load runtime build failed"}
@@ -175,7 +217,7 @@ func (s *Service) RetryPin(ctx context.Context, id string) (Build, *FailureError
 		return Build{}, &FailureError{Status: http.StatusInternalServerError, Stage: StagePin,
 			Reason: "pin_pr_failed", Message: "retry runtime build pin failed"}
 	}
-	if !retried {
+	if !retried || !s.Worker {
 		return build, nil
 	}
 	updated, perr := s.finalizePin(ctx, build)
@@ -188,6 +230,9 @@ func (s *Service) RetryPin(ctx context.Context, id string) (Build, *FailureError
 // RunOnce performs one worker tick: cancel pending GitHub runs, recover
 // interrupted pin attempts, dispatch queued builds, and poll active runs.
 func (s *Service) RunOnce(ctx context.Context) error {
+	if !s.enabled() || !s.Worker {
+		return nil
+	}
 	now := s.now()
 	lease := s.leaseTTL()
 	// Cancel pending (bounded).
@@ -246,6 +291,12 @@ func (s *Service) RunOnce(ctx context.Context) error {
 // PollOnce forces one worker cycle and returns the named build's latest
 // record, for the internal operations/test route.
 func (s *Service) PollOnce(ctx context.Context, id string) (Build, *FailureError) {
+	if !s.enabled() {
+		return Build{}, disabledFailure()
+	}
+	if !s.Worker {
+		return Build{}, workerDisabledFailure()
+	}
 	if _, err := s.Store.GetBuild(ctx, id); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return Build{}, &FailureError{Status: http.StatusNotFound, Stage: StagePoll,
@@ -522,6 +573,9 @@ func (s *Service) failWithLog(ctx context.Context, build Build, logText string, 
 // finalizePin invokes the pin proposer and records the outcome. The build
 // must be leased by this service under StatusPinning.
 func (s *Service) finalizePin(ctx context.Context, build Build) (Build, *FailureError) {
+	if !s.Worker {
+		return build, nil
+	}
 	now := s.now()
 	if s.PinProposer == nil {
 		updated, _ := s.Store.UpdateLeased(ctx, build.ID, s.Owner, now, s.leaseTTL(), func(b *Build) error {
@@ -566,6 +620,9 @@ func (s *Service) finalizePin(ctx context.Context, build Build) (Build, *Failure
 	if err != nil {
 		return Build{}, nil
 	}
+	if len(proposal.Superseded) > 0 {
+		_ = s.Store.MarkPinsSuperseded(ctx, proposal.Repository, proposal.Superseded, now)
+	}
 	return updated, nil
 }
 
@@ -575,8 +632,7 @@ func (s *Service) finalizePin(ctx context.Context, build Build) (Build, *Failure
 func (s *Service) BaseUpdate(ctx context.Context, req BaseUpdateRequest) (BaseUpdateReport, *FailureError) {
 	cfg := s.cfg()
 	if !cfg.Enabled {
-		return BaseUpdateReport{}, &FailureError{Status: http.StatusServiceUnavailable, Stage: StageValidation,
-			Reason: "bad_request", Message: "runtime builder is disabled in this deployment"}
+		return BaseUpdateReport{}, disabledFailure()
 	}
 	if !cfg.Configured() {
 		return BaseUpdateReport{}, &FailureError{Status: http.StatusServiceUnavailable, Stage: StageValidation,
@@ -647,11 +703,13 @@ func (s *Service) BaseUpdate(ctx context.Context, req BaseUpdateRequest) (BaseUp
 			Reason: "fetch_failed", Message: Scrub(err.Error())}
 	}
 	requestedBy := RequestedBy{Subject: "system:runtime-builder"}
+	retryableSkip := false
 	for _, name := range names {
 		recipePath := RecipeFileName(name)
 		raw, err := s.Reader.ReadRecipe(ctx, cfg.ConfigRepository, defaultHead, recipePath)
 		if err != nil {
 			report.Skipped = append(report.Skipped, BaseUpdateSkipped{Runtime: name, Reason: "recipe_fetch_failed"})
+			retryableSkip = true
 			continue
 		}
 		var header struct {
@@ -688,6 +746,7 @@ func (s *Service) BaseUpdate(ctx context.Context, req BaseUpdateRequest) (BaseUp
 		pinExists, err := s.Reader.PathExists(ctx, cfg.ConfigRepository, defaultHead, PinFileName(name))
 		if err != nil {
 			report.Skipped = append(report.Skipped, BaseUpdateSkipped{Runtime: name, Reason: "pin_check_failed"})
+			retryableSkip = true
 			continue
 		}
 		if !pinExists {
@@ -709,6 +768,7 @@ func (s *Service) BaseUpdate(ctx context.Context, req BaseUpdateRequest) (BaseUp
 		idempotencyKey := "base-update:" + name + ":" + splitDigest(newBase) + ":" + shortDigest(prepared.RecipeDigest)
 		build, created, err := s.Store.CreateBuild(ctx, prepared, idempotencyKey, now)
 		if err != nil {
+			retryableSkip = true
 			if errors.Is(err, ErrActiveConflict) {
 				report.Skipped = append(report.Skipped, BaseUpdateSkipped{Runtime: name, Reason: "active_build"})
 				continue
@@ -727,6 +787,12 @@ func (s *Service) BaseUpdate(ctx context.Context, req BaseUpdateRequest) (BaseUp
 		report.Affected = append(report.Affected, action)
 	}
 	if req.DryRun {
+		_ = s.Store.ReleaseBaseSweep(ctx, owner)
+		return report, nil
+	}
+	if retryableSkip {
+		// Keep the previous current_base_digest so the next sweep (or a manual
+		// trigger) retries the skipped recipes for this base change.
 		_ = s.Store.ReleaseBaseSweep(ctx, owner)
 		return report, nil
 	}

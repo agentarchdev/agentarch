@@ -953,10 +953,18 @@ func run(logger *slog.Logger) error {
 	runtimeBuilderConfigClient := runtimebuild.NewConfigClient(lessonAPIURL, nil, runtimeBuilderTokens)
 	runtimeBuilderActions := runtimebuild.NewActionsClient(lessonAPIURL, nil, runtimeBuilderTokens,
 		runtimeBuilderConfig.PlatformRepository, runtimeBuilderConfig.WorkflowFile, runtimeBuilderConfig.WorkflowRef)
+	runtimeBuilderActions.BuildTimeout = runtimeBuilderConfig.BuildTimeout
 	runtimeBuilderProposer := &runtimebuild.PinProposer{GitHub: runtimeBuilderConfigClient}
+	runtimeBuilderHost, _ := os.Hostname()
+	if runtimeBuilderHost == "" {
+		runtimeBuilderHost = "unknown"
+	}
 	runtimeBuilderSvc := runtimebuild.NewService(runtimeBuilderConfig, runtimeBuilderStore,
 		runtimeBuilderConfigClient, runtimeBuilderActions, runtimeBuilderProposer,
-		fmt.Sprintf("control-plane-%d", os.Getpid()))
+		fmt.Sprintf("control-plane-%s-%d", runtimeBuilderHost, os.Getpid()))
+	// Only the WORKFLOW_WORKER process dispatches builds, polls runs and
+	// finalizes pin proposals.
+	runtimeBuilderSvc.Worker = runWorker
 	if runtimeBuilderConfig.Enabled {
 		logger.Info("runtime builder configured",
 			"platform_repository", runtimeBuilderConfig.PlatformRepository,
@@ -965,7 +973,8 @@ func run(logger *slog.Logger) error {
 			"registry", runtimeBuilderConfig.Registry,
 			"image_prefix", runtimeBuilderConfig.ImagePrefix,
 			"harness_base", runtimeBuilderConfig.HarnessBase,
-			"concurrency", runtimeBuilderConfig.Concurrency)
+			"concurrency", runtimeBuilderConfig.Concurrency,
+			"worker", runWorker)
 	}
 	if runWorker && runtimeBuilderConfig.Enabled {
 		go func() {

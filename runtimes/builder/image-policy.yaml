@@ -1,0 +1,9 @@
+# Trusted platform push policy for the runtime builder.
+#
+# This file is checked out with the platform workflow at the trusted workflow
+# ref. The workflow rejects any dispatch whose image_repository does not equal
+# <registry>/<image_prefix>/<runtime_name>, so a direct workflow_dispatch can
+# never redirect the job token to another registry or path. Change this file
+# and the control plane's control-plane.runtimeBuilder.* values together.
+registry: ghcr.io
+image_prefix: agentarchdev/agentarch/runtimes

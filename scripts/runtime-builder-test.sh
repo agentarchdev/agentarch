@@ -30,6 +30,34 @@ printf 'cosign %s\n' "$*" >> "${FAKE_DOCKER_LOG:?}"
 exit "${FAKE_COSIGN_EXIT:-0}"
 EOF
 
+cat > "$BIN/sudo" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "-n" ] && shift
+exec "$@"
+EOF
+
+cat > "$BIN/truncate" <<'EOF'
+#!/usr/bin/env bash
+printf 'truncate %s\n' "$*" >> "${FAKE_DOCKER_LOG:?}"
+exit 0
+EOF
+
+cat > "$BIN/mkfs.ext4" <<'EOF'
+#!/usr/bin/env bash
+printf 'mkfs.ext4 %s\n' "$*" >> "${FAKE_DOCKER_LOG:?}"
+exit 0
+EOF
+
+cat > "$BIN/mount" <<'EOF'
+#!/usr/bin/env bash
+printf 'mount %s\n' "$*" >> "${FAKE_DOCKER_LOG:?}"
+if [ "${FAKE_MOUNT_FAIL:-0}" = "1" ]; then
+  printf 'mount: permission denied\n' >&2
+  exit 1
+fi
+exit 0
+EOF
+
 cat > "$BIN/gencontext" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -68,6 +96,16 @@ if [ "${1:-}" = "login" ]; then
   exit 0
 fi
 if [ "${1:-}" = "update" ]; then
+  exit 0
+fi
+if [ "${1:-}" = "rm" ]; then
+  exit 0
+fi
+if [ "${1:-}" = "run" ]; then
+  if [ "${FAKE_DOCKER_RUN_FAIL:-0}" = "1" ]; then
+    printf 'docker run failed\n' >&2
+    exit 1
+  fi
   exit 0
 fi
 if [ "${1:-}" = "buildx" ] && [ "${2:-}" = "create" ]; then
@@ -120,7 +158,8 @@ echo "fake docker: unexpected invocation: $*" >&2
 exit 1
 EOF
 
-chmod +x "$BIN/timeout" "$BIN/cosign" "$BIN/gencontext" "$BIN/docker"
+chmod +x "$BIN/timeout" "$BIN/cosign" "$BIN/gencontext" "$BIN/docker" \
+  "$BIN/sudo" "$BIN/truncate" "$BIN/mkfs.ext4" "$BIN/mount"
 
 RECIPE='name: workbench
 base: ghcr.io/agentarchdev/agentarch/harness-base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -152,11 +191,15 @@ run_case() {
     BASE_DIGEST="$BASE_DIGEST" \
     PLATFORMS="${CASE_PLATFORMS:-linux/amd64,linux/arm64}" \
     IMAGE_REPOSITORY="$IMAGE_REPOSITORY" \
+    TIMEOUT_MINUTES="${CASE_TIMEOUT_MINUTES:-45}" \
+    BUILDKIT_DISK_MOUNT="$CASE_DIR/disk-mount" \
+    IMAGE_POLICY_FILE="$REPO_ROOT/runtimes/builder/image-policy.yaml" \
     GITHUB_TOKEN="ghp_supersecrettoken" \
     GITHUB_ACTOR="agentarch-builder" \
     GENCONTEXT_BIN="$BIN/gencontext" \
     RESULT_DIR="$CASE_DIR/dist" \
     FAKE_DOCKER_LOG="$CASE_DIR/docker.log" \
+    FAKE_MOUNT_FAIL="${CASE_MOUNT_FAIL:-0}" \
     FAKE_GENCONTEXT_FAIL="${CASE_GENCONTEXT_FAIL:-0}" \
     FAKE_GENCONTEXT_STAGE="${CASE_GENCONTEXT_STAGE:-}" \
     FAKE_GENCONTEXT_REASON="${CASE_GENCONTEXT_REASON:-}" \
@@ -234,6 +277,9 @@ grep -q -- '--provenance=mode=max' "$CASE_DIR/docker.log"
 grep -q -- '--sbom=true' "$CASE_DIR/docker.log"
 grep -q 'login_token=ghp_supersecrettoken' "$CASE_DIR/docker.log"
 grep -q '^buildx_env_token=$' "$CASE_DIR/docker.log"
+grep -q -- '--mount type=bind,src=.*/disk-mount,dst=/var/lib/buildkit' "$CASE_DIR/docker.log"
+grep -q -- '--driver remote tcp://127.0.0.1:12345' "$CASE_DIR/docker.log"
+grep -q '^mount .*-o loop ' "$CASE_DIR/docker.log"
 if grep -q 'push-by-digest' "$CASE_DIR/dist/runtime-build-result.json"; then
   echo "result artifact contains push arguments" >&2
   exit 1
@@ -288,5 +334,74 @@ CASE_COSIGN_EXIT=1 run_case sign-fail
 assert_rc 0
 check_result status=success signature_status=failed
 grep -q '^cosign sign --yes ' "$CASE_DIR/docker.log"
+
+# 9. Push target must match the trusted platform image policy; an arbitrary
+# registry or path is rejected before any docker login.
+run_case registry-host-rejected IMAGE_REPOSITORY=evil.example/agentarchdev/agentarch/runtimes/workbench
+assert_rc 1
+check_result status=failed failure.stage=validation failure.reason=registry_not_allowed
+if grep -q 'login_token=' "$CASE_DIR/docker.log" 2>/dev/null; then
+  echo "registry-not-allowed case logged in to a registry" >&2
+  exit 1
+fi
+
+run_case registry-path-rejected IMAGE_REPOSITORY=ghcr.io/attacker/runtimes/workbench
+assert_rc 1
+check_result status=failed failure.stage=validation failure.reason=registry_not_allowed
+
+# 10. The loop disk bound is mandatory: mount failure fails closed before login.
+CASE_MOUNT_FAIL=1 run_case disk-mount-fail
+assert_rc 1
+check_result status=failed failure.stage=build failure.reason=build_failed
+if grep -q 'login_token=' "$CASE_DIR/docker.log" 2>/dev/null; then
+  echo "disk-mount-fail case logged in to a registry" >&2
+  exit 1
+fi
+
+# 11. Timeout input is validated and bounded.
+CASE_TIMEOUT_MINUTES=61 run_case timeout-invalid
+assert_rc 1
+check_result status=failed failure.stage=validation failure.reason=bad_request
+
+# 12. Post-setup failures are not misclassified as setup failures even though
+# successful setup markers remain in the log.
+SETUP_OK_LOG="#4 [linux/amd64 3/4] RUN sh /tmp/agentarch-setup.sh
+#4 0.1 agentarch-setup-step linux/amd64 1
+#4 0.2 agentarch-setup-complete linux/amd64"
+CASE_PLATFORMS=linux/amd64 CASE_BUILD_FAIL=1 CASE_BUILD_LOG="$SETUP_OK_LOG
+ERROR: failed to push ghcr.io/agentarchdev/agentarch/runtimes/workbench" run_case post-setup-push
+assert_rc 1
+check_result status=failed failure.stage=push failure.reason=push_failed
+
+CASE_PLATFORMS=linux/amd64 CASE_BUILD_FAIL=1 CASE_BUILD_LOG="$SETUP_OK_LOG
+buildkit exited: out of memory" run_case post-setup-oom
+assert_rc 1
+check_result status=failed failure.stage=build failure.reason=memory_limit
+
+CASE_PLATFORMS=linux/amd64 CASE_BUILD_FAIL=1 CASE_BUILD_LOG="$SETUP_OK_LOG
+write /var/lib/buildkit: no space left on device" run_case post-setup-disk
+assert_rc 1
+check_result status=failed failure.stage=build failure.reason=disk_exhausted
+
+CASE_PLATFORMS=linux/amd64 CASE_BUILD_FAIL=1 CASE_BUILD_LOG="$SETUP_OK_LOG
+failed to pull ghcr.io/agentarchdev/agentarch/harness-base" run_case post-setup-base
+assert_rc 1
+check_result status=failed failure.stage=base failure.reason=base_pull_failed
+
+CASE_PLATFORMS=linux/amd64 CASE_BUILD_FAIL=1 CASE_BUILD_LOG="$SETUP_OK_LOG
+ERROR: failed to solve: unexpected build error" run_case post-setup-generic
+assert_rc 1
+check_result status=failed failure.stage=build failure.reason=build_failed
+
+# 13. Multi-platform logs report the incomplete platform's setup step.
+CASE_PLATFORMS=linux/amd64,linux/arm64 CASE_BUILD_FAIL=1 \
+  CASE_BUILD_LOG="#4 [linux/amd64 3/4] RUN sh /tmp/agentarch-setup.sh
+#4 0.1 agentarch-setup-step linux/amd64 1
+#4 0.2 agentarch-setup-complete linux/amd64
+#8 [linux/arm64 3/4] RUN sh /tmp/agentarch-setup.sh
+#8 0.1 agentarch-setup-step linux/arm64 2
+#8 ERROR: process exited with code 1" run_case multi-platform-setup-fail
+assert_rc 1
+check_result status=failed failure.stage=setup failure.reason=setup_failed failure.step=1 failure.platform=linux/arm64
 
 echo "runtime-builder-test: ok"

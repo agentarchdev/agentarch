@@ -49,6 +49,10 @@ type Store interface {
 	// already open/succeeded returns ok=false and no error (idempotent).
 	RetryPin(ctx context.Context, id, owner string, now time.Time, lease time.Duration) (Build, bool, error)
 
+	// MarkPinsSuperseded marks prior records in repository whose pin PR numbers
+	// were closed by a newer pin proposal as pin_state=superseded.
+	MarkPinsSuperseded(ctx context.Context, repository string, prNumbers []int, now time.Time) error
+
 	// Base state and sweep coordination.
 	GetBaseState(ctx context.Context) (BaseState, error)
 	ClaimBaseSweep(ctx context.Context, owner string, now time.Time, lease time.Duration) (bool, error)
