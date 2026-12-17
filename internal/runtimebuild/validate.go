@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -62,7 +63,10 @@ func RequestHashFor(req CreateRequest, cfg Config) string {
 		recipePath = RecipeFileName(strings.TrimSpace(req.Runtime))
 	}
 	platforms := append([]string(nil), req.Platforms...)
-	sort.Strings(platforms)
+	if len(platforms) == 0 {
+		platforms = append(platforms, factory.DefaultRuntimePlatforms...)
+	}
+	platforms = normalizePlatforms(platforms)
 	return NewRequestHash(repository, strings.ToLower(strings.TrimSpace(req.Commit)),
 		strings.TrimSpace(req.Runtime), recipePath, strings.Join(platforms, ","))
 }
@@ -107,7 +111,7 @@ func ValidateCreate(ctx context.Context, cfg Config, reader RecipeReader, req Cr
 	if recipePath == "" {
 		recipePath = RecipeFileName(runtime)
 	}
-	if err := validateRecipePath(recipePath); err != nil {
+	if err := validateRecipePath(recipePath, runtime); err != nil {
 		return prepared, NewValidationError("bad_request", "%v", err)
 	}
 
@@ -177,7 +181,7 @@ func ValidateCreate(ctx context.Context, cfg Config, reader RecipeReader, req Cr
 		RequestedBy:     requestedBy,
 	}
 	prepared.RequestHash = NewRequestHash(prepared.Repository, prepared.RecipeCommit,
-		prepared.Runtime, prepared.RecipePath, strings.Join(req.Platforms, ","))
+		prepared.Runtime, prepared.RecipePath, strings.Join(platforms, ","))
 	return prepared, nil
 }
 
@@ -228,8 +232,11 @@ func configuredRepository(cfg Config, repository string) bool {
 	return false
 }
 
-// validateRecipePath requires a relative path under runtimes/ ending .yaml.
-func validateRecipePath(path string) error {
+// validateRecipePath requires the canonical relative recipe path
+// runtimes/<runtime>.yaml. The Phase 2a loader only activates a pin whose
+// recipe path matches the recipe name, so accepting a nested path here would
+// produce a pin that can never become selectable.
+func validateRecipePath(path, runtime string) error {
 	if path != strings.TrimSpace(path) {
 		return errors.New("recipe_path must not have leading or trailing whitespace")
 	}
@@ -246,6 +253,9 @@ func validateRecipePath(path string) error {
 	}
 	if len(path) > 256 {
 		return errors.New("recipe_path is too long")
+	}
+	if want := RecipeFileName(runtime); path != want {
+		return fmt.Errorf("recipe_path must be %q for runtime %q", want, runtime)
 	}
 	return nil
 }
@@ -347,7 +357,7 @@ func PrepareBaseUpdate(cfg Config, repository, commit, runtime, recipePath, oldD
 	if !runtimeNamePattern.MatchString(runtime) {
 		return prepared, NewValidationError("bad_request", "runtime %q is not a valid runtime name", runtime)
 	}
-	if err := validateRecipePath(recipePath); err != nil {
+	if err := validateRecipePath(recipePath, runtime); err != nil {
 		return prepared, NewValidationError("bad_request", "%v", err)
 	}
 	if len(raw) > factory.MaxRecipeBytes {

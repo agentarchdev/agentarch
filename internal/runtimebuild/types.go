@@ -9,7 +9,6 @@
 package runtimebuild
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -437,7 +436,6 @@ type BaseState struct {
 type BaseUpdateRequest struct {
 	BaseDigest string `json:"base_digest"`
 	DryRun     bool   `json:"dry_run"`
-	Force      bool   `json:"force"`
 }
 
 // BaseUpdateAction reports one affected recipe in a sweep.
@@ -560,7 +558,3 @@ func shortDigest(digest string) string {
 func RequestedPrincipal(subject, login string) RequestedBy {
 	return RequestedBy{Subject: strings.TrimSpace(subject), Login: strings.TrimSpace(login)}
 }
-
-// context carries nothing extra today; the alias keeps the package's public
-// methods explicit about cancellation.
-var _ = context.Canceled

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/agentarchdev/agentarch/internal/factory"
 )
@@ -464,6 +463,3 @@ func sortStrings(values []string) {
 		}
 	}
 }
-
-// ValidateConfigAppCredentials is kept for callers wiring the App Secret.
-var _ = time.Second

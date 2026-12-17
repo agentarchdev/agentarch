@@ -3,7 +3,6 @@ package runtimebuild
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -749,5 +748,3 @@ func splitDigest(reference string) string {
 	_, digest := splitReference(reference)
 	return digest
 }
-
-var _ = fmt.Sprintf

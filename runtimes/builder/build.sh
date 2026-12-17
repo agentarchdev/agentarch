@@ -123,11 +123,12 @@ classify_build_failure() {
         FAIL_MESSAGE="pushing the image to the registry failed"
         return 0
     fi
-    if grep -Eq 'platform=linux/arm64' "$LOG_FILE" 2>/dev/null; then
+    failed_platform=$(grep -oE 'platform=linux/(amd64|arm64)' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed 's/^platform=//' || true)
+    if [ -n "$failed_platform" ]; then
         FAIL_STAGE="build"
         FAIL_REASON="platform_build_failed"
-        FAIL_PLATFORM="linux/arm64"
-        FAIL_MESSAGE="building for linux/arm64 failed"
+        FAIL_PLATFORM="$failed_platform"
+        FAIL_MESSAGE="building for $failed_platform failed"
         return 0
     fi
     FAIL_STAGE="build"
@@ -261,9 +262,10 @@ validate_inputs() {
         rb_*) ;;
         *) fail "validation" "bad_request" "" "" "build_id must name an rb_<uuid> build record" ;;
     esac
-    case "$RUNTIME_NAME" in
-        ""|*[!a-z0-9-]*) fail "validation" "bad_request" "" "" "runtime_name is not a valid runtime name" ;;
-    esac
+    printf '%s' "$RUNTIME_NAME" | grep -Eq '^[a-z0-9][a-z0-9-]{0,62}$' || \
+        fail "validation" "bad_request" "" "" "runtime_name is not a valid runtime name"
+    printf '%s' "$RECIPE_DIGEST" | grep -Eq '^sha256:[a-f0-9]{64}$' || \
+        fail "validation" "recipe_invalid" "" "" "recipe_digest must be sha256:<64 hex>"
     [ -n "$RECIPE_B64" ] || fail "validation" "bad_request" "" "" "recipe_b64 is required"
     [ -n "$RECIPE_DIGEST" ] || fail "validation" "bad_request" "" "" "recipe_digest is required"
     [ -n "$BASE_IMAGE" ] || fail "validation" "base_not_harness" "" "" "base_image is required"
@@ -476,6 +478,9 @@ main() {
     generate_context
     start_builder
     registry_login
+    # The push credential is used only for docker login; the build, manifest
+    # and signing steps never inherit it.
+    unset GITHUB_TOKEN
     build_and_push
     verify_manifest
     sign_image

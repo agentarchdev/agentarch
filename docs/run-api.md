@@ -1171,6 +1171,28 @@ These are the slice's real limits, not placeholders:
   Postgres before the control plane exits. `cmd/migrate` must run with the
   owner role before a new replica starts; the serving process never migrates.
 
+## Runtime builds
+
+The platform-hosted runtime builder exposes the `/v1/runtime-builds` API
+contract in `api/openapi/control-plane.yaml`:
+
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `POST /v1/runtime-builds` | user bearer + `RUNTIME_BUILD_ALLOWED_PRINCIPALS` | Validate the recipe at an exact commit and enqueue a multi-arch build. Requires `Idempotency-Key`; returns `202` with `Location`. |
+| `GET /v1/runtime-builds` | user bearer | List builds newest first with `runtime`, `status` and opaque cursor pagination. |
+| `GET /v1/runtime-builds/{build_id}` | user bearer | Read one build record, stage history, bounded/scrubbed log and pin state. |
+| `POST /v1/runtime-builds/{build_id}/cancel` | user bearer | Cancel a non-terminal build and ask GitHub to cancel its workflow run (`409` when terminal). |
+| `POST /v1/runtime-builds/{build_id}/pin` | user bearer | Retry the pin PR for a verified image whose pin stage failed; never rebuilds (`409` when not retryable). |
+| `POST /v1/internal/runtime-builds/base-updates` | internal token | Run one configured-base-change sweep (`dry_run` supported), creating at most one base-update build per runtime. |
+| `POST /v1/internal/runtime-builds/{build_id}/poll` | internal token | Run one worker cycle and return the named build. |
+
+Only a `WORKFLOW_WORKER=true` process dispatches workflows, polls runs and
+opens pin pull requests; API replicas validate, persist, cancel and read. The
+build states, failure taxonomy, pin PR lifecycle, rollback, and limits are in
+[runtimes.md › Requesting a build](runtimes.md#requesting-a-build). A disabled
+builder answers `503` on every route; an enabled builder without a live harness
+base, config-repo reader or allowed registry fails closed at create time.
+
 ## Configuration
 
 Authentication is selected by `AUTH_MODE`. The `dev` mode accepts a single
@@ -1229,6 +1251,15 @@ The control plane reads:
 | `FACTORY_WORKSPACES` | empty | Comma-separated publication allow-list. Empty publishes nothing: a folder a team merged cannot run until the platform names it here. A non-empty list publishes exactly those folders and skips the rest. |
 | `ALLOWED_IMAGE_REGISTRIES` | empty | Comma-separated registries a `runtime.yaml` image or runtime pin image may come from. Empty refuses every team or pinned image; a catalogue-only tree still loads. Chart key `control-plane.factory.allowedImageRegistries`. |
 | `RUNTIME_HARNESS_BASE` | empty | Current platform harness base reference `<repository>@sha256:<64 hex>` that every `runtimes/<name>.yaml` recipe must build from; set it to the published digest in `runtimes/harness-base.yaml` when running runtime recipes. Empty refuses a tree containing recipes; a tree without `runtimes/` still loads. An all-zero/all-`f` placeholder is rejected. Chart key `control-plane.factory.runtimeHarnessBase`. |
+| `RUNTIME_BUILDER_ENABLED` | `false` | Enable the platform-hosted runtime builder routes and worker. Chart key `control-plane.runtimeBuilder.enabled`. |
+| `RUNTIME_BUILD_PLATFORM_REPOSITORY` | `agentarchdev/agentarch` | Platform repository hosting the build workflow (`owner/repo`). |
+| `RUNTIME_BUILD_WORKFLOW_REF` / `RUNTIME_BUILD_WORKFLOW_FILE` | `main` / `runtime-build.yml` | Workflow ref and file dispatched by the control plane. |
+| `RUNTIME_BUILD_REGISTRY` / `RUNTIME_BUILD_IMAGE_PREFIX` | `ghcr.io` / `agentarchdev/agentarch/runtimes` | Registry and path prefix for derived runtime images (`<registry>/<prefix>/<runtime>`). The registry must be in `ALLOWED_IMAGE_REGISTRIES`. |
+| `RUNTIME_BUILD_CONFIG_REPOSITORY` | `agentarchdev/agentarch-config` | Default configured config repository; `RUNTIME_BUILD_CONFIG_REPOSITORIES` adds comma-separated alternatives. |
+| `RUNTIME_BUILD_CONCURRENCY` | `1` | Maximum concurrent active builds dispatched by the worker. |
+| `RUNTIME_BUILD_TIMEOUT` / `RUNTIME_BUILD_POLL_INTERVAL` | `45m` / `10s` | Bounded build timeout (capped at `60m`) and workflow polling cadence. |
+| `RUNTIME_BUILD_ALLOWED_PRINCIPALS` | empty | Comma-separated subjects, logins (`login:<name>`), or `*` allowed to call the user build routes. Empty denies real principals; `*` is an explicit allow-all opt-in. |
+| `RUNTIME_BUILD_APP_SECRET` | `agentarch-builder` | Name of the Kubernetes Secret in the control-plane namespace holding the `agentarch-builder` App credentials. Never a ConfigMap value. |
 | `MCP_ALLOWED_HOSTS` | empty | Comma-separated hosts an `mcp.yaml` endpoint may name. Empty approves no host. Chart key `control-plane.factory.mcpAllowedHosts`. |
 | `POLICY_MAX_TIMEOUT_SECONDS` | `86400` | Platform ceiling on a workspace's `policy.timeout` maximum. Chart key `control-plane.factory.policyMaxTimeoutSeconds`. |
 | `POLICY_MAX_BUDGET_USD` | `50` | Platform ceiling on a workspace's `policy.budget_usd` maximum. Chart key `control-plane.factory.policyMaxBudgetUSD`. |

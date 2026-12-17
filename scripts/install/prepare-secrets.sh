@@ -43,6 +43,9 @@
 #   --factory-git-secret NAME  factory-git/username + password (or sshKey + optional
 #                              knownHosts) -> Secret NAME for git-sync credentials
 #   --lessons-secret NAME      lessons/app_id, installation_id, private_key -> Secret NAME
+#   --builder-secret NAME      builder/app_id, private_key,
+#                              platform_installation_id, config_installation_id
+#                              -> Secret NAME for the runtime builder GitHub App
 #
 # Safety properties:
 # - Preflight validates every required input and the namespace before writing.
@@ -80,6 +83,7 @@ TUNNEL_TOKEN_KEY="tunnelToken"
 TLS_SECRET=""
 FACTORY_GIT_SECRET=""
 LESSONS_SECRET=""
+BUILDER_SECRET=""
 WORKSPACES=()
 PULL_SECRETS=()
 
@@ -105,6 +109,7 @@ Flags:
                                 NAME from pull/NAME/; repeatable
   --factory-git-secret NAME     create the git-sync credential Secret NAME
   --lessons-secret NAME         create the lesson publisher App Secret NAME
+  --builder-secret NAME         create the runtime builder App Secret NAME
   -h, --help                    show this help
 EOF
 }
@@ -152,6 +157,9 @@ while [ "$#" -gt 0 ]; do
     --lessons-secret)
       [ "$#" -ge 2 ] || fail "--lessons-secret needs a value"
       LESSONS_SECRET="$2"; shift 2 ;;
+    --builder-secret)
+      [ "$#" -ge 2 ] || fail "--builder-secret needs a value"
+      BUILDER_SECRET="$2"; shift 2 ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -185,6 +193,7 @@ if [ -n "$TUNNEL_SECRET" ]; then valid_name "$TUNNEL_SECRET" || fail "invalid tu
 if [ -n "$TLS_SECRET" ]; then valid_name "$TLS_SECRET" || fail "invalid TLS Secret name: $TLS_SECRET"; fi
 if [ -n "$FACTORY_GIT_SECRET" ]; then valid_name "$FACTORY_GIT_SECRET" || fail "invalid factory git Secret name: $FACTORY_GIT_SECRET"; fi
 if [ -n "$LESSONS_SECRET" ]; then valid_name "$LESSONS_SECRET" || fail "invalid lessons Secret name: $LESSONS_SECRET"; fi
+if [ -n "$BUILDER_SECRET" ]; then valid_name "$BUILDER_SECRET" || fail "invalid builder Secret name: $BUILDER_SECRET"; fi
 if [ "${#WORKSPACES[@]}" -gt 0 ]; then
   for ws in "${WORKSPACES[@]}"; do
     valid_workspace "$ws" || fail "invalid workspace id: $ws"
@@ -319,6 +328,12 @@ if [ -n "$LESSONS_SECRET" ]; then
   add_required "$LESSONS_SECRET" "Opaque" "app_id" "lessons/app_id"
   add_required "$LESSONS_SECRET" "Opaque" "installation_id" "lessons/installation_id"
   add_required "$LESSONS_SECRET" "Opaque" "private_key" "lessons/private_key"
+fi
+if [ -n "$BUILDER_SECRET" ]; then
+  add_required "$BUILDER_SECRET" "Opaque" "app_id" "builder/app_id"
+  add_required "$BUILDER_SECRET" "Opaque" "private_key" "builder/private_key"
+  add_required "$BUILDER_SECRET" "Opaque" "platform_installation_id" "builder/platform_installation_id"
+  add_required "$BUILDER_SECRET" "Opaque" "config_installation_id" "builder/config_installation_id"
 fi
 
 # --- namespace preflight ----------------------------------------------------

@@ -474,6 +474,99 @@ def check(doc) -> list[str]:
     if "lessons" in run_create_properties:
         errors.append("RunCreate must reject lessons input")
 
+    # 12. Runtime builder: the create contract requires Idempotency-Key,
+    # returns 202 with a Location, cannot set base_update, reads statuses from
+    # the closed seven-state enum, and its schemas are closed.
+    runtime_build = schemas.get("RuntimeBuild")
+    runtime_create = schemas.get("RuntimeBuildCreate")
+    if runtime_build is None or runtime_create is None:
+        errors.append("components.schemas must define RuntimeBuild and RuntimeBuildCreate")
+    else:
+        runtime_properties, _ = _collect(runtime_build, doc)
+        status = runtime_properties.get("status", {}).get("enum")
+        want_status = [
+            "queued",
+            "dispatching",
+            "building",
+            "pinning",
+            "succeeded",
+            "failed",
+            "canceled",
+        ]
+        if status != want_status:
+            errors.append(
+                f"RuntimeBuild.status enum must be {want_status}, got {status!r}"
+            )
+        for member in (
+            "id",
+            "recipe",
+            "base",
+            "platforms",
+            "image",
+            "pin",
+            "failure",
+            "trigger",
+            "requested_by",
+            "stage_history",
+        ):
+            if member not in runtime_properties:
+                errors.append(f"RuntimeBuild does not define {member}")
+        if runtime_build.get("additionalProperties") is not False:
+            errors.append("RuntimeBuild must be closed (additionalProperties: false)")
+        if runtime_create.get("additionalProperties") is not False:
+            errors.append("RuntimeBuildCreate must be closed (additionalProperties: false)")
+        create_properties, create_required = _collect(runtime_create, doc)
+        for member in ("commit", "runtime"):
+            if member not in create_properties:
+                errors.append(f"RuntimeBuildCreate does not define {member}")
+            if member not in create_required:
+                errors.append(f"RuntimeBuildCreate must require {member}")
+        for member in ("status", "recipe", "base", "image", "pin", "failure", "requested_by", "stage_history"):
+            if member in create_properties:
+                errors.append(f"RuntimeBuildCreate must not accept {member}")
+        trigger = create_properties.get("trigger", {})
+        if trigger and trigger.get("enum") not in (None, ["request"]):
+            errors.append(
+                f"RuntimeBuildCreate.trigger must allow only request, got {trigger.get('enum')!r}"
+            )
+        for name, schema in schemas.items():
+            if name.startswith("RuntimeBuild") and schema.get("additionalProperties") is not False:
+                errors.append(
+                    f"{name} must be closed (additionalProperties: false)"
+                )
+    create_post = doc["paths"].get("/v1/runtime-builds", {}).get("post")
+    if create_post is None:
+        errors.append("POST /v1/runtime-builds must exist")
+    else:
+        parameters = create_post.get("parameters", [])
+        idempotency = next(
+            (param for param in parameters if param.get("name") == "Idempotency-Key"),
+            None,
+        )
+        if idempotency is None or idempotency.get("in") != "header" or idempotency.get("required") is not True:
+            errors.append(
+                "POST /v1/runtime-builds must declare a required Idempotency-Key header"
+            )
+        accepted = create_post.get("responses", {}).get("202", {})
+        schema_ref = accepted.get("content", {}).get("application/json", {}).get("schema", {}).get("$ref")
+        if schema_ref != "#/components/schemas/RuntimeBuild":
+            errors.append(
+                "POST /v1/runtime-builds 202 must reference #/components/schemas/RuntimeBuild"
+            )
+        if "Location" not in accepted.get("headers", {}):
+            errors.append("POST /v1/runtime-builds 202 must declare a Location header")
+    for path in (
+        "/v1/internal/runtime-builds/base-updates",
+        "/v1/internal/runtime-builds/{build_id}/poll",
+    ):
+        operation = doc["paths"].get(path, {}).get("post")
+        if operation is None:
+            errors.append(f"POST {path} must exist")
+            continue
+        security = operation.get("security", [])
+        if not any("internalAuth" in item for item in security):
+            errors.append(f"POST {path} must require internalAuth")
+
     return errors
 
 
@@ -492,7 +585,7 @@ def main() -> int:
             print(f"  - {error}", file=sys.stderr)
         return 1
 
-    print("check_openapi: ok (11 invariant groups)")
+    print("check_openapi: ok (12 invariant groups)")
     return 0
 
 

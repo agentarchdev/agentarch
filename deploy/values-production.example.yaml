@@ -283,6 +283,28 @@ control-plane:
       passwordKey: password
     syncJob:
       enabled: false
+  # Platform-hosted runtime builder. Disabled by default; leave disabled
+  # until the agentarch-builder GitHub App Secret exists. When enabled, set
+  # factory.runtimeHarnessBase (or runtimeBuilder.harnessBase) to the published
+  # digest in runtimes/harness-base.yaml, keep registry in
+  # factory.allowedImageRegistries, and set allowedPrincipals explicitly
+  # (empty denies every real principal). The App credential is read from the
+  # Secret named by appSecret in this release namespace.
+  runtimeBuilder:
+    enabled: false
+    platformRepository: agentarchdev/agentarch
+    workflowRef: main
+    workflowFile: runtime-build.yml
+    registry: ghcr.io
+    imagePrefix: agentarchdev/agentarch/runtimes
+    harnessBase: ""
+    configRepository: agentarchdev/agentarch-config
+    configRepositories: []
+    concurrency: 1
+    buildTimeout: 45m
+    pollInterval: 10s
+    allowedPrincipals: []
+    appSecret: agentarch-builder
   githubBoardLogins: ""
   grafanaURL: ""
 

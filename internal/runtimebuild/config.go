@@ -175,7 +175,9 @@ func RegistryAllowed(registry, imageRepository string, allowed []string) bool {
 }
 
 // PrincipalAllowed enforces RUNTIME_BUILD_ALLOWED_PRINCIPALS. An empty list
-// fails closed in production; tests and dev may opt in with "*".
+// fails closed except for the development dev bearer (zero principal). An
+// explicit "*" entry allows any authenticated principal, including in
+// production where the operator opted in explicitly.
 func PrincipalAllowed(allowed []string, dev bool, subject, login string) bool {
 	if len(allowed) == 0 {
 		// Development deployments may allow the static dev bearer (zero
@@ -185,11 +187,7 @@ func PrincipalAllowed(allowed []string, dev bool, subject, login string) bool {
 	for _, entry := range allowed {
 		entry = strings.TrimSpace(entry)
 		if entry == "*" {
-			if dev {
-				return true
-			}
-			// "*" is only honoured in dev; in production it is ignored.
-			continue
+			return true
 		}
 		if entry == "" {
 			continue

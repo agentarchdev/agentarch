@@ -60,8 +60,10 @@ The validator compares a recipe's `base` field against this exact
 `repository@digest`. Version `0.1.0` was published from main `378f119` by
 `harness-base-image.yml` run `50145497681` (multi-arch index with provenance
 and an SBOM); `runtimes/recipes/go-helm.yaml` carries the same digest. Set
-`RUNTIME_HARNESS_BASE` (chart key `control-plane.factory.runtimeHarnessBase`)
-to the same reference when running runtime recipes.
+`RUNTIME_HARNESS_BASE` (chart key `control-plane.factory.runtimeHarnessBase`,
+or its alias `control-plane.runtimeBuilder.harnessBase`) to the same reference
+when running runtime recipes. The builder and factory validation share this
+single configuration value, so they cannot drift.
 
 **Never set `RUNTIME_HARNESS_BASE`, `--harness-base`, or the chart's
 `runtimeHarnessBase` to an all-zero/all-`f` placeholder digest.** The loader
@@ -169,9 +171,9 @@ A host missing from the deployment allow-list still fails closed at runtime.
 
 ## Activation: pins
 
-A recipe alone is **not selectable**. The platform builder (Phase 2b) builds the
-recipe from the pinned base, publishes a multi-arch digest, and opens a
-reviewed pull request adding `runtimes/pins/<name>.yaml`:
+A recipe alone is **not selectable**. The platform builder builds the recipe
+from the pinned base, publishes a multi-arch digest, and opens a reviewed pull
+request adding `runtimes/pins/<name>.yaml`:
 
 ```yaml
 runtime: workbench
@@ -364,23 +366,118 @@ the same command. The reusable `factory-validate.yml` workflow accepts a
    `runtimes/<name>.yaml`. `factory-validate.yml` or `factoryctl
    validate-recipe` checks the schema, base digest, bounds and secret-like
    literals.
-2. The platform-hosted builder (Phase 2b) executes the recipe from the pinned
-   harness base, publishes a multi-arch image digest, and records provenance and
-   SBOM metadata. The builder owns build execution and registry credentials;
-   teams do not publish images themselves.
-3. The builder or platform opens a reviewed pull request adding or updating
-   `runtimes/pins/<name>.yaml` for that recipe digest, base and image digest.
-   Until that pin merges, the recipe is not selectable.
+2. A caller authorized by `RUNTIME_BUILD_ALLOWED_PRINCIPALS` asks the platform
+   to build the recipe at an exact config-repository commit through
+   `POST /v1/runtime-builds` (or the worker sweeps configured base changes
+   through `POST /v1/internal/runtime-builds/base-updates`). The platform
+   validates the recipe and base digest, fetches the recipe bytes with the
+   builder App's read-only config-repo token, and dispatches the
+   platform-repository workflow `.github/workflows/runtime-build.yml` with
+   those bytes only. The workflow runs `runtimes/builder/build.sh` from the
+   pinned harness-base digest, builds `linux/amd64` and `linux/arm64`, pushes
+   both by digest only (never a mutable tag), records max provenance and an
+   SBOM, and attempts keyless cosign signing best-effort. The builder owns
+   build execution and registry credentials; config repositories hold no push
+   token and run no build workflow, and teams do not publish images themselves.
+3. The platform downloads the bounded result artifact, verifies the digest,
+   then opens a reviewed, non-draft pull request adding or updating
+   `runtimes/pins/<name>.yaml` for that recipe digest, base and image digest
+   through the dedicated `agentarch-builder` GitHub App. A newer pin proposal
+   for the same runtime closes the superseded open pin PR. Until the pin
+   merges, the recipe is not selectable.
 4. Editing a recipe changes its digest and invalidates the pin; the runtime is
    not selectable again until a new pin for the new digest and image merges.
-   Updating the platform harness base similarly invalidates recipes on the old
-   base until they are rebuilt and repinned against the new digest.
+   Updating the platform harness base detects recipes still on the old base
+   once per base change and queues rebuilds; recipes remain unavailable on the
+   old base until they are rebuilt and repinned against the new digest.
 5. Workspaces select the runtime by name and `kind`; the next published
    snapshot records the pinned runtime bundle, its image digest and recipe
    digest.
 
-Phase 2a delivers the base definition and dispatcher, the recipe schema and
-validator, the pin activation contract, snapshots carrying runtime bundles,
-adapter role dispatch, the first Go/Helm recipe, scaffolding and documentation.
-The harness-base `0.1.0` image is published and pinned here; the
-platform-hosted builder and runtime pins are Phase 2b.
+## Requesting a build
+
+The build endpoints are part of the control-plane API and OpenAPI contract:
+
+- `POST /v1/runtime-builds` creates a build from `{repository?, commit,
+  runtime, recipe_path?, platforms?}`. `runtime` must be a lowercase runtime
+  name, `commit` a full 40-character SHA, and the recipe at
+  `runtimes/<runtime>.yaml` in a platform-configured config repository.
+  Omitted `repository` uses the default config repository, omitted
+  `recipe_path` uses `runtimes/<runtime>.yaml`, and omitted `platforms` uses
+  both default platforms. The request requires an `Idempotency-Key` header:
+  replaying the same key and body returns the same build (`202` with
+  `Location`), reusing it with a different body is `409`, and a duplicate
+  identical build under another key returns the existing record. One active
+  build per config repository and runtime is allowed; another is `409`.
+- `GET /v1/runtime-builds` lists builds newest first with bounded `runtime`,
+  `status` and cursor pagination filters. `GET /v1/runtime-builds/{build_id}`
+  returns one record including bounded/scrubbed log text and stage history.
+- `POST /v1/runtime-builds/{build_id}/cancel` cancels a non-terminal build and
+  asks GitHub to cancel a dispatched run; terminal builds return `409`.
+- `POST /v1/runtime-builds/{build_id}/pin` retries the pin pull request for a
+  build whose verified image succeeded but whose pin stage failed; it never
+  rebuilds the image.
+- Internal worker endpoints `POST /v1/internal/runtime-builds/base-updates` and
+  `POST /v1/internal/runtime-builds/{build_id}/poll` accept the internal
+  service token only.
+
+User-facing build routes require an authenticated principal listed in
+`RUNTIME_BUILD_ALLOWED_PRINCIPALS` (chart
+`control-plane.runtimeBuilder.allowedPrincipals`); an empty list denies every
+real principal in production, while `*` is an explicit allow-all opt-in. The
+API process validates and records requests; only a process with
+`WORKFLOW_WORKER=true` (the chart worker or API with `workflowWorker: true`)
+dispatches, polls, and emits pin PRs.
+
+Build statuses are `queued`, `dispatching`, `building`, `pinning`,
+`succeeded`, `failed`, and `canceled`. Lifecycle stages are `queued`,
+`validation`, `recipe_fetch`, `dispatch`, `runner`, `base`, `setup`, `build`,
+`push`, `manifest`, `poll`, `pin`, `sign`, and `complete`; failures use the
+bounded stage/reason taxonomy in the runtime-builder spec, with an optional
+setup command index and platform. The runner log retained in Postgres is
+scrubbed of credential-like values and bounded; full logs remain in the GitHub
+Actions run, which is linked from the build record.
+
+The builder is configured with `control-plane.runtimeBuilder.*` chart values
+(non-secret ConfigMap environment): `enabled`, `platformRepository`,
+`workflowRef`, `workflowFile`, `registry`, `imagePrefix`, `harnessBase`,
+`configRepository`, `configRepositories`, `concurrency`, `buildTimeout`,
+`pollInterval`, `allowedPrincipals`, and `appSecret`. It is disabled by
+default. Enabling it requires a live harness base, the builder registry in
+`ALLOWED_IMAGE_REGISTRIES` / `control-plane.factory.allowedImageRegistries`,
+and the `agentarch-builder` App Secret in the release namespace; the chart
+validates these combinations before rendering. The workflow must exist at
+`<platformRepository>:<workflowRef>/.github/workflows/<workflowFile>` (default
+`agentarchdev/agentarch`, `main`, `runtime-build.yml`).
+
+### Pin PR lifecycle, rollback and limits
+
+A successful build reaches `succeeded` only after its pin PR is open (or its
+pin was already open). Merging that PR activates the runtime; closing it
+leaves the recipe unselectable. A later build supersedes and closes the older
+open pin PR for the same runtime. Rollback is a reviewed Git operation: revert
+the pin commit to the last known-good pin (only valid while it still matches
+the current recipe digest and base) or merge a new pin from a rebuild of the
+desired recipe. If the current recipe or base has no matching pin, the runtime
+is unavailable; the loader never falls back to a mutable tag or an older image.
+
+Limits and operational notes:
+
+- Builds require GitHub Actions availability, quota and outbound internet from
+  the platform repository; an air-gapped or GitHub-less install cannot build
+  until an in-cluster/self-hosted `Builder` adapter is added.
+- `linux/arm64` is QEMU-emulated and slower; the workflow bounds CPUs, memory,
+  disk and stage time, and the control plane caps build timeout at one hour.
+- Recipe setup is arbitrary reviewed code. Isolation relies on ephemeral
+  GitHub-hosted runners, pinned action commits and the absence of platform
+  secrets in the build job; the platform repository is the trust root.
+- Keyless cosign signing is best-effort and recorded as `signed`, `unsigned`
+  or `failed`; a signature failure does not fail the build, and verification
+  at use is not enforced.
+- The `agentarch-builder` GitHub App is a privileged credential. Create and
+  install it out of band with the exact permissions in
+  [secrets.md › Runtime builder App credential](secrets.md#runtime-builder-app-credential).
+  It never merges or pushes to the default branch and opens normal non-draft
+  pin PRs only.
+- Multi-arch image digests are immutable and are the only pin source. No
+  mutable tag is written or accepted by validation or the builder.

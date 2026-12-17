@@ -106,7 +106,7 @@ func TestApplyUpgradesExistingSchemaWithoutTouchingData(t *testing.T) {
 	if decisions != 1 {
 		t.Fatalf("pre-existing decisions = %d, want 1 preserved row", decisions)
 	}
-	for _, table := range []string{"runs", "run_keys", "run_idempotency", "run_create_locks"} {
+	for _, table := range []string{"runs", "run_keys", "run_idempotency", "run_create_locks", "runtime_builds", "runtime_base_state"} {
 		var exists bool
 		if err := db.Pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil {
 			t.Fatalf("check table %s: %v", table, err)
