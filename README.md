@@ -190,6 +190,24 @@ Upgrading an existing install or runtime image from the old name? The
   member placeholders, and implementation and verifier agents. The loader
   validates the starter in CI alongside `factory/`; the copy-and-edit steps
   are in [Starter workspace template](docs/workspace-template.md).
+- `factoryctl init --dir <config-repo> --workspace <id>` scaffolds a complete
+  configuration repository from templates embedded in the binary: the
+  platform catalogue (or a supplied `--catalog` copied verbatim), the starter
+  workspace folder, `.github/CODEOWNERS`, and a validation workflow calling the
+  reusable `factory-validate` workflow with a pinned image digest. It refuses
+  overwrite unless `--force`, supports `--dry-run` listing, validates the
+  generated tree with the platform loader and limits before success, and
+  prints every placeholder and next step.
+- `factoryctl board-init --owner <login> --owner-type user|org --title <title>
+  --source <config-repo> --workspace <id>` creates or ensures the GitHub
+  Projects v2 project for an explicit owner, its `Status` single-select options
+  (squad stages in declaration order, then success and failure columns,
+  deduplicated) and a board view. It is idempotent and non-destructive: only
+  missing options are appended, existing options, cards and columns are never
+  deleted or renamed, and `--dry-run` prints the GraphQL plan without calling
+  GitHub. The token comes from `GITHUB_TOKEN` or `--token-env` and is never
+  printed; the command reports the project number and the remaining
+  `factory.yaml`, Secret, allow-list and factory-sync steps.
 - `factoryctl sync` (and the control plane's watcher) publishes each
   allow-listed workspace as an immutable, digest-versioned ConfigMap, its skill
   content as a second immutable ConfigMap when present, and a pointer. The
@@ -206,7 +224,9 @@ Upgrading an existing install or runtime image from the old name? The
 - `factoryctl board-view` creates or updates a GitHub Projects v2 view from the
   flags you pass it, idempotent by view name. It writes only the view: columns
   are the project's existing `Status` options and are never created by the
-  platform. `--dry-run` prints the GraphQL without calling GitHub.
+  platform. `--dry-run` prints the GraphQL without calling GitHub. New boards
+  use `board-init`, which provisions the project, Status options and view;
+  `board-view` remains for additional named views.
 - A create resolves its agent from the workspace's current snapshot before it
   mints a key or creates a pod, records `config_version` and, when the snapshot
   has provenance, the read-only `config_source` (repository and commit). It
@@ -285,7 +305,7 @@ and exercised by check 25 against the live cluster.
 ├── api/openapi/control-plane.yaml   # Frozen Run API contract
 ├── cmd/
 │   ├── control-plane/               # Run API and Temporal worker
-│   ├── factoryctl/                  # Validate, publish, inspect, and ledger reads
+│   ├── factoryctl/                  # Scaffold, validate, publish, board-init, and ledger reads
 │   ├── migrate/                     # Embedded Postgres migrations and runtime grant
 │   ├── board-stub/                  # In-memory GitHub Projects double
 │   ├── board-smoke/                 # One-shot live GitHub board check

@@ -309,6 +309,11 @@ type requestKind int
 const (
 	readRequest requestKind = iota
 	mutationRequest
+	// strictMutationRequest treats a GraphQL error envelope as a definitive
+	// refusal: the server answered and applied nothing. A lost response, a
+	// timeout, or a decode failure after the request may still have applied a
+	// mutation, so those remain board.ErrUnconfirmed.
+	strictMutationRequest
 )
 
 // execute posts one GraphQL operation. For a mutationRequest, a lost,
@@ -336,7 +341,7 @@ func (a *Adapter) execute(ctx context.Context, query string, variables any, out 
 	// failure on a read is a plain, retryable error.
 	ambiguous := func(format string, args ...any) error {
 		err := fmt.Errorf(format, args...)
-		if kind == mutationRequest {
+		if kind == mutationRequest || kind == strictMutationRequest {
 			return fmt.Errorf("%w: %v", board.ErrUnconfirmed, err)
 		}
 		return fmt.Errorf("github: %w", err)
@@ -373,7 +378,14 @@ func (a *Adapter) execute(ctx context.Context, query string, variables any, out 
 		return ambiguous("decode response: %v", err)
 	}
 	if len(envelope.Errors) > 0 {
-		return ambiguous("%s", envelope.Errors[0].Message)
+		message := envelope.Errors[0].Message
+		if permissionErrorMessage(message) {
+			return fmt.Errorf("%w: %s", board.ErrAccessDenied, message)
+		}
+		if kind == strictMutationRequest {
+			return fmt.Errorf("github: %s", message)
+		}
+		return ambiguous("%s", message)
 	}
 	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
 		return ambiguous("response carried no data")

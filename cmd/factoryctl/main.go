@@ -32,12 +32,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	switch args[0] {
+	case "init":
+		return runInit(args[1:], stdout, stderr)
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
 	case "sync":
 		return runSync(args[1:], stdout, stderr)
 	case "board-view":
 		return runBoardView(args[1:], stdout, stderr)
+	case "board-init":
+		return runBoardInit(args[1:], stdout, stderr)
 	case "ledger":
 		return runLedger(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -374,8 +378,10 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage: factoryctl <command> [flags]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "commands:")
+	fmt.Fprintln(w, "  init       scaffold a new configuration repository tree")
 	fmt.Fprintln(w, "  validate   validate a factory source tree")
 	fmt.Fprintln(w, "  sync       publish a validated tree as versioned snapshots and pointers")
+	fmt.Fprintln(w, "  board-init create or ensure a GitHub project, its Status options and board view")
 	fmt.Fprintln(w, "  board-view create or update a GitHub project view")
 	fmt.Fprintln(w, "  ledger     read a card, run, or pull request decision ledger view")
 }

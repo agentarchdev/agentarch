@@ -1,0 +1,19 @@
+# Validate the configuration tree with the platform's own loader.
+# Pin the platform workflow ref and validator image digest to the release the
+# platform publishes with before merging this repository.
+name: factory
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@{{VALIDATOR_REF}}
+    with:
+      source-path: .
+      validator-image: {{VALIDATOR_IMAGE}}

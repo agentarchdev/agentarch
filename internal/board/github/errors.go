@@ -18,6 +18,27 @@ func isTimeout(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
+// permissionErrorMessage reports whether a GraphQL error names a missing scope
+// or permission. GitHub returns a 200 with such an error envelope where a REST
+// call would return 403; treating it as ErrAccessDenied keeps the CLI's hint
+// truthful instead of labelling the refusal an unconfirmed mutation.
+func permissionErrorMessage(message string) bool {
+	lower := strings.ToLower(message)
+	for _, marker := range []string{
+		"resource not accessible",
+		"not accessible by",
+		"insufficient",
+		"permission",
+		"must have",
+		"scope",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // snippet bounds an error body so a proxy's HTML page does not flood a log or
 // a run's error field.
 func snippet(payload []byte) string {

@@ -48,6 +48,8 @@ type View struct {
 	ID      string
 	Number  int
 	Created bool
+	// Updated is set by board-init when an existing view's layout changed.
+	Updated bool
 }
 
 // ViewPlan is the GraphQL a dry run would send. Lookup runs first; Create
