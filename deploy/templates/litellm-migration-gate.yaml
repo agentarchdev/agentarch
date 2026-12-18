@@ -1,0 +1,64 @@
+{{- /*
+Dev-only ordering gate for the local bundled LiteLLM monolith.
+
+The migrations Job runs as an ordinary resource (not a Helm pre-install hook),
+so the monolith proxy Deployment can start while migrations are still running.
+The proxy pod uses a dedicated ServiceAccount whose token lets its
+wait-for-migrations init container read only the litellm-migrations Job in this
+release namespace. Production never enables the bundled LiteLLM profile, so
+neither this RBAC nor the init container renders there.
+*/ -}}
+{{- $litellm := .Values.litellm | default dict }}
+{{- $monolith := $litellm.monolith | default dict }}
+{{- $localPostgres := .Values.localPostgres | default dict }}
+{{- $serviceAccounts := $litellm.serviceAccounts | default dict }}
+{{- $gatewaySA := $serviceAccounts.gateway | default dict }}
+{{- if and (ne (.Values.environment | default "") "production") $litellm.enabled (eq ($litellm.mode | default "") "bundled") $monolith.enabled $localPostgres.enabled }}
+{{- $saName := required "litellm.serviceAccounts.gateway.name is required for the local LiteLLM migration gate" $gatewaySA.name }}
+{{- $fullname := $litellm.fullnameOverride | default (printf "%s-litellm" .Release.Name) }}
+{{- $jobName := printf "%s-migrations" $fullname }}
+{{- $roleName := printf "%s-litellm-migration-wait" .Release.Name }}
+{{- $labels := dict "app.kubernetes.io/name" "litellm" "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/part-of" "agentarch" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $saName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $roleName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+rules:
+  # The wait-for-migrations init container only polls this one Job's status.
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+    resourceNames:
+      - {{ $jobName }}
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $roleName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $roleName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

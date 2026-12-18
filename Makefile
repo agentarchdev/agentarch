@@ -145,6 +145,9 @@ install-helper-test:
 	bash -n scripts/install/prepare-secrets.sh
 	bash -n scripts/install/prepare-secrets-test.sh
 	bash scripts/install/prepare-secrets-test.sh
+	bash -n scripts/dev/preflight-local-upgrade.sh
+	bash -n scripts/dev/preflight-local-upgrade-test.sh
+	bash scripts/dev/preflight-local-upgrade-test.sh
 
 # The host-free builder runner script is exercised with stub docker/timeout/
 # cosign/context-generator binaries: stage failure mapping, result JSON, log
@@ -218,6 +221,11 @@ telemetry-prereqs: helm-deps gateway-api-crds
 # pods to be ready; the second enables Temporal. The platform Postgres remains
 # for the control plane and local LiteLLM; Temporal has its own role/Secret.
 telemetry-install: telemetry-prereqs
+	# Fail before any Secret or Helm mutation when the local cluster still has
+	# the retired Bitnami Postgres StatefulSet/layout or its legacy PVC/Secret.
+	# The check is read-only and prints the explicit local reset commands;
+	# it never deletes data.
+	bash scripts/dev/preflight-local-upgrade.sh
 	# Every Secret the stack mounts comes from one idempotent script, so a
 	# fresh checkout reproduces the acceptance instead of relying on Secrets
 	# someone created by hand. See scripts/dev/bootstrap-secrets.sh.

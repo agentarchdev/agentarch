@@ -109,8 +109,10 @@ make telemetry-install
 ```
 
 `telemetry-prereqs` applies the Gateway API and agentgateway CRDs.
-`telemetry-install` runs `scripts/dev/bootstrap-secrets.sh` (which creates the
-`control-plane` namespace because nothing else in the install does, plus the
+`telemetry-install` first runs the read-only
+`scripts/dev/preflight-local-upgrade.sh` check, then
+`scripts/dev/bootstrap-secrets.sh` (which creates the `control-plane`
+namespace because nothing else in the install does, plus the
 `agentarch-control-plane`, upstream and board/acceptance Secrets; the two local
 Postgres Secrets are chart-rendered; see [secrets.md](secrets.md)), then runs
 two Helm passes: the first installs everything except Temporal and both dev-only
@@ -120,6 +122,34 @@ Secret), and waits for both pods; the second enables Temporal. A single pass
 fails because Temporal's pre-upgrade hook reads the chart-rendered
 `temporal-postgresql` Secret and Service, which are normal resources created
 after hooks. Both targets are idempotent.
+
+### Upgrading an existing local cluster
+
+A local cluster installed before the local chart hardening cannot upgrade in
+place. The old bundled Bitnami Postgres StatefulSet also used the name
+`agentarch-postgresql`, but with a different immutable selector and PGDATA
+layout than the current dev-only `localPostgres` StatefulSet. Helm rejects that
+selector change, and old resources such as the `litellm-dbcredentials` Secret
+and `data-agentarch-postgresql-0` PVC can remain behind. `make telemetry-install`
+detects this expected incompatibility before mutating Secrets or the release:
+the preflight check only reads the cluster, fails with a clear message, and
+prints copy-pasteable reset commands. It never deletes data itself.
+
+To reset only the local development cluster (this destroys its local dev
+Postgres data; production installs use an external PostgreSQL and are not
+affected), copy-paste:
+
+```sh
+helm uninstall agentarch -n control-plane 2>/dev/null || true
+kubectl -n control-plane delete statefulset agentarch-postgresql --ignore-not-found
+kubectl -n control-plane delete service agentarch-postgresql agentarch-postgresql-hl --ignore-not-found
+kubectl -n control-plane delete pvc data-agentarch-postgresql-0 --ignore-not-found
+kubectl -n control-plane delete secret litellm-dbcredentials --ignore-not-found
+make telemetry-install
+```
+
+A fresh cluster and a cluster already using the current localPostgres
+StatefulSet pass the preflight unchanged.
 
 Within the bootstrap, `agentarch-control-plane` is re-applied from the fixed dev
 literals on every run and `agentarch-litellm-upstream` is created only when

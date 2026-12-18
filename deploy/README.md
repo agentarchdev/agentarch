@@ -158,14 +158,19 @@ values pins, the harness-base pin and recipes, and the documented pins. Each
 publish workflow (`publish-chart.yml`, `control-plane-image.yml`,
 `publish-factoryctl.yml`, `egress-proxy-image.yml`, `harness-base-image.yml`)
 runs the generator after pushing its artifact and uploads the updated
-`release-manifest-<component>-<version>` artifact. At release time, copy the
-artifact's `release-manifest.json` over `deploy/release-manifest.json`, update
-the values and docs pins it reports as drifted, run `make
-release-manifest-check`, and commit. Component versions and digests are
-independent; updating one entry leaves the others unchanged. `make
-release-manifest-test` covers stale manifests, bad digests, missing doc pins
-and independent version bumps. The manifest records currently published
-artifacts; a release does not publish anything from this check.
+`release-manifest-<component>-<version>` artifact. In `publish-chart.yml`, the
+chart version staged in `deploy/release-manifest.json` before packaging is
+temporary in that workflow checkout only: the publish run does not commit to or
+otherwise update the repository. The manual release follow-up is required:
+copy the uploaded `release-manifest-chart-<version>` artifact's
+`release-manifest.json` over `deploy/release-manifest.json`, update the values
+and documented pins it reports as drifted (including the chart digest/version
+in this README and `docs/upgrade.md`), confirm `make release-manifest-check`
+passes on `main`, and commit. Component versions and digests are independent;
+updating one entry leaves the others unchanged. `make release-manifest-test`
+covers stale manifests, bad digests, missing doc pins and independent version
+bumps. The manifest records currently published artifacts; a release does not
+publish anything from this check.
 
 ## Secret contract
 
