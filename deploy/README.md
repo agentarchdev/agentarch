@@ -767,10 +767,16 @@ images:
   Never put `.dockerconfigjson` or any credential in values; create secrets
   with `prepare-secrets.sh --pull-secret <name>`, External Secrets, or your
   GitOps secret flow.
-- The internal harness base must be the manifest `repository` (or a repository
-  listed under `mirrors`) at the exact manifest digest. Recipe and pin `base`
-  values must use that same reference; a tag, placeholder or other digest is
-  rejected.
+- The loader, recipe, and pin checks require exact equality with the
+  configured `RUNTIME_HARNESS_BASE` / chart
+  `control-plane.factory.runtimeHarnessBase` (repository and digest); the
+  loader does not read the manifest `mirrors` list. The platform builder
+  workflow (`runtime-build-context`/`build.sh`) accepts the manifest
+  `repository` or a repository listed under `mirrors` at the exact manifest
+  digest when dispatching a build. A mirror becomes the configured base only
+  when the operator sets `RUNTIME_HARNESS_BASE` to it and updates recipe and
+  pin `base` values to that same reference; a tag, placeholder or other digest
+  is rejected.
 - Compatibility aliases: `control-plane.factory.allowedImageRegistries` equals
   `runtimeRegistries.allowedHosts`, and `runtimeBuilder.registry`/`imagePrefix`
   equal `runtimeRegistries.defaultRegistry`/`defaultImagePrefix`. Set one form
@@ -798,9 +804,10 @@ Air-gap/mirror checklist:
    the published harness base and any external/prebuilt runtime images, and
    the bundled add-on images if you deliberately enable an add-on) into your
    registry. A mirrored harness base repository must serve the exact manifest
-   digest; set the platform manifest `repository` (or `mirrors`) and
-   `RUNTIME_HARNESS_BASE` / `control-plane.factory.runtimeHarnessBase` to the
-   mirrored reference, and update recipe and pin `base` values to the same
+   digest. To make it the configured base, set `RUNTIME_HARNESS_BASE` /
+   `control-plane.factory.runtimeHarnessBase` to the mirror reference, set the
+   platform manifest `repository` or list the mirror under `mirrors` for the
+   platform builder, and update recipe and pin `base` values to the same
    reference in reviewed pull requests.
 2. Set `images.registry`, optional `images.prefix`, `images.pullSecrets`,
    `sandbox.initImage`, and `control-plane.runtimeRegistries` (`allowedHosts`,

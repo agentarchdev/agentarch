@@ -218,8 +218,9 @@ Upgrading an existing install or runtime image from the old name? The
 **Runtime recipes, platform-hosted builds and external/prebuilt images**
 
 - A configuration repository can declare a strict `runtimes/<name>.yaml` recipe
-  on top of the published generic harness base pinned in
-  `runtimes/harness-base.yaml` (or a declared mirror serving the same digest).
+  on top of the deployment's configured harness base (the published generic
+  base in `runtimes/harness-base.yaml` or a same-digest mirror configured as
+  `RUNTIME_HARNESS_BASE`).
   A recipe alone is not selectable: activation requires a matching
   digest-pinned `runtimes/pins/<name>.yaml` merged as a reviewed pull request.
   See [docs/runtimes.md](docs/runtimes.md).

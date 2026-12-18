@@ -74,6 +74,13 @@ type customScenario struct {
 	initialBranch string
 }
 
+func (s *customScenario) allowedRegistry() string {
+	if s.prebuilt {
+		return prebuiltAllowedRegistry(s.registryHost)
+	}
+	return s.registryHost
+}
+
 func runCustomRuntime(ctx context.Context, opts runConfig, root string) error {
 	if opts.image != "" {
 		return errors.New("--image cannot be combined with --custom-runtime: the custom runtime image is built from the acceptance recipe")
@@ -396,7 +403,7 @@ func (s *customScenario) materializeAndLoadConfig(ctx context.Context) error {
 	}
 	tree, err := factory.Load(configDir, factory.LoadOptions{
 		HarnessBase:       s.manifest.Reference(),
-		AllowedRegistries: []string{s.registryHost},
+		AllowedRegistries: []string{s.allowedRegistry()},
 	})
 	if err != nil {
 		return fmt.Errorf("load custom runtime config repository: %w", err)

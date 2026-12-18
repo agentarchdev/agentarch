@@ -27,13 +27,22 @@ import (
 )
 
 const (
-	prebuiltRuntimeImagePrefix = "team/runtimes/" + customRuntimeName
+	prebuiltRegistryPath       = "team"
+	prebuiltRuntimeImagePrefix = prebuiltRegistryPath + "/runtimes/" + customRuntimeName
 	prebuiltDisabledMessage    = "runtime builder is not enabled in this deployment"
 	prebuiltPinCommit          = "0000000000000000000000000000000000000000"
 	prebuiltPinTime            = "2026-12-17T00:00:00Z"
 	prebuiltUserToken          = "prebuilt-user-token"
 	prebuiltInternalToken      = "prebuilt-internal-token"
 )
+
+func prebuiltAllowedRegistry(registryHost string) string {
+	return registryHost + "/" + prebuiltRegistryPath
+}
+
+func prebuiltDisallowedRegistry(registryHost string) string {
+	return registryHost + "/" + prebuiltRegistryPath + "-other"
+}
 
 // runPrebuiltRuntime proves the external/prebuilt runtime workflow without any
 // live credential: factoryctl renders the build context and pin, a local
@@ -140,18 +149,20 @@ func runPrebuiltRuntime(ctx context.Context, opts runConfig, root string) error 
 		return err
 	}
 
-	if err := scenario.buildPrebuiltRuntimeImage(ctx, root, factoryctlBin, configRepo); err != nil {
-		defer scenario.cleanupRegistry()
-		return err
-	}
 	defer scenario.cleanupRegistry()
 	defer scenario.cleanupPrebuiltImages()
+	if err := scenario.buildPrebuiltRuntimeImage(ctx, root, factoryctlBin, configRepo); err != nil {
+		return err
+	}
 	fmt.Printf("second-repo prebuilt-runtime: built external image %s (%s) with pin %s\n",
 		scenario.imageRef, scenario.imageID, customPinPath)
 	if err := scenario.assertImageContract(ctx); err != nil {
 		return err
 	}
 	if err := scenario.materializeAndLoadConfig(ctx); err != nil {
+		return err
+	}
+	if err := scenario.assertAllowListRejectsNonMatchingPath(); err != nil {
 		return err
 	}
 	if err := verifyDisabledRuntimeBuilderConfig(scenario.registryHost, scenario.manifest.Reference()); err != nil {
@@ -354,7 +365,7 @@ func (s *customScenario) buildPrebuiltRuntimeImage(ctx context.Context, root, fa
 		"--built-at", prebuiltPinTime,
 		"--signature", "unsigned",
 		"--harness-base", s.manifest.Reference(),
-		"--allowed-registries", s.registryHost,
+		"--allowed-registries", s.allowedRegistry(),
 	}
 	if out, err := runFactoryctl(ctx, root, factoryctlBin, pinArgs...); err != nil {
 		return err
@@ -374,11 +385,41 @@ func (s *customScenario) buildPrebuiltRuntimeImage(ctx context.Context, root, fa
 	if strings.Contains(pinText, "build_id:") {
 		return fmt.Errorf("external pin unexpectedly contains a platform build_id:\n%s", pinText)
 	}
-	if _, err := runFactoryctl(ctx, root, factoryctlBin, append(pinArgs, "--check")...); err != nil {
+	if _, err := runFactoryctl(ctx, root, factoryctlBin, append(append([]string(nil), pinArgs...), "--check")...); err != nil {
 		return fmt.Errorf("factoryctl runtime-pin --check failed on the freshly generated pin: %w", err)
 	}
-	fmt.Printf("second-repo prebuilt-runtime: ok: factoryctl runtime-context rendered the build context and runtime-pin wrote a checked external pin (%s)\n",
-		s.registryHost)
+	disallowedArgs := append([]string(nil), pinArgs...)
+	for i := range disallowedArgs {
+		if disallowedArgs[i] == "--allowed-registries" {
+			disallowedArgs[i+1] = prebuiltDisallowedRegistry(s.registryHost)
+			break
+		}
+	}
+	if _, err := runFactoryctl(ctx, root, factoryctlBin, append(disallowedArgs, "--check")...); err == nil {
+		return fmt.Errorf("factoryctl runtime-pin accepted image %s with non-matching path allow-list %s", s.imageRef, prebuiltDisallowedRegistry(s.registryHost))
+	} else if !strings.Contains(err.Error(), "not allowed; allowed: "+prebuiltDisallowedRegistry(s.registryHost)) {
+		return fmt.Errorf("factoryctl runtime-pin rejected non-matching path allow-list for the wrong reason: %w", err)
+	}
+	fmt.Printf("second-repo prebuilt-runtime: ok: factoryctl runtime-context rendered the build context and runtime-pin wrote a checked external pin using host/path allow-list %s and rejected non-matching path %s\n",
+		s.allowedRegistry(), prebuiltDisallowedRegistry(s.registryHost))
+	return nil
+}
+
+func (s *customScenario) assertAllowListRejectsNonMatchingPath() error {
+	configDir := filepath.Join(s.workDir, "config-repo")
+	disallowed := prebuiltDisallowedRegistry(s.registryHost)
+	_, err := factory.Load(configDir, factory.LoadOptions{
+		HarnessBase:       s.manifest.Reference(),
+		AllowedRegistries: []string{disallowed},
+	})
+	if err == nil {
+		return fmt.Errorf("config loader accepted %s with non-matching path allow-list %s", s.imageRef, disallowed)
+	}
+	if !strings.Contains(err.Error(), "not allowed; allowed: "+disallowed) {
+		return fmt.Errorf("config loader rejected non-matching path allow-list for the wrong reason: %w", err)
+	}
+	fmt.Printf("second-repo prebuilt-runtime: ok: config loader accepted host/path allow-list %s and rejected non-matching path %s\n",
+		s.allowedRegistry(), disallowed)
 	return nil
 }
 
@@ -435,11 +476,14 @@ func runtimeBuilderConfigWithEnv(overrides map[string]string) (runtimebuild.Conf
 }
 
 func verifyDisabledRuntimeBuilderConfig(registryHost, baseRef string) error {
+	allowedRegistry := prebuiltAllowedRegistry(registryHost)
+	imageRepository := registryHost + "/" + prebuiltRuntimeImagePrefix
+	disallowedRegistry := prebuiltDisallowedRegistry(registryHost)
 	cfg, err := runtimeBuilderConfigWithEnv(map[string]string{
 		"RUNTIME_BUILDER_ENABLED":  "false",
 		"RUNTIME_BUILD_PROVIDER":   runtimebuild.ProviderNone,
 		"RUNTIME_HARNESS_BASE":     baseRef,
-		"ALLOWED_IMAGE_REGISTRIES": registryHost,
+		"ALLOWED_IMAGE_REGISTRIES": allowedRegistry,
 	})
 	if err != nil {
 		return fmt.Errorf("parse disabled runtime builder configuration: %w", err)
@@ -450,11 +494,18 @@ func verifyDisabledRuntimeBuilderConfig(registryHost, baseRef string) error {
 	if cfg.HarnessBase != baseRef {
 		return fmt.Errorf("runtime builder harness base = %q, want %q", cfg.HarnessBase, baseRef)
 	}
-	if len(cfg.AllowedRegistries) != 1 || cfg.AllowedRegistries[0] != registryHost {
-		return fmt.Errorf("runtime builder allowed registries = %v, want [%s]", cfg.AllowedRegistries, registryHost)
+	if len(cfg.AllowedRegistries) != 1 || cfg.AllowedRegistries[0] != allowedRegistry {
+		return fmt.Errorf("runtime builder allowed registries = %v, want [%s]", cfg.AllowedRegistries, allowedRegistry)
 	}
-	fmt.Printf("second-repo prebuilt-runtime: ok: RUNTIME_BUILDER_ENABLED=false RUNTIME_BUILD_PROVIDER=none effective disabled with harness base %s and registry %s\n",
-		baseRef, registryHost)
+	if !cfg.ImageRegistryAllowed(imageRepository) {
+		return fmt.Errorf("runtime builder rejected allowed image repository %s under %s", imageRepository, allowedRegistry)
+	}
+	disallowedImage := disallowedRegistry + "/runtimes/" + customRuntimeName
+	if cfg.ImageRegistryAllowed(disallowedImage) {
+		return fmt.Errorf("runtime builder accepted non-matching repository %s under %s", disallowedImage, allowedRegistry)
+	}
+	fmt.Printf("second-repo prebuilt-runtime: ok: RUNTIME_BUILDER_ENABLED=false RUNTIME_BUILD_PROVIDER=none effective disabled with harness base %s and host/path registry allow-list %s (non-matching path rejected)\n",
+		baseRef, allowedRegistry)
 	return nil
 }
 
@@ -633,11 +684,12 @@ func (b *prebuiltInertBuilder) CancelRun(context.Context, int64) error {
 
 func assertDisabledRuntimeBuildAPI(ctx context.Context, registryHost, baseRef, recipeDigest string) error {
 	baseImage, baseDigest := splitBaseRef(baseRef)
+	allowedRegistry := prebuiltAllowedRegistry(registryHost)
 	disabledCfg, err := runtimeBuilderConfigWithEnv(map[string]string{
 		"RUNTIME_BUILDER_ENABLED":  "false",
 		"RUNTIME_BUILD_PROVIDER":   runtimebuild.ProviderNone,
 		"RUNTIME_HARNESS_BASE":     baseRef,
-		"ALLOWED_IMAGE_REGISTRIES": registryHost,
+		"ALLOWED_IMAGE_REGISTRIES": allowedRegistry,
 	})
 	if err != nil {
 		return fmt.Errorf("parse disabled runtime builder env: %w", err)
@@ -646,7 +698,7 @@ func assertDisabledRuntimeBuildAPI(ctx context.Context, registryHost, baseRef, r
 		Enabled:           true,
 		Provider:          runtimebuild.ProviderNone,
 		HarnessBase:       baseRef,
-		AllowedRegistries: []string{registryHost},
+		AllowedRegistries: []string{allowedRegistry},
 	}).Normalize()
 	for _, tc := range []struct {
 		name string

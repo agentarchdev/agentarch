@@ -2,8 +2,13 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/runtimebuild"
 )
 
 func TestAssertRuntimePullSecretManifest(t *testing.T) {
@@ -103,5 +108,47 @@ func TestMaterializePrebuiltConfig(t *testing.T) {
 	dir := t.TempDir()
 	if err := materializePrebuiltConfig(dir, fixture, recipe); err != nil {
 		t.Fatalf("materializePrebuiltConfig: %v", err)
+	}
+	gotRecipe, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(customRecipePath)))
+	if err != nil {
+		t.Fatalf("read materialized recipe: %v", err)
+	}
+	if string(gotRecipe) != string(recipe) {
+		t.Fatalf("materialized recipe = %q, want %q", gotRecipe, recipe)
+	}
+	for _, rel := range []string{"catalog.yaml", "ws/factory.yaml", "ws-gatefail/factory.yaml", "ws-verifyfail/factory.yaml"} {
+		info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("materialized workspace file %s: %v", rel, err)
+		}
+		if info.IsDir() {
+			t.Fatalf("materialized workspace path %s is a directory", rel)
+		}
+	}
+}
+
+func TestPrebuiltAllowListPrefix(t *testing.T) {
+	const host = "localhost:5000"
+	allowed := prebuiltAllowedRegistry(host)
+	disallowed := prebuiltDisallowedRegistry(host)
+	image := host + "/" + prebuiltRuntimeImagePrefix
+	reference := image + "@sha256:" + strings.Repeat("a", 64)
+	if !factory.RepositoryAllowed(image, []string{allowed}) {
+		t.Fatalf("factory.RepositoryAllowed rejected %s under %s", image, allowed)
+	}
+	if factory.RepositoryAllowed(image, []string{disallowed}) {
+		t.Fatalf("factory.RepositoryAllowed accepted %s under non-matching %s", image, disallowed)
+	}
+	if errs := factory.ValidatePinImage("runtimes/pins/node-workbench.yaml", reference, []string{allowed}); len(errs) > 0 {
+		t.Fatalf("factory.ValidatePinImage rejected %s under %s: %v", reference, allowed, errs)
+	}
+	if errs := factory.ValidatePinImage("runtimes/pins/node-workbench.yaml", reference, []string{disallowed}); len(errs) == 0 {
+		t.Fatalf("factory.ValidatePinImage accepted %s under non-matching %s", reference, disallowed)
+	}
+	if !runtimebuild.RegistryAllowed(host, image, []string{allowed}) {
+		t.Fatalf("runtimebuild.RegistryAllowed rejected %s under %s", image, allowed)
+	}
+	if runtimebuild.RegistryAllowed(host, image, []string{disallowed}) {
+		t.Fatalf("runtimebuild.RegistryAllowed accepted %s under non-matching %s", image, disallowed)
 	}
 }

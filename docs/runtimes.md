@@ -18,9 +18,14 @@ is in [Team-owned agent configuration](team-config.md).
 The generic base is defined in `runtimes/harness-base/Dockerfile` and published
 by `.github/workflows/harness-base-image.yml` as
 `ghcr.io/agentarchdev/agentarch/harness-base`. A recipe must build from the
-platform's configured harness base reference at its exact digest (or a
-declared mirror repository serving that same digest); it cannot name any other
-base image.
+platform's configured harness base reference at its exact digest; it cannot
+name any other base image. The loader, recipe, and pin checks require exact
+repository-and-digest equality with the configured `RUNTIME_HARNESS_BASE`; they
+do not read the manifest `mirrors` list. The platform builder workflow
+(`runtime-build-context`/`build.sh`) checks that a dispatched `base_image` is
+the manifest `repository` or a listed mirror at the exact manifest digest. A
+mirror becomes the configured base only when the operator sets
+`RUNTIME_HARNESS_BASE` to it.
 
 What it carries:
 
@@ -64,25 +69,28 @@ published_commit: 378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6
 ```
 
 The validator compares a recipe's `base` field against the configured
-`repository@digest`. Version `0.1.0` was published from main `378f119` by
-`harness-base-image.yml` run `50145497681` (multi-arch index with provenance
-and an SBOM); `runtimes/recipes/go-helm.yaml` carries the same digest. Set
+`RUNTIME_HARNESS_BASE` reference exactly (repository and digest). Version
+`0.1.0` was published from main `378f119` by `harness-base-image.yml` run
+`50145497681` (multi-arch index with provenance and an SBOM);
+`runtimes/recipes/go-helm.yaml` carries the same digest. Set
 `RUNTIME_HARNESS_BASE` (chart key `control-plane.factory.runtimeHarnessBase`,
 or its alias `control-plane.runtimeBuilder.harnessBase`) to the same reference
 when running runtime recipes. The builder and factory validation share this
 single configuration value, so they cannot drift.
 
 A platform repository holding its base in an internal registry sets
-`repository` to that internal path (and may list upstream or other equivalent
-paths under `mirrors`); `repository` is the reference `RUNTIME_HARNESS_BASE`
-and the builder's default base. To switch to a mirrored repository, change
-`repository` (and the manifest `mirrors` list as needed), update the platform's
-`RUNTIME_HARNESS_BASE`, and merge reviewed recipe and pin updates that carry
-the new repository at the exact same digest. A re-tag or a proxy that serves
-different bytes at the digest is rejected; the loader never falls back from a
-digest to a tag. Until the recipe and pin updates merge and a new snapshot
-publishes, recipes on the old repository are not selectable. The base-update
-sweep tracks the digest only.
+`repository` to that internal path and may list upstream or other equivalent
+paths under `mirrors`. The manifest `repository` names the canonical base
+repository, while `mirrors` is the platform builder's list of equivalent
+repositories accepted as `base_image` at the manifest digest; the loader does
+not read `mirrors`. To make a mirror the configured base, set
+`RUNTIME_HARNESS_BASE` to the mirror reference, update `repository` (or list
+the mirror under `mirrors` for the platform builder), and merge reviewed
+recipe and pin updates that carry the same repository at the exact same
+digest. A re-tag or a proxy that serves different bytes at the digest is
+rejected; the loader never falls back from a digest to a tag. Until the
+recipe and pin updates merge and a new snapshot publishes, recipes on the old
+repository are not selectable. The base-update sweep tracks the digest only.
 
 **Never set `RUNTIME_HARNESS_BASE`, `--harness-base`, or the chart's
 `runtimeHarnessBase` to an all-zero/all-`f` placeholder digest.** The loader
@@ -157,7 +165,7 @@ platforms:                         # optional; default amd64 + arm64
 | Field | Rules |
 | --- | --- |
 | `name` | Required; lowercase letters, digits, dot, underscore or dash; must equal the file stem. |
-| `base` | Required; digest-pinned reference to the platform harness base repository (or a repository listed under `mirrors` in `runtimes/harness-base.yaml`), and its digest must equal the current `RUNTIME_HARNESS_BASE` / `runtimes/harness-base.yaml` digest. A tag, an unlisted repository, another digest, an all-zero/all-`f` placeholder in a live load, or an unconfigured platform base is rejected. |
+| `base` | Required; digest-pinned reference that must equal the configured `RUNTIME_HARNESS_BASE` exactly (repository and digest). The loader does not read `runtimes/harness-base.yaml` `mirrors`; the platform builder workflow accepts the manifest `repository` or a listed mirror at the manifest digest when dispatching a build. A tag, a different repository or digest, an all-zero/all-`f` placeholder in a live load, or an unconfigured platform base is rejected. |
 | `setup` | Ordered command list; at most 64 entries, each at most 4,096 bytes and non-blank. Commands run during the image build; they are not run per pod. |
 | `env` | Map of at most 64 entries; names match `[A-Za-z_][A-Za-z0-9_]*`, at most 128 bytes; values at most 4,096 bytes. Injected into the run pod. Names reserved by the adapter (`AGENTARCH_*`, `OPENAI_*`, `GIT_TOKEN`, `HOME`, proxy variables) are rejected. |
 | `defaults.gate_commands` | Optional coding gate commands; each list entry follows the same non-blank, 4,096-byte, 32-entry bounds as workspace `checks:`. |
@@ -420,10 +428,12 @@ the same command. The reusable `factory-validate.yml` workflow accepts a
 mirrored harness base, set `--harness-base` / `runtime-harness-base` to the
 mirror repository at the manifest digest; recipe and pin bytes still use that
 exact repository and digest, and the deployment's `RUNTIME_HARNESS_BASE` must
-match it. The platform builder's context step accepts the manifest `repository`
-or a repository listed under `mirrors` at the same digest. The generated
-scaffold workflow inputs and `factoryctl init --harness-base` accept the same
-mirror reference.
+match it. `factoryctl` validation checks exact equality with the supplied or
+configured base and does not read the manifest `mirrors` list; the platform
+builder's context step separately accepts the manifest `repository` or a
+repository listed under `mirrors` at the same digest. The generated scaffold
+workflow inputs and `factoryctl init --harness-base` accept the same mirror
+reference.
 
 ## Local custom-runtime acceptance proof
 
@@ -482,11 +492,12 @@ is the credential-free local proof for the external/prebuilt path:
   locally, pushes to an ephemeral local `registry:2` under
   `localhost:<port>/team/runtimes/node-workbench`, resolves the digest, and
   generates and drift-checks the external pin (`builder: external`, no
-  `build_id`) with `factoryctl runtime-pin` using
-  `ALLOWED_IMAGE_REGISTRIES=localhost:<port>`;
+  `build_id`) with `factoryctl runtime-pin` using the host/path allow-list
+  entry `localhost:<port>/team`, rejecting a non-matching path prefix;
 - loads the config tree with `factory.Load` using the published harness base
-  and that local registry, proving the runtime is selectable with the builder
-  disabled (`RUNTIME_BUILDER_ENABLED=false`, `RUNTIME_BUILD_PROVIDER=none`);
+  and that host/path registry allow-list entry, proving the runtime is
+  selectable with the builder disabled (`RUNTIME_BUILDER_ENABLED=false`,
+  `RUNTIME_BUILD_PROVIDER=none`) and that a non-matching path is rejected;
 - renders the production-example chart with staged
   `control-plane.runtimeRegistries.pullSecrets` and legacy
   `images.pullSecrets`, and asserts the merged/deduplicated
@@ -530,10 +541,13 @@ external workflow is:
      --out build-context
    ```
 
-   Use the platform's configured harness base (or a repository listed under
-   `mirrors` in its `runtimes/harness-base.yaml` at the same digest). The
-   generated `Dockerfile` builds `FROM <base>@sha256:<digest>` and runs
-   `setup.sh` with the same generator and bounds as the platform builder.
+   Use the deployment's configured `RUNTIME_HARNESS_BASE` exactly; the
+   platform builder context step additionally accepts the manifest
+   `repository` or a listed mirror at the manifest digest, and
+   `factoryctl runtime-context` requires the recipe `base` to equal the
+   `--harness-base` you pass. The generated `Dockerfile` builds
+   `FROM <base>@sha256:<digest>` and runs `setup.sh` with the same generator
+   and bounds as the platform builder.
 2. Build the image with company CI, push it by digest only to a registry
    allowed by the platform's `ALLOWED_IMAGE_REGISTRIES` (chart
    `control-plane.runtimeRegistries.allowedHosts` or legacy

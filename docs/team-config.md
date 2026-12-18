@@ -580,12 +580,17 @@ The first built-in recipe is `runtimes/recipes/go-helm.yaml` (scaffolded with
 is the published harness-base `0.1.0` digest pinned in
 `runtimes/harness-base.yaml`. Use that published reference for a live
 `RUNTIME_HARNESS_BASE`; all-zero/all-`f` placeholder digests are rejected for
-live configuration. For an internal mirror, set the platform manifest
-`repository` (or list the mirror under `mirrors`) and configure
-`RUNTIME_HARNESS_BASE` / chart `control-plane.factory.runtimeHarnessBase` to
-the mirror repository at that exact digest; recipe and pin `base` values must
-use the same mirror reference. A mirror that serves different bytes at the
-digest fails closed.
+live configuration. The loader, recipe, and pin checks require exact equality
+with the configured `RUNTIME_HARNESS_BASE` and do not read the manifest
+`mirrors` list. For an internal mirror, set `RUNTIME_HARNESS_BASE` / chart
+`control-plane.factory.runtimeHarnessBase` to the mirror repository at that
+exact digest, set the manifest `repository` (or list the mirror under
+`mirrors` for the platform builder workflow), and update recipe and pin `base`
+values to the same mirror reference. The platform builder workflow
+(`runtime-build-context`/`build.sh`) accepts the manifest `repository` or a
+listed mirror at the manifest digest; a mirror becomes the configured base
+only when the operator sets `RUNTIME_HARNESS_BASE` to it. A mirror that
+serves different bytes at the digest fails closed.
 
 ### Runtime image and compute (`runtime.yaml`)
 
@@ -1050,8 +1055,8 @@ uses, so review and publish agree.
 | `--policy-max-timeout-seconds` | Ceiling on a workspace's `policy.timeout.max_seconds`. An integer. | `POLICY_MAX_TIMEOUT_SECONDS` in the image (unset), then the loader default, 86400. |
 | `--policy-max-budget-usd` | Ceiling on a workspace's `policy.budget_usd.max`. A number. | `POLICY_MAX_BUDGET_USD` in the image (unset), then the loader default, 50. |
 | `--allowed-registries` | Comma-separated registries a `runtime.yaml` image or runtime pin image may come from. `docker.io` is the registry for a reference with no host. | `ALLOWED_IMAGE_REGISTRIES` in the image (unset), an empty list: no team or pinned image is allowed. |
-| `--harness-base` | Current platform harness base reference `<repository>@sha256:<64 hex>` that every `runtimes/<name>.yaml` recipe must build from. The repository may be the manifest `repository` or a repository listed under `mirrors` at the same digest. An all-zero/all-`f` placeholder digest is rejected. | `RUNTIME_HARNESS_BASE` in the process; if unset, a tree with recipes fails closed. |
-| `--harness-base-manifest` | Path to the platform's `runtimes/harness-base.yaml`, used when `--harness-base` and `RUNTIME_HARNESS_BASE` are empty. The manifest's `repository` is the configured base by default; mirrored repository entries are validated as digest-less equivalent repositories and can be passed explicitly as `--harness-base` with the manifest digest. With `validate-recipe` this also accepts a pre-publication placeholder digest; live configured bases never do. | No manifest: the base comes from the flag or environment. |
+| `--harness-base` | Current platform harness base reference `<repository>@sha256:<64 hex>` that every `runtimes/<name>.yaml` recipe and pin must match exactly (repository and digest). The loader does not read the manifest `mirrors` list; the platform builder workflow accepts the manifest `repository` or a listed mirror at the manifest digest when dispatching a build. An all-zero/all-`f` placeholder digest is rejected. | `RUNTIME_HARNESS_BASE` in the process; if unset, a tree with recipes fails closed. |
+| `--harness-base-manifest` | Path to the platform's `runtimes/harness-base.yaml`, used when `--harness-base` and `RUNTIME_HARNESS_BASE` are empty. The manifest's `repository` becomes the configured base; `mirrors` entries are validated as digest-less equivalent repositories for platform-builder checks and are not consulted by loader equality checks. With `validate-recipe` this also accepts a pre-publication placeholder digest; live configured bases never do. | No manifest: the base comes from the flag or environment. |
 | `--mcp-hosts` | Comma-separated MCP endpoint hosts an `mcp.yaml` may name. | `MCP_ALLOWED_HOSTS` in the image (unset), an empty list: no host is allowed. |
 
 The two allow-lists fail closed: an empty list refuses the definition rather

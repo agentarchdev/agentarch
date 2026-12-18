@@ -354,8 +354,9 @@ Set at least:
   to build and pin images. For the platform-hosted builder set
   `control-plane.runtimeBuilder.enabled: true`, `provider: github`, a live
   `control-plane.factory.runtimeHarnessBase` (or
-  `control-plane.runtimeBuilder.harnessBase`) equal to the published digest in
-  `runtimes/harness-base.yaml` (or a declared mirror at that digest),
+  `control-plane.runtimeBuilder.harnessBase`) equal to the selected harness
+  base reference at the published digest (a same-digest mirror only when it is
+  configured as `RUNTIME_HARNESS_BASE` and accepted by the platform builder),
   `allowedPrincipals` set to the operators allowed to request builds, the
   builder registry present in the allow-list, and `appSecret:
   agentarch-builder`. Keep a workflow worker enabled (`worker.enabled` or

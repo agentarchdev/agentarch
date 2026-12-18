@@ -370,7 +370,7 @@ func replacements(opts Options) []string {
 	}
 	if opts.Runtime != "" {
 		items = append(items, fmt.Sprintf(
-			"runtime recipe: edit runtimes/%s.yaml setup commands, defaults and egress_hosts for your toolchain; base %s must equal the platform's configured harness base digest (the manifest repository or a declared mirror at that digest)",
+			"runtime recipe: edit runtimes/%s.yaml setup commands, defaults and egress_hosts for your toolchain; base %s must equal the platform's configured harness base reference exactly (the platform builder accepts the manifest repository or a listed mirror at the manifest digest)",
 			opts.Runtime, opts.HarnessBase))
 		if opts.RuntimeImage != "" {
 			items = append(items, fmt.Sprintf(

@@ -180,9 +180,16 @@ toolchain into setup, env and default gate/verify commands.
 The base image is published as `0.1.0`
 (`ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25`)
 and pinned in `runtimes/harness-base.yaml` and the first recipe. A deployment
-can mirror the base repository (listed under `mirrors` in the manifest or set
-as the manifest `repository`) and must configure `RUNTIME_HARNESS_BASE`, recipe
-and pin to the same repository at that exact digest. The runtime builder is
+can use a mirror as its base by configuring `RUNTIME_HARNESS_BASE`, manifest
+`repository` (or listing the mirror under `mirrors` for the platform builder),
+recipe, and pin to the same mirror reference at the exact digest. The loader,
+recipe, and pin checks require exact equality with configured
+`RUNTIME_HARNESS_BASE` and do not read the manifest `mirrors` list; the
+platform builder workflow (`runtime-build-context`/`build.sh`) accepts the
+manifest `repository` or a listed mirror at the manifest digest. A mirror
+becomes the configured base only when the operator sets `RUNTIME_HARNESS_BASE`
+to it, following the same-digest migration steps in
+[runtimes.md](runtimes.md). The runtime builder is
 optional (`provider=github`); the default `provider=none` supports external or
 prebuilt images rendered with `factoryctl runtime-context` and pinned with
 `factoryctl runtime-pin`. No runtime image has been built and pinned from the
@@ -190,9 +197,10 @@ Go/Helm recipe in a live deployment yet, so the catalogue bundles and their
 pinned `0.6.0` images above remain what current runs use. Never configure an
 all-zero/all-`f` placeholder as a live `RUNTIME_HARNESS_BASE`,
 `--harness-base` or chart `runtimeHarnessBase`; the loader rejects it. The
-recipe schema, base-digest and mirror enforcement, external and platform pin
-activation, registry/pull-secret configuration, snapshots and local validation
-are documented in [Runtime recipes and the platform harness base](runtimes.md).
+recipe schema, exact base-reference matching and platform-builder mirror
+checks, external and platform pin activation, registry/pull-secret
+configuration, snapshots and local validation are documented in
+[Runtime recipes and the platform harness base](runtimes.md).
 
 ## The GitHub App
 
