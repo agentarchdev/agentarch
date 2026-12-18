@@ -158,14 +158,19 @@ values pins, the harness-base pin and recipes, and the documented pins. Each
 publish workflow (`publish-chart.yml`, `control-plane-image.yml`,
 `publish-factoryctl.yml`, `egress-proxy-image.yml`, `harness-base-image.yml`)
 runs the generator after pushing its artifact and uploads the updated
-`release-manifest-<component>-<version>` artifact. At release time, copy the
-artifact's `release-manifest.json` over `deploy/release-manifest.json`, update
-the values and docs pins it reports as drifted, run `make
-release-manifest-check`, and commit. Component versions and digests are
-independent; updating one entry leaves the others unchanged. `make
-release-manifest-test` covers stale manifests, bad digests, missing doc pins
-and independent version bumps. The manifest records currently published
-artifacts; a release does not publish anything from this check.
+`release-manifest-<component>-<version>` artifact. In `publish-chart.yml`, the
+chart version staged in `deploy/release-manifest.json` before packaging is
+temporary in that workflow checkout only: the publish run does not commit to or
+otherwise update the repository. The manual release follow-up is required:
+copy the uploaded `release-manifest-chart-<version>` artifact's
+`release-manifest.json` over `deploy/release-manifest.json`, update the values
+and documented pins it reports as drifted (including the chart digest/version
+in this README and `docs/upgrade.md`), confirm `make release-manifest-check`
+passes on `main`, and commit. Component versions and digests are independent;
+updating one entry leaves the others unchanged. `make release-manifest-test`
+covers stale manifests, bad digests, missing doc pins and independent version
+bumps. The manifest records currently published artifacts; a release does not
+publish anything from this check.
 
 ## Secret contract
 
@@ -708,13 +713,15 @@ namespace `control-plane`, in-cluster control-plane disabled by default
 (`agentarch-postgresql` for the control plane and local LiteLLM;
 `temporal-postgresql` with its own role and Secret for Temporal), upstream
 LiteLLM 1.114.1 in monolith mode (`Deployment`/`Service` `litellm` on port
-4000), Temporal, Tempo, Collector, agentgateway, and two strict egress
-NetworkPolicies. `Makefile` targets `make egress-policy` and
-`scripts/check_egress_policy.py` assert the run policy/proxy shape from that
-profile. Do not use the local profile for real data or shared environments;
-its credentials are committed development values. Local Postgres, the
-migrated LiteLLM monolith and the two-pass Temporal install are render/lint
-verified in this repository; they are not installed by the cluster-free suite.
+4000) with ordered `wait-for-postgres` and `run-migrations` proxy init
+containers instead of a separate migrations Job, Temporal, Tempo, Collector,
+agentgateway, and two strict egress NetworkPolicies. `Makefile` targets
+`make egress-policy` and `scripts/check_egress_policy.py` assert the run
+policy/proxy shape from that profile. Do not use the local profile for real
+data or shared environments; its credentials are committed development values.
+Local Postgres, the migrated LiteLLM monolith with ordered migration init
+containers and the two-pass Temporal install are render/lint verified in this
+repository; they are not installed by the cluster-free suite.
 
 ## Validation
 
@@ -738,8 +745,8 @@ production install input. The render matrix covers production external mode,
 custom release/namespace, CA bundle, Temporal mTLS, Collector external exporter
 scrubbing, registry/pull secrets, external proxy, migration hook modes, worker
 split, ConfigMap checksum rollout for API/worker/factory-sync with
-`control-plane.podAnnotations` merge, local PostgreSQL decoupling and local
-LiteLLM monolith, Ingress/TLS, helm test templates, the optional tunnel off/on (digest,
+`control-plane.podAnnotations` merge, local PostgreSQL decoupling, ordered local
+LiteLLM migration init containers and local LiteLLM monolith, Ingress/TLS, helm test templates, the optional tunnel off/on (digest,
 secretRef, security context, probes, no chart-created Secret, no secret in
 NOTES, fail-fast missing Secret/key/digest), the runtime builder disabled
 default and enabled ConfigMap/Secret separation with fail-fast harness-base,

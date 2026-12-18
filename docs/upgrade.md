@@ -75,6 +75,54 @@ deployment that sets the old names must be updated too. See
   queue with its old workers, or run the new queue after the in-flight runs
   drain. The workflow type itself did not contain the product name.
 
+## Local cluster upgrade reset after chart hardening
+
+The local development profile changed its bundled Postgres from the retired
+Bitnami subchart to the dev-only `localPostgres` StatefulSet, and moved local
+LiteLLM to the upstream monolith chart. Both old and new platform Postgres
+workloads use the StatefulSet name `agentarch-postgresql`, but their selectors
+and PGDATA layouts are incompatible. A pre-hardening local cluster therefore
+cannot upgrade in place: Helm fails on the immutable StatefulSet selector, and
+legacy objects such as the `litellm-dbcredentials` Secret or a Bitnami-owned
+`data-agentarch-postgresql-0` PVC can remain (the current StatefulSet also uses
+that PVC name, so ownership matters). This is accepted because the local profile
+is dev-only and production uses an external PostgreSQL.
+
+`make telemetry-install` runs a read-only preflight check
+(`scripts/dev/preflight-local-upgrade.sh`) that detects the old StatefulSet
+selector/layout, a legacy Secret or a PVC not owned by the current StatefulSet /
+still carrying Bitnami labels, and fails before changing Secrets or the
+release. It prints copy-pasteable reset commands and never deletes data.
+To reset only the local dev cluster (this destroys its local dev Postgres data;
+production is unaffected), run:
+
+```sh
+helm uninstall agentarch -n control-plane 2>/dev/null || true
+kubectl -n control-plane delete statefulset agentarch-postgresql --ignore-not-found
+kubectl -n control-plane delete service agentarch-postgresql agentarch-postgresql-hl --ignore-not-found
+kubectl -n control-plane delete pvc data-agentarch-postgresql-0 --ignore-not-found
+kubectl -n control-plane delete secret litellm-dbcredentials --ignore-not-found
+make telemetry-install
+```
+
+Fresh local clusters and clusters already running the current localPostgres
+StatefulSet pass the preflight, including the StatefulSet's own
+`data-agentarch-postgresql-0` PVC. The preflight treats the PVC as legacy only
+when no current StatefulSet owns it, the StatefulSet has the retired
+selector/layout, or the PVC's labels/ownerReferences still point to the retired
+Bitnami workload; non-NotFound kubectl errors and unparseable responses fail
+closed without suggesting a reset.
+
+On the local bundled monolith profile, LiteLLM migrations run as ordered init
+containers on the proxy pod: `wait-for-postgres` first, then `run-migrations`
+using the upstream LiteLLM image's `migrations` entrypoint, before the proxy
+starts with `DISABLE_SCHEMA_UPDATE=true`. The separate `litellm-migrations` Job
+is disabled in this profile. There is no migration Job TTL to expire and no
+separate Job/RBAC to reconcile, so fresh installs, rolling upgrades and proxy
+pod restarts all wait for Postgres and rerun the idempotent migrations before
+serving traffic instead of observing a stale completed Job or a deleted-Job
+404. Production remains external-only and unchanged.
+
 ## Moving traces from Langfuse to Tempo
 
 The platform chart no longer installs Langfuse. A run's trace now goes to
@@ -269,7 +317,12 @@ unchanged. The serving control plane never runs migrations itself.
   (`make release-manifest-check`) fails on drift between the manifest, chart
   values, harness pin and docs without network or cluster access. Each publish
   workflow uploads an updated `release-manifest-<component>-<version>`
-  artifact; refresh the checked-in manifest from it at release time. Component
+  artifact; refresh the checked-in manifest from it at release time. The chart
+  version staged during `publish-chart.yml` is temporary in that workflow
+  checkout, and the publish run does not update the repository. The manual
+  release follow-up must copy the uploaded manifest over
+  `deploy/release-manifest.json`, update the documented pins it reports, and
+  make `make release-manifest-check` pass on `main` before committing. Component
   versions update independently.
 
 ## Checking a migrated install

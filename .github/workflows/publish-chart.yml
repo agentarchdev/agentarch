@@ -60,8 +60,10 @@ jobs:
 
       - name: Stage the chart version in the release manifest
         # Chart.yaml may carry the next version before the chart digest exists.
-        # Stage that version so the render matrix's manifest check passes; the
-        # pushed digest and source run replace it after the push.
+        # Stage that version only in this workflow checkout so the render
+        # matrix's manifest check passes; the pushed digest and source run
+        # replace it after the push. This staged change is temporary and is
+        # never committed or pushed to the repository.
         run: |
           set -euo pipefail
           digest="$(python3 scripts/release-manifest.py get --manifest deploy/release-manifest.json --path chart.digest)"
@@ -142,6 +144,7 @@ jobs:
             echo '```'
             echo
             echo "Chart version: ${{ steps.version.outputs.chart_version }}."
-            echo "The release-manifest-chart artifact records this digest in deploy/release-manifest.json; copy it over and run make release-manifest-check."
+            echo "The staged chart version/manifest in this run is temporary in the workflow checkout; this publish run does not update the repository."
+            echo "Manual release follow-up: download the release-manifest-chart-${{ steps.version.outputs.version }} artifact, copy its release-manifest.json over deploy/release-manifest.json, update the documented chart pins it reports, and run make release-manifest-check on main before committing."
             echo "See deploy/README.md for values, Secret contract and installation."
           } >> "$GITHUB_STEP_SUMMARY"

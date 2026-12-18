@@ -365,26 +365,18 @@ litellm:
     connectionPool:
       enabled: false
   migrationJob:
-    # The upstream default is a pre-install hook, which would run before the
-    # local Postgres StatefulSet exists. Run the Job as a normal resource and
-    # wait for Postgres in an init container instead.
-    enabled: true
-    hooks:
-      helm:
-        enabled: false
-      argocd:
-        enabled: false
-    extraInitContainers:
-      - name: wait-for-postgres
-        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
-        imagePullPolicy: IfNotPresent
-        command:
-          - sh
-          - -c
-          - until pg_isready -h agentarch-postgresql -p 5432; do sleep 2; done
+    # The local monolith profile runs migrations as ordered proxy init
+    # containers instead of a separate normal Job or Helm hook. This avoids
+    # the normal-Job lifecycle problems (stale Complete status on upgrades,
+    # immutable pod-template patches while a completed Job is retained, and
+    # restart failures after TTL expiry) while still running before the proxy
+    # starts on every fresh install, pod rollout and pod restart.
+    enabled: false
   serviceAccounts:
     gateway:
       create: false
+      # The proxy and its migration init containers do not call the Kubernetes
+      # API, so this profile does not mount a ServiceAccount token.
       automount: false
       name: ""
     backend:
@@ -394,6 +386,63 @@ litellm:
       create: false
       name: ""
   gateway:
+    # In monolith mode these apply to the proxy pod. Init containers run in
+    # order: first wait for the platform Postgres Service to accept
+    # connections, then run the upstream LiteLLM image's idempotent
+    # `migrations` entrypoint before the proxy container starts with
+    # DISABLE_SCHEMA_UPDATE=true. No separate Job, Job TTL, or Kubernetes API
+    # RBAC is involved.
+    extraInitContainers:
+      - name: wait-for-postgres
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        imagePullPolicy: IfNotPresent
+        command:
+          - sh
+          - -c
+          - until pg_isready -h agentarch-postgresql -p 5432; do sleep 2; done
+      - name: run-migrations
+        image: '{{ include "litellm.image" . }}'
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        args:
+          - migrations
+        env:
+          - name: DATABASE_HOST
+            value: agentarch-postgresql
+          - name: DATABASE_PORT
+            value: "5432"
+          - name: DATABASE_USER
+            valueFrom:
+              secretKeyRef:
+                name: agentarch-postgresql
+                key: username
+          - name: DATABASE_USERNAME
+            valueFrom:
+              secretKeyRef:
+                name: agentarch-postgresql
+                key: username
+          - name: DATABASE_NAME
+            value: litellm
+          - name: DATABASE_SSLMODE
+            value: disable
+          - name: DATABASE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: agentarch-postgresql
+                key: password
+          - name: DISABLE_SCHEMA_UPDATE
+            value: "true"
     replicaCount: 1
     hpa:
       enabled: false
