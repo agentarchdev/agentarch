@@ -229,19 +229,23 @@ referenced with `secretKeyRef` or mounted files. The fixed names are:
   `FACTORY_WORKSPACES`, `ALLOWED_IMAGE_REGISTRIES`, `RUNTIME_HARNESS_BASE`,
   `MCP_ALLOWED_HOSTS`, `POLICY_MAX_TIMEOUT_SECONDS`, `POLICY_MAX_BUDGET_USD`,
   `GIT_REPOSITORIES`.
-- Runtime builder: `RUNTIME_BUILDER_ENABLED`,
-  `RUNTIME_BUILD_PLATFORM_REPOSITORY`, `RUNTIME_BUILD_WORKFLOW_REF`,
-  `RUNTIME_BUILD_WORKFLOW_FILE`, `RUNTIME_BUILD_REGISTRY`,
-  `RUNTIME_BUILD_IMAGE_PREFIX`, `RUNTIME_BUILD_CONFIG_REPOSITORY`,
-  `RUNTIME_BUILD_CONFIG_REPOSITORIES`, `RUNTIME_BUILD_CONCURRENCY`,
-  `RUNTIME_BUILD_TIMEOUT`, `RUNTIME_BUILD_POLL_INTERVAL`,
-  `RUNTIME_BUILD_ALLOWED_PRINCIPALS`, `RUNTIME_BUILD_APP_SECRET`. These are
-  non-secret ConfigMap values; the App credential stays in the Kubernetes
-  Secret named by `RUNTIME_BUILD_APP_SECRET`. `RUNTIME_HARNESS_BASE` is shared
-  with factory validation and comes from
-  `control-plane.factory.runtimeHarnessBase` or the
+- Runtime registry and builder: `ALLOWED_IMAGE_REGISTRIES`,
+  `RUNTIME_IMAGE_REGISTRY`, `RUNTIME_IMAGE_PREFIX` (canonical, rendered from
+  `control-plane.runtimeRegistries`), `RUNTIME_BUILDER_ENABLED`,
+  `RUNTIME_BUILD_PROVIDER`, `RUNTIME_BUILD_PLATFORM_REPOSITORY`,
+  `RUNTIME_BUILD_WORKFLOW_REF`, `RUNTIME_BUILD_WORKFLOW_FILE`,
+  `RUNTIME_BUILD_REGISTRY`, `RUNTIME_BUILD_IMAGE_PREFIX` (legacy aliases still
+  read/rendered for compatibility; canonical and legacy values must match),
+  `RUNTIME_BUILD_CONFIG_REPOSITORY`, `RUNTIME_BUILD_CONFIG_REPOSITORIES`,
+  `RUNTIME_BUILD_CONCURRENCY`, `RUNTIME_BUILD_TIMEOUT`,
+  `RUNTIME_BUILD_POLL_INTERVAL`, `RUNTIME_BUILD_ALLOWED_PRINCIPALS`,
+  `RUNTIME_BUILD_APP_SECRET`. These are non-secret ConfigMap values; the App
+  credential stays in the Kubernetes Secret named by
+  `RUNTIME_BUILD_APP_SECRET`. `RUNTIME_HARNESS_BASE` is shared with factory
+  validation and comes from `control-plane.factory.runtimeHarnessBase` or the
   `control-plane.runtimeBuilder.harnessBase` alias (they must match if both
-  are set).
+  are set). Runtime pull-secret names are rendered into the runtime
+  `SandboxTemplate` only; the Secret values stay operator-managed.
 - Migration Job: `MIGRATION_DATABASE_URL`.
 - CA trust when `caBundle.enabled`: `SSL_CERT_FILE=/etc/agentarch/ca/ca-bundle.crt`
   and `SSL_CERT_DIR=/etc/agentarch/ca` on the control-plane, worker, migration
@@ -273,7 +277,7 @@ profile.
 | `devSecrets` | `{}` | Dev-only Secret data rendered into `agentarch-control-plane`. Rejected in production and mutually exclusive with `existingSecret`. |
 | `images.registry` | `""` | Bare registry host replacing the leading registry of every platform image (or prepending one when absent). |
 | `images.prefix` | `""` | Optional path prefix inserted after the registry, e.g. `mirror/agentarch`. |
-| `images.pullSecrets` | `[]` | Secret names or `{name: ...}` entries applied to every platform pod and the SandboxTemplate. Additive with `agent-sandbox.imagePullSecrets`. |
+| `images.pullSecrets` | `[]` | Secret names or `{name: ...}` entries applied to every platform pod, Job, controller and the runtime SandboxTemplate. Additive with `agent-sandbox.imagePullSecrets`; merged with `control-plane.runtimeRegistries.pullSecrets` only on the runtime SandboxTemplate. Names only, never secret values. |
 
 Image references use a digest when present, otherwise a tag. Platform-owned
 images are digest-pinned in the default/examples. See
@@ -504,7 +508,7 @@ routes to the control-plane Service; a locally-managed tunnel with a host
 creates the Deployment; Cloudflare tunnel/DNS, the public hostname/service
 route, the tunnel token Secret, and the GitHub App webhook URL/secret are
 manual steps covered in
-[docs/install-checklist.md](../docs/install-checklist.md#6-configure-the-tunnel-dns-and-route).
+[docs/install-checklist.md](../docs/install-checklist.md#cloudflare-tunnel-only-when-tunnelenabledtrue).
 The optional Ingress remains the alternative when an external edge terminates
 traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contract).
 
@@ -562,10 +566,14 @@ traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contr
 | `control-plane.factory.syncJob.enabled` | `false` | Render a one-shot `factoryctl sync` Job with a git-sync init container (alternative to `gitSync`, mutually exclusive, for GitOps). |
 | `control-plane.factory.syncJob.backoffLimit` / `activeDeadlineSeconds` | `2` / `600` | Sync Job retry/deadline. |
 | `control-plane.factory.syncJob.image` | digest-pinned factoryctl | Factoryctl image with digest required in production. |
-| `control-plane.runtimeBuilder.enabled` | `false` | Enable the platform-hosted runtime builder API and worker. Requires a live harness base, `registry` in `factory.allowedImageRegistries`, a workflow worker (`worker.enabled` or `workflowWorker: true`), and the builder App Secret. |
+| `control-plane.runtimeRegistries.allowedHosts` | `[]` | Runtime image allow-list (`ALLOWED_IMAGE_REGISTRIES`): registry hosts or `host/path` prefixes, including `host:port`. Empty refuses every team or pinned runtime image, but always renders. Legacy alias `control-plane.factory.allowedImageRegistries` must match when both are set. |
+| `control-plane.runtimeRegistries.defaultRegistry` / `defaultImagePrefix` | `ghcr.io` / `agentarchdev/agentarch/runtimes` | Derived runtime image repository `<defaultRegistry>/<defaultImagePrefix>/<runtime>`, rendered as `RUNTIME_IMAGE_REGISTRY` / `RUNTIME_IMAGE_PREFIX`. Legacy aliases `control-plane.runtimeBuilder.registry` / `imagePrefix` must match when both are set. |
+| `control-plane.runtimeRegistries.pullSecrets` | `[]` | Operator-managed Kubernetes Secret names (or `{name: ...}`) merged with `images.pullSecrets` and deduplicated **only** on the runtime `SandboxTemplate` pod spec. Platform Deployments receive only `images.pullSecrets`. Names only; never secret values. |
+| `control-plane.runtimeBuilder.enabled` | `false` | Enable the platform-hosted runtime builder API and worker (`RUNTIME_BUILDER_ENABLED`). With `provider=github`, requires a live harness base, builder registry in the allow-list, a workflow worker (`worker.enabled` or `workflowWorker: true`), and the builder App Secret. `enabled=true` with `provider=none` fails render/startup. |
+| `control-plane.runtimeBuilder.provider` | `""` (normalizes to `github` when enabled, `none` otherwise) | `none` (prebuilt/external workflow; no worker or push credential) or `github` (platform-hosted workflow dispatch). Shipped disabled with effective provider `none`; `RUNTIME_BUILD_PROVIDER`. |
 | `control-plane.runtimeBuilder.platformRepository` | `agentarchdev/agentarch` | `owner/repo` hosting the build workflow. |
 | `control-plane.runtimeBuilder.workflowRef` / `workflowFile` | `main` / `runtime-build.yml` | Workflow ref and file dispatched by the control plane. |
-| `control-plane.runtimeBuilder.registry` / `imagePrefix` | `ghcr.io` / `agentarchdev/agentarch/runtimes` | Derived image path `<registry>/<imagePrefix>/<runtime>`; registry must be allowed by `factory.allowedImageRegistries`. |
+| `control-plane.runtimeBuilder.registry` / `imagePrefix` | `""` (fallback defaults `ghcr.io` / `agentarchdev/agentarch/runtimes`) | Legacy aliases for `control-plane.runtimeRegistries.defaultRegistry` / `defaultImagePrefix`; rendered as `RUNTIME_BUILD_REGISTRY` / `RUNTIME_BUILD_IMAGE_PREFIX` compatibility env and read when canonical vars are empty. Registry must be in the runtime allow-list. |
 | `control-plane.runtimeBuilder.harnessBase` | `""` | Alias for `factory.runtimeHarnessBase`; feeds the single shared `RUNTIME_HARNESS_BASE`. Set one of them to the digest in `runtimes/harness-base.yaml`. |
 | `control-plane.runtimeBuilder.configRepository` | `agentarchdev/agentarch-config` | Default configured config repository (`owner/repo`) the builder reads recipes from and opens pin PRs against. |
 | `control-plane.runtimeBuilder.configRepositories` | `[]` | Additional configured config repositories (`owner/repo`). |
@@ -646,6 +654,7 @@ make helm-template          # render both profiles and assert the env/secret/pro
 make chart-render-matrix    # full render/feature/fail-fast matrix (requires PyYAML)
 make egress-policy          # strict local run/proxy NetworkPolicy + allow-list check
 make verify                 # gofmt/vet/test, OpenAPI, factory validation and chart checks
+make prebuilt-runtime-harness # local Docker/Helm proof of the external/prebuilt + disabled-builder path
 ```
 
 Bare `helm template agentarch deploy` intentionally fails fast with
@@ -657,8 +666,12 @@ split, Ingress/TLS, helm test templates, the optional tunnel off/on (digest,
 secretRef, security context, probes, no chart-created Secret, no secret in
 NOTES, fail-fast missing Secret/key/digest), the runtime builder disabled
 default and enabled ConfigMap/Secret separation with fail-fast harness-base,
-registry, allow-list and worker cases, the local profile and fail-fast
-missing/mutually-exclusive values.
+registry, allow-list and worker cases, runtime pull-secret merging/dedupe on
+the SandboxTemplate only, internal-registry harness bases, provider
+`none`/`github`, legacy/canonical alias conflicts, the local profile and
+fail-fast missing/mutually-exclusive values. `make prebuilt-runtime-harness`
+additionally exercises the external/prebuilt workflow with local Docker,
+factoryctl and Helm without live credentials.
 
 `helm test <release> -n <namespace>` runs two secret-free smoke pods: API
 `/readyz` through the in-cluster Service (when the control-plane workload is
@@ -723,21 +736,99 @@ Job, controller and the SandboxTemplate pod spec. `sandbox.initImage` is the
 `SANDBOX_INIT_IMAGE` passed to the adapter's egress-settle init container; it
 must be digest-pinned in production.
 
+### Runtime registry, pull-secret and provider overlay example
+
+A Helm values file or Argo CD/Flux values overlay can configure the
+external/prebuilt runtime path without enabling the builder:
+
+```yaml
+control-plane:
+  factory:
+    runtimeHarnessBase: registry.internal.example.com:5000/team/harness-base@sha256:<64 hex>
+  runtimeRegistries:
+    allowedHosts:
+      - registry.internal.example.com:5000/team
+    defaultRegistry: registry.internal.example.com:5000
+    defaultImagePrefix: team/runtimes
+    pullSecrets:
+      - runtime-pull
+  runtimeBuilder:
+    enabled: false
+    provider: none
+images:
+  pullSecrets:
+    - shared-pull
+```
+
+- Secret contract: `shared-pull` and `runtime-pull` are pre-created Kubernetes
+  Secrets in the runtime sandbox namespace (normally the release namespace),
+  referenced by name only. `runtime-pull` is rendered only on the runtime
+  `SandboxTemplate`; platform Deployments receive only `images.pullSecrets`.
+  Never put `.dockerconfigjson` or any credential in values; create secrets
+  with `prepare-secrets.sh --pull-secret <name>`, External Secrets, or your
+  GitOps secret flow.
+- The loader, recipe, and pin checks require exact equality with the
+  configured `RUNTIME_HARNESS_BASE` / chart
+  `control-plane.factory.runtimeHarnessBase` (repository and digest); the
+  loader does not read the manifest `mirrors` list. The platform builder
+  workflow (`runtime-build-context`/`build.sh`) accepts the manifest
+  `repository` or a repository listed under `mirrors` at the exact manifest
+  digest when dispatching a build. A mirror becomes the configured base only
+  when the operator sets `RUNTIME_HARNESS_BASE` to it and updates recipe and
+  pin `base` values to that same reference; a tag, placeholder or other digest
+  is rejected.
+- Compatibility aliases: `control-plane.factory.allowedImageRegistries` equals
+  `runtimeRegistries.allowedHosts`, and `runtimeBuilder.registry`/`imagePrefix`
+  equal `runtimeRegistries.defaultRegistry`/`defaultImagePrefix`. Set one form
+  of each; conflicting canonical and legacy values fail chart render. Legacy
+  `RUNTIME_BUILD_REGISTRY` / `RUNTIME_BUILD_IMAGE_PREFIX` env keys are still
+  rendered alongside the canonical `RUNTIME_IMAGE_REGISTRY` /
+  `RUNTIME_IMAGE_PREFIX` and read when canonical values are empty.
+- Provider checks: `enabled=false`/`provider=none` is the shipped default and
+  requires no builder App Secret or workflow worker; the disabled serving path
+  does not query the runtime build tables. `enabled=true` with `provider=none`
+  fails render/startup. `enabled=true` with `provider=github` requires a live
+  harness base, the registry in the runtime allow-list, a workflow worker, and
+  the `agentarch-builder` App Secret; chart validation rejects each missing
+  combination. Migration `0005_runtime_builds.sql` is required before enabling
+  the platform-hosted builder.
+- For `provider=github` with an internal registry, change
+  `runtimes/builder/image-policy.yaml` and the platform workflow registry login
+  hook (`REGISTRY_LOGIN_HOOK`, default `runtimes/builder/registry-login.sh`)
+  together with this overlay, keeping workflow credentials/OIDC in the platform
+  repository. AgentArch holds no registry push credential.
+
 Air-gap/mirror checklist:
 
 1. Mirror the images above (plus any runtime images in your `factory` catalogue,
-   and the bundled add-on images if you deliberately enable an add-on) into
-   your registry.
-2. Set `images.registry`, optional `images.prefix`, `images.pullSecrets`, and
-   `sandbox.initImage` to the mirrored references; keep digests for immutable
-   production installs. Update `agent-sandbox.image` if the controller mirror
-   path cannot be represented by registry/prefix substitution.
+   the published harness base and any external/prebuilt runtime images, and
+   the bundled add-on images if you deliberately enable an add-on) into your
+   registry. A mirrored harness base repository must serve the exact manifest
+   digest. To make it the configured base, set `RUNTIME_HARNESS_BASE` /
+   `control-plane.factory.runtimeHarnessBase` to the mirror reference, set the
+   platform manifest `repository` or list the mirror under `mirrors` for the
+   platform builder, and update recipe and pin `base` values to the same
+   reference in reviewed pull requests.
+2. Set `images.registry`, optional `images.prefix`, `images.pullSecrets`,
+   `sandbox.initImage`, and `control-plane.runtimeRegistries` (`allowedHosts`,
+   `defaultRegistry`, `defaultImagePrefix`, `pullSecrets`) to the mirrored
+   references; keep digests for immutable production installs. Runtime pull
+   secrets are pre-created Kubernetes Secrets in the sandbox namespace,
+   referenced by name only. Update `agent-sandbox.image` if the controller
+   mirror path cannot be represented by registry/prefix substitution.
 3. Configure containerd/k3s mirror and TLS settings (`/etc/containerd/certs.d`
    or `/etc/rancher/k3s/registries.yaml`). For a strict air gap, disable the
    default registry endpoint and pre-load the `deploy/charts/agent-sandbox/crds/` YAML when CRDs
    cannot be installed by Helm in your pipeline.
 4. Publish the chart itself to an internal OCI registry or install the packaged
    `agentarch-<version>.tgz` offline; the packaged chart includes the CRD-only dependency.
+5. For runtime builds with `provider=none`, build externally using company CI
+   and `factoryctl runtime-context`/`runtime-pin`; AgentArch needs no push
+   credential. If using `provider=github` against an internal registry, review
+   and customize the platform repository's `runtimes/builder/registry-login.sh`
+   hook (or `REGISTRY_LOGIN_HOOK`) and `runtimes/builder/image-policy.yaml`
+   together with the chart's registry values, and supply workflow-side
+   credentials/OIDC.
 
 Image references use a digest when present, otherwise a tag. Tags are mutable;
 prefer digests for production.

@@ -57,6 +57,8 @@ type customScenario struct {
 	imageID       string
 	registryHost  string
 	registryName  string
+	localTag      string
+	prebuilt      bool
 	proxyImage    string
 	egressHosts   []string
 	origin        string
@@ -70,6 +72,13 @@ type customScenario struct {
 	fakeHarness   string
 	codingHead    string
 	initialBranch string
+}
+
+func (s *customScenario) allowedRegistry() string {
+	if s.prebuilt {
+		return prebuiltAllowedRegistry(s.registryHost)
+	}
+	return s.registryHost
 }
 
 func runCustomRuntime(ctx context.Context, opts runConfig, root string) error {
@@ -386,13 +395,15 @@ func materializeCustomRuntimeConfig(repoDir, fixtureRoot string, recipeRaw []byt
 
 func (s *customScenario) materializeAndLoadConfig(ctx context.Context) error {
 	configDir := filepath.Join(s.workDir, "config-repo")
-	if err := materializeCustomRuntimeConfig(configDir, filepath.Join(s.root, customRuntimeDir), s.recipeRaw, s.recipe,
-		s.recipeDigest, s.manifest.Reference(), s.imageRef); err != nil {
-		return err
+	if !s.prebuilt {
+		if err := materializeCustomRuntimeConfig(configDir, filepath.Join(s.root, customRuntimeDir), s.recipeRaw, s.recipe,
+			s.recipeDigest, s.manifest.Reference(), s.imageRef); err != nil {
+			return err
+		}
 	}
 	tree, err := factory.Load(configDir, factory.LoadOptions{
 		HarnessBase:       s.manifest.Reference(),
-		AllowedRegistries: []string{s.registryHost},
+		AllowedRegistries: []string{s.allowedRegistry()},
 	})
 	if err != nil {
 		return fmt.Errorf("load custom runtime config repository: %w", err)

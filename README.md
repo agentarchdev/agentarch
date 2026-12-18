@@ -215,32 +215,46 @@ Upgrading an existing install or runtime image from the old name? The
   an explicit one (`model_source=request`). An in-flight run keeps its version.
   See [docs/team-config.md](docs/team-config.md).
 
-**Runtime recipes and platform-hosted builds**
+**Runtime recipes, platform-hosted builds and external/prebuilt images**
 
 - A configuration repository can declare a strict `runtimes/<name>.yaml` recipe
-  on top of the published generic harness base pinned in
-  `runtimes/harness-base.yaml`. A recipe alone is not selectable: activation
-  requires a matching digest-pinned `runtimes/pins/<name>.yaml` produced by the
-  platform builder and merged as a reviewed pull request. See
-  [docs/runtimes.md](docs/runtimes.md).
+  on top of the deployment's configured harness base (the published generic
+  base in `runtimes/harness-base.yaml` or a same-digest mirror configured as
+  `RUNTIME_HARNESS_BASE`).
+  A recipe alone is not selectable: activation requires a matching
+  digest-pinned `runtimes/pins/<name>.yaml` merged as a reviewed pull request.
+  See [docs/runtimes.md](docs/runtimes.md).
 - The control plane exposes `/v1/runtime-builds` (create/list/read/cancel/pin
-  retry plus internal base-update and poll routes) and a worker that dispatches
-  the platform repository's `.github/workflows/runtime-build.yml`, polls the
-  run, ingests the bounded result artifact, and opens a normal pin PR through
-  the separate least-privilege `agentarch-builder` GitHub App. Builds run
+  retry plus internal base-update and poll routes) and, with
+  `provider=github`, a worker that dispatches the platform repository's
+  `.github/workflows/runtime-build.yml`, polls the run, ingests the bounded
+  result artifact, and opens a normal pin PR through the separate
+  least-privilege `agentarch-builder` GitHub App. Builds run
   `runtimes/builder/build.sh` on ephemeral GitHub-hosted runners, push
   multi-arch digests only (never mutable tags), record max provenance and an
   SBOM, and attempt keyless cosign signing best-effort. The builder is disabled
-  by default in the chart (`control-plane.runtimeBuilder.enabled`); enabling it
-  requires the `agentarch-builder` Secret, a live harness base, the builder
-  registry in `allowedImageRegistries`, and migration `0005` (see
-  [deploy/README.md](deploy/README.md) and [docs/secrets.md](docs/secrets.md)).
+  by default in the chart (`control-plane.runtimeBuilder.enabled=false`,
+  `provider=none`); enabling it requires the `agentarch-builder` Secret, a live
+  harness base, the builder registry in the allow-list, and migration `0005`.
+- The default `provider=none` supports prebuilt/external images without any
+  AgentArch registry push credential: company CI renders the build context
+  with `factoryctl runtime-context`, builds/pushes by digest, and writes an
+  external pin (`builder: external`) with `factoryctl runtime-pin` for review.
+  Registry defaults/allow-list and runtime pull-secret names live under
+  `control-plane.runtimeRegistries` (legacy `images.pullSecrets` /
+  `factory.allowedImageRegistries` / `runtimeBuilder.registry` aliases remain
+  accepted). Disabled build routes answer `503` with `runtime builder is not
+  enabled in this deployment` after authentication. See
+  [deploy/README.md](deploy/README.md), [docs/secrets.md](docs/secrets.md) and
+  [docs/runtimes.md](docs/runtimes.md).
 - The builder's cluster-free tests cover request validation/API, Postgres and
   in-memory stores, fake GitHub HTTP dispatch/poll/artifact/pin clients, the
   workflow contract, and the runner script's stub build/failure/redaction
-  paths. Live GitHub App credentials, a live workflow dispatch and a real
-  multi-arch Docker build remain operator-provided and are not exercised in
-  CI.
+  paths. `make prebuilt-runtime-harness` proves the external/prebuilt path
+  end to end locally with `factoryctl`, Docker and Helm but no live
+  credentials. Live GitHub App credentials, a live workflow dispatch against a
+  real registry and a real multi-arch Docker build remain operator-provided
+  and are not exercised in CI.
 
 **Chart and tooling**
 

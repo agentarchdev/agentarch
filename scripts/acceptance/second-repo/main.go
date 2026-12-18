@@ -53,16 +53,18 @@ func main() {
 	image := flag.String("image", "", "override the coding-harness image (default: factory/catalog.yaml bundles.coding.image)")
 	proxyImage := flag.String("proxy-image", "", "override the egress-proxy image (default: deploy/values.yaml egressProxy.image)")
 	customRuntime := flag.Bool("custom-runtime", false, "run the custom non-Go runtime recipe check (builds a Node.js runtime from the acceptance recipe, activates it through a local-registry pin and the config loader, and drives coding and verify through the dispatcher to Review)")
+	prebuiltRuntime := flag.Bool("prebuilt-runtime", false, "run the external/prebuilt runtime proof (factoryctl runtime-context/runtime-pin, local registry, disabled builder/pull-secret/build-API checks, and coding/verify through the dispatcher)")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
 	if err := run(ctx, runConfig{
-		root:          *root,
-		keep:          *keep,
-		image:         *image,
-		proxyImage:    *proxyImage,
-		customRuntime: *customRuntime,
+		root:            *root,
+		keep:            *keep,
+		image:           *image,
+		proxyImage:      *proxyImage,
+		customRuntime:   *customRuntime,
+		prebuiltRuntime: *prebuiltRuntime,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "second-repo: FAIL: %v\n", err)
 		os.Exit(1)
@@ -71,11 +73,12 @@ func main() {
 }
 
 type runConfig struct {
-	root          string
-	keep          bool
-	image         string
-	proxyImage    string
-	customRuntime bool
+	root            string
+	keep            bool
+	image           string
+	proxyImage      string
+	customRuntime   bool
+	prebuiltRuntime bool
 }
 
 type catalog struct {
@@ -101,6 +104,9 @@ func run(ctx context.Context, opts runConfig) error {
 	}
 	if opts.customRuntime {
 		return runCustomRuntime(ctx, opts, root)
+	}
+	if opts.prebuiltRuntime {
+		return runPrebuiltRuntime(ctx, opts, root)
 	}
 	if opts.image == "" {
 		image, err := catalogCodingImage(filepath.Join(root, "factory", "catalog.yaml"))

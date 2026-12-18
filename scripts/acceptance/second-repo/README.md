@@ -8,6 +8,14 @@ against a fresh, small, non-AgentArch Go repository. It makes no model call.
 harness with a **custom non-Go runtime** built from a Node.js recipe; see
 [Custom-runtime check](#custom-runtime-check) below.
 
+`make prebuilt-runtime-harness` (CI job `prebuilt-runtime-harness`) runs the
+harness with a **prebuilt/external runtime** proof: `factoryctl runtime-context`
+and `runtime-pin` build the local context and external pin, a local registry
+serves the digest-pinned image, the builder is disabled/provider none, chart
+pull secrets and disabled build API `503`/`401` behavior are checked, and the
+dispatcher, wrappers and handoff scenarios run; see
+[Prebuilt-runtime check](#prebuilt-runtime-check) below.
+
 ## What it does
 
 - Builds `fixture/repo/` into a deterministic local bare origin (`main` base
@@ -137,3 +145,48 @@ mirror. The run uses `$HOME/.cache/agentarch-second-repo-custom-check` as its
 work directory (visible to Docker on macOS Colima); `--keep` retains it. Each
 custom container run mounts a fresh `/workspace` with the shared bare origin
 mounted at `/workspace/origin.git`, so runs do not share a checkout.
+
+## Prebuilt-runtime check
+
+`make prebuilt-runtime-harness` runs
+`go run ./scripts/acceptance/second-repo --root . --prebuilt-runtime`. It reuses
+the `fixture/custom-runtime/` recipe, workspaces, repository and fake harness,
+but proves the external/prebuilt path with the builder disabled:
+
+- builds `factoryctl` from the checkout and runs `factoryctl runtime-context`
+  against the fixture recipe and published `runtimes/harness-base.yaml` to
+  render `Dockerfile` and `setup.sh`; builds `--platform linux/amd64`, pushes
+  to an ephemeral `registry:2` under
+  `localhost:<port>/team/runtimes/node-workbench`, resolves the digest, and
+  runs `factoryctl runtime-pin` to write and `--check` an external pin
+  (`builder: external`, no `build_id`, recipe digest and base matching);
+- loads the config tree with `factory.Load` using
+  `ALLOWED_IMAGE_REGISTRIES=localhost:<port>`, confirms the effective
+  configuration from `RUNTIME_BUILDER_ENABLED=false` and
+  `RUNTIME_BUILD_PROVIDER=none` with the shared harness base, and confirms
+  workspace snapshots/agent bindings;
+- renders the chart (`deploy/values-production.example.yaml`, prod namespace)
+  with staged `images.pullSecrets` and
+  `control-plane.runtimeRegistries.pullSecrets`, asserting the merged,
+  deduplicated `imagePullSecrets` appear on the runtime `SandboxTemplate` only
+  and that platform Deployments keep only `images.pullSecrets`;
+- seeds a queued build and drives all seven runtime-build routes through the
+  real `httpapi.New` router for both `enabled=false` and
+  `enabled=true/provider=none`, asserting `503` with the exact detail
+  `runtime builder is not enabled in this deployment`, `401` for missing/wrong
+  tokens (auth before disabled check), zero builder calls and unchanged build
+  and base state after `RunOnce`;
+- runs the image contract/dispatcher/toolchain assertions and the same six
+  coding, no-change, failing gate, verify-pass and verify-fail handoff
+  scenarios as the custom-runtime check;
+- removes the ephemeral registry container, local image tags, network, egress
+  proxy and work directory, and never prints secret values.
+
+Requirements and limits: Docker with `linux/amd64` build support, Helm with
+`make helm-deps` resolved (the CI job installs Helm and runs `make helm-deps`),
+the published harness-base/proxy/`registry:2` images (pulled if absent), and
+network access during the image build for the Debian package mirror. The work
+directory is `$HOME/.cache/agentarch-second-repo-prebuilt-check`; `--keep`
+retains it. The image is local and ephemeral, and no live model, GitHub App,
+registry credential, Kubernetes or Temporal cluster is exercised; the company
+registry login hook is covered by host-free builder tests instead.
