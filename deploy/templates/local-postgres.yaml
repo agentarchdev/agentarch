@@ -1,0 +1,195 @@
+{{- /*
+Dev-only local PostgreSQL workloads. The platform StatefulSet serves the
+control plane and the local LiteLLM proxy; the Temporal StatefulSet serves
+only Temporal with its own role and Secret. Neither is rendered in the
+production profile: deploy/templates/_validate.tpl rejects localPostgres
+there. Secrets are rendered from the committed dev literals in
+deploy/values-local.yaml so values-local remains the only dev secret source.
+*/ -}}
+{{- $pg := .Values.localPostgres | default dict }}
+{{- if $pg.enabled }}
+{{- $image := $pg.image | default dict }}
+{{- range $component := list "platform" "temporal" }}
+{{- $cfg := index $pg $component | default dict }}
+{{- if $cfg.enabled }}
+{{- $name := required (printf "localPostgres.%s.name is required when enabled" $component) $cfg.name }}
+{{- $port := int ($cfg.servicePort | default 5432) }}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $.Release.Name "app.kubernetes.io/part-of" "agentarch" "app.kubernetes.io/managed-by" $.Release.Service }}
+{{- $isPlatform := eq $component "platform" }}
+{{- $username := $cfg.username | default (ternary "litellm" "temporal" $isPlatform) }}
+{{- $password := required (printf "localPostgres.%s.password is required when enabled" $component) $cfg.password }}
+{{- $superuser := $cfg.superuser | default "postgres" }}
+{{- $superuserPassword := $cfg.superuserPassword | default "" }}
+{{- if and $isPlatform (not $superuserPassword) }}
+{{- fail "localPostgres.platform.superuserPassword is required when localPostgres.platform.enabled=true" }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+type: Opaque
+stringData:
+  username: {{ $username | quote }}
+  password: {{ $password | quote }}
+  {{- if $isPlatform }}
+  postgres-password: {{ $superuserPassword | quote }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+  ports:
+    - name: postgresql
+      port: {{ $port }}
+      targetPort: postgresql
+      protocol: TCP
+{{- if $isPlatform }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-initdb
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+data:
+  01-platform-role.sh: |
+    #!/bin/sh
+    # Runs from the official image's docker-entrypoint-initdb.d hook. The
+    # application role and database come from the Secret-backed pod env, so
+    # no credential literal is duplicated in this ConfigMap.
+    set -eu
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres <<-EOSQL
+    CREATE ROLE "$POSTGRES_APP_USER" LOGIN PASSWORD '$POSTGRES_APP_PASSWORD';
+    CREATE DATABASE "$POSTGRES_APP_DATABASE" OWNER "$POSTGRES_APP_USER";
+    EOSQL
+{{- end }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $labels | nindent 8 }}
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: postgres
+          image: {{ include "agentarch.image" (dict "root" $ "image" $image) | quote }}
+          imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
+          ports:
+            - name: postgresql
+              containerPort: {{ $port }}
+              protocol: TCP
+          env:
+            {{- if $isPlatform }}
+            - name: POSTGRES_USER
+              value: {{ $superuser | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $name }}
+                  key: postgres-password
+            {{- else }}
+            - name: POSTGRES_USER
+              value: {{ $username | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $name }}
+                  key: password
+            {{- end }}
+            - name: POSTGRES_DB
+              value: "postgres"
+            {{- if $isPlatform }}
+            - name: POSTGRES_APP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $name }}
+                  key: username
+            - name: POSTGRES_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $name }}
+                  key: password
+            - name: POSTGRES_APP_DATABASE
+              value: {{ required "localPostgres.platform.database is required" $cfg.database | quote }}
+            {{- end }}
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d postgres
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d postgres
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            {{- toYaml ($cfg.resources | default (dict "requests" (dict "cpu" "50m" "memory" "64Mi") "limits" (dict "cpu" "500m" "memory" "256Mi"))) | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            {{- if $isPlatform }}
+            - name: initdb
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            {{- end }}
+      {{- if $isPlatform }}
+      volumes:
+        - name: initdb
+          configMap:
+            name: {{ $name }}-initdb
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- with $cfg.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $cfg.storage | default "2Gi" }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -101,6 +101,7 @@ helm-lint: helm-deps
 
 helm-template: helm-deps
 	@set -e; prod=$$(mktemp); local=$$(mktemp); trap 'rm -f "$$prod" "$$local"' EXIT; \
+	factoryctl=$$(python3 scripts/release-manifest.py get --path components.factoryctl.reference); \
 	helm template agentarch deploy -n agentarch -f deploy/values-production.example.yaml > "$$prod"; \
 	helm template agentarch deploy -n control-plane -f deploy/values-local.yaml \
 		--set control-plane.enabled=true \
@@ -123,13 +124,13 @@ helm-template: helm-deps
 	grep -q 'helm.sh/hook": pre-install,pre-upgrade' "$$prod"; \
 	grep -q 'serviceAccountName: default' "$$prod"; \
 	grep -q 'automountServiceAccountToken: false' "$$prod"; \
-	grep -q 'ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564' "$$prod"; \
+	grep -Fq "$$factoryctl" "$$prod"; \
 	grep -q 'readinessProbe' "$$prod"; \
 	grep -q 'path: /readyz' "$$prod"; \
 	grep -q 'path: /healthz' "$$prod"; \
 	grep -q 'GITHUB_BOARD_LOGINS: "agentarch-board"' "$$local"; \
 	grep -q 'CONTROL_PLANE_DEV_AUTH_TOKEN' "$$local"; \
-	grep -q 'image: "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564"' "$$local"; \
+	grep -Fq "image: \"$$factoryctl\"" "$$local"; \
 	grep -q 'serviceAccountName: default' "$$local"; \
 	grep -q 'automountServiceAccountToken: false' "$$local"; \
 	grep -q 'name: agentarch-otel-collector' "$$local"; \
@@ -161,6 +162,16 @@ runtime-builder-test:
 # production defaults fail fast for each missing requirement.
 chart-render-matrix: helm-deps install-helper-test
 	./scripts/chart-render-matrix.sh
+
+# Release pin manifest: single generated source for published chart/image/
+# factoryctl/egress-proxy/harness-base and base-image digests. `check` and the
+# fixture tests are cluster-free and network-free; publish workflows emit an
+# updated manifest artifact using the update subcommand.
+release-manifest-check:
+	python3 scripts/release-manifest.py check
+
+release-manifest-test:
+	python3 scripts/release-manifest-test.py
 
 # The run pod's egress boundary is a platform control, so it is checked against
 # the rendered chart rather than trusted to review. The strict gateway and
@@ -198,20 +209,23 @@ telemetry-prereqs: helm-deps gateway-api-crds
 	kubectl annotate crd agentgatewaybackends.agentgateway.dev agentgatewaymodels.agentgateway.dev agentgatewayparameters.agentgateway.dev agentgatewaypolicies.agentgateway.dev meta.helm.sh/release-name=agentarch meta.helm.sh/release-namespace=control-plane --overwrite
 
 # Local install of the telemetry path. Two passes are required: Temporal's
-# schema setup runs as a pre-upgrade hook, and it reads the
-# litellm-dbcredentials Secret that the LiteLLM subchart creates as a normal
-# resource, after hooks. A single pass fails with the hook's init container in
-# CreateContainerConfigError. The first pass installs everything else and
-# waits for the Postgres StatefulSet; the second adds Temporal.
+# schema setup runs as a pre-upgrade hook, and it reads the chart-rendered
+# temporal-postgresql Secret and Service, which are normal resources created
+# after hooks. A single pass fails with the hook's init container in
+# CreateContainerConfigError. The first pass installs everything else,
+# including both dev-only local Postgres StatefulSets (platform
+# agentarch-postgresql and Temporal temporal-postgresql), and waits for both
+# pods to be ready; the second enables Temporal. The platform Postgres remains
+# for the control plane and local LiteLLM; Temporal has its own role/Secret.
 telemetry-install: telemetry-prereqs
 	# Every Secret the stack mounts comes from one idempotent script, so a
 	# fresh checkout reproduces the acceptance instead of relying on Secrets
 	# someone created by hand. See scripts/dev/bootstrap-secrets.sh.
 	bash scripts/dev/bootstrap-secrets.sh
 	helm upgrade --install agentarch deploy -f deploy/values-local.yaml --set control-plane.enabled=false --set temporal.enabled=false -n control-plane --timeout 15m
-	kubectl -n control-plane wait --for=condition=ready pod/agentarch-postgresql-0 --timeout=5m
-	# Re-run bootstrap now that Postgres exists so the local runtime role is
-	# created before the control plane or migrations connect.
+	kubectl -n control-plane wait --for=condition=ready pod/agentarch-postgresql-0 pod/temporal-postgresql-0 --timeout=5m
+	# Re-run bootstrap now that platform Postgres exists so the local runtime
+	# role is created before the control plane or migrations connect.
 	bash scripts/dev/bootstrap-secrets.sh
 	helm upgrade --install agentarch deploy -f deploy/values-local.yaml --set control-plane.enabled=false -n control-plane --timeout 15m
 
@@ -274,7 +288,7 @@ custom-runtime-harness:
 prebuilt-runtime-harness:
 	go run ./scripts/acceptance/second-repo --root . --prebuilt-runtime
 
-verify: lint test openapi runtime-builder-test factory-validate recipe-validate install-helper-test helm-lint helm-template chart-render-matrix egress-policy
+verify: lint test openapi runtime-builder-test factory-validate recipe-validate install-helper-test release-manifest-check release-manifest-test helm-lint helm-template chart-render-matrix egress-policy
 
 # ==============================================================================
 # Observability is optional and local. `make verify` never resolves or lints

@@ -96,6 +96,30 @@ jobs:
             -v "${PWD}/factory:/config:ro" \
             "${REF}" validate --source /config
 
+      - name: Emit updated release manifest
+        id: manifest
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          python3 scripts/release-manifest.py update \
+            --manifest deploy/release-manifest.json \
+            --key components.factoryctl \
+            --version "${version}" \
+            --digest "${{ steps.build.outputs.digest }}" \
+            --workflow publish-factoryctl.yml \
+            --run-id "${{ github.run_id }}" \
+            --commit "${{ github.sha }}" \
+            --out dist/release-manifest.json
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload updated release manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-manifest-factoryctl-${{ steps.manifest.outputs.version }}
+          path: dist/release-manifest.json
+          if-no-files-found: error
+
       - name: Write the digest to the job summary
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -112,6 +136,7 @@ jobs:
             echo ""
             echo "Platforms: linux/amd64, linux/arm64."
             echo ""
+            echo "The release-manifest-factoryctl artifact records this digest in deploy/release-manifest.json; copy it over and run make release-manifest-check."
             echo "Pin a configuration repository's validator to the digest line above."
           } >> "${GITHUB_STEP_SUMMARY}"
 

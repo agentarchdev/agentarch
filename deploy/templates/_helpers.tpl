@@ -411,7 +411,18 @@ values, never through a second hidden name.
 
 {{- define "agentarch.litellmServiceName" -}}
 {{- $litellm := .Values.litellm | default dict -}}
-{{- include "agentarch.fullnameFor" (dict "root" . "chartName" "litellm-helm" "values" $litellm) -}}
+{{- include "agentarch.fullnameFor" (dict "root" . "chartName" "litellm" "values" $litellm) -}}
+{{- end }}
+
+{{/*
+Checksum of the rendered control-plane ConfigMap. Pod templates carry it as
+an annotation so chart-rendered non-secret setting changes roll every
+consumer (API, worker, factory-sync). External Secret values are never read
+or hashed here; rotating an existing Secret remains a manual rollout.
+*/}}
+{{- define "agentarch.controlPlaneConfigMapChecksum" -}}
+{{- $cm := include (print $.Template.BasePath "/control-plane-configmap.yaml") . | fromYaml -}}
+{{- toJson $cm.data | sha256sum -}}
 {{- end }}
 
 {{- define "agentarch.tempoServiceName" -}}

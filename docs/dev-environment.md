@@ -30,8 +30,9 @@ colima start --cpu 6 --memory 12 --disk 60 --kubernetes --kubernetes-version v1.
 
 ## Why these resources
 
-- **6 CPUs and 12 GB memory.** The stack is LiteLLM and its Postgres,
-  Temporal's four services, agentgateway, the OpenTelemetry Collector, and Tempo
+- **6 CPUs and 12 GB memory.** The stack is LiteLLM, the platform Postgres,
+  Temporal's four services with its separate Postgres, agentgateway, the
+  OpenTelemetry Collector, and Tempo
   (one StatefulSet with a local volume), plus the cluster prerequisites. Six
   CPUs keeps the API server and the Temporal worker responsive while the model
   path starts. 12 GB remains the practical floor; the platform stack uses well
@@ -73,8 +74,8 @@ Agent Substrate requires Kubernetes 1.37+.
 | Component | Local workloads | Purpose |
 | --- | --- | --- |
 | agentgateway | `deployment/agentgateway`; Service in `agentgateway-system` | LLM/MCP data plane. The run pod's `OPENAI_BASE_URL` points here. |
-| LiteLLM | `deployment/litellm`, `agentarch-postgresql` | Virtual-key mint/revoke, model routing, OTel export. |
-| Temporal | `temporal-frontend`, `temporal-history`, `temporal-matching`, `temporal-worker` | Durable run workflow. |
+| LiteLLM | `deployment/litellm` (upstream 1.114.1 monolith), `agentarch-postgresql` | Virtual-key mint/revoke, model routing, OTel export. |
+| Temporal | `temporal-frontend`, `temporal-history`, `temporal-matching`, `temporal-worker`, `temporal-postgresql` | Durable run workflow; its own Postgres, role and Secret, separate from the platform Postgres. |
 | Tempo | `statefulset/tempo`; Service in `control-plane` | Traces, the five-dimension query, and the Grafana generations panel. |
 | OpenTelemetry Collector | `deployment/agentarch-otel-collector` | Scrubs `sk-` values and exports traces to Tempo. |
 | Cluster prerequisites | Gateway API and agentgateway CRDs | Installed by `make telemetry-prereqs`; not part of the umbrella. |
@@ -108,13 +109,17 @@ make telemetry-install
 ```
 
 `telemetry-prereqs` applies the Gateway API and agentgateway CRDs.
-`telemetry-install` runs `scripts/dev/bootstrap-secrets.sh` (the three Secrets
-the stack mounts; the script also creates the `control-plane` namespace because
-nothing else in the install does; see [secrets.md](secrets.md)), then runs two
-Helm passes: the first installs everything except Temporal and waits for
-`agentarch-postgresql-0`; the second enables Temporal. A single pass fails
-because Temporal's pre-upgrade hook reads the LiteLLM database Secret that the
-LiteLLM subchart creates after hooks. Both targets are idempotent.
+`telemetry-install` runs `scripts/dev/bootstrap-secrets.sh` (which creates the
+`control-plane` namespace because nothing else in the install does, plus the
+`agentarch-control-plane`, upstream and board/acceptance Secrets; the two local
+Postgres Secrets are chart-rendered; see [secrets.md](secrets.md)), then runs
+two Helm passes: the first installs everything except Temporal and both dev-only
+local Postgres StatefulSets (platform `agentarch-postgresql` for the control
+plane and local LiteLLM, and `temporal-postgresql` with its own role and
+Secret), and waits for both pods; the second enables Temporal. A single pass
+fails because Temporal's pre-upgrade hook reads the chart-rendered
+`temporal-postgresql` Secret and Service, which are normal resources created
+after hooks. Both targets are idempotent.
 
 Within the bootstrap, `agentarch-control-plane` is re-applied from the fixed dev
 literals on every run and `agentarch-litellm-upstream` is created only when
@@ -177,8 +182,9 @@ make acceptance
 ```
 
 The script runs `make telemetry-prereqs` and `make telemetry-install` again
-(idempotent), waits for the workloads including the bundled Postgres pod,
-port-forwards the in-cluster LiteLLM, Temporal, Tempo, and Postgres on free
+(idempotent), waits for the workloads including both local Postgres pods
+(`agentarch-postgresql-0` and `temporal-postgresql-0`),
+port-forwards the in-cluster LiteLLM, Temporal, Tempo, and platform Postgres on free
 local ports, runs `cmd/migrate` and grants the runtime role without printing
 database URLs, builds `cmd/control-plane` and `cmd/factoryctl`, and starts the
 control plane on `:18080` with the run worker. It writes a temporary factory

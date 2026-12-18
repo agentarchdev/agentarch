@@ -979,10 +979,13 @@ creates runs, and records what it observed. It is re-runnable on a cluster
 where `make telemetry-install` already ran.
 
 Preflight: `make telemetry-prereqs`; `make telemetry-install` (the umbrella;
-two Helm passes because Temporal's pre-upgrade hook reads the LiteLLM database
-Secret; it creates the Secrets the stack mounts through
-`scripts/dev/bootstrap-secrets.sh`); wait for LiteLLM, Tempo, the Collector,
-Temporal, agentgateway, and `agentarch-postgresql-0`; assert Tempo answers
+two Helm passes because Temporal's pre-upgrade hook reads the chart-rendered
+`temporal-postgresql` Secret and Service, which are normal resources created
+after hooks; `scripts/dev/bootstrap-secrets.sh` creates the control-plane,
+upstream and board Secrets, while the chart renders the two local Postgres
+Secrets); wait for LiteLLM, Tempo, the Collector,
+Temporal, agentgateway, `agentarch-postgresql-0` and `temporal-postgresql-0`;
+assert Tempo answers
 `/ready` and the Collector config names `otlphttp/tempo`; port-forward LiteLLM,
 Temporal, Tempo, and Postgres on free local ports; read `databaseUrl` and
 `migrationDatabaseUrl` from the `agentarch-control-plane` Secret, localize them

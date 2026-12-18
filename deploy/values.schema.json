@@ -184,7 +184,51 @@
       "properties": {
         "mode": { "type": "string", "enum": ["external", "bundled"] },
         "enabled": { "type": "boolean" },
-        "url": { "type": "string" }
+        "url": { "type": "string" },
+        "fullnameOverride": { "type": "string" },
+        "image": { "$ref": "#/definitions/image" },
+        "monolith": { "type": "object" },
+        "masterKey": { "type": "object" },
+        "database": { "type": "object" },
+        "gateway": { "type": "object" },
+        "migrationJob": { "type": "object" },
+        "serviceAccounts": { "type": "object" }
+      }
+    },
+    "localPostgres": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": { "$ref": "#/definitions/image" },
+        "platform": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "name": { "type": "string" },
+            "database": { "type": "string" },
+            "username": { "type": "string" },
+            "password": { "type": "string" },
+            "superuser": { "type": "string" },
+            "superuserPassword": { "type": "string" },
+            "servicePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "storage": { "type": "string" },
+            "storageClassName": { "type": "string" },
+            "resources": { "$ref": "#/definitions/resourceRequirements" }
+          }
+        },
+        "temporal": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "name": { "type": "string" },
+            "username": { "type": "string" },
+            "password": { "type": "string" },
+            "servicePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "storage": { "type": "string" },
+            "storageClassName": { "type": "string" },
+            "resources": { "$ref": "#/definitions/resourceRequirements" }
+          }
+        }
       }
     },
     "gateway": {

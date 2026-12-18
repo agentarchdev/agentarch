@@ -80,18 +80,6 @@ jobs:
           cosign sign --yes \
             ghcr.io/agentarchdev/agentarch/egress-proxy@${{ steps.build.outputs.digest }}
 
-      - name: Summary
-        run: |
-          {
-            echo "### egress-proxy ${{ steps.version.outputs.version }}"
-            echo
-            echo '```'
-            echo "ghcr.io/agentarchdev/agentarch/egress-proxy@${{ steps.build.outputs.digest }}"
-            echo '```'
-            echo
-            echo "Pin this digest in deploy/values.yaml."
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Assert the pushed image is multi-arch
         # A single-arch proxy only fails later, inside a run pod on the other
         # architecture. Refuse to publish one.
@@ -105,3 +93,37 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Emit updated release manifest
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 scripts/release-manifest.py update \
+            --manifest deploy/release-manifest.json \
+            --key components.egress-proxy \
+            --version "${{ steps.version.outputs.version }}" \
+            --digest "${{ steps.build.outputs.digest }}" \
+            --workflow egress-proxy-image.yml \
+            --run-id "${{ github.run_id }}" \
+            --commit "${{ github.sha }}" \
+            --out dist/release-manifest.json
+
+      - name: Upload updated release manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-manifest-egress-proxy-${{ steps.version.outputs.version }}
+          path: dist/release-manifest.json
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          {
+            echo "### egress-proxy ${{ steps.version.outputs.version }}"
+            echo
+            echo '```'
+            echo "ghcr.io/agentarchdev/agentarch/egress-proxy@${{ steps.build.outputs.digest }}"
+            echo '```'
+            echo
+            echo "The release-manifest-egress-proxy artifact records this digest in deploy/release-manifest.json; copy it over and run make release-manifest-check."
+            echo "Pin this digest in deploy/values.yaml."
+          } >> "$GITHUB_STEP_SUMMARY"

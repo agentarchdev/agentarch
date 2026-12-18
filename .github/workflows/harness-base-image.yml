@@ -81,20 +81,6 @@ jobs:
           cosign sign --yes \
             ghcr.io/agentarchdev/agentarch/harness-base@${{ steps.build.outputs.digest }}
 
-      - name: Summary
-        run: |
-          {
-            echo "### harness-base ${{ steps.version.outputs.version }}"
-            echo
-            echo '```'
-            echo "ghcr.io/agentarchdev/agentarch/harness-base@${{ steps.build.outputs.digest }}"
-            echo '```'
-            echo
-            echo "Pin this digest in runtimes/harness-base.yaml and runtimes/recipes/go-helm.yaml, then validate the recipe with factoryctl validate-recipe."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          echo "IMAGE_DIGEST=${{ steps.build.outputs.digest }}" >> "$GITHUB_ENV"
-
       - name: Assert the pushed image is multi-arch
         # A single-arch base fails later inside a runtime build or run pod on
         # the other architecture ("no matching manifest"). Refuse to publish one.
@@ -108,3 +94,38 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Emit updated release manifest
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 scripts/release-manifest.py update \
+            --manifest deploy/release-manifest.json \
+            --key components.harness-base \
+            --version "${{ steps.version.outputs.version }}" \
+            --digest "${{ steps.build.outputs.digest }}" \
+            --workflow harness-base-image.yml \
+            --run-id "${{ github.run_id }}" \
+            --commit "${{ github.sha }}" \
+            --out dist/release-manifest.json
+
+      - name: Upload updated release manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-manifest-harness-base-${{ steps.version.outputs.version }}
+          path: dist/release-manifest.json
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          {
+            echo "### harness-base ${{ steps.version.outputs.version }}"
+            echo
+            echo '```'
+            echo "ghcr.io/agentarchdev/agentarch/harness-base@${{ steps.build.outputs.digest }}"
+            echo '```'
+            echo
+            echo "The release-manifest-harness-base artifact records this digest in deploy/release-manifest.json; copy it over, then pin the digest in runtimes/harness-base.yaml and runtimes/recipes/go-helm.yaml and validate the recipe with factoryctl validate-recipe."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "IMAGE_DIGEST=${{ steps.build.outputs.digest }}" >> "$GITHUB_ENV"

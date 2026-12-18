@@ -16,6 +16,37 @@ trap 'rm -rf "$tmp"' EXIT
 prod="deploy/values-production.example.yaml"
 local="deploy/values-local.yaml"
 
+# Expected release pins come from the generated manifest, not literals here.
+manifest_get() {
+  python3 scripts/release-manifest.py get --path "$1"
+}
+CHART_VERSION="$(manifest_get chart.version)"
+CHART_DIGEST="$(manifest_get chart.digest)"
+CONTROL_PLANE_DIGEST="$(manifest_get components.control-plane.digest)"
+CONTROL_PLANE_REFERENCE="$(manifest_get components.control-plane.reference)"
+FACTORYCTL_VERSION="$(manifest_get components.factoryctl.version)"
+FACTORYCTL_DIGEST="$(manifest_get components.factoryctl.digest)"
+FACTORYCTL_REFERENCE="$(manifest_get components.factoryctl.reference)"
+EGRESS_PROXY_REFERENCE="$(manifest_get components.egress-proxy.reference)"
+HARNESS_BASE_DIGEST="$(manifest_get components.harness-base.digest)"
+HARNESS_BASE_REFERENCE="$(manifest_get components.harness-base.reference)"
+HARNESS_BASE_REPOSITORY="$(manifest_get components.harness-base.repository)"
+BUSYBOX_DIGEST="$(manifest_get baseImages.busybox.digest)"
+BUSYBOX_REFERENCE="$(manifest_get baseImages.busybox.reference)"
+CLOUDFLARED_DIGEST="$(manifest_get baseImages.cloudflared.digest)"
+CLOUDFLARED_REFERENCE="$(manifest_get baseImages.cloudflared.reference)"
+AGENT_SANDBOX_DIGEST="$(manifest_get baseImages.agent-sandbox.digest)"
+POSTGRES_DIGEST="$(manifest_get baseImages.postgres.digest)"
+export CHART_VERSION CHART_DIGEST
+export CONTROL_PLANE_DIGEST CONTROL_PLANE_REFERENCE
+export FACTORYCTL_VERSION FACTORYCTL_DIGEST FACTORYCTL_REFERENCE
+export EGRESS_PROXY_REFERENCE
+export HARNESS_BASE_DIGEST HARNESS_BASE_REFERENCE HARNESS_BASE_REPOSITORY
+export BUSYBOX_DIGEST BUSYBOX_REFERENCE
+export CLOUDFLARED_DIGEST CLOUDFLARED_REFERENCE
+export AGENT_SANDBOX_DIGEST
+export POSTGRES_DIGEST
+
 fail() {
   echo "chart-render-matrix: FAIL: $*" >&2
   exit 1
@@ -65,17 +96,18 @@ helm lint deploy -f "$local" >/dev/null
 pass "helm lint production example and local profile"
 
 # The published chart version/digest and the documented install pins must stay
-# in sync with the release artifacts.
+# in sync with the generated release manifest.
 python3 - <<'PY'
-import pathlib, yaml
+import os, pathlib, yaml
 chart = yaml.safe_load(pathlib.Path("deploy/Chart.yaml").read_text())
-assert chart["version"] == "0.2.3", f"deploy/Chart.yaml version is {chart['version']!r}, want '0.2.3'"
-digest = "sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52"
+version = os.environ["CHART_VERSION"]
+assert chart["version"] == version, f"deploy/Chart.yaml version is {chart['version']!r}, want {version!r}"
+digest = os.environ["CHART_DIGEST"]
 for path in ("README.md", "deploy/README.md", "deploy/values-production.example.yaml"):
     text = pathlib.Path(path).read_text()
-    assert digest in text, f"{path} does not pin the published chart 0.2.3 digest {digest}"
+    assert digest in text, f"{path} does not pin the published chart {version} digest {digest}"
 PY
-pass "chart 0.2.3 version and published chart 0.2.3 digest pins"
+pass "chart $CHART_VERSION version and published chart digest pins from release manifest"
 
 if helm template agentarch deploy >"$tmp/default.yaml" 2>"$tmp/default.err"; then
   fail "bare production defaults rendered without required production values"
@@ -94,7 +126,7 @@ render "$tmp/prod.yaml" prod deploy -n platform -f "$prod" \
   --set egressProxy.replicas=2
 
 python3 - "$tmp/prod.yaml" <<'PY'
-import sys, yaml
+import os, sys, yaml
 path = sys.argv[1]
 docs = [d for d in yaml.safe_load_all(open(path)) if isinstance(d, dict)]
 
@@ -207,10 +239,10 @@ assert sync["spec"]["replicas"] == 1, "factory-sync must be a single-replica wri
 assert sync["spec"].get("strategy", {}).get("type") == "Recreate", "factory-sync must use Recreate to avoid overlapping writers"
 for d in (api, worker):
     pod = d["spec"]["template"]["spec"]
-    assert pod["containers"][0]["image"] == (
-        "ghcr.io/agentarchdev/agentarch/control-plane@"
-        "sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c"
-    ), f"{d['metadata']['name']} is not pinned to the published control-plane digest: {pod['containers'][0]['image']}"
+    assert pod["containers"][0]["image"] == os.environ["CONTROL_PLANE_REFERENCE"], (
+        f"{d['metadata']['name']} is not pinned to the published control-plane reference "
+        f"{os.environ['CONTROL_PLANE_REFERENCE']}: {pod['containers'][0]['image']}"
+    )
     assert "helm.sh/chart" not in d["spec"]["template"]["metadata"].get("labels", {}), "chart label in pod template"
     env = {e["name"]: e for e in pod["containers"][0]["env"]}
     assert env["DATABASE_URL"]["valueFrom"]["secretKeyRef"]["key"] == "databaseUrl"
@@ -292,7 +324,7 @@ assert api["spec"]["template"]["spec"]["topologySpreadConstraints"]
 
 proxy = named("Deployment", "prod-egress-proxy")
 proxy_container = proxy["spec"]["template"]["spec"]["containers"][0]
-assert proxy_container["image"].startswith("ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:")
+assert proxy_container["image"] == os.environ["EGRESS_PROXY_REFERENCE"], proxy_container["image"]
 assert {e["name"]: e["value"] for e in proxy_container["env"]}["EGRESS_PROXY_HOSTS_FILE"] == "/etc/egress-proxy/hosts.txt"
 named("ConfigMap", "prod-egress-proxy")
 named("Service", "prod-egress-proxy")
@@ -329,7 +361,7 @@ assert "@sha256:" in image
 assert "busybox" in image
 as_controller = named("Deployment", "agent-sandbox-controller")
 assert as_controller["spec"]["template"]["spec"]["containers"][0]["image"].endswith(
-    "@sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3"
+    "@" + os.environ["AGENT_SANDBOX_DIGEST"]
 )
 rolebinding = named("RoleBinding", "prod-run-runtime")
 assert rolebinding["subjects"][0]["name"] == "prod-control-plane"
@@ -343,7 +375,7 @@ migrate_pod = migrate["spec"]["template"]["spec"]
 assert migrate_pod.get("serviceAccountName") == "default", migrate_pod.get("serviceAccountName")
 assert migrate_pod.get("automountServiceAccountToken") is False, migrate_pod.get("automountServiceAccountToken")
 migrate_container = migrate["spec"]["template"]["spec"]["containers"][0]
-assert migrate_container["image"].endswith("@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564"), f"migrate image is not the verified v0.4.0 digest with migrations 0001-0004: {migrate_container['image']}"
+assert migrate_container["image"].endswith("@" + os.environ["FACTORYCTL_DIGEST"]), f"migrate image is not the manifest factoryctl digest: {migrate_container['image']}"
 assert migrate_container["env"][0]["name"] == "MIGRATION_DATABASE_URL"
 assert migrate_container["env"][0]["valueFrom"]["secretKeyRef"]["key"] == "migrationDatabaseUrl"
 
@@ -418,6 +450,71 @@ for test in tests:
 PY
 pass "production external profile (custom release/namespace, secrets, probes, PDB, worker split, NetworkPolicy, Ingress, tests)"
 
+# ConfigMap checksum rollout: API, worker and factory-sync pod templates carry
+# the same checksum of the rendered control-plane ConfigMap. Changing a
+# ConfigMap-affecting value changes it for all consumers; changing an
+# unrelated value leaves it stable; user podAnnotations coexist.
+render "$tmp/checksum-changed.yaml" prod deploy -n platform -f "$prod" \
+  --set control-plane.replicaCount=2 \
+  --set control-plane.worker.enabled=true \
+  --set control-plane.worker.replicaCount=2 \
+  --set gateway.lessonModel=deepseek-chat
+render "$tmp/checksum-unrelated.yaml" prod deploy -n platform -f "$prod" \
+  --set control-plane.replicaCount=2 \
+  --set control-plane.worker.enabled=true \
+  --set control-plane.worker.replicaCount=2 \
+  --set control-plane.replicaCount=3
+render "$tmp/checksum-annotations.yaml" prod deploy -n platform -f "$prod" \
+  --set control-plane.replicaCount=2 \
+  --set control-plane.worker.enabled=true \
+  --set control-plane.worker.replicaCount=2 \
+  --set control-plane.podAnnotations.example\\.com/owner=team
+cp -R deploy "$tmp/chart-bump"
+python3 - "$tmp/chart-bump/Chart.yaml" <<'PY'
+import pathlib, sys, yaml
+path = pathlib.Path(sys.argv[1])
+chart = yaml.safe_load(path.read_text())
+chart["version"] = "99.99.99"
+path.write_text(yaml.safe_dump(chart, sort_keys=False))
+PY
+helm template prod "$tmp/chart-bump" -n platform -f "$prod" \
+  --set control-plane.replicaCount=2 \
+  --set control-plane.worker.enabled=true \
+  --set control-plane.worker.replicaCount=2 \
+  --set egressProxy.replicas=2 > "$tmp/checksum-chart-bumped.yaml"
+python3 - "$tmp/prod.yaml" "$tmp/checksum-changed.yaml" "$tmp/checksum-unrelated.yaml" "$tmp/checksum-annotations.yaml" "$tmp/checksum-chart-bumped.yaml" <<'PY'
+import re, sys, yaml
+consumers = ("prod-control-plane", "prod-control-plane-worker", "prod-control-plane-factory-sync")
+
+def checksums(path):
+    docs = [d for d in yaml.safe_load_all(open(path)) if isinstance(d, dict)]
+    result = {}
+    for name in consumers:
+        dep = next(d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == name)
+        annotations = dep["spec"]["template"]["metadata"].get("annotations") or {}
+        result[name] = annotations.get("checksum/config")
+    return result
+
+base = checksums(sys.argv[1])
+changed = checksums(sys.argv[2])
+unrelated = checksums(sys.argv[3])
+bumped = checksums(sys.argv[5])
+for name, checksum in base.items():
+    assert isinstance(checksum, str) and re.fullmatch(r"[0-9a-f]{64}", checksum), f"{name} lacks checksum/config: {checksum!r}"
+    assert len(set(base.values())) == 1, f"consumers disagree on checksum/config: {base}"
+    assert changed[name] != checksum, f"{name} checksum did not change with a ConfigMap value"
+    assert unrelated[name] == checksum, f"{name} checksum changed for an unrelated value"
+    assert bumped[name] == checksum, f"{name} checksum changed from a chart version bump alone"
+
+docs = [d for d in yaml.safe_load_all(open(sys.argv[4])) if isinstance(d, dict)]
+for name in consumers:
+    dep = next(d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == name)
+    annotations = dep["spec"]["template"]["metadata"].get("annotations") or {}
+    assert annotations.get("example.com/owner") == "team", f"{name} lost custom podAnnotations: {annotations}"
+    assert annotations.get("checksum/config") == base[name], f"{name} checksum changed with custom annotations"
+PY
+pass "ConfigMap checksum rolls API/worker/factory-sync, ignores chart version and merges podAnnotations"
+
 # ---------------------------------------------------------------------------
 # Optional Cloudflare tunnel: off by default, digest-pinned non-root
 # Deployment reading an existing Secret key when enabled, no chart-created
@@ -443,7 +540,7 @@ render "$tmp/tunnel.yaml" prod deploy -n platform -f "$prod" \
   --set-json 'tunnel.tolerations=[{"key":"dedicated","operator":"Exists","effect":"NoSchedule"}]' \
   --set-json 'tunnel.affinity={"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/arch","operator":"In","values":["amd64"]}]}]}}}'
 python3 - "$tmp/tunnel.yaml" <<'PY'
-import sys, yaml
+import os, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
 assert not any(d.get("kind") == "Secret" for d in docs), "chart must never create the tunnel Secret in production"
 tunnel = next(d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "prod-tunnel")
@@ -457,7 +554,7 @@ assert pod_sc.get("runAsNonRoot") is True and pod_sc.get("runAsUser") == 65532 a
 assert pod_sc.get("seccompProfile", {}).get("type") == "RuntimeDefault"
 container = pod["containers"][0]
 assert container["name"] == "cloudflared"
-assert container["image"] == "cloudflare/cloudflared@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344", container["image"]
+assert container["image"] == os.environ["CLOUDFLARED_REFERENCE"], container["image"]
 args = container["args"]
 assert args[0] == "tunnel" and "--no-autoupdate" in args and "run" in args, args
 assert args[args.index("--metrics") + 1] == "0.0.0.0:2100", args
@@ -536,7 +633,7 @@ render "$tmp/syncjob.yaml" prod deploy -n platform -f "$prod" \
   --set control-plane.factory.gitSync.enabled=false \
   --set control-plane.factory.syncJob.enabled=true
 python3 - "$tmp/syncjob.yaml" <<'PY'
-import sys, yaml
+import os, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
 assert not any(d.get("kind") == "Deployment" and d["metadata"]["name"] == "prod-control-plane-factory-sync" for d in docs), "gitSync sync Deployment rendered while disabled"
 job = next(d for d in docs if d.get("kind") == "Job" and d["metadata"]["name"] == "prod-control-plane-factory-sync")
@@ -549,7 +646,7 @@ assert [c.get("name") for c in pod.get("initContainers", [])] == ["factory-git-s
 )
 factoryctl = [c for c in pod.get("containers", []) if c.get("name") == "factory-sync"]
 assert len(factoryctl) == 1
-assert factoryctl[0]["image"].endswith("@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564"), f"syncJob factoryctl image is stale: {factoryctl[0]['image']}"
+assert factoryctl[0]["image"].endswith("@" + os.environ["FACTORYCTL_DIGEST"]), f"syncJob factoryctl image is stale: {factoryctl[0]['image']}"
 assert factoryctl[0]["securityContext"]["readOnlyRootFilesystem"] is True
 factoryctl_mounts = {m["name"]: m for m in factoryctl[0]["volumeMounts"]}
 assert factoryctl_mounts["factory"]["mountPath"] == "/factory", (
@@ -783,7 +880,7 @@ render "$tmp/registry.yaml" demo deploy -n team -f "$prod" \
   --set egressProxy.external.ports[0]=3128
 
 python3 - "$tmp/registry.yaml" <<'PY'
-import sys, yaml
+import os, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
 def named(kind, name):
     return [d for d in docs if d.get("kind") == kind and d.get("metadata", {}).get("name") == name][0]
@@ -811,7 +908,7 @@ sandbox_pod = sandbox["spec"]["podTemplate"]["spec"]
 assert sandbox_pod["containers"][0]["image"].startswith(prefix)
 assert sandbox_pod.get("imagePullSecrets") == [{"name": "registry-creds"}]
 cm = named("ConfigMap", "demo-control-plane")
-assert cm["data"]["SANDBOX_INIT_IMAGE"] == prefix + "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+assert cm["data"]["SANDBOX_INIT_IMAGE"] == prefix + os.environ["BUSYBOX_REFERENCE"]
 assert cm["data"]["EGRESS_PROXY_URL"] == "http://proxy.example.com:3128"
 run_np = named("NetworkPolicy", "demo-agent-run")
 assert not any(d.get("kind") == "NetworkPolicy" and d.get("metadata", {}).get("name") == "demo-egress-proxy" for d in docs)
@@ -841,7 +938,7 @@ pass "external proxy default port 3128"
 
 # sandbox.initImage rewriting: repository + tag + digest survives registry and
 # prefix mirroring in every form, and malformed references fail fast.
-init_digest="sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+init_digest="$BUSYBOX_DIGEST"
 for form in tag_digest digest_only; do
   if [ "$form" = tag_digest ]; then init_value="busybox:1.36@$init_digest"; else init_value="busybox@$init_digest"; fi
   render "$tmp/init-$form.yaml" prod deploy -n platform -f "$prod" \
@@ -849,10 +946,10 @@ for form in tag_digest digest_only; do
     --set images.prefix=mirror/agentarch \
     --set "sandbox.initImage=$init_value"
   python3 - "$tmp/init-$form.yaml" "$form" <<'PY'
-import sys, yaml
+import os, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
 cm = next(d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "prod-control-plane")
-want = "registry.example.com/mirror/agentarch/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+want = "registry.example.com/mirror/agentarch/" + os.environ["BUSYBOX_REFERENCE"]
 assert cm["data"]["SANDBOX_INIT_IMAGE"] == want, f"{sys.argv[2]}: got {cm['data']['SANDBOX_INIT_IMAGE']!r}, want {want!r}"
 PY
 done
@@ -869,11 +966,11 @@ render "$tmp/init-full-ref.yaml" prod deploy -n platform -f "$prod" \
   --set images.prefix=mirror/agentarch \
   --set "sandbox.initImage=ghcr.io/library/busybox:1.36@$init_digest"
 python3 - "$tmp/init-registry-only.yaml" "$tmp/init-prefix-only.yaml" "$tmp/init-full-ref.yaml" <<'PY'
-import sys, yaml
+import os, sys, yaml
 def init_image(path):
     docs = [d for d in yaml.safe_load_all(open(path)) if isinstance(d, dict)]
     return next(d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "prod-control-plane")["data"]["SANDBOX_INIT_IMAGE"]
-digest = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+digest = os.environ["BUSYBOX_DIGEST"]
 assert init_image(sys.argv[1]) == f"registry.example.com/busybox@{digest}", init_image(sys.argv[1])
 assert init_image(sys.argv[2]) == f"mirror/agentarch/busybox@{digest}", init_image(sys.argv[2])
 assert init_image(sys.argv[3]) == f"registry.example.com/mirror/agentarch/library/busybox@{digest}", init_image(sys.argv[3])
@@ -940,18 +1037,116 @@ if ! helm template agentarch deploy -n control-plane -f "$local" \
   fail "local egress policy check failed"
 fi
 python3 - "$tmp/local.yaml" <<'PY'
-import sys, yaml
+import os, sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+
+def named(kind, name):
+    for d in docs:
+        if d.get("kind") == kind and d.get("metadata", {}).get("name") == name:
+            return d
+    raise AssertionError(f"missing {kind}/{name}")
+
 names = {(d.get("kind"), d.get("metadata", {}).get("name")) for d in docs}
-for required in [("Deployment", "litellm"), ("Deployment", "temporal-frontend"), ("StatefulSet", "tempo"),
-                 ("StatefulSet", "agentarch-postgresql"), ("Deployment", "agentarch-otel-collector"),
-                 ("SandboxTemplate", "agent-run"), ("Deployment", "agentarch-egress-proxy"),
-                 ("Deployment", "agent-sandbox-controller")]:
+for required in [
+    ("Deployment", "litellm"), ("Service", "litellm"), ("ConfigMap", "litellm-config"),
+    ("Deployment", "temporal-frontend"), ("StatefulSet", "tempo"),
+    ("StatefulSet", "agentarch-postgresql"), ("Service", "agentarch-postgresql"),
+    ("Secret", "agentarch-postgresql"), ("ConfigMap", "agentarch-postgresql-initdb"),
+    ("StatefulSet", "temporal-postgresql"), ("Service", "temporal-postgresql"),
+    ("Secret", "temporal-postgresql"), ("Deployment", "agentarch-otel-collector"),
+    ("SandboxTemplate", "agent-run"), ("Deployment", "agentarch-egress-proxy"),
+    ("Deployment", "agent-sandbox-controller"),
+]:
     assert required in names, f"local profile lacks {required}"
 assert ("Deployment", "agentarch-control-plane") not in names, "local profile should keep the in-cluster control plane disabled"
-assert any(d.get("kind") == "Secret" and d.get("metadata", {}).get("name") == "agentarch-postgresql" for d in docs)
+assert not any("litellm-helm" in yaml.safe_dump(d) for d in docs), "local profile still renders litellm-helm resources"
+assert not any(d.get("kind") == "Secret" and d.get("metadata", {}).get("name") == "litellm-dbcredentials" for d in docs), "litellm-dbcredentials Secret must be removed"
+
+# Upstream LiteLLM monolith: one Deployment and Service named litellm on 4000.
+dep = named("Deployment", "litellm")
+svc = named("Service", "litellm")
+assert dep["spec"]["replicas"] == 1
+assert svc["spec"]["ports"] == [{"name": "http", "port": 4000, "protocol": "TCP", "targetPort": "http"}], svc["spec"]["ports"]
+assert not any(d.get("kind") == "HorizontalPodAutoscaler" for d in docs), "local LiteLLM HPA must be disabled"
+assert not any(d.get("kind") == "Deployment" and d["metadata"]["name"] in ("litellm-backend", "litellm-ui", "litellm-gateway") for d in docs), "monolith mode must not render componentized LiteLLM Deployments"
+litellm_pod = dep["spec"]["template"]["spec"]
+assert [c["name"] for c in litellm_pod["containers"]] == ["proxy"]
+container = litellm_pod["containers"][0]
+assert container["args"][:3] == ["proxy", "--port", "4000"], container["args"]
+assert container["image"].startswith("ghcr.io/berriai/litellm:1.114.1"), container["image"]
+env = {e["name"]: e for e in container["env"]}
+assert env["LITELLM_MASTER_KEY"]["valueFrom"]["secretKeyRef"] == {"name": "agentarch-control-plane", "key": "litellmMasterKey"}
+assert env["DATABASE_HOST"]["value"] == "agentarch-postgresql"
+assert env["DATABASE_NAME"]["value"] == "litellm"
+assert env["DATABASE_USER"]["valueFrom"]["secretKeyRef"] == {"name": "agentarch-postgresql", "key": "username"}
+assert env["DATABASE_PASSWORD"]["valueFrom"]["secretKeyRef"] == {"name": "agentarch-postgresql", "key": "password"}
+assert env["LITELLM_OTEL_V2"]["value"] == "true"
+assert env["OTEL_ENDPOINT"]["value"] == "http://agentarch-otel-collector.control-plane.svc:4318"
+assert container["envFrom"] == [{"secretRef": {"name": "agentarch-litellm-upstream"}}], container.get("envFrom")
+assert container["readinessProbe"]["httpGet"]["path"] == "/health/readiness"
+assert container["livenessProbe"]["httpGet"]["path"] == "/health/liveliness"
+assert "ALL" in container["securityContext"]["capabilities"]["drop"]
+assert litellm_pod["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+assert container["resources"]["requests"]["cpu"] == "250m"
+assert container["resources"]["limits"]["memory"] == "2Gi"
+config_text = yaml.safe_dump(named("ConfigMap", "litellm-config"))
+for needle in ("deepseek-flash", "deepseek-chat", "PROXY_MASTER_KEY", "budget_exceeded_status_code"):
+    assert needle in config_text, f"litellm-config lacks {needle}"
+migration = named("Job", "litellm-migrations")
+assert "helm.sh/hook" not in (migration["metadata"].get("annotations") or {}), "local LiteLLM migrations must not be a pre-install hook"
+wait_init = migration["spec"]["template"]["spec"].get("initContainers") or []
+assert any("wait-for-postgres" == c.get("name") and os.environ["POSTGRES_DIGEST"] in str(c.get("image")) for c in wait_init), "LiteLLM migrations need a postgres wait init container"
+
+# Local Postgres decoupling: platform and Temporal have their own workloads,
+# roles and Secrets; Temporal never references LiteLLM or the platform DB.
+platform_sts = named("StatefulSet", "agentarch-postgresql")
+platform_spec = platform_sts["spec"]["template"]["spec"]
+platform_container = platform_spec["containers"][0]
+assert platform_container["image"].endswith("@" + os.environ["POSTGRES_DIGEST"])
+assert platform_container["readinessProbe"]["exec"]["command"]
+platform_env = {e["name"]: e for e in platform_container["env"]}
+assert platform_env["POSTGRES_USER"]["value"] == "postgres"
+assert platform_env["POSTGRES_DB"]["value"] == "postgres"
+assert platform_env["POSTGRES_PASSWORD"]["valueFrom"]["secretKeyRef"] == {"name": "agentarch-postgresql", "key": "postgres-password"}
+assert platform_env["POSTGRES_APP_USER"]["valueFrom"]["secretKeyRef"] == {"name": "agentarch-postgresql", "key": "username"}
+assert platform_env["POSTGRES_APP_DATABASE"]["value"] == "litellm"
+platform_secret = named("Secret", "agentarch-postgresql")
+assert platform_secret["stringData"]["username"] == "litellm"
+assert "postgres-password" in platform_secret["stringData"]
+init_script = named("ConfigMap", "agentarch-postgresql-initdb")["data"]["01-platform-role.sh"]
+assert "CREATE ROLE" in init_script and "CREATE DATABASE" in init_script
+assert "$POSTGRES_APP_USER" in init_script and "$POSTGRES_APP_PASSWORD" in init_script
+assert ("local" + "-dev") not in init_script, "platform Postgres init ConfigMap must not duplicate the dev secret literal"
+platform_docs = [d for d in docs if str(d.get("metadata", {}).get("name", "")).startswith("agentarch-postgresql")]
+platform_text = yaml.safe_dump(platform_docs)
+assert "CREATEDB" not in platform_text, "platform Postgres still grants CREATEDB"
+assert "temporal" not in platform_text.lower(), "platform Postgres still references Temporal"
+assert "litellm-dbcredentials" not in platform_text
+
+temporal_sts = named("StatefulSet", "temporal-postgresql")
+temporal_spec = temporal_sts["spec"]["template"]["spec"]
+temporal_container = temporal_spec["containers"][0]
+assert temporal_container["image"].endswith("@" + os.environ["POSTGRES_DIGEST"])
+assert temporal_container["readinessProbe"]["exec"]["command"]
+temporal_env = {e["name"]: e for e in temporal_container["env"]}
+assert temporal_env["POSTGRES_USER"]["value"] == "temporal"
+assert temporal_env["POSTGRES_DB"]["value"] == "postgres"
+assert temporal_env["POSTGRES_PASSWORD"]["valueFrom"]["secretKeyRef"] == {"name": "temporal-postgresql", "key": "password"}
+assert "POSTGRES_APP_USER" not in temporal_env
+temporal_secret = named("Secret", "temporal-postgresql")
+assert temporal_secret["stringData"]["username"] == "temporal"
+assert "postgres-password" not in temporal_secret["stringData"]
+temporal_docs = [d for d in docs if str(d.get("metadata", {}).get("name", "")).startswith("temporal")]
+temporal_text = yaml.safe_dump(temporal_docs)
+assert "temporal-postgresql" in temporal_text
+assert "agentarch-postgresql" not in temporal_text, "Temporal still references platform Postgres"
+assert "litellm-dbcredentials" not in temporal_text
+temporal_config = yaml.safe_dump(named("ConfigMap", "temporal-config"))
+assert "temporal-postgresql:5432" in temporal_config
+assert "user: temporal" in temporal_config
+assert "litellm" not in temporal_config
 PY
-pass "local development profile keeps bundled services and egress policy shape"
+pass "local development profile decouples Temporal/Postgres and runs LiteLLM monolith"
 
 # Local in-cluster control plane uses a pre-created Secret (the one
 # scripts/dev/bootstrap-secrets.sh creates) so its migration hook has all
@@ -993,7 +1188,7 @@ pass "local in-cluster render with database.migrate.enabled=false omits the migr
 
 # Runtime builder: disabled by default, and enabled renders only non-secret
 # ConfigMap values (the App credential stays in the Kubernetes Secret).
-HARNESS_BASE="ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25"
+HARNESS_BASE="$HARNESS_BASE_REFERENCE"
 render "$tmp/runtime-builder.yaml" agentarch deploy -n prod -f "$prod" \
   --set control-plane.runtimeBuilder.enabled=true \
   --set control-plane.factory.runtimeHarnessBase="$HARNESS_BASE" \
@@ -1115,7 +1310,7 @@ PY
 pass "runtimeRegistries.pullSecrets merge and deduplicate on SandboxTemplate only"
 
 # Harness base validation accepts arbitrary digest-pinned registries (not only GHCR).
-INTERNAL_HARNESS="registry.internal.example.com:5000/team/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25"
+INTERNAL_HARNESS="registry.internal.example.com:5000/team/harness-base@$HARNESS_BASE_DIGEST"
 render "$tmp/internal-harness.yaml" agentarch deploy -n prod -f "$prod" \
   --set control-plane.runtimeBuilder.enabled=true \
   --set control-plane.factory.runtimeHarnessBase="$INTERNAL_HARNESS"
@@ -1162,6 +1357,10 @@ expect_fail "production devSecrets" --set devSecrets.someKey=value
 expect_fail "production dev auth" --set auth.mode=dev
 expect_fail "production bundled Temporal" --set temporal.enabled=true
 expect_fail "production bundled LiteLLM" --set litellm.enabled=true
+expect_fail "production local Postgres" --set localPostgres.enabled=true
+expect_fail "production platform local Postgres" --set localPostgres.platform.enabled=true
+expect_fail "production temporal local Postgres" --set localPostgres.temporal.enabled=true
+grep -q 'localPostgres is dev-only' "$tmp/unexpected.err" || fail "production local Postgres failure message is not actionable"
 expect_fail "production bundled agentgateway" --set agentgateway.enabled=true
 expect_fail "production Tempo" --set tempo.enabled=true
 expect_fail "production allowUnscrubbed" --set telemetry.allowUnscrubbed=true
@@ -1186,17 +1385,18 @@ expect_fail "legacy factory.sourceDir with separate worker" --set control-plane.
 expect_fail "external egress proxy without NetworkPolicy peers" --set egressProxy.enabled=false --set egressProxy.external.enabled=true --set egressProxy.external.url=http://proxy.example.com:3128
 expect_fail "external proxy peers with external proxy disabled" --set egressProxy.external.cidrs[0]=198.51.100.0/24
 expect_fail "duplicate external proxy peer locations" --set egressProxy.enabled=false --set egressProxy.external.enabled=true --set egressProxy.external.url=http://proxy.example.com:3128 --set egressProxy.external.cidrs[0]=198.51.100.0/24 --set networkPolicy.external.proxy.cidrs[0]=198.51.100.0/24
-expect_fail "sandbox.initImage malformed tag and digest" --set 'sandbox.initImage=busybox:1.36:2@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662'
-expect_fail "sandbox.initImage without repository" --set 'sandbox.initImage=@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662'
+expect_fail "sandbox.initImage malformed tag and digest" --set "sandbox.initImage=busybox:1.36:2@$BUSYBOX_DIGEST"
+expect_fail "sandbox.initImage without repository" --set "sandbox.initImage=@$BUSYBOX_DIGEST"
 expect_fail "sandbox.initImage malformed digest" --set 'sandbox.initImage=busybox@sha256:xyz'
 expect_fail "tunnel enabled without existing Secret" --set tunnel.enabled=true
 expect_fail "tunnel enabled without token key" --set tunnel.enabled=true --set tunnel.existingSecret=tunnel-secret --set tunnel.tokenKey=
 expect_fail "tunnel enabled without production image digest" --set tunnel.enabled=true --set tunnel.existingSecret=tunnel-secret --set tunnel.image.digest=
 expect_fail "tunnel replicas below one" --set tunnel.enabled=true --set tunnel.existingSecret=tunnel-secret --set tunnel.replicas=0
+expect_fail_local "local Postgres child enabled without parent" --set localPostgres.enabled=false --set localPostgres.platform.enabled=true
 expect_fail_local "local tunnel enabled without existing Secret" --set tunnel.enabled=true
 expect_fail "runtime builder enabled without a live harness base" --set control-plane.runtimeBuilder.enabled=true
-expect_fail "runtime builder placeholder harness base" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase=ghcr.io/agentarchdev/agentarch/harness-base@sha256:0000000000000000000000000000000000000000000000000000000000000000
-expect_fail "runtime builder harness base mismatch with factory" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set control-plane.factory.runtimeHarnessBase=ghcr.io/agentarchdev/agentarch/harness-base@sha256:1111111111111111111111111111111111111111111111111111111111111111
+expect_fail "runtime builder placeholder harness base" --set control-plane.runtimeBuilder.enabled=true --set "control-plane.runtimeBuilder.harnessBase=${HARNESS_BASE_REPOSITORY}@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+expect_fail "runtime builder harness base mismatch with factory" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set "control-plane.factory.runtimeHarnessBase=${HARNESS_BASE_REPOSITORY}@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 expect_fail "runtime builder registry not in allowedImageRegistries" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set-json 'control-plane.factory.allowedImageRegistries=[]'
 expect_fail "runtime builder without workflow worker" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set control-plane.worker.enabled=false --set control-plane.workflowWorker=false
 expect_fail "runtime builder invalid platform repository" --set control-plane.runtimeBuilder.enabled=true --set control-plane.runtimeBuilder.harnessBase="$HARNESS_BASE" --set control-plane.runtimeBuilder.platformRepository=not-a-repo
@@ -1226,7 +1426,7 @@ expect_fail "runtime allowedHosts scheme" \
 expect_fail "harness base tag rejected while builder disabled" \
   --set control-plane.factory.runtimeHarnessBase=registry.internal.example.com:5000/team/harness-base:latest
 expect_fail "harness base malformed port rejected while builder disabled" \
-  --set control-plane.factory.runtimeHarnessBase=registry.internal.example.com:0/team/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25
+  --set control-plane.factory.runtimeHarnessBase=registry.internal.example.com:0/team/harness-base@$HARNESS_BASE_DIGEST
 expect_fail "harness base placeholder rejected while builder disabled" \
   --set control-plane.factory.runtimeHarnessBase=registry.internal.example.com:5000/team/harness-base@sha256:0000000000000000000000000000000000000000000000000000000000000000
 expect_fail "runtime pull secret invalid name" \

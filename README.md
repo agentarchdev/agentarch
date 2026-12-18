@@ -360,7 +360,7 @@ and exercised by check 25 against the live cluster.
 - For `make acceptance`: a reachable `kubectl` context, `OPENAI_COMPATIBLE_KEY` in
   `dev/.env.local`, and free local ports. The script uses `:18080` for the host
   control plane and picks free ports for the LiteLLM, Temporal, Tempo, and
-  bundled Postgres port-forwards. It runs the embedded migrations and grants
+  platform Postgres port-forwards. It runs the embedded migrations and grants
   the `agentarch_runtime` role before starting the host control plane.
 
 ## Run it locally
@@ -383,14 +383,17 @@ make telemetry-prereqs
 make telemetry-install
 ```
 
-`make telemetry-prereqs` applies the Gateway API and agentgateway CRDs,
-cert-manager, and the ClickHouse operator. `make telemetry-install` runs
-`bash scripts/dev/bootstrap-secrets.sh` and then two Helm passes: the first
-installs everything except Temporal and waits for the LiteLLM Postgres
-StatefulSet; the second enables Temporal. The bootstrap creates the
-`control-plane` namespace, the four Secrets the stack mounts, and the local
-`agentarch-board-ws-acceptance` Secret and ConfigMap. To recreate those on an
-existing cluster, run the script directly:
+`make telemetry-prereqs` applies the Gateway API and agentgateway CRDs.
+`make telemetry-install` runs `bash scripts/dev/bootstrap-secrets.sh` and then
+two Helm passes: the first installs everything except Temporal, including both
+dev-only local Postgres StatefulSets (`agentarch-postgresql` for the control
+plane and local LiteLLM, and `temporal-postgresql` with its own role and
+Secret), and waits for both pods; the second enables Temporal. The bootstrap
+creates the `control-plane` namespace, the Secrets it owns (`agentarch-control-plane`,
+`agentarch-litellm-upstream`, and the local board/upstream Secrets), and the
+local `agentarch-board-ws-acceptance` Secret and ConfigMap; the two local
+Postgres Secrets are rendered by the chart's dev-only `localPostgres` template.
+To recreate those on an existing cluster, run the script directly:
 
 ```sh
 bash scripts/dev/bootstrap-secrets.sh
@@ -512,8 +515,8 @@ make acceptance
 The acceptance needs the k3s cluster and takes several minutes; it is not a
 cluster-free unit test. It runs `make telemetry-prereqs` and
 `make telemetry-install` again (both are idempotent), waits for the workloads
-including the bundled Postgres pod, port-forwards LiteLLM, Temporal, Tempo, and
-Postgres, runs the migrations with the owner URL without printing database
+including both local Postgres pods, port-forwards LiteLLM, Temporal, Tempo, and
+platform Postgres, runs the migrations with the owner URL without printing database
 URLs, grants the runtime role, builds the host control plane, and drives
 twenty-six checks: create and replay, Sandbox and pod environment, a real
 model call through the gateway, the status timeline, key revocation, and the

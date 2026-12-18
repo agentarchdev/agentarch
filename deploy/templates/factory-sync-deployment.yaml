@@ -9,6 +9,7 @@ two watchers at once and regress a snapshot pointer.
 {{- $factory := $cp.factory | default dict }}
 {{- $gitSync := $factory.gitSync | default dict }}
 {{- if $gitSync.enabled }}
+{{- $podAnnotations := merge (dict "checksum/config" (include "agentarch.controlPlaneConfigMapChecksum" .)) ($cp.podAnnotations | default dict) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,10 +35,8 @@ spec:
         {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: factory-sync
         app.kubernetes.io/part-of: agentarch
-      {{- with $cp.podAnnotations }}
       annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml $podAnnotations | nindent 8 }}
     spec:
       serviceAccountName: {{ include "agentarch.controlPlaneServiceAccountName" . }}
       automountServiceAccountToken: true

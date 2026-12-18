@@ -13,7 +13,10 @@
 # the writes differ per Secret: agentarch-control-plane is re-applied from the
 # fixed dev literals every run, and agentarch-litellm-upstream is created only
 # when missing. The first run needs OPENAI_COMPATIBLE_KEY (and optionally
-# OPENAI_COMPATIBLE_URL) in the environment or in dev/.env.local.
+# OPENAI_COMPATIBLE_URL) in the environment or in dev/.env.local. The two
+# local Postgres Secrets (agentarch-postgresql, temporal-postgresql) are
+# rendered by the chart's dev-only localPostgres template; Temporal has its
+# own role and Postgres and does not share LiteLLM's credentials.
 #
 # Usage:
 #   bash scripts/dev/bootstrap-secrets.sh
@@ -130,13 +133,16 @@ echo "board Secret and ConfigMap $board_name ready (project $BOARD_PROJECT_NUMBE
 
 # --- local Postgres runtime role -------------------------------------------------
 # The local control plane uses the runtime role for every query; migrations
-# grant its table privileges (decisions is append-only). Create/update it when
-# the bundled Postgres pod is already running. A first install runs this script
-# before Postgres exists; make telemetry-install re-runs it after the pod is
-# ready (and never prints either connection URL).
+# grant its table privileges (decisions is append-only). The platform Postgres
+# is the dev-only StatefulSet from deploy/templates/local-postgres.yaml;
+# Temporal has its own separate Postgres StatefulSet, role and Secret. Create
+# or update the runtime role when the platform Postgres pod is already
+# running. A first install runs this script before Postgres exists;
+# make telemetry-install re-runs it after the pod is ready (and never prints
+# either connection URL).
 if kubectl -n "$NAMESPACE" get pod agentarch-postgresql-0 >/dev/null 2>&1; then
   kubectl -n "$NAMESPACE" exec -i agentarch-postgresql-0 -- \
-    sh -c 'PGPASSWORD="$POSTGRES_POSTGRES_PASSWORD" exec psql -U postgres -d postgres -v ON_ERROR_STOP=1' >/dev/null <<SQL
+    sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -U postgres -d postgres -v ON_ERROR_STOP=1' >/dev/null <<SQL
 DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agentarch_runtime') THEN

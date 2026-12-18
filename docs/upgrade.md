@@ -158,7 +158,8 @@ Existing migrations and data are untouched. Run `cmd/migrate --runtime-role
 <role>` (or the chart migrate hook) before rolling the new control-plane
 image. The chart's pre-install/pre-upgrade hook pins
 `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564`
-(v0.4.0, built from `29711c1`); its `/migrate` embeds the unchanged migrations
+(v0.4.0, built from `29711c1`, recorded in `deploy/release-manifest.json`);
+its `/migrate` embeds the unchanged migrations
 `0001`–`0004` (unchanged since `df13140`), including `0004_runs_store.sql`, and
 applies them idempotently before granting
 the runtime role. If you run the migration yourself, use that image or build
@@ -244,6 +245,32 @@ unchanged. The serving control plane never runs migrations itself.
   it stays live in LiteLLM until its TTL. A process crash between mint and
   persistence still leaves an orphan key until TTL because no request remains
   to revoke it.
+
+## Chart rollouts, Secret rotation and release pins
+
+- **ConfigMap changes roll themselves.** The API, worker and factory-sync pod
+  templates carry a `checksum/config` annotation computed from the rendered
+  control-plane ConfigMap, merged with `control-plane.podAnnotations`. Changing
+  a value that feeds that ConfigMap rolls all three workloads. Unrelated values
+  leave the checksum stable.
+- **Pre-created Secret rotation is manual.** The chart never checksums Secret
+  values, never hot-reloads keys, and runs no rotation job. Update the Secret
+  (for example `scripts/install/prepare-secrets.sh --rotate` or your secret
+  manager), then `kubectl -n <namespace> rollout restart
+  deployment/<release>-control-plane` and, when enabled, the worker and
+  factory-sync Deployments; wait with `kubectl -n <namespace> rollout status
+  deployment/<name> --timeout=5m`; then confirm readiness and config sync (or
+  run the read-only smoke checks). See
+  [deploy/README.md](../deploy/README.md#secret-contract).
+- **Release pins come from the manifest.** Published chart, control-plane,
+  factoryctl, egress-proxy and harness-base references, plus the duplicated
+  base-image pins, are recorded in `deploy/release-manifest.json` with their
+  source workflow/run/commit. `python3 scripts/release-manifest.py check`
+  (`make release-manifest-check`) fails on drift between the manifest, chart
+  values, harness pin and docs without network or cluster access. Each publish
+  workflow uploads an updated `release-manifest-<component>-<version>`
+  artifact; refresh the checked-in manifest from it at release time. Component
+  versions update independently.
 
 ## Checking a migrated install
 
