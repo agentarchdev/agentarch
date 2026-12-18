@@ -16,6 +16,7 @@ BIN="$TEST_ROOT/bin"
 mkdir -p "$BIN"
 
 sh -n "$SCRIPT"
+sh -n "$REPO_ROOT/runtimes/builder/registry-login.sh"
 bash -n "$0"
 
 cat > "$BIN/timeout" <<'EOF'
@@ -172,6 +173,48 @@ BASE_IMAGE="ghcr.io/agentarchdev/agentarch/harness-base"
 BASE_DIGEST="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 IMAGE_REPOSITORY="ghcr.io/agentarchdev/agentarch/runtimes/workbench"
 PYTHON_DIR="$(dirname "$(command -v python3)")"
+
+HOOK_DIR="$TEST_ROOT/hooks"
+mkdir -p "$HOOK_DIR"
+cat > "$HOOK_DIR/login-host.sh" <<'EOF'
+#!/bin/sh
+set -eu
+for name in REGISTRY_HOST IMAGE_REPOSITORY BASE_IMAGE BASE_DIGEST RUNTIME_NAME BUILD_ID PLATFORMS GITHUB_ACTOR; do
+  eval "value=\${$name:-}"
+  if [ -z "$value" ]; then
+    printf 'hook missing required env %s\n' "$name" >&2
+    exit 1
+  fi
+done
+context_file="${RUNNER_TEMP:-}/agentarch-build-${BUILD_ID}/context/Dockerfile"
+if [ ! -f "$context_file" ]; then
+  printf 'hook ran before the build context was generated\n' >&2
+  exit 1
+fi
+printf 'hook-env-ok\n' >> "${FAKE_DOCKER_LOG:?}"
+printf '%s' "${GITHUB_TOKEN:-}" | docker login "$REGISTRY_HOST" -u "$GITHUB_ACTOR" --password-stdin
+EOF
+cat > "$HOOK_DIR/exit2.sh" <<'EOF'
+#!/bin/sh
+printf 'base login failed for %s\n' "${BASE_IMAGE:-}" >&2
+printf 'Authorization: Bearer supersecret12345678\n' >&2
+exit 2
+EOF
+cat > "$HOOK_DIR/fail.sh" <<'EOF'
+#!/bin/sh
+printf 'registry denied: ghp_abcdefgh12345678 Authorization: Bearer supersecret12345678\n' >&2
+exit 1
+EOF
+chmod +x "$HOOK_DIR/login-host.sh" "$HOOK_DIR/exit2.sh" "$HOOK_DIR/fail.sh"
+
+cat > "$TEST_ROOT/policy-port.yaml" <<'EOF'
+registry: registry.example.com:5000
+image_prefix: team/runtimes
+EOF
+cat > "$TEST_ROOT/policy-bad-port.yaml" <<'EOF'
+registry: registry.example.com:70000
+image_prefix: team/runtimes
+EOF
 
 run_case() {
   case_name="$1"
@@ -349,12 +392,13 @@ run_case registry-path-rejected IMAGE_REPOSITORY=ghcr.io/attacker/runtimes/workb
 assert_rc 1
 check_result status=failed failure.stage=validation failure.reason=registry_not_allowed
 
-# 10. The loop disk bound is mandatory: mount failure fails closed before login.
+# 10. The loop disk bound is mandatory: mount failure fails closed after the
+# registry login hook but before BuildKit starts.
 CASE_MOUNT_FAIL=1 run_case disk-mount-fail
 assert_rc 1
 check_result status=failed failure.stage=build failure.reason=build_failed
-if grep -q 'login_token=' "$CASE_DIR/docker.log" 2>/dev/null; then
-  echo "disk-mount-fail case logged in to a registry" >&2
+if grep -Eq 'argv: (run|buildx create)' "$CASE_DIR/docker.log" 2>/dev/null; then
+  echo "disk-mount-fail case started BuildKit despite mount failure" >&2
   exit 1
 fi
 
@@ -403,5 +447,116 @@ CASE_PLATFORMS=linux/amd64,linux/arm64 CASE_BUILD_FAIL=1 \
 #8 ERROR: process exited with code 1" run_case multi-platform-setup-fail
 assert_rc 1
 check_result status=failed failure.stage=setup failure.reason=setup_failed failure.step=1 failure.platform=linux/arm64
+
+# 14. A non-GHCR image policy with host:port is accepted, the hook receives the
+# environment contract after context generation, and a custom hook can log in
+# to the port-qualified registry.
+run_case registry-port-custom-hook \
+  IMAGE_POLICY_FILE="$TEST_ROOT/policy-port.yaml" \
+  IMAGE_REPOSITORY="registry.example.com:5000/team/runtimes/workbench" \
+  REGISTRY_LOGIN_HOOK="$HOOK_DIR/login-host.sh"
+assert_rc 0
+check_result \
+  status=success \
+  image_repository=registry.example.com:5000/team/runtimes/workbench
+grep -q 'hook-env-ok' "$CASE_DIR/docker.log"
+grep -q 'argv: login registry.example.com:5000 -u agentarch-builder --password-stdin' "$CASE_DIR/docker.log"
+grep -q 'login_token=ghp_supersecrettoken' "$CASE_DIR/docker.log"
+grep -q '^buildx_env_token=$' "$CASE_DIR/docker.log"
+
+# 15. The default hook refuses a non-ghcr.io registry host without sending the
+# job token to it, and the result artifact is still written.
+run_case registry-port-default-hook-refused \
+  IMAGE_POLICY_FILE="$TEST_ROOT/policy-port.yaml" \
+  IMAGE_REPOSITORY="registry.example.com:5000/team/runtimes/workbench"
+assert_rc 1
+check_result status=failed failure.stage=push failure.reason=registry_auth_failed
+if grep -Eq 'argv: login|login_token=' "$CASE_DIR/docker.log" 2>/dev/null; then
+  echo "default hook attempted login to a non-ghcr registry" >&2
+  exit 1
+fi
+python3 - "$CASE_DIR/dist/runtime-build-result.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    doc = json.load(fh)
+assert "ghp_supersecrettoken" not in json.dumps(doc)
+assert doc.get("status") == "failed", doc
+assert doc["failure"]["stage"] == "push", doc
+assert doc["failure"]["reason"] == "registry_auth_failed", doc
+PY
+
+# 16. Malformed host/port/path values in an image repository or policy are
+# rejected at validation before any login hook or docker call.
+for port_case in zero:registry.example.com:0 large:registry.example.com:70000 alpha:registry.example.com:abc; do
+  case_name="bad-port-${port_case%%:*}"
+  bad_repo="${port_case#*:}/team/runtimes/workbench"
+  run_case "$case_name" \
+    IMAGE_POLICY_FILE="$TEST_ROOT/policy-port.yaml" \
+    IMAGE_REPOSITORY="$bad_repo" \
+    REGISTRY_LOGIN_HOOK="$HOOK_DIR/login-host.sh"
+  assert_rc 1
+  check_result status=failed failure.stage=validation failure.reason=registry_not_allowed
+  if grep -Eq 'hook-env-ok|argv: login' "$CASE_DIR/docker.log" 2>/dev/null; then
+    echo "$case_name invoked the login hook or docker" >&2
+    exit 1
+  fi
+done
+run_case bad-path IMAGE_POLICY_FILE="$TEST_ROOT/policy-port.yaml" \
+  IMAGE_REPOSITORY="registry.example.com:5000/team/runtimes/" \
+  REGISTRY_LOGIN_HOOK="$HOOK_DIR/login-host.sh"
+assert_rc 1
+check_result status=failed failure.stage=validation failure.reason=registry_not_allowed
+if grep -Eq 'hook-env-ok|argv: login' "$CASE_DIR/docker.log" 2>/dev/null; then
+  echo "bad-path invoked the login hook or docker" >&2
+  exit 1
+fi
+run_case bad-policy-port IMAGE_POLICY_FILE="$TEST_ROOT/policy-bad-port.yaml" \
+  IMAGE_REPOSITORY="registry.example.com:5000/team/runtimes/workbench"
+assert_rc 1
+check_result status=failed failure.stage=validation failure.reason=registry_not_allowed
+
+# 17. Hook exit 2 maps to base/base_pull_failed through build.sh, the result
+# JSON is still emitted, and BuildKit is never started. Hook output is scrubbed
+# into the build log and result excerpt.
+run_case hook-exit2 REGISTRY_LOGIN_HOOK="$HOOK_DIR/exit2.sh"
+assert_rc 1
+check_result status=failed failure.stage=base failure.reason=base_pull_failed
+if grep -Eq 'argv: (run|buildx create)' "$CASE_DIR/docker.log" 2>/dev/null; then
+  echo "hook-exit2 started BuildKit after hook failure" >&2
+  exit 1
+fi
+python3 - "$CASE_DIR/dist/runtime-build-result.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    doc = json.load(fh)
+excerpt = doc.get("logs_excerpt", "")
+assert "supersecret12345678" not in excerpt, excerpt
+assert "[redacted]" in excerpt, excerpt
+assert doc.get("status") == "failed", doc
+assert doc["failure"]["stage"] == "base", doc
+assert doc["failure"]["reason"] == "base_pull_failed", doc
+PY
+
+# 18. Any other hook non-zero exit maps to push/registry_auth_failed, still
+# emits the result JSON, never starts BuildKit, and scrubs hook output.
+run_case hook-auth-fail REGISTRY_LOGIN_HOOK="$HOOK_DIR/fail.sh"
+assert_rc 1
+check_result status=failed failure.stage=push failure.reason=registry_auth_failed
+if grep -Eq 'argv: (run|buildx create)' "$CASE_DIR/docker.log" 2>/dev/null; then
+  echo "hook-auth-fail started BuildKit after hook failure" >&2
+  exit 1
+fi
+python3 - "$CASE_DIR/dist/runtime-build-result.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    doc = json.load(fh)
+excerpt = doc.get("logs_excerpt", "")
+assert "ghp_abcdefgh12345678" not in excerpt, excerpt
+assert "supersecret12345678" not in excerpt, excerpt
+assert "[redacted" in excerpt, excerpt
+assert doc.get("status") == "failed", doc
+assert doc["failure"]["stage"] == "push", doc
+assert doc["failure"]["reason"] == "registry_auth_failed", doc
+PY
 
 echo "runtime-builder-test: ok"

@@ -151,6 +151,7 @@ install-helper-test:
 runtime-builder-test:
 	bash -n scripts/runtime-builder-test.sh
 	sh -n runtimes/builder/build.sh
+	sh -n runtimes/builder/registry-login.sh
 	bash scripts/runtime-builder-test.sh
 
 # The cross-field contract lives in deploy/templates/_validate.tpl and
