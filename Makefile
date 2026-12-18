@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi runtime-builder-test factory-validate recipe-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness custom-runtime-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi runtime-builder-test factory-validate recipe-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-deps-test helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness custom-runtime-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -70,8 +70,9 @@ factoryctl-image-check: factoryctl-image
 # Resolve the remote charts (agentgateway, litellm, temporal, tempo, the
 # Collector) into deploy/charts/. Chart.lock pins them, so build is
 # reproducible; update is the fallback on a checkout without the lock. Skip the
-# download when every dependency is already present, so `make verify` stays a
-# local check after the first build.
+# download when every dependency is ok or unpacked (a local chart directory),
+# so `make verify` stays a local check after the first build. Any other status,
+# including a stale `misnamed` archive left over from a chart rename, rebuilds.
 #
 # The HTTPS dependencies need their repositories registered; a fresh runner or
 # machine has none, and Helm then fails with "no repository definition". Add
@@ -82,7 +83,7 @@ helm-deps:
 		helm repo add grafana https://grafana.github.io/helm-charts --force-update >/dev/null; \
 		helm repo add opentelemetry https://open-telemetry.github.io/opentelemetry-helm-charts --force-update >/dev/null; \
 		helm dependency update deploy; \
-	elif helm dependency list deploy | grep -qE 'missing|wrong version'; then \
+	elif helm dependency list deploy | awk -F '\t' 'NR > 1 && NF >= 4 { gsub(/[[:space:]]/, "", $$4); if ($$4 != "ok" && $$4 != "unpacked") need = 1 } END { exit !need }'; then \
 		helm repo add temporal https://go.temporal.io/helm-charts --force-update >/dev/null; \
 		helm repo add grafana https://grafana.github.io/helm-charts --force-update >/dev/null; \
 		helm repo add opentelemetry https://open-telemetry.github.io/opentelemetry-helm-charts --force-update >/dev/null; \
@@ -136,6 +137,13 @@ helm-template: helm-deps
 	grep -q 'name: agentarch-otel-collector' "$$local"; \
 	grep -q 'kind: SandboxTemplate' "$$local"
 
+# Network-free check that the chart-dependency recipes rebuild on any status
+# other than ok/unpacked, including a stale misnamed archive, while an
+# already-resolved tree stays on the no-op path.
+helm-deps-test:
+	bash -n scripts/helm-deps-test.sh
+	bash scripts/helm-deps-test.sh
+
 # The pre-install Secret helper is cluster-free tested with a fake kubectl; it
 # covers dry-run, creation, idempotent reruns, existing-Secret preservation,
 # explicit rotation, missing-input failure and no secret leakage. It is a
@@ -163,7 +171,7 @@ runtime-builder-test:
 # feature combinations (CA bundle, Temporal mTLS, external Collector exporter,
 # registry mirroring, external proxy, migration hook modes) and asserts the
 # production defaults fail fast for each missing requirement.
-chart-render-matrix: helm-deps install-helper-test
+chart-render-matrix: helm-deps helm-deps-test install-helper-test
 	./scripts/chart-render-matrix.sh
 
 # Release pin manifest: single generated source for published chart/image/
@@ -296,7 +304,7 @@ custom-runtime-harness:
 prebuilt-runtime-harness:
 	go run ./scripts/acceptance/second-repo --root . --prebuilt-runtime
 
-verify: lint test openapi runtime-builder-test factory-validate recipe-validate install-helper-test release-manifest-check release-manifest-test helm-lint helm-template chart-render-matrix egress-policy
+verify: lint test openapi runtime-builder-test factory-validate recipe-validate helm-deps-test install-helper-test release-manifest-check release-manifest-test helm-lint helm-template chart-render-matrix egress-policy
 
 # ==============================================================================
 # Observability is optional and local. `make verify` never resolves or lints
@@ -313,7 +321,7 @@ observability-deps:
 		helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update >/dev/null; \
 		helm repo add grafana https://grafana.github.io/helm-charts --force-update >/dev/null; \
 		helm dependency update deploy/observability; \
-	elif helm dependency list deploy/observability | grep -qE 'missing|wrong version'; then \
+	elif helm dependency list deploy/observability | awk -F '\t' 'NR > 1 && NF >= 4 { gsub(/[[:space:]]/, "", $$4); if ($$4 != "ok" && $$4 != "unpacked") need = 1 } END { exit !need }'; then \
 		helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update >/dev/null; \
 		helm repo add grafana https://grafana.github.io/helm-charts --force-update >/dev/null; \
 		helm dependency build deploy/observability; \
