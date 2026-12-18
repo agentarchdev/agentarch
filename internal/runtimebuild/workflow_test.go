@@ -166,3 +166,65 @@ func TestRuntimeBuildWorkflowContract(t *testing.T) {
 		t.Fatalf("workflow has no job summary step")
 	}
 }
+
+// TestRuntimeBuilderHookScriptContract keeps the build script's hook
+// placement, exit-code mapping and default GHCR-only guard in lockstep with
+// the workflow contract.
+func TestRuntimeBuilderHookScriptContract(t *testing.T) {
+	buildRaw, err := os.ReadFile(filepath.Join("..", "..", "runtimes", "builder", "build.sh"))
+	if err != nil {
+		t.Fatalf("read build.sh: %v", err)
+	}
+	build := string(buildRaw)
+	mainStart := strings.Index(build, "main() {")
+	if mainStart < 0 {
+		t.Fatal("build.sh has no main function")
+	}
+	mainBody := build[mainStart:]
+	order := []string{"validate_inputs\n", "generate_context\n", "registry_login\n", "unset GITHUB_TOKEN\n", "start_builder\n", "build_and_push\n"}
+	last := -1
+	for _, token := range order {
+		idx := strings.Index(mainBody, token)
+		if idx < 0 {
+			t.Fatalf("build.sh main() does not run %q in the expected hook pipeline", strings.TrimSpace(token))
+		}
+		if idx <= last {
+			t.Fatalf("build.sh main() runs %q out of order", strings.TrimSpace(token))
+		}
+		last = idx
+	}
+	for _, want := range []string{
+		"registry-login.sh",
+		`fail "base" "base_pull_failed"`,
+		`fail "push" "registry_auth_failed"`,
+		"scrub_stream < \"$hook_log\"",
+	} {
+		if !strings.Contains(build, want) {
+			t.Fatalf("build.sh missing hook contract fragment %q", want)
+		}
+	}
+
+	hookPath := filepath.Join("..", "..", "runtimes", "builder", "registry-login.sh")
+	info, err := os.Stat(hookPath)
+	if err != nil {
+		t.Fatalf("stat registry-login.sh: %v", err)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Fatal("registry-login.sh is not executable")
+	}
+	hookRaw, err := os.ReadFile(hookPath)
+	if err != nil {
+		t.Fatalf("read registry-login.sh: %v", err)
+	}
+	hook := string(hookRaw)
+	for _, want := range []string{
+		`if [ "$registry_host" != "ghcr.io" ]; then`,
+		"docker login ghcr.io",
+		"--password-stdin",
+		`GITHUB_TOKEN`,
+	} {
+		if !strings.Contains(hook, want) {
+			t.Fatalf("default registry-login.sh missing %q", want)
+		}
+	}
+}

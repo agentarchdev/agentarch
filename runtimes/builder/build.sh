@@ -4,9 +4,9 @@
 # Runs inside the trusted platform-repo checkout of the runtime-build GitHub
 # Actions workflow. It validates the dispatch inputs against the platform
 # harness base manifest, generates the platform-controlled build context,
-# builds and pushes a digest-pinned multi-platform image with the job-scoped
-# GITHUB_TOKEN, asserts the manifest, signs keyless best effort, and always
-# writes the runtime-build-result JSON artifact.
+# authenticates to the registry with the trusted platform login hook, builds
+# and pushes a digest-pinned multi-platform image, asserts the manifest, signs
+# keyless best effort, and always writes the runtime-build-result JSON artifact.
 #
 # The recipe cannot control FROM, USER, ENTRYPOINT/CMD, secrets, the push
 # target or the build context contents.
@@ -14,15 +14,19 @@
 # Environment:
 #   BUILD_ID, RUNTIME_NAME, RECIPE_B64, RECIPE_DIGEST, BASE_IMAGE, BASE_DIGEST,
 #   PLATFORMS, IMAGE_REPOSITORY, TIMEOUT_MINUTES   workflow dispatch inputs
-#   GITHUB_TOKEN, GITHUB_ACTOR    job-scoped runner credential (login only)
+#   GITHUB_TOKEN, GITHUB_ACTOR    job-scoped runner credential (default hook)
 #   BUILD_CPUS, BUILD_MEMORY, BUILD_DISK_GB, STAGE_TIMEOUT   resource bounds
 #   IMAGE_POLICY_FILE             trusted platform push policy (default:
 #                                 runtimes/builder/image-policy.yaml)
+#   REGISTRY_LOGIN_HOOK           platform-owned registry login hook (default:
+#                                 runtimes/builder/registry-login.sh)
 #   RESULT_DIR                    artifact output directory (default: dist)
 #   GENCONTEXT_BIN                prebuilt runtime-build-context binary
 #   AGENTARCH_BUILD_SH_LIB_ONLY=1 source helper functions without running main
 
 set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 
 BUILD_ID="${BUILD_ID:-}"
 RUNTIME_NAME="${RUNTIME_NAME:-}"
@@ -325,11 +329,18 @@ for raw in lines:
     doc[key] = value
 if set(doc) != {"registry", "image_prefix"}:
     raise SystemExit(2)
-if not re.match(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?$", doc["registry"]):
+registry = doc["registry"]
+if ":" in registry:
+    host, _, port = registry.rpartition(":")
+    if not re.fullmatch(r"[0-9]+", port) or not (1 <= int(port) <= 65535):
+        raise SystemExit(2)
+else:
+    host = registry
+if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", host):
     raise SystemExit(2)
-if not re.match(r"^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$", doc["image_prefix"]):
+if not re.fullmatch(r"[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*", doc["image_prefix"]):
     raise SystemExit(2)
-print(doc["registry"])
+print(registry)
 print(doc["image_prefix"])
 PY
 ) || fail "validation" "registry_not_allowed" "" "" "platform image policy is invalid"
@@ -357,8 +368,22 @@ validate_inputs() {
     [ -n "$BASE_IMAGE" ] || fail "validation" "base_not_harness" "" "" "base_image is required"
     [ -n "$BASE_DIGEST" ] || fail "validation" "base_digest_mismatch" "" "" "base_digest is required"
     [ -n "$IMAGE_REPOSITORY" ] || fail "validation" "registry_not_allowed" "" "" "image_repository is required"
-    printf '%s' "$IMAGE_REPOSITORY" | grep -Eq '^[a-z0-9.-]+/[a-z0-9._/-]+$' || \
-        fail "validation" "registry_not_allowed" "" "" "image_repository must be a registry/repository path"
+    printf '%s' "$IMAGE_REPOSITORY" | python3 -c '
+import re, sys
+value = sys.stdin.read()
+if "/" not in value:
+    raise SystemExit(1)
+host, path = value.split("/", 1)
+if ":" in host:
+    name, _, port = host.rpartition(":")
+    if not re.fullmatch(r"[0-9]+", port) or not (1 <= int(port) <= 65535):
+        raise SystemExit(1)
+    host = name
+if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", host):
+    raise SystemExit(1)
+if not re.fullmatch(r"[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*", path):
+    raise SystemExit(1)
+' || fail "validation" "registry_not_allowed" "" "" "image_repository must be a registry[:port]/repository path"
     for platform in $(printf '%s' "$PLATFORMS" | tr ',' ' '); do
         case "$platform" in
             linux/amd64|linux/arm64) ;;
@@ -487,16 +512,49 @@ registry_login() {
     if [ -z "$registry_host" ]; then
         fail "validation" "registry_not_allowed" "" "" "platform image policy did not provide a registry host"
     fi
+    hook="${REGISTRY_LOGIN_HOOK:-$SCRIPT_DIR/registry-login.sh}"
+    if [ ! -f "$hook" ]; then
+        fail "push" "registry_auth_failed" "" "" "platform registry login hook is missing: $hook"
+    fi
     actor="${GITHUB_ACTOR:-github-actions}"
-    printf '%s' "${GITHUB_TOKEN:-}" | docker login "$registry_host" -u "$actor" --password-stdin >>"$LOG_FILE" 2>&1 || {
-        classify_build_failure
-        if [ "$FAIL_STAGE" = "build" ]; then
-            FAIL_STAGE="push"
-            FAIL_REASON="registry_auth_failed"
-            FAIL_MESSAGE="registry login failed"
-        fi
-        fail "$FAIL_STAGE" "$FAIL_REASON" "$FAIL_STEP" "$FAIL_PLATFORM" "$FAIL_MESSAGE"
-    }
+    hook_log="$TMP_ROOT/registry-login.log"
+    : > "$hook_log"
+    set +e
+    if [ -x "$hook" ]; then
+        REGISTRY_HOST="$registry_host" \
+        IMAGE_REPOSITORY="$IMAGE_REPOSITORY" \
+        BASE_IMAGE="$BASE_IMAGE" \
+        BASE_DIGEST="$BASE_DIGEST" \
+        RUNTIME_NAME="$RUNTIME_NAME" \
+        BUILD_ID="$BUILD_ID" \
+        PLATFORMS="$PLATFORMS" \
+        GITHUB_ACTOR="$actor" \
+            "$hook" > "$hook_log" 2>&1
+        hook_rc=$?
+    else
+        REGISTRY_HOST="$registry_host" \
+        IMAGE_REPOSITORY="$IMAGE_REPOSITORY" \
+        BASE_IMAGE="$BASE_IMAGE" \
+        BASE_DIGEST="$BASE_DIGEST" \
+        RUNTIME_NAME="$RUNTIME_NAME" \
+        BUILD_ID="$BUILD_ID" \
+        PLATFORMS="$PLATFORMS" \
+        GITHUB_ACTOR="$actor" \
+            sh "$hook" > "$hook_log" 2>&1
+        hook_rc=$?
+    fi
+    set -e
+    if [ -s "$hook_log" ]; then
+        scrub_stream < "$hook_log" >> "$LOG_FILE"
+    fi
+    rm -f "$hook_log"
+    if [ "$hook_rc" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$hook_rc" -eq 2 ]; then
+        fail "base" "base_pull_failed" "" "" "base registry authentication failed"
+    fi
+    fail "push" "registry_auth_failed" "" "" "registry authentication failed"
 }
 
 build_and_push() {
@@ -612,11 +670,13 @@ main() {
     trap finish EXIT
     validate_inputs
     generate_context
-    start_builder
+    # Login before starting BuildKit so a registry authentication failure fails
+    # fast without booting the builder container.
     registry_login
-    # The push credential is used only for docker login; the build, manifest
-    # and signing steps never inherit it.
+    # The job token is used only by the default login hook; the builder,
+    # buildx, manifest and signing steps never inherit it.
     unset GITHUB_TOKEN
+    start_builder
     build_and_push
     verify_manifest
     sign_image

@@ -1693,20 +1693,37 @@ func TestDisabledServiceGatesProviderNone(t *testing.T) {
 	if _, err := svc.Get(ctx, build.ID); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("get provider=none err = %v, want ErrDisabled", err)
 	}
-	if _, failure := svc.List(ctx, ListFilter{}); failure == nil || failure.Message != ErrDisabled.Error() {
+	if _, failure := svc.List(ctx, ListFilter{}); failure == nil || failure.Status != http.StatusServiceUnavailable || failure.Message != ErrDisabled.Error() {
 		t.Fatalf("list provider=none failure = %+v", failure)
 	}
-	if _, failure := svc.BaseUpdate(ctx, BaseUpdateRequest{}); failure == nil || failure.Message != ErrDisabled.Error() {
+	if _, failure := svc.Cancel(ctx, build.ID); failure == nil || failure.Status != http.StatusServiceUnavailable || failure.Message != ErrDisabled.Error() {
+		t.Fatalf("cancel provider=none failure = %+v", failure)
+	}
+	if _, failure := svc.RetryPin(ctx, build.ID); failure == nil || failure.Status != http.StatusServiceUnavailable || failure.Message != ErrDisabled.Error() {
+		t.Fatalf("pin provider=none failure = %+v", failure)
+	}
+	if _, failure := svc.PollOnce(ctx, build.ID); failure == nil || failure.Status != http.StatusServiceUnavailable || failure.Message != ErrDisabled.Error() {
+		t.Fatalf("poll provider=none failure = %+v", failure)
+	}
+	if _, failure := svc.BaseUpdate(ctx, BaseUpdateRequest{}); failure == nil || failure.Status != http.StatusServiceUnavailable || failure.Message != ErrDisabled.Error() {
 		t.Fatalf("base update provider=none failure = %+v", failure)
 	}
 	if err := svc.RunOnce(ctx); err != nil {
 		t.Fatalf("provider=none RunOnce: %v", err)
 	}
-	if len(builder.dispatched) != 0 {
-		t.Fatalf("provider=none dispatched %d builds", len(builder.dispatched))
+	if len(builder.dispatched) != 0 || len(builder.cancelCalls) != 0 {
+		t.Fatalf("provider=none dispatched %d / canceled %d builds", len(builder.dispatched), len(builder.cancelCalls))
 	}
 	if len(pin.calls) != 0 {
 		t.Fatalf("provider=none touched GitHub: %v", pin.calls)
+	}
+	stored, err := svc.Store.GetBuild(ctx, build.ID)
+	if err != nil || stored.Status != StatusQueued {
+		t.Fatalf("provider=none mutated build: %+v err=%v", stored, err)
+	}
+	state, err := svc.Store.GetBaseState(ctx)
+	if err != nil || state.CurrentBaseDigest != "" {
+		t.Fatalf("provider=none mutated base state: %+v err=%v", state, err)
 	}
 }
 
