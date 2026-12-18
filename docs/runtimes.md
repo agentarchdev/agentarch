@@ -190,7 +190,19 @@ built_at: <timestamp>                # optional
 provenance: <reference>              # optional
 sbom: <reference>                    # optional
 signature: unsigned                  # optional: signed, unsigned or failed
+builder: external                    # optional advisory: agentarch or external
 ```
+
+`builder` is advisory provenance metadata and is ignored for activation; the
+platform builder pins keep emitting `build_id` without `builder`. External pins
+from reviewed company CI builds use `builder: external`, omit `build_id`, and
+may name any digest-pinned repository whose host or host/path prefix (including
+`host:port`) is in the image allow-list. Render the platform-controlled build
+context with
+`factoryctl runtime-context --file runtimes/<name>.yaml --harness-base <base> --out <dir>`
+and write or drift-check the pin with `factoryctl runtime-pin --source <repo> --runtime <name> --image <repo>@sha256:<64 hex> --harness-base <base> --allowed-registries <entry> [--check]`.
+Metadata values are single-line, bounded and secret-screened; the pin file is
+at most 4096 bytes.
 
 The loader activates a runtime only when every condition holds:
 
@@ -208,7 +220,9 @@ Missing, stale, mutable or disallowed pins are never silently selectable and
 never fall back to a catalogue image. A recipe with no pin is recorded as
 unavailable; a workspace or workspace setting that names it fails with that
 reason. An invalid pin is a validation error naming the field. A pin value for
-`signature` outside `signed`, `unsigned` or `failed` is rejected.
+`signature` outside `signed`, `unsigned` or `failed` is rejected, as is a
+`builder` outside `agentarch` or `external`; metadata bounds and control
+character checks apply to both builder and external pins.
 
 When a runtime is selectable, the resolved bundle records the pinned image,
 recipe digest, base, platforms, egress hosts (metadata) and build id. The

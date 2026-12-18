@@ -26,6 +26,7 @@ type Pin struct {
 	Provenance   string   `yaml:"provenance"`
 	SBOM         string   `yaml:"sbom"`
 	Signature    string   `yaml:"signature"`
+	Builder      string   `yaml:"builder"`
 }
 
 // RuntimeBundle is one selectable config-repository runtime resolved from a
@@ -197,6 +198,10 @@ func ValidatePin(file string, raw []byte, expectedName string, recipe Recipe, re
 	if len(raw) == 0 {
 		return pin, []error{fieldError(file, "", "is empty")}
 	}
+	if len(raw) > MaxPinBytes {
+		return pin, []error{fieldError(file, "",
+			"must be at most %d bytes, got %d", MaxPinBytes, len(raw))}
+	}
 	if err := decodeStrictBytes(file, raw, &pin); err != nil {
 		var fieldErr *FieldError
 		if errors.As(err, &fieldErr) {
@@ -289,23 +294,7 @@ func validatePin(file string, pin Pin, expectedName string, recipe Recipe, recip
 		}
 	}
 
-	switch pin.Signature {
-	case "", "signed", "unsigned", "failed":
-	default:
-		errs = append(errs, fieldError(file, "signature",
-			"must be signed, unsigned or failed, got %q", pin.Signature))
-	}
-	for field, value := range map[string]string{
-		"build_id":          pin.BuildID,
-		"built_from_commit": pin.BuiltFrom,
-		"built_at":          pin.BuiltAt,
-		"provenance":        pin.Provenance,
-		"sbom":              pin.SBOM,
-	} {
-		if reason := secretLikeReason(value); reason != "" {
-			errs = append(errs, fieldError(file, field, "%s", reason))
-		}
-	}
+	errs = append(errs, ValidatePinMetadata(file, pin)...)
 	return errs
 }
 

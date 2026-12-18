@@ -374,7 +374,7 @@ func materializeCustomRuntimeConfig(repoDir, fixtureRoot string, recipeRaw []byt
 		Image:        imageRef,
 		Platforms:    recipe.RecipePlatforms(),
 		BuildID:      "rb_local_acceptance",
-		BuiltFrom:    "local-acceptance",
+		BuiltFrom:    "0000000000000000000000000000000000000000",
 		BuiltAt:      "2026-12-17T00:00:00Z",
 		Signature:    runtimebuild.SignatureUnsigned,
 	})
