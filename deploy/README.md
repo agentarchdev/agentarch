@@ -713,13 +713,15 @@ namespace `control-plane`, in-cluster control-plane disabled by default
 (`agentarch-postgresql` for the control plane and local LiteLLM;
 `temporal-postgresql` with its own role and Secret for Temporal), upstream
 LiteLLM 1.114.1 in monolith mode (`Deployment`/`Service` `litellm` on port
-4000), Temporal, Tempo, Collector, agentgateway, and two strict egress
-NetworkPolicies. `Makefile` targets `make egress-policy` and
-`scripts/check_egress_policy.py` assert the run policy/proxy shape from that
-profile. Do not use the local profile for real data or shared environments;
-its credentials are committed development values. Local Postgres, the
-migrated LiteLLM monolith and the two-pass Temporal install are render/lint
-verified in this repository; they are not installed by the cluster-free suite.
+4000) with ordered `wait-for-postgres` and `run-migrations` proxy init
+containers instead of a separate migrations Job, Temporal, Tempo, Collector,
+agentgateway, and two strict egress NetworkPolicies. `Makefile` targets
+`make egress-policy` and `scripts/check_egress_policy.py` assert the run
+policy/proxy shape from that profile. Do not use the local profile for real
+data or shared environments; its credentials are committed development values.
+Local Postgres, the migrated LiteLLM monolith with ordered migration init
+containers and the two-pass Temporal install are render/lint verified in this
+repository; they are not installed by the cluster-free suite.
 
 ## Validation
 
@@ -743,8 +745,8 @@ production install input. The render matrix covers production external mode,
 custom release/namespace, CA bundle, Temporal mTLS, Collector external exporter
 scrubbing, registry/pull secrets, external proxy, migration hook modes, worker
 split, ConfigMap checksum rollout for API/worker/factory-sync with
-`control-plane.podAnnotations` merge, local PostgreSQL decoupling and local
-LiteLLM monolith, Ingress/TLS, helm test templates, the optional tunnel off/on (digest,
+`control-plane.podAnnotations` merge, local PostgreSQL decoupling, ordered local
+LiteLLM migration init containers and local LiteLLM monolith, Ingress/TLS, helm test templates, the optional tunnel off/on (digest,
 secretRef, security context, probes, no chart-created Secret, no secret in
 NOTES, fail-fast missing Secret/key/digest), the runtime builder disabled
 default and enabled ConfigMap/Secret separation with fail-fast harness-base,

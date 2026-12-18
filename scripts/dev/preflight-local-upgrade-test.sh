@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Cluster-free tests for scripts/dev/preflight-local-upgrade.sh.
 #
-# A fake kubectl stores StatefulSet/PVC/Secret fixtures under a temporary state
-# directory, logs every invocation and refuses any non-get command. The tests
-# cover the incompatible Bitnami StatefulSet selector, legacy PVC/Secret
-# leftovers, a fresh cluster and an already-current localPostgres StatefulSet.
+# A fake kubectl stores StatefulSet/PVC/Secret fixtures and injected errors
+# under a temporary per-namespace state directory, logs every invocation and
+# refuses any non-get command. Tests cover the retired Bitnami StatefulSet
+# selector, legacy PVC/Secret leftovers, a fresh cluster, an already-current
+# StatefulSet with its own PVC, legacy PVC ownership/labels, non-NotFound
+# kubectl errors, unparseable/empty JSON and NAMESPACE isolation.
 
 set -Eeuo pipefail
 
@@ -40,34 +42,18 @@ fi
 kind="${args[1]:-}"
 name="${args[2]:-}"
 dir="$state/$ns"
-
 case "$kind:$name" in
-  statefulset:agentarch-postgresql)
-    file="$dir/statefulset-agentarch-postgresql.json"
-    if [ -f "$file" ]; then
-      cat "$file"
-    else
-      echo 'Error from server (NotFound): statefulsets.apps "agentarch-postgresql" not found' >&2
+  statefulset:agentarch-postgresql|pvc:data-agentarch-postgresql-0|secret:litellm-dbcredentials)
+    if [ -f "$dir/$kind-$name.err" ]; then
+      cat "$dir/$kind-$name.err" >&2
       exit 1
     fi
-    ;;
-  pvc:data-agentarch-postgresql-0)
-    file="$dir/pvc-data-agentarch-postgresql-0"
-    if [ -f "$file" ]; then
-      cat "$file"
-    else
-      echo 'Error from server (NotFound): persistentvolumeclaims "data-agentarch-postgresql-0" not found' >&2
-      exit 1
+    if [ -f "$dir/$kind-$name.json" ]; then
+      cat "$dir/$kind-$name.json"
+      exit 0
     fi
-    ;;
-  secret:litellm-dbcredentials)
-    file="$dir/secret-litellm-dbcredentials"
-    if [ -f "$file" ]; then
-      cat "$file"
-    else
-      echo 'Error from server (NotFound): secrets "litellm-dbcredentials" not found' >&2
-      exit 1
-    fi
+    echo "Error from server (NotFound): $kind \"$name\" not found" >&2
+    exit 1
     ;;
   *)
     echo "unsupported fake kubectl request: $*" >&2
@@ -98,64 +84,126 @@ reset_state() {
 }
 
 run_preflight() {
-  local out="$TEST_ROOT/out" err="$TEST_ROOT/err"
+  local ns="${1:-control-plane}" out="$TEST_ROOT/out" err="$TEST_ROOT/err"
   set +e
   PATH="$FAKE_BIN:$PATH" \
     FAKE_KUBECTL_STATE="$STATE" \
     FAKE_KUBECTL_LOG="$LOG" \
+    NAMESPACE="$ns" \
     bash "$SCRIPT" >"$out" 2>"$err"
   status=$?
   set -e
 }
 
 assert_read_only() {
+  local ns="${1:-control-plane}"
   if grep -q 'MUTATION:' "$LOG" 2>/dev/null; then
     fail "preflight attempted a mutating kubectl command"
   fi
-  if grep -v '^-n control-plane get ' "$LOG" >/dev/null 2>&1; then
-    fail "preflight issued unexpected kubectl arguments"
+  if [ -s "$LOG" ] && grep -v "^-n ${ns} get " "$LOG" >/dev/null 2>&1; then
+    fail "preflight issued unexpected kubectl arguments for namespace $ns"
   fi
 }
 
-write_old_statefulset() {
-  mkdir -p "$STATE/control-plane"
-  cat > "$STATE/control-plane/statefulset-agentarch-postgresql.json" <<'JSON'
+write_statefulset() {
+  local ns="$1" uid="$2" selector_name="$3" service_name="$4"
+  mkdir -p "$STATE/$ns"
+  cat > "$STATE/$ns/statefulset-agentarch-postgresql.json" <<JSON
 {
   "apiVersion": "apps/v1",
   "kind": "StatefulSet",
-  "metadata": {"name": "agentarch-postgresql"},
+  "metadata": {
+    "name": "agentarch-postgresql",
+    "uid": "${uid}"
+  },
   "spec": {
-    "serviceName": "agentarch-postgresql-hl",
+    "serviceName": "${service_name}",
     "selector": {
       "matchLabels": {
-        "app.kubernetes.io/instance": "agentarch",
-        "app.kubernetes.io/name": "postgresql",
-        "app.kubernetes.io/component": "primary"
-      }
-    }
-  }
-}
-JSON
-}
-
-write_new_statefulset() {
-  mkdir -p "$STATE/control-plane"
-  cat > "$STATE/control-plane/statefulset-agentarch-postgresql.json" <<'JSON'
-{
-  "apiVersion": "apps/v1",
-  "kind": "StatefulSet",
-  "metadata": {"name": "agentarch-postgresql"},
-  "spec": {
-    "serviceName": "agentarch-postgresql",
-    "selector": {
-      "matchLabels": {
-        "app.kubernetes.io/name": "agentarch-postgresql",
+        "app.kubernetes.io/name": "${selector_name}",
         "app.kubernetes.io/instance": "agentarch"
       }
     }
   }
 }
 JSON
+}
+
+write_old_statefulset() {
+  local ns="${1:-control-plane}"
+  write_statefulset "$ns" "old-sts-uid" "postgresql" "agentarch-postgresql-hl"
+}
+
+write_new_statefulset() {
+  local ns="${1:-control-plane}" uid="${2:-current-sts-uid}"
+  write_statefulset "$ns" "$uid" "agentarch-postgresql" "agentarch-postgresql"
+}
+
+write_current_pvc() {
+  local ns="${1:-control-plane}" uid="${2:-current-sts-uid}"
+  mkdir -p "$STATE/$ns"
+  cat > "$STATE/$ns/pvc-data-agentarch-postgresql-0.json" <<JSON
+{
+  "apiVersion": "v1",
+  "kind": "PersistentVolumeClaim",
+  "metadata": {
+    "name": "data-agentarch-postgresql-0",
+    "ownerReferences": [
+      {
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "name": "agentarch-postgresql",
+        "uid": "${uid}"
+      }
+    ]
+  }
+}
+JSON
+}
+
+write_legacy_pvc() {
+  local ns="${1:-control-plane}" owner_uid="${2:-old-sts-uid}"
+  mkdir -p "$STATE/$ns"
+  cat > "$STATE/$ns/pvc-data-agentarch-postgresql-0.json" <<JSON
+{
+  "apiVersion": "v1",
+  "kind": "PersistentVolumeClaim",
+  "metadata": {
+    "name": "data-agentarch-postgresql-0",
+    "labels": {
+      "app.kubernetes.io/name": "postgresql",
+      "app.kubernetes.io/component": "primary",
+      "helm.sh/chart": "postgresql-14.3.1"
+    },
+    "ownerReferences": [
+      {
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "name": "agentarch-postgresql",
+        "uid": "${owner_uid}"
+      }
+    ]
+  }
+}
+JSON
+}
+
+write_legacy_secret() {
+  local ns="${1:-control-plane}"
+  mkdir -p "$STATE/$ns"
+  cat > "$STATE/$ns/secret-litellm-dbcredentials.json" <<'JSON'
+{
+  "apiVersion": "v1",
+  "kind": "Secret",
+  "metadata": {"name": "litellm-dbcredentials"}
+}
+JSON
+}
+
+write_error() {
+  local ns="$1" kind="$2" name="$3" message="$4"
+  mkdir -p "$STATE/$ns"
+  printf '%s\n' "$message" > "$STATE/$ns/$kind-$name.err"
 }
 
 # Fresh cluster: the namespace and all resources are missing.
@@ -166,18 +214,41 @@ grep -q 'preflight-local-upgrade: ok' "$TEST_ROOT/out" || fail "fresh cluster di
 assert_read_only
 pass "fresh cluster passes read-only preflight"
 
-# Already-current localPostgres StatefulSet with no legacy leftovers.
+# Already-current localPostgres StatefulSet with the PVC it creates.
 reset_state
 write_new_statefulset
+write_current_pvc
 run_preflight
-[ "$status" -eq 0 ] || fail "current StatefulSet failed with status $status: $(cat "$TEST_ROOT/err")"
-grep -q 'preflight-local-upgrade: ok' "$TEST_ROOT/out" || fail "current StatefulSet did not report ok"
+[ "$status" -eq 0 ] || fail "current StatefulSet with its PVC failed with status $status: $(cat "$TEST_ROOT/err")"
+grep -q 'preflight-local-upgrade: ok' "$TEST_ROOT/out" || fail "current StatefulSet with its PVC did not report ok"
 assert_read_only
-pass "already-current localPostgres StatefulSet passes"
+pass "already-current localPostgres StatefulSet with its own PVC passes"
+
+# Current StatefulSet plus a PVC still owned by the retired StatefulSet UID.
+reset_state
+write_new_statefulset
+write_current_pvc control-plane old-sts-uid
+run_preflight
+[ "$status" -ne 0 ] || fail "current StatefulSet with old-owner PVC unexpectedly passed"
+grep -q 'legacy Bitnami PVC pvc/data-agentarch-postgresql-0 is still present' "$TEST_ROOT/err" || fail "old-owner PVC failure reason is missing"
+grep -q 'kubectl -n control-plane delete pvc data-agentarch-postgresql-0' "$TEST_ROOT/err" || fail "old-owner PVC reset command is missing"
+assert_read_only
+pass "current StatefulSet with legacy-owner PVC fails"
+
+# Current StatefulSet plus a PVC carrying Bitnami labels.
+reset_state
+write_new_statefulset
+write_legacy_pvc control-plane current-sts-uid
+run_preflight
+[ "$status" -ne 0 ] || fail "current StatefulSet with Bitnami-labelled PVC unexpectedly passed"
+grep -q 'legacy Bitnami PVC pvc/data-agentarch-postgresql-0 is still present' "$TEST_ROOT/err" || fail "Bitnami-labelled PVC failure reason is missing"
+assert_read_only
+pass "current StatefulSet with Bitnami-labelled PVC fails"
 
 # Retired Bitnami StatefulSet selector must fail with reset commands and no deletion.
 reset_state
 write_old_statefulset
+write_legacy_pvc
 run_preflight
 [ "$status" -ne 0 ] || fail "old StatefulSet selector unexpectedly passed"
 grep -q 'retired Bitnami Postgres selector/layout' "$TEST_ROOT/err" || fail "old selector failure reason is missing"
@@ -193,9 +264,8 @@ pass "retired StatefulSet fails with copy-pasteable reset commands"
 
 # Legacy PVC and Secret can remain even without the old StatefulSet.
 reset_state
-mkdir -p "$STATE/control-plane"
-printf 'pvc\n' > "$STATE/control-plane/pvc-data-agentarch-postgresql-0"
-printf 'secret\n' > "$STATE/control-plane/secret-litellm-dbcredentials"
+write_legacy_pvc
+write_legacy_secret
 run_preflight
 [ "$status" -ne 0 ] || fail "legacy PVC/Secret unexpectedly passed"
 grep -q 'legacy Bitnami PVC pvc/data-agentarch-postgresql-0 is still present' "$TEST_ROOT/err" || fail "legacy PVC failure reason is missing"
@@ -204,5 +274,80 @@ grep -q 'kubectl -n control-plane delete pvc data-agentarch-postgresql-0' "$TEST
 grep -q 'kubectl -n control-plane delete secret litellm-dbcredentials' "$TEST_ROOT/err" || fail "legacy Secret reset command is missing"
 assert_read_only
 pass "legacy PVC and Secret fail without mutating the cluster"
+
+# Non-NotFound errors must fail closed instead of looking like a fresh cluster.
+for kind_name in "statefulset agentarch-postgresql" "pvc data-agentarch-postgresql-0" "secret litellm-dbcredentials"; do
+  set -- $kind_name
+  kind="$1"
+  name="$2"
+  reset_state
+  write_new_statefulset
+  write_current_pvc
+  write_error control-plane "$kind" "$name" "Error from server (Forbidden): $kind $name is forbidden"
+  run_preflight
+  [ "$status" -ne 0 ] || fail "$kind query error unexpectedly passed"
+  grep -q "could not query $kind/$name in namespace control-plane" "$TEST_ROOT/err" || fail "$kind query error diagnostic is missing"
+  grep -q 'Forbidden' "$TEST_ROOT/err" || fail "$kind query error detail is missing"
+  if grep -q 'helm uninstall' "$TEST_ROOT/err"; then
+    fail "$kind query error printed reset commands as if state were known incompatible"
+  fi
+  assert_read_only
+  pass "non-NotFound kubectl error for $kind fails closed"
+done
+
+# Empty or unparseable StatefulSet JSON must fail closed and never suggest reset.
+for label in empty unparseable; do
+  reset_state
+  mkdir -p "$STATE/control-plane"
+  if [ "$label" = "empty" ]; then
+    : > "$STATE/control-plane/statefulset-agentarch-postgresql.json"
+  else
+    printf '{not-json\n' > "$STATE/control-plane/statefulset-agentarch-postgresql.json"
+  fi
+  run_preflight
+  [ "$status" -ne 0 ] || fail "$label StatefulSet JSON unexpectedly passed"
+  grep -q 'could not parse StatefulSet/agentarch-postgresql from kubectl in namespace control-plane' "$TEST_ROOT/err" || fail "$label StatefulSet JSON diagnostic is missing"
+  if grep -q 'helm uninstall' "$TEST_ROOT/err"; then
+    fail "$label StatefulSet JSON printed reset commands as if state were known incompatible"
+  fi
+  assert_read_only
+  pass "$label StatefulSet JSON fails closed"
+done
+
+# Unparseable PVC JSON with a current StatefulSet must also fail closed.
+reset_state
+write_new_statefulset
+write_current_pvc
+printf '{not-json\n' > "$STATE/control-plane/pvc-data-agentarch-postgresql-0.json"
+run_preflight
+[ "$status" -ne 0 ] || fail "unparseable PVC JSON unexpectedly passed"
+grep -q 'could not parse pvc/data-agentarch-postgresql-0 from kubectl in namespace control-plane' "$TEST_ROOT/err" || fail "unparseable PVC JSON diagnostic is missing"
+if grep -q 'helm uninstall' "$TEST_ROOT/err"; then
+  fail "unparseable PVC JSON printed reset commands as if ownership were known"
+fi
+assert_read_only
+pass "unparseable PVC JSON fails closed"
+
+# NAMESPACE override and isolation: old resources in control-plane do not
+# affect a fresh probe namespace, and reset commands use the selected namespace.
+reset_state
+write_old_statefulset control-plane
+write_legacy_pvc control-plane
+write_legacy_secret control-plane
+run_preflight agentarch-probe
+[ "$status" -eq 0 ] || fail "fresh probe namespace was affected by control-plane state: $(cat "$TEST_ROOT/err")"
+grep -q 'preflight-local-upgrade: ok: no incompatible local Postgres state in namespace agentarch-probe' "$TEST_ROOT/out" || fail "probe namespace ok message is missing"
+assert_read_only agentarch-probe
+pass "NAMESPACE override isolates a fresh namespace from control-plane state"
+
+reset_state
+write_old_statefulset agentarch-probe
+write_legacy_secret agentarch-probe
+run_preflight agentarch-probe
+[ "$status" -ne 0 ] || fail "old probe namespace state unexpectedly passed"
+grep -q 'helm uninstall agentarch -n agentarch-probe' "$TEST_ROOT/err" || fail "reset sequence does not use the NAMESPACE override"
+grep -q 'kubectl -n agentarch-probe delete statefulset agentarch-postgresql' "$TEST_ROOT/err" || fail "StatefulSet reset command does not use NAMESPACE override"
+assert_read_only agentarch-probe
+pass "NAMESPACE override uses the selected namespace in reset commands"
 
 echo "preflight-local-upgrade-test: $PASS_COUNT checks passed"

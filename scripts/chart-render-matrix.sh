@@ -156,11 +156,13 @@ for d in docs:
         assert ns in ("platform", "agent-sandbox-system"), f"{d.get('kind')}/{d['metadata'].get('name')} has namespace {ns}"
 assert docs
 # Production external LiteLLM mode renders no bundled LiteLLM workload,
-# migration wait init container, migration Job or extra LiteLLM RBAC/ServiceAccount.
+# migration init containers, migration Job or extra LiteLLM RBAC/ServiceAccount.
 assert not any(d.get("kind") == "ServiceAccount" and d.get("metadata", {}).get("name") == "litellm-gateway" for d in docs), "production renders the dev-only LiteLLM gate ServiceAccount"
 assert not any(d.get("kind") == "Job" and d.get("metadata", {}).get("name") == "litellm-migrations" for d in docs), "production renders a bundled LiteLLM migrations Job"
 assert not any(d.get("kind") in ("Role", "RoleBinding") and "litellm-migration" in d.get("metadata", {}).get("name", "") for d in docs), "production renders dev-only LiteLLM migration RBAC"
-assert "wait-for-migrations" not in yaml.safe_dump(docs), "production renders the dev-only LiteLLM migration wait init container"
+production_dump = yaml.safe_dump(docs)
+for dev_only in ("wait-for-postgres", "run-migrations"):
+    assert dev_only not in production_dump, f"production renders the dev-only LiteLLM init container {dev_only}"
 for d in docs:
     if d.get("kind") == "Role":
         for rule in d.get("rules", []) or []:
@@ -1081,40 +1083,27 @@ assert not any(d.get("kind") == "HorizontalPodAutoscaler" for d in docs), "local
 assert not any(d.get("kind") == "Deployment" and d["metadata"]["name"] in ("litellm-backend", "litellm-ui", "litellm-gateway") for d in docs), "monolith mode must not render componentized LiteLLM Deployments"
 litellm_pod = dep["spec"]["template"]["spec"]
 assert [c["name"] for c in litellm_pod["containers"]] == ["proxy"]
-assert litellm_pod.get("serviceAccountName") == "litellm-gateway", litellm_pod.get("serviceAccountName")
-assert litellm_pod.get("automountServiceAccountToken") is True, "LiteLLM proxy must mount its token for the migration wait gate"
-wait_gate = litellm_pod.get("initContainers") or []
-assert [c.get("name") for c in wait_gate] == ["wait-for-migrations"], wait_gate
-gate = wait_gate[0]
-assert gate["image"].startswith("ghcr.io/berriai/litellm:1.114.1"), gate["image"]
-assert gate["image"] == dep["spec"]["template"]["spec"]["containers"][0]["image"], "migration wait gate must reuse the LiteLLM image"
-assert gate["command"][:2] == ["python3", "-c"], gate.get("command")
-gate_script = gate["command"][2]
-compile(gate_script, "wait-for-migrations", "exec")
-for needle in (
-    "/apis/batch/v1/namespaces/",
-    "/jobs/litellm-migrations",
-    "/var/run/secrets/kubernetes.io/serviceaccount/token",
-    "urllib.request",
-    "Complete",
-    "Failed",
-):
-    assert needle in gate_script, f"wait-for-migrations script lacks {needle}"
-gate_sa = named("ServiceAccount", "litellm-gateway")
-assert gate_sa["metadata"]["namespace"] == "control-plane"
-assert gate_sa.get("automountServiceAccountToken") is True
-gate_role = named("Role", "agentarch-litellm-migration-wait")
-assert gate_role["metadata"]["namespace"] == "control-plane"
-assert gate_role["rules"] == [{
-    "apiGroups": ["batch"],
-    "resources": ["jobs"],
-    "resourceNames": ["litellm-migrations"],
-    "verbs": ["get"],
-}], f"LiteLLM migration RBAC must be get-only on litellm-migrations: {gate_role['rules']}"
-gate_binding = named("RoleBinding", "agentarch-litellm-migration-wait")
-assert gate_binding["metadata"]["namespace"] == "control-plane"
-assert gate_binding["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "agentarch-litellm-migration-wait"}, gate_binding["roleRef"]
-assert gate_binding["subjects"] == [{"kind": "ServiceAccount", "name": "litellm-gateway", "namespace": "control-plane"}], gate_binding["subjects"]
+assert litellm_pod.get("serviceAccountName") == "default", litellm_pod.get("serviceAccountName")
+assert litellm_pod.get("automountServiceAccountToken") is False, "local LiteLLM proxy must not mount a ServiceAccount token"
+init_containers = litellm_pod.get("initContainers") or []
+assert [c.get("name") for c in init_containers] == ["wait-for-postgres", "run-migrations"], init_containers
+wait_pg, migrate_init = init_containers
+assert os.environ["POSTGRES_DIGEST"] in str(wait_pg.get("image")), "wait-for-postgres must use the pinned postgres image"
+assert wait_pg.get("command", [])[:2] == ["sh", "-c"], wait_pg.get("command")
+assert "pg_isready -h agentarch-postgresql -p 5432" in wait_pg["command"][2], wait_pg["command"]
+assert migrate_init["image"].startswith("ghcr.io/berriai/litellm:1.114.1"), migrate_init["image"]
+assert migrate_init.get("args") == ["migrations"], migrate_init.get("args")
+assert "command" not in migrate_init, "migration init must use the LiteLLM image entrypoint dispatch"
+assert "ALL" in migrate_init["securityContext"]["capabilities"]["drop"]
+migrate_env = {e["name"]: e for e in migrate_init.get("env", [])}
+assert not any(d.get("kind") == "Job" and d.get("metadata", {}).get("name") == "litellm-migrations" for d in docs), "local monolith must not render a separate migrations Job"
+assert not any(d.get("kind") == "ServiceAccount" and d.get("metadata", {}).get("name") == "litellm-gateway" for d in docs), "local monolith must not render a migration gate ServiceAccount"
+assert not any(d.get("kind") in ("Role", "RoleBinding") and "litellm-migration" in d.get("metadata", {}).get("name", "") for d in docs), "local monolith must not render migration Job RBAC"
+assert "wait-for-migrations" not in yaml.safe_dump(docs), "local monolith must not render the retired Job wait gate"
+for d in docs:
+    if d.get("kind") == "Role":
+        for rule in d.get("rules", []) or []:
+            assert not ("batch" in (rule.get("apiGroups") or []) and "jobs" in (rule.get("resources") or [])), f"local Role {d['metadata']['name']} grants batch/jobs access"
 container = litellm_pod["containers"][0]
 assert container["args"][:3] == ["proxy", "--port", "4000"], container["args"]
 assert container["image"].startswith("ghcr.io/berriai/litellm:1.114.1"), container["image"]
@@ -1124,6 +1113,18 @@ assert env["DATABASE_HOST"]["value"] == "agentarch-postgresql"
 assert env["DATABASE_NAME"]["value"] == "litellm"
 assert env["DATABASE_USER"]["valueFrom"]["secretKeyRef"] == {"name": "agentarch-postgresql", "key": "username"}
 assert env["DATABASE_PASSWORD"]["valueFrom"]["secretKeyRef"] == {"name": "agentarch-postgresql", "key": "password"}
+assert migrate_init["image"] == container["image"], "migration init must reuse the proxy LiteLLM image"
+for key in (
+    "DATABASE_HOST",
+    "DATABASE_PORT",
+    "DATABASE_USER",
+    "DATABASE_USERNAME",
+    "DATABASE_NAME",
+    "DATABASE_SSLMODE",
+    "DATABASE_PASSWORD",
+    "DISABLE_SCHEMA_UPDATE",
+):
+    assert migrate_env.get(key) == env.get(key), f"run-migrations {key} differs from proxy env: {migrate_env.get(key)!r} != {env.get(key)!r}"
 assert env["LITELLM_OTEL_V2"]["value"] == "true"
 assert env["OTEL_ENDPOINT"]["value"] == "http://agentarch-otel-collector.control-plane.svc:4318"
 assert container["envFrom"] == [{"secretRef": {"name": "agentarch-litellm-upstream"}}], container.get("envFrom")
@@ -1136,12 +1137,6 @@ assert container["resources"]["limits"]["memory"] == "2Gi"
 config_text = yaml.safe_dump(named("ConfigMap", "litellm-config"))
 for needle in ("deepseek-flash", "deepseek-chat", "PROXY_MASTER_KEY", "budget_exceeded_status_code"):
     assert needle in config_text, f"litellm-config lacks {needle}"
-migration = named("Job", "litellm-migrations")
-assert "helm.sh/hook" not in (migration["metadata"].get("annotations") or {}), "local LiteLLM migrations must not be a pre-install hook"
-assert migration["metadata"]["name"] == gate_role["rules"][0]["resourceNames"][0], "migration RBAC resourceNames must match the rendered Job name"
-wait_init = migration["spec"]["template"]["spec"].get("initContainers") or []
-assert [c.get("name") for c in wait_init] == ["wait-for-postgres"], "LiteLLM migrations need only the postgres wait init container"
-assert any("wait-for-postgres" == c.get("name") and os.environ["POSTGRES_DIGEST"] in str(c.get("image")) for c in wait_init), "LiteLLM migrations need a postgres wait init container"
 
 # Local Postgres decoupling: platform and Temporal have their own workloads,
 # roles and Secrets; Temporal never references LiteLLM or the platform DB.
@@ -1199,12 +1194,45 @@ render "$tmp/local-litellm-disabled.yaml" agentarch deploy -n control-plane -f "
 python3 - "$tmp/local-litellm-disabled.yaml" <<'PY'
 import sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if isinstance(d, dict)]
+dump = yaml.safe_dump(docs)
 assert not any(d.get("kind") == "ServiceAccount" and d.get("metadata", {}).get("name") == "litellm-gateway" for d in docs), "disabled bundled LiteLLM still renders its gate ServiceAccount"
 assert not any(d.get("kind") in ("Role", "RoleBinding") and "litellm-migration" in d.get("metadata", {}).get("name", "") for d in docs), "disabled bundled LiteLLM still renders migration RBAC"
 assert not any(d.get("kind") == "Job" and d.get("metadata", {}).get("name") == "litellm-migrations" for d in docs), "disabled bundled LiteLLM still renders its migrations Job"
-assert "wait-for-migrations" not in yaml.safe_dump(docs), "disabled bundled LiteLLM still renders the wait gate"
+for init_name in ("wait-for-postgres", "run-migrations", "wait-for-migrations"):
+    assert init_name not in dump, f"disabled bundled LiteLLM still renders {init_name}"
 PY
-pass "LiteLLM migration wait gate and RBAC render only with bundled LiteLLM"
+pass "LiteLLM migrations run as ordered proxy init containers only with bundled LiteLLM"
+
+# A LiteLLM image upgrade must roll the proxy pod template and rerun the
+# migration init container before serving; there is no normal Job whose stale
+# completion/TTL could block an upgrade or a later pod restart.
+render "$tmp/local-litellm-upgrade.yaml" agentarch deploy -n control-plane -f "$local" \
+  --set litellm.image.tag=1.114.2
+python3 - "$tmp/local.yaml" "$tmp/local-litellm-upgrade.yaml" <<'PY'
+import sys, yaml
+
+def load(path):
+    return [d for d in yaml.safe_load_all(open(path)) if isinstance(d, dict)]
+
+def named(docs, kind, name):
+    for d in docs:
+        if d.get("kind") == kind and d.get("metadata", {}).get("name") == name:
+            return d
+    raise AssertionError(f"missing {kind}/{name}")
+
+base_docs = load(sys.argv[1])
+upgraded_docs = load(sys.argv[2])
+base_dep = named(base_docs, "Deployment", "litellm")
+upgraded_dep = named(upgraded_docs, "Deployment", "litellm")
+assert base_dep["spec"]["template"] != upgraded_dep["spec"]["template"], "LiteLLM image change did not roll the proxy pod template"
+upgraded_pod = upgraded_dep["spec"]["template"]["spec"]
+assert [c.get("name") for c in upgraded_pod["initContainers"]] == ["wait-for-postgres", "run-migrations"]
+proxy_image = upgraded_pod["containers"][0]["image"]
+migration_image = upgraded_pod["initContainers"][1]["image"]
+assert "1.114.2" in proxy_image and migration_image == proxy_image, (proxy_image, migration_image)
+assert not any(d.get("kind") == "Job" and d.get("metadata", {}).get("name") == "litellm-migrations" for d in upgraded_docs), "upgraded local monolith must not retain a separate migration Job"
+PY
+pass "LiteLLM image upgrade rolls proxy and migration init container without a Job lifecycle"
 
 # Local in-cluster control plane uses a pre-created Secret (the one
 # scripts/dev/bootstrap-secrets.sh creates) so its migration hook has all

@@ -298,9 +298,9 @@ def check_repo(root: pathlib.Path, manifest: dict) -> list[str]:
         litellm = local.get("litellm") or {}
         if litellm.get("enabled") and not (litellm.get("monolith") or {}).get("enabled"):
             errors.append("values-local litellm.enabled requires monolith.enabled=true")
-        init_containers = ((litellm.get("migrationJob") or {}).get("extraInitContainers") or [])
+        init_containers = ((litellm.get("gateway") or {}).get("extraInitContainers") or [])
         if not any(base_images["postgres"]["digest"] in str(c.get("image", "")) for c in init_containers if isinstance(c, dict)):
-            errors.append("values-local litellm.migrationJob.extraInitContainers must wait on the pinned postgres image")
+            errors.append("values-local litellm.gateway.extraInitContainers must wait on the pinned postgres image")
 
     harness = load_yaml(root, "runtimes/harness-base.yaml", errors)
     if isinstance(harness, dict):

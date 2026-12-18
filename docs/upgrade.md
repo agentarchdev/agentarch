@@ -83,14 +83,16 @@ LiteLLM to the upstream monolith chart. Both old and new platform Postgres
 workloads use the StatefulSet name `agentarch-postgresql`, but their selectors
 and PGDATA layouts are incompatible. A pre-hardening local cluster therefore
 cannot upgrade in place: Helm fails on the immutable StatefulSet selector, and
-legacy objects such as the `litellm-dbcredentials` Secret and
-`data-agentarch-postgresql-0` PVC can remain. This is accepted because the local
-profile is dev-only and production uses an external PostgreSQL.
+legacy objects such as the `litellm-dbcredentials` Secret or a Bitnami-owned
+`data-agentarch-postgresql-0` PVC can remain (the current StatefulSet also uses
+that PVC name, so ownership matters). This is accepted because the local profile
+is dev-only and production uses an external PostgreSQL.
 
 `make telemetry-install` runs a read-only preflight check
 (`scripts/dev/preflight-local-upgrade.sh`) that detects the old StatefulSet
-selector/layout or either legacy object and fails before changing Secrets or
-the release. It prints copy-pasteable reset commands and never deletes data.
+selector/layout, a legacy Secret or a PVC not owned by the current StatefulSet /
+still carrying Bitnami labels, and fails before changing Secrets or the
+release. It prints copy-pasteable reset commands and never deletes data.
 To reset only the local dev cluster (this destroys its local dev Postgres data;
 production is unaffected), run:
 
@@ -104,10 +106,22 @@ make telemetry-install
 ```
 
 Fresh local clusters and clusters already running the current localPostgres
-StatefulSet pass the preflight. On the local bundled monolith profile the proxy
-Deployment also waits for the `litellm-migrations` Job through a dedicated
-ServiceAccount and a namespaced Role that only allows `get` on that Job; this
-ordering gate and its RBAC are not rendered in production.
+StatefulSet pass the preflight, including the StatefulSet's own
+`data-agentarch-postgresql-0` PVC. The preflight treats the PVC as legacy only
+when no current StatefulSet owns it, the StatefulSet has the retired
+selector/layout, or the PVC's labels/ownerReferences still point to the retired
+Bitnami workload; non-NotFound kubectl errors and unparseable responses fail
+closed without suggesting a reset.
+
+On the local bundled monolith profile, LiteLLM migrations run as ordered init
+containers on the proxy pod: `wait-for-postgres` first, then `run-migrations`
+using the upstream LiteLLM image's `migrations` entrypoint, before the proxy
+starts with `DISABLE_SCHEMA_UPDATE=true`. The separate `litellm-migrations` Job
+is disabled in this profile. There is no migration Job TTL to expire and no
+separate Job/RBAC to reconcile, so fresh installs, rolling upgrades and proxy
+pod restarts all wait for Postgres and rerun the idempotent migrations before
+serving traffic instead of observing a stale completed Job or a deleted-Job
+404. Production remains external-only and unchanged.
 
 ## Moving traces from Langfuse to Tempo
 

@@ -158,6 +158,23 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as raw:
         root = make_fixture(pathlib.Path(raw))
+        manifest = json.loads((root / "deploy/release-manifest.json").read_text())
+        local = root / "deploy/values-local.yaml"
+        local.write_text(
+            local.read_text().replace(
+                manifest["baseImages"]["postgres"]["digest"], "sha256:" + "d" * 64
+            )
+        )
+        result = run_check(root)
+        if (
+            result.returncode == 0
+            or "values-local litellm.gateway.extraInitContainers must wait on the pinned postgres image"
+            not in result.stderr
+        ):
+            failures.append(f"local migration wait image drift should fail: {result.stderr.strip()}")
+
+    with tempfile.TemporaryDirectory() as raw:
+        root = make_fixture(pathlib.Path(raw))
         manifest = root / "deploy/release-manifest.json"
         result = subprocess.run(
             [
@@ -183,7 +200,7 @@ def main() -> int:
         for failure in failures:
             print(f"release-manifest-test: FAIL: {failure}", file=sys.stderr)
         return 1
-    print("release-manifest-test: ok: baseline, independent version bump, stale manifest, bad digest, missing doc pin, stale duplicate pin, stale local pin")
+    print("release-manifest-test: ok: baseline, independent version bump, stale manifest, bad digest, missing doc pin, stale duplicate pin, stale local pin, local migration wait image drift")
     return 0
 
 

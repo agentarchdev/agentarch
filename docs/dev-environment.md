@@ -129,11 +129,13 @@ A local cluster installed before the local chart hardening cannot upgrade in
 place. The old bundled Bitnami Postgres StatefulSet also used the name
 `agentarch-postgresql`, but with a different immutable selector and PGDATA
 layout than the current dev-only `localPostgres` StatefulSet. Helm rejects that
-selector change, and old resources such as the `litellm-dbcredentials` Secret
-and `data-agentarch-postgresql-0` PVC can remain behind. `make telemetry-install`
-detects this expected incompatibility before mutating Secrets or the release:
-the preflight check only reads the cluster, fails with a clear message, and
-prints copy-pasteable reset commands. It never deletes data itself.
+selector change, and legacy objects such as the `litellm-dbcredentials`
+Secret or a Bitnami-owned `data-agentarch-postgresql-0` PVC can remain behind
+(the current StatefulSet also uses that PVC name, so ownership matters).
+`make telemetry-install` detects this expected incompatibility before mutating
+Secrets or the release: the preflight check only reads the cluster, fails with
+a clear message, and prints copy-pasteable reset commands. It never deletes
+data itself.
 
 To reset only the local development cluster (this destroys its local dev
 Postgres data; production installs use an external PostgreSQL and are not
@@ -149,7 +151,21 @@ make telemetry-install
 ```
 
 A fresh cluster and a cluster already using the current localPostgres
-StatefulSet pass the preflight unchanged.
+StatefulSet pass the preflight unchanged, including that StatefulSet's own
+`data-agentarch-postgresql-0` PVC. The preflight treats the PVC as legacy only
+when no current StatefulSet owns it, the StatefulSet still has the retired
+selector/layout, or the PVC's labels/ownerReferences point at the retired
+Bitnami workload; non-NotFound kubectl errors and unparseable responses fail
+closed without suggesting a reset.
+
+Local LiteLLM migrations run as ordered init containers on the proxy pod in the
+local monolith profile: `wait-for-postgres` first, then `run-migrations` using
+the upstream LiteLLM image's `migrations` entrypoint, before the proxy starts
+with `DISABLE_SCHEMA_UPDATE=true`. The separate `litellm-migrations` Job is
+disabled for this profile, so there is no Job TTL, stale completed Job or
+Kubernetes API RBAC to maintain: fresh installs wait for Postgres, and pod
+rollouts or restarts rerun the idempotent migrations before the proxy starts.
+Production stays external-only and unchanged.
 
 Within the bootstrap, `agentarch-control-plane` is re-applied from the fixed dev
 literals on every run and `agentarch-litellm-upstream` is created only when
