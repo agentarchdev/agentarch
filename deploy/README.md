@@ -17,9 +17,9 @@ The default profile (`values.yaml`) is **production external-only**. It
 requires an existing Kubernetes Secret and external PostgreSQL, Temporal, a
 LiteLLM-compatible management API, an OpenAI-compatible gateway and an OTLP
 endpoint (or the scrubbing Collector exporting externally). Bundled LiteLLM,
-PostgreSQL, Temporal, Gateway API/agentgateway and Tempo are disabled and are
-rejected in production; they are available only through the explicit local
-profile (`values-local.yaml`) or a deliberate add-on profile.
+dev-only local PostgreSQL, Temporal, Gateway API/agentgateway and Tempo are
+disabled and are rejected in production; they are available only through the
+explicit local profile (`values-local.yaml`) or a deliberate add-on profile.
 
 Use `deploy/` (or the published OCI chart) for every install.
 
@@ -150,6 +150,23 @@ example snapshot is from publication time; use the pinned example from the
 repository at the release commit (or set `control-plane.image.digest`
 explicitly in your own values file).
 
+These pins are recorded in `deploy/release-manifest.json`, the checked-in
+release manifest. `python3 scripts/release-manifest.py check` (also part of
+`make verify`) is cluster-free and network-free: it checks the manifest shape,
+digests and source runs, `deploy/Chart.yaml`, the production and default
+values pins, the harness-base pin and recipes, and the documented pins. Each
+publish workflow (`publish-chart.yml`, `control-plane-image.yml`,
+`publish-factoryctl.yml`, `egress-proxy-image.yml`, `harness-base-image.yml`)
+runs the generator after pushing its artifact and uploads the updated
+`release-manifest-<component>-<version>` artifact. At release time, copy the
+artifact's `release-manifest.json` over `deploy/release-manifest.json`, update
+the values and docs pins it reports as drifted, run `make
+release-manifest-check`, and commit. Component versions and digests are
+independent; updating one entry leaves the others unchanged. `make
+release-manifest-test` covers stale manifests, bad digests, missing doc pins
+and independent version bumps. The manifest records currently published
+artifacts; a release does not publish anything from this check.
+
 ## Secret contract
 
 `existingSecret` (production: required) names a Secret in the release
@@ -199,10 +216,31 @@ configured `sshKey`) also get a writable `/etc/passwd` copy with a UID 65532
 entry from an init container plus `--add-user`, because OpenSSH needs a
 passwd entry and cannot append to the read-only root filesystem.
 
-Secret rotation is a rollout operation: update the Secret and restart/roll the
-control-plane and worker Deployments. There is no automatic secret hot reload
-or rotation job (both are explicit non-goals). Changing keys that feed the
-pre-install migration Job requires the new value before the next upgrade.
+Chart-rendered ConfigMap changes (values that feed the control-plane ConfigMap)
+roll the API, worker and factory-sync pod templates automatically through the
+`checksum/config` pod annotation, which is merged with
+`control-plane.podAnnotations`.
+
+Pre-created external Secret rotation is a manual rollout operation. The chart
+does not compute checksums from Secret values, does not hot-reload Secret
+keys, and runs no rotation job:
+
+1. Update the Secret in place with your secret manager, External Secrets
+   controller, or `scripts/install/prepare-secrets.sh --rotate` and changed
+   input files.
+2. Roll the Deployments that read the changed keys:
+   `kubectl -n <namespace> rollout restart deployment/<release>-control-plane`
+   and, when enabled,
+   `deployment/<release>-control-plane-worker` and
+   `deployment/<release>-control-plane-factory-sync` (check the exact
+   Deployment names with `kubectl -n <namespace> get deploy`).
+3. Wait for each rollout:
+   `kubectl -n <namespace> rollout status deployment/<name> --timeout=5m`.
+4. Verify readiness and config sync (or run the read-only smoke checks in
+   [docs/install-checklist.md](../docs/install-checklist.md#7-configuration-sync-and-read-only-smoke-verification)),
+   confirming config-sync has completed after the rollout. Changing keys that
+   feed the pre-install migration Job requires the new value before the next
+   upgrade.
 
 ## Environment contract rendered by the chart
 
@@ -358,7 +396,8 @@ files are never printed by the chart or `NOTES.txt`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `litellm.mode` | `external` | `external` in production; `bundled` in local profile. |
-| `litellm.enabled` | `false` | Bundled LiteLLM/PostgreSQL subchart condition; rejected in production. |
+| `litellm.enabled` | `false` | Bundled upstream `litellm` chart 1.114.1 (monolith) condition; local/add-on only and rejected in production. |
+| `localPostgres.enabled` | `false` | Dev-only local PostgreSQL workloads (`platform` for the control plane/LiteLLM and `temporal` for Temporal) with their own Secrets; local/add-on only and rejected in production. |
 | `litellm.url` | `""` | External LiteLLM-compatible management API base URL; required in production. |
 | `gateway.url` | `""` | Model gateway base URL (`GATEWAY_URL`); required in production. |
 | `gateway.runURL` | `""` | Pod-facing gateway URL (`RUN_GATEWAY_URL`); defaults to `gateway.url`. |
@@ -627,21 +666,55 @@ always get `WORKFLOW_WORKER=false`.
 | `opentelemetry-collector.ports` | OTLP gRPC/HTTP + metrics | Collector service/container ports. |
 | `opentelemetry-collector.resources` | requests/limits | Collector resources. |
 
-Bundled add-on configuration for LiteLLM, Temporal, PostgreSQL, agentgateway,
-Tempo and the Collector lives in `values-local.yaml` for the dev profile. The
-production validation rejects bundled Temporal, LiteLLM/PostgreSQL,
-agentgateway/Gateway API, Tempo, and dev credentials/Secret generation.
+Bundled add-on configuration for LiteLLM, Temporal, the dev-only local
+PostgreSQL workloads, agentgateway, Tempo and the Collector lives in
+`values-local.yaml` for the dev profile. The production validation rejects
+bundled Temporal, LiteLLM, local PostgreSQL, agentgateway/Gateway API, Tempo,
+and dev credentials/Secret generation.
+
+## Dependency and validation policy
+
+- **Production is external-only.** Production values require an existing
+  Secret and external PostgreSQL, Temporal, LiteLLM-compatible management API,
+  gateway and OTLP endpoint (or the scrubbing Collector with an external
+  exporter). Chart-managed LiteLLM, local PostgreSQL, Temporal, agentgateway
+  and Tempo are rejected when `environment=production`.
+- **Local/add-on profiles are local-only.** The local profile and any
+  deliberate add-on profile have no upgrade, backup, high-availability or
+  data-durability guarantees. Do not use them for real data or shared
+  environments. Observability storage for production is a separate chart.
+- **Dependencies are pinned and checked per release.** Chart dependencies are
+  version-pinned in `deploy/Chart.yaml` and locked in `deploy/Chart.lock`; the
+  local LiteLLM dependency is upstream
+  `oci://ghcr.io/berriai/litellm/chart` aliased as `litellm` (retired
+  `litellm-helm` values are replaced by migration in
+  `deploy/values-local.yaml`, not kept as a second chart). Upstream support
+  status is checked when refreshing a dependency.
+- **Validation contract.** `deploy/values.schema.json` validates structure;
+  cross-field rules in `_validate.tpl` exist only for real misconfigurations
+  and production guards. The render matrix and egress checks cover the
+  rendered contract; Go startup checks are not duplicated in chart templates.
+- **Deferred non-goals.** HPA/autoscaling, automatic Secret rotation jobs or
+  hot reload, automatic backup/restore jobs, bundled datastore
+  upgrade/backup/operator add-ons, and provider-neutral VCS/board support are
+  not provided.
 
 ## Local development profile
 
 `deploy/values-local.yaml` preserves the local/acceptance path used by
 `make telemetry-install` and the acceptance script: release `agentarch` in
 namespace `control-plane`, in-cluster control-plane disabled by default
-(host-run), dev bearer auth, bundled LiteLLM/PostgreSQL/Temporal/Tempo/
-Collector/agentgateway, and two strict egress NetworkPolicies. `Makefile`
-targets `make egress-policy` and `scripts/check_egress_policy.py` assert the
-run policy/proxy shape from that profile. Do not use the local profile for real
-data or shared environments; its credentials are committed development values.
+(host-run), dev bearer auth, two dev-only local PostgreSQL StatefulSets
+(`agentarch-postgresql` for the control plane and local LiteLLM;
+`temporal-postgresql` with its own role and Secret for Temporal), upstream
+LiteLLM 1.114.1 in monolith mode (`Deployment`/`Service` `litellm` on port
+4000), Temporal, Tempo, Collector, agentgateway, and two strict egress
+NetworkPolicies. `Makefile` targets `make egress-policy` and
+`scripts/check_egress_policy.py` assert the run policy/proxy shape from that
+profile. Do not use the local profile for real data or shared environments;
+its credentials are committed development values. Local Postgres, the
+migrated LiteLLM monolith and the two-pass Temporal install are render/lint
+verified in this repository; they are not installed by the cluster-free suite.
 
 ## Validation
 
@@ -653,6 +726,8 @@ make helm-lint              # lint production example + local profile
 make helm-template          # render both profiles and assert the env/secret/probe contract
 make chart-render-matrix    # full render/feature/fail-fast matrix (requires PyYAML)
 make egress-policy          # strict local run/proxy NetworkPolicy + allow-list check
+make release-manifest-check # release manifest, values, harness pin and doc pin drift check
+make release-manifest-test  # manifest generator/checker fixture tests
 make verify                 # gofmt/vet/test, OpenAPI, factory validation and chart checks
 make prebuilt-runtime-harness # local Docker/Helm proof of the external/prebuilt + disabled-builder path
 ```
@@ -662,7 +737,9 @@ Bare `helm template agentarch deploy` intentionally fails fast with
 production install input. The render matrix covers production external mode,
 custom release/namespace, CA bundle, Temporal mTLS, Collector external exporter
 scrubbing, registry/pull secrets, external proxy, migration hook modes, worker
-split, Ingress/TLS, helm test templates, the optional tunnel off/on (digest,
+split, ConfigMap checksum rollout for API/worker/factory-sync with
+`control-plane.podAnnotations` merge, local PostgreSQL decoupling and local
+LiteLLM monolith, Ingress/TLS, helm test templates, the optional tunnel off/on (digest,
 secretRef, security context, probes, no chart-created Secret, no secret in
 NOTES, fail-fast missing Secret/key/digest), the runtime builder disabled
 default and enabled ConfigMap/Secret separation with fail-fast harness-base,
@@ -726,6 +803,7 @@ Platform-owned images are digest-pinned in `values.yaml` /
 | agent-sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3` |
 | cloudflared (tunnel, optional) | `cloudflare/cloudflared@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344` (2026.11.0 multi-arch; mirror it if you enable the tunnel in an air-gapped install) |
 | sandbox runner/init and helm tests | `busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662` |
+| harness base (runtime recipes) | `ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25` (v0.1.0, built by `harness-base-image.yml`; `runtimes/harness-base.yaml` is the runtime pin) |
 
 `images.registry` and `images.prefix` rewrite the leading registry path of every
 platform image, including the vendored agent-sandbox controller, migration Job,
@@ -851,9 +929,12 @@ prefer digests for production.
   any enabled add-on PVCs. The chart does not back up Secrets or PVCs.
 - **Pod rollout labels:** platform Deployments, Jobs and the SandboxTemplate do
   not carry `helm.sh/chart` in pod templates, so a chart-only version bump does
-  not roll pods. Changing a Deployment's chart-managed env, image, template or
-  mounted Secret reference does roll the affected workload; Secret value
-  changes require a manual rollout.
+  not roll pods. Changing a control-plane ConfigMap value changes the
+  `checksum/config` pod annotation and rolls the API, worker and factory-sync
+  Deployments. Changing a Deployment's chart-managed env, image or template
+  also rolls the affected workload. Secret value changes do not change a pod
+  template and require the manual update → rollout → verification sequence in
+  [Secret contract](#secret-contract).
 - **Uninstall:** `helm uninstall <release> -n <namespace>` removes the release's
   namespaced resources (Deployments, Services, ConfigMap, NetworkPolicies,
   Ingress, PDBs, Role/RoleBinding, SandboxTemplate, ServiceAccount, egress
@@ -891,12 +972,12 @@ prefer digests for production.
   mirror and pull secrets, TLS certificate/Secret, factory Git repository and
   workspace allow-lists, and the board/VCS credentials. No secret values belong
   in chart values.
-- Bundled LiteLLM/PostgreSQL, Temporal, agentgateway/Gateway API, Tempo and the
-  observability stack are dev/add-on profiles, not production SLO stores. Only
-  the scrubbing Collector with an external exporter is allowed in the
-  production profile. Gateway API/agentgateway CRDs are not production
-  prerequisites; install the separate observability chart if you need
-  Prometheus/Grafana/Loki/Tempo in production.
+- Bundled LiteLLM, the dev-only local PostgreSQL workloads, Temporal,
+  agentgateway/Gateway API, Tempo and the observability stack are dev/add-on
+  profiles, not production SLO stores. Only the scrubbing Collector with an
+  external exporter is allowed in the production profile. Gateway
+  API/agentgateway CRDs are not production prerequisites; install the separate
+  observability chart if you need Prometheus/Grafana/Loki/Tempo in production.
 - Temporal TLS is exercised at config/client-option level; interoperability
   with a specific managed Temporal service is not guaranteed beyond the
   documented CA/mTLS/API-key contract.
@@ -916,5 +997,6 @@ prefer digests for production.
   `tunnel/tunnelToken`), and the GitHub App webhook configuration remains
   manual; the chart never creates or prints the token, and the tunnel token
   Secret is pre-created even in the local profile.
-- No automatic Secret hot reload, automatic rotation, HPA/autoscaling, backup
-  jobs or provider-neutral VCS/board support exists in this chart.
+- No automatic Secret hot reload or rotation job, HPA/autoscaling, automatic
+  backup/restore jobs, bundled datastore upgrade/backup/operator add-ons or
+  provider-neutral VCS/board support exists in this chart.

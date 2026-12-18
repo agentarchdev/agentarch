@@ -58,6 +58,19 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "chart_version=$chart_version" >> "$GITHUB_OUTPUT"
 
+      - name: Stage the chart version in the release manifest
+        # Chart.yaml may carry the next version before the chart digest exists.
+        # Stage that version so the render matrix's manifest check passes; the
+        # pushed digest and source run replace it after the push.
+        run: |
+          set -euo pipefail
+          digest="$(python3 scripts/release-manifest.py get --manifest deploy/release-manifest.json --path chart.digest)"
+          python3 scripts/release-manifest.py update \
+            --manifest deploy/release-manifest.json \
+            --key chart \
+            --version "${{ steps.version.outputs.version }}" \
+            --digest "${digest}"
+
       - name: Verify and package the chart
         run: |
           set -euo pipefail
@@ -90,6 +103,27 @@ jobs:
           esac
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
+      - name: Emit updated release manifest
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 scripts/release-manifest.py update \
+            --manifest deploy/release-manifest.json \
+            --key chart \
+            --version "${{ steps.version.outputs.version }}" \
+            --digest "${{ steps.push.outputs.digest }}" \
+            --workflow publish-chart.yml \
+            --run-id "${{ github.run_id }}" \
+            --commit "${{ github.sha }}" \
+            --out dist/release-manifest.json
+
+      - name: Upload updated release manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-manifest-chart-${{ steps.version.outputs.version }}
+          path: dist/release-manifest.json
+          if-no-files-found: error
+
       - name: Summary
         run: |
           {
@@ -108,5 +142,6 @@ jobs:
             echo '```'
             echo
             echo "Chart version: ${{ steps.version.outputs.chart_version }}."
+            echo "The release-manifest-chart artifact records this digest in deploy/release-manifest.json; copy it over and run make release-manifest-check."
             echo "See deploy/README.md for values, Secret contract and installation."
           } >> "$GITHUB_STEP_SUMMARY"

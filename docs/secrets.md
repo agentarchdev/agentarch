@@ -40,7 +40,9 @@ would.
 | Secret | Keys | Source |
 | --- | --- | --- |
 | `agentarch-control-plane` | `litellmMasterKey`, `internalToken`, `devAuthToken`, `databaseUrl`, `migrationDatabaseUrl`, and optional `claimsPrivateKey`, `githubWebhookSecret`, `githubPullWebhookSecret`, `temporalApiKey`, `temporalTlsCa`, `temporalTlsCert`, and `temporalTlsKey` | The master key, internal token, dev bearer, and local Postgres URLs are the `local-dev` literals in `deploy/values-local.yaml`, applied on every run. The optional Temporal keys supply API-key and TLS/mTLS material for external Temporal; see Control-plane environment below. LiteLLM mounts the master key from here. `databaseUrl` is the runtime-role Postgres URL (`agentarch_runtime`); `migrationDatabaseUrl` is the owner/admin URL used only by `cmd/migrate` and the chart's pre-install/pre-upgrade hook. `claimsPrivateKey` is a PEM-encoded P-256 key for the run claims JWT; the chart references it with `optional: true`. `githubWebhookSecret` signs deliveries on the unified App route `POST /v1/hooks/github` (board and pull events); `githubPullWebhookSecret` signs deliveries on the dedicated pull route `POST /v1/hooks/github/pull`. Both are absent in local development, where acceptance supplies them directly. The routes read separate keys so the dedicated pull route can be rotated or disabled without the unified route; an App with one webhook URL can use the same secret value for both. |
-| `agentarch-litellm-upstream` | `OPENAI_COMPATIBLE_KEY`, `OPENAI_COMPATIBLE_URL`, `LITELLM_SALT_KEY` | The first run reads the upstream OpenAI-compatible key and URL from the environment or `dev/.env.local`; the salt is generated. Never committed. |
+| `agentarch-postgresql` | `username`, `password`, `postgres-password` | DEV ONLY: chart-rendered by the local profile's `localPostgres.platform` workload. `username`/`password` are the platform application role (`litellm`) used by the control plane and local LiteLLM; `postgres-password` is the platform Postgres superuser password for local bootstrap/acceptance. Never created in production. |
+| `temporal-postgresql` | `username`, `password` | DEV ONLY: chart-rendered by the local profile's `localPostgres.temporal` workload. Separate Temporal role and database; never shared with the platform Postgres or `litellm`. Never created in production. |
+| `agentarch-litellm-upstream` | `OPENAI_COMPATIBLE_KEY`, `OPENAI_COMPATIBLE_URL`, `LITELLM_SALT_KEY` | The first run reads the upstream OpenAI-compatible key and URL from the environment or `dev/.env.local`; the salt is generated. Never committed. The local LiteLLM monolith loads it through `gateway.envSecrets`. |
 | `agentarch-board-ws-acceptance` | `token` | DEV ONLY: the local board stub accepts any token. A real workspace replaces it with the App fields below. |
 | `agentarch-lessons` | `app_id`, `installation_id`, `private_key` | Platform-owned lesson publisher App. Absent in local development; the publisher then records a `failed` publish outcome naming the missing credential, and no draft PR is opened. Shared environments create it before lesson publishing. |
 
@@ -69,7 +71,9 @@ instead (`cmd/control-plane/main.go`).
 ### Database URLs and the runtime role
 
 Claims, card-to-issue mappings, pull-request links, and the decision ledger live
-in the bundled Postgres. The control plane reads `DATABASE_URL` (`databaseUrl`
+in PostgreSQL. In the local profile that is the dev-only platform Postgres
+StatefulSet `agentarch-postgresql` (shared with local LiteLLM); production uses
+an external PostgreSQL. The control plane reads `DATABASE_URL` (`databaseUrl`
 Secret key) at startup and fails fast when it is missing or unreachable. That
 URL uses the runtime role `agentarch_runtime` (configurable with
 `DATABASE_RUNTIME_ROLE`), which owns only the privileges the control plane
@@ -81,7 +85,7 @@ link and issue-mapping tables. The runtime role has no `UPDATE` or `DELETE` on
 URL. It is never mounted into the control plane container except as the
 migration hook's own environment: the Helm pre-install/pre-upgrade `migrate-job`
 runs `/migrate --runtime-role agentarch_runtime` from the pinned
-`factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564`
+`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564`
 (v0.4.0, whose embedded migrations are `0001`–`0004` including
 `0004_runs_store.sql`), applies the schema migrations idempotently, and grants
 the runtime role its privileges. **Runtime builder migration prerequisite:**
@@ -104,8 +108,11 @@ printing either URL. The local values are committed DEV ONLY literals and must
 never be used on a cluster with real data. For a shared cluster, an operator or
 chart-managed provisioning step owns creating the two roles, setting their
 passwords, and placing the two URLs in the pre-created `existingSecret`; rotate
-the runtime password and update `databaseUrl` (and rerun the migrator so the
-grant matches) without editing the Deployment pod spec. No script or log prints
+the runtime password, update `databaseUrl` and rerun the migrator so the grant
+matches, then roll the control-plane/worker Deployments with the manual Secret
+rotation sequence in [deploy/README.md](../deploy/README.md#secret-contract).
+The chart does not checksum Secret values, so updating the Secret alone does
+not change the Deployment pod template. No script or log prints
 either database URL; the acceptance keeps the runtime URL in a `0600` env file
 for the host process, keeps the owner URL only in a shell variable for
 `cmd/migrate`, and deletes the file before starting the process.
@@ -359,7 +366,8 @@ be 204.
 
 `make acceptance` reads `devAuthToken`, `internalToken`,
 `litellmMasterKey`, `databaseUrl`, and `migrationDatabaseUrl` from the
-`agentarch-control-plane` Secret. It forwards the bundled Postgres Service,
+`agentarch-control-plane` Secret. It forwards the local platform Postgres
+Service `agentarch-postgresql` (Temporal uses its own `temporal-postgresql`),
 ensures the runtime role matches the runtime URL, runs `cmd/migrate` with the
 owner URL, and starts a host control plane with `CONTROL_PLANE_DEV_AUTH_TOKEN`,
 `INTERNAL_SERVICE_TOKEN`, `DATABASE_URL`, and `DATABASE_RUNTIME_ROLE` in its
@@ -408,7 +416,7 @@ bash scripts/dev/key-lifecycle.sh
 
 ## Why `secretKeyRef`
 
-- **Rotation without a rollout of the pod spec.** Updating a Secret key and restarting pods picks up the new value; the Deployment manifest does not change.
+- **Rotation without changing the pod template.** Updating a Secret key can be picked up after a manual pod rollout; the chart does not checksum Secret values, hot-reload keys or run a rotation job, so follow the update → rollout restart/roll → rollout status → readiness/config-sync or smoke verification sequence in [deploy/README.md](../deploy/README.md#secret-contract). Chart-rendered ConfigMap changes roll the API/worker/factory-sync pod templates automatically through `checksum/config`.
 - **No secrets in `env` literals.** Rendered manifests, `helm get values`, and CI logs do not contain the value in the pod template.
 - **One interface for every environment.** Local, staging, and production all point the Deployment at a Secret. Only the Secret's source changes.
 - **Optional keys.** The chart marks the keys `optional: true`, so a deployment without a LiteLLM master key still starts and reports unhealthy dependencies instead of crash-looping on a missing secret.
@@ -421,4 +429,4 @@ Local development uses chart-managed Secrets and shared environments use a pre-c
 2. **Vault Agent Injector.** Annotate the pod to render secrets into a memory volume and read them as files. This requires changing the Deployment to mount the volume, but keeps secrets out of the Kubernetes API.
 3. **Sealed Secrets or SOPS.** Encrypt the Secret manifest in Git and decrypt it in-cluster. This is the smallest change and suits a small team, but rotation remains manual.
 
-The preferred target is External Secrets Operator with Vault, because it keeps the chart's `existingSecret` contract, supports automatic rotation, and does not require pod template changes.
+The preferred target is External Secrets Operator with Vault, because it keeps the chart's `existingSecret` contract and supports syncing rotated values into the Kubernetes Secret without doc changes. Syncing the Secret does not roll pods by itself; add your controller's restart mechanism or follow the manual rollout contract in [deploy/README.md](../deploy/README.md#secret-contract).

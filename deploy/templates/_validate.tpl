@@ -190,6 +190,16 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- if not $dbRole -}}
 {{- fail "database.runtimeRole must not be empty" -}}
 {{- end -}}
+{{- $localPostgres := .Values.localPostgres | default dict -}}
+{{- $localPlatformPg := $localPostgres.platform | default dict -}}
+{{- $localTemporalPg := $localPostgres.temporal | default dict -}}
+{{- if $isProd -}}
+{{- if or $localPostgres.enabled $localPlatformPg.enabled $localTemporalPg.enabled -}}
+{{- fail "localPostgres is dev-only and must be disabled when environment=production; use an external PostgreSQL service" -}}
+{{- end -}}
+{{- else if and (not $localPostgres.enabled) (or $localPlatformPg.enabled $localTemporalPg.enabled) -}}
+{{- fail "localPostgres.enabled must be true when localPostgres.platform.enabled or localPostgres.temporal.enabled is true" -}}
+{{- end -}}
 
 {{- if not $temporal.namespace -}}
 {{- fail "temporal.namespace is required" -}}
@@ -238,7 +248,7 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- fail "litellm.mode must be external when environment=production" -}}
 {{- end -}}
 {{- if $litellm.enabled -}}
-{{- fail "litellm.enabled must be false when environment=production; bundled LiteLLM/PostgreSQL is a dev/add-on profile only" -}}
+{{- fail "litellm.enabled must be false when environment=production; bundled LiteLLM is a dev/add-on profile only" -}}
 {{- end -}}
 {{- if not $litellm.url -}}
 {{- fail "litellm.url is required when environment=production" -}}

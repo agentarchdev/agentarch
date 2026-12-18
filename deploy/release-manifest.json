@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 1,
+  "chart": {
+    "name": "agentarch",
+    "version": "0.2.3",
+    "repository": "oci://ghcr.io/agentarchdev/charts/agentarch",
+    "tag": "0.2.3",
+    "digest": "sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52",
+    "reference": "oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52",
+    "source": {
+      "workflow": "publish-chart.yml",
+      "runId": 49954111206,
+      "commit": "4f62e67"
+    }
+  },
+  "components": {
+    "control-plane": {
+      "version": "0.2.0",
+      "repository": "ghcr.io/agentarchdev/agentarch/control-plane",
+      "digest": "sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c",
+      "reference": "ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c",
+      "source": {
+        "workflow": "control-plane-image.yml",
+        "runId": 49830086757,
+        "commit": "dda4e17"
+      }
+    },
+    "factoryctl": {
+      "version": "0.4.0",
+      "repository": "ghcr.io/agentarchdev/agentarch/factoryctl",
+      "digest": "sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564",
+      "reference": "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564",
+      "source": {
+        "workflow": "publish-factoryctl.yml",
+        "runId": 49961986207,
+        "commit": "29711c1"
+      }
+    },
+    "egress-proxy": {
+      "version": "0.1.0",
+      "repository": "ghcr.io/agentarchdev/agentarch/egress-proxy",
+      "digest": "sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d",
+      "reference": "ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d",
+      "source": {
+        "workflow": "egress-proxy-image.yml",
+        "runId": 49018256646,
+        "commit": "526d47e7"
+      }
+    },
+    "harness-base": {
+      "version": "0.1.0",
+      "repository": "ghcr.io/agentarchdev/agentarch/harness-base",
+      "digest": "sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25",
+      "reference": "ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25",
+      "source": {
+        "workflow": "harness-base-image.yml",
+        "runId": 50145497681,
+        "commit": "378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6"
+      }
+    }
+  },
+  "baseImages": {
+    "busybox": {
+      "repository": "busybox",
+      "tag": "1.36",
+      "digest": "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
+      "reference": "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+    },
+    "cloudflared": {
+      "repository": "cloudflare/cloudflared",
+      "tag": "2026.11.0",
+      "digest": "sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344",
+      "reference": "cloudflare/cloudflared@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344"
+    },
+    "agent-sandbox": {
+      "repository": "registry.k8s.io/agent-sandbox/agent-sandbox-controller",
+      "tag": "v1.0.14",
+      "digest": "sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3",
+      "reference": "registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3"
+    },
+    "git-sync": {
+      "repository": "registry.k8s.io/git-sync/git-sync",
+      "digest": "sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0",
+      "reference": "registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0"
+    },
+    "postgres": {
+      "repository": "postgres",
+      "tag": "16-alpine",
+      "digest": "sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93",
+      "reference": "postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
+    }
+  }
+}

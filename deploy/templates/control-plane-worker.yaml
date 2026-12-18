@@ -4,6 +4,7 @@
 {{- if $worker.enabled }}
 {{- $tls := .Values.temporal.tls | default dict }}
 {{- $sourceDir := include "agentarch.factorySourceDir" . }}
+{{- $podAnnotations := merge (dict "checksum/config" (include "agentarch.controlPlaneConfigMapChecksum" .)) ($cp.podAnnotations | default dict) }}
 {{- $hasVolumes := or .Values.extraVolumes $cp.extraVolumes .Values.caBundle.enabled $sourceDir (eq (.Values.environment | default "") "production") (and $tls.enabled (or (and (not $tls.systemRoots) $tls.caKey) $tls.mtls)) }}
 apiVersion: apps/v1
 kind: Deployment
@@ -25,10 +26,8 @@ spec:
         {{- include "agentarch.controlPlaneSelectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: worker
         app.kubernetes.io/part-of: agentarch
-      {{- with $cp.podAnnotations }}
       annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml $podAnnotations | nindent 8 }}
     spec:
       serviceAccountName: {{ include "agentarch.controlPlaneServiceAccountName" . }}
       automountServiceAccountToken: true

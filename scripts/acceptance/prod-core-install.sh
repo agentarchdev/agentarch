@@ -151,7 +151,7 @@ start_forward() {
 
 psql_admin_pod() {
   kubectl -n control-plane exec -i agentarch-postgresql-0 -- \
-    sh -c 'PGPASSWORD="$POSTGRES_POSTGRES_PASSWORD" exec psql -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"' -- "$@"
+    sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 "$@"' -- "$@"
 }
 
 temporal_admin() {

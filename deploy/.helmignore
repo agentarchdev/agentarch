@@ -9,3 +9,7 @@ observability/
 # Container image build contexts are repository build inputs, not chart files.
 # Keeping them out avoids shipping the Dockerfile in every Helm release Secret.
 images/
+
+# The repository release manifest is a release-time record, not chart content;
+# a publish workflow may stage a chart version alongside the old digest there.
+release-manifest.json

@@ -40,12 +40,14 @@ dependencies:
     version: 1.8.1
     repository: oci://ghcr.io/agentgateway/charts
     condition: agentgateway.enabled
-  # Chart version tracks the LiteLLM release. The alias keeps the values key
-  # short and matches the Service name the gateway routes to.
-  - name: litellm-helm
+  # Upstream LiteLLM chart (formerly litellm-helm). The alias keeps the values
+  # key short and matches the Service name the gateway routes to. Local values
+  # use monolith mode; production keeps litellm.mode=external and refuses the
+  # bundled subchart.
+  - name: litellm
     alias: litellm
-    version: 1.110.4
-    repository: oci://ghcr.io/berriai
+    version: 1.114.1
+    repository: oci://ghcr.io/berriai/litellm/chart
     condition: litellm.enabled
   - name: temporal
     version: 1.9.0

@@ -199,6 +199,7 @@ GATEWAY_PF_PID=""
 POSTGRES_PF_PID=""
 POSTGRES_PORT=""
 POSTGRES_POD="agentarch-postgresql-0"
+TEMPORAL_POSTGRES_POD="temporal-postgresql-0"
 CODING_RUN_ID=""
 # How many times ensure_forward had to replace a dead forward; recorded in the
 # transcript so a pass that needed a recovery is not read as a clean one.
@@ -329,20 +330,22 @@ EXTRA_FACTORY_WORKSPACES="ws-teamconfig ws-unconfigured ws-nosecret ws-nokey ws-
 ACCEPT_FACTORY_WORKSPACES="ws-acceptance,ws-teamconfig,ws-unconfigured,ws-nosecret,ws-nokey,ws-badcolumn"
 FACTORYCTL_BIN=""
 
-# psql_pod runs psql inside the bundled Postgres pod with the container's own
-# credentials. The chart requires password authentication, so using the pod's
-# POSTGRES_PASSWORD avoids putting any credential on the command line.
+# psql_pod runs psql inside the dev-only platform Postgres pod with the
+# application role credentials rendered from localPostgres.platform. The pod
+# exports POSTGRES_APP_USER/PASSWORD/DATABASE next to the official image's
+# superuser variables, so no credential goes on the command line.
 psql_pod() {
   kubectl -n control-plane exec -i "$POSTGRES_POD" -- \
-    sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -q -U "$POSTGRES_USER" -d "$POSTGRES_DATABASE" -v ON_ERROR_STOP=1 "$@"' sh "$@"
+    sh -c 'PGPASSWORD="$POSTGRES_APP_PASSWORD" exec psql -q -U "$POSTGRES_APP_USER" -d "$POSTGRES_APP_DATABASE" -v ON_ERROR_STOP=1 "$@"' sh "$@"
 }
 
-# psql_admin_pod runs psql as the bundled Postgres superuser so role creation
-# works even though the application role has only CREATEDB. The chart does not
-# start a superuser connection with the litellm credentials.
+# psql_admin_pod runs psql as the platform Postgres superuser so role creation
+# works even though the application role has no admin rights. The official
+# postgres image sets POSTGRES_USER/POSTGRES_PASSWORD from the chart Secret;
+# Temporal has its own Postgres StatefulSet and is never touched here.
 psql_admin_pod() {
   kubectl -n control-plane exec -i "$POSTGRES_POD" -- \
-    sh -c 'PGPASSWORD="$POSTGRES_POSTGRES_PASSWORD" exec psql -q -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"' sh "$@"
+    sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -q -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 "$@"' sh "$@"
 }
 
 # cleanup_acceptance_db deletes only the claim, mapping, run, and ledger rows
@@ -1125,10 +1128,10 @@ preflight() {
   wait_workload deployment temporal-matching 240
   wait_workload deployment temporal-worker 240
   wait_workload deployment agentgateway 180
-  if kubectl -n control-plane wait --for=condition=ready "pod/$POSTGRES_POD" --timeout=240s >/dev/null 2>&1; then
-    pass "pod/$POSTGRES_POD ready"
+  if kubectl -n control-plane wait --for=condition=ready "pod/$POSTGRES_POD" "pod/$TEMPORAL_POSTGRES_POD" --timeout=240s >/dev/null 2>&1; then
+    pass "pod/$POSTGRES_POD and pod/$TEMPORAL_POSTGRES_POD ready"
   else
-    fail "pod/$POSTGRES_POD did not become ready in 240s"
+    fail "local Postgres pods did not become ready in 240s"
     return 1
   fi
   local tpl

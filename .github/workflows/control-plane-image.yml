@@ -107,21 +107,6 @@ jobs:
             exit 1
           fi
 
-      - name: Summary
-        run: |
-          {
-            echo "### control-plane ${{ steps.version.outputs.version }}"
-            echo
-            echo '```'
-            echo "ghcr.io/agentarchdev/agentarch/control-plane:${{ steps.version.outputs.version }}"
-            echo "ghcr.io/agentarchdev/agentarch/control-plane@${{ steps.build.outputs.digest }}"
-            echo '```'
-            echo
-            echo "Platforms: linux/amd64, linux/arm64."
-            echo
-            echo "Pin the digest above in deploy/values-production.example.yaml and release values."
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Assert the pushed image is multi-arch
         # A single-arch image fails on the other architecture after install.
         # Refuse to publish one.
@@ -136,3 +121,40 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Emit updated release manifest
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 scripts/release-manifest.py update \
+            --manifest deploy/release-manifest.json \
+            --key components.control-plane \
+            --version "${{ steps.version.outputs.version }}" \
+            --digest "${{ steps.build.outputs.digest }}" \
+            --workflow control-plane-image.yml \
+            --run-id "${{ github.run_id }}" \
+            --commit "${{ github.sha }}" \
+            --out dist/release-manifest.json
+
+      - name: Upload updated release manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-manifest-control-plane-${{ steps.version.outputs.version }}
+          path: dist/release-manifest.json
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          {
+            echo "### control-plane ${{ steps.version.outputs.version }}"
+            echo
+            echo '```'
+            echo "ghcr.io/agentarchdev/agentarch/control-plane:${{ steps.version.outputs.version }}"
+            echo "ghcr.io/agentarchdev/agentarch/control-plane@${{ steps.build.outputs.digest }}"
+            echo '```'
+            echo
+            echo "Platforms: linux/amd64, linux/arm64."
+            echo
+            echo "The release-manifest-control-plane artifact records this digest in deploy/release-manifest.json; copy it over, refresh the values/docs pins with make release-manifest-check reporting drift, and commit."
+            echo "Pin the digest above in deploy/values-production.example.yaml and release values."
+          } >> "$GITHUB_STEP_SUMMARY"

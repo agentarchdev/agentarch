@@ -69,6 +69,8 @@ jobs:
       # the local dev profile, then fail fast on every missing requirement.
       - run: make helm-lint
       - run: make chart-render-matrix
+      - run: make release-manifest-check
+      - run: make release-manifest-test
       - name: Check the run pod's egress policy
         run: make egress-policy
 
@@ -161,9 +163,9 @@ jobs:
           # Split the marker so this workflow file is not itself a match.
           marker="local""-dev"
           # The bootstrap script is the local profile in shell form: it writes
-          # the same DEV ONLY literals into the cluster's Secrets, because the
-          # local install disables the subchart that would render them. It is
-          # never part of a shared-environment install. Documentation under
+          # the same DEV ONLY literals into the cluster's Secrets, while the
+          # chart renders the dev-only Postgres Secrets from values-local. It
+          # is never part of a shared-environment install. Documentation under
           # docs/ is excluded because it describes the convention.
           hits=$(grep -rIl --exclude-dir=.git --exclude-dir=.factory --exclude-dir=.agents -- "$marker" . \
             | grep -v '^./deploy/values-local.yaml$' \

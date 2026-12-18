@@ -490,14 +490,30 @@ The helper:
   the two values aligned. If you use External Secrets instead, sync the same
   Secret names and keys and skip the helper.
 
-Secret rotation is a rollout operation: update the Secret (for example with
-`--rotate` and a changed input file) and restart/roll the control-plane and
-worker Deployments. There is no automatic hot reload or rotation job.
+Secret rotation is a manual rollout operation. Chart-rendered ConfigMap
+changes roll the API, worker and factory-sync pods through the
+`checksum/config` annotation, but the chart does not checksum Secret values,
+hot-reload Secret keys or run a rotation job. To rotate a pre-created Secret:
+
+1. Update the Secret (for example with `scripts/install/prepare-secrets.sh
+   --rotate` and changed input files, or your secret manager/External Secrets
+   controller).
+2. Roll each affected Deployment:
+   `kubectl -n <namespace> rollout restart deployment/<release>-control-plane`
+   and, when enabled,
+   `deployment/<release>-control-plane-worker` and
+   `deployment/<release>-control-plane-factory-sync`.
+3. Wait for each rollout:
+   `kubectl -n <namespace> rollout status deployment/<name> --timeout=5m`.
+4. Run the readiness and config-sync/smoke checks in
+   [Configuration sync and read-only smoke verification](#7-configuration-sync-and-read-only-smoke-verification)
+   and confirm config sync completed after the rollout. A changed key that
+   feeds the migration Job must be in place before the next upgrade.
 
 ## 6. Single Helm install
 
 Install once with the complete values file and pre-created Secrets. Prefer the
-immutable OCI chart digest:
+immutable OCI chart digest (chart version 0.2.3):
 
 ```sh
 helm upgrade --install agentarch \

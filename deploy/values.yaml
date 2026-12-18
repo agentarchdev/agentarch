@@ -127,8 +127,22 @@ temporal:
 # LiteLLM-compatible management API (LITELLM_URL + litellmMasterKey).
 litellm:
   mode: external       # external | bundled; production requires external
-  enabled: false       # bundled LiteLLM/Postgres subchart condition; dev/add-on only
+  # Bundled upstream LiteLLM chart (1.114.1) condition; dev/add-on only.
+  # Local values enable monolith mode and point database.writer at the
+  # dev-only localPostgres.platform workload. Production keeps this false and
+  # refuses the subchart.
+  enabled: false
   url: ""              # required production, absolute base URL without /v1
+
+# Dev-only local PostgreSQL workloads (platform and Temporal). Rejected when
+# environment=production. deploy/values-local.yaml enables both and supplies
+# the committed dev credentials; production uses an external PostgreSQL.
+localPostgres:
+  enabled: false
+  platform:
+    enabled: false
+  temporal:
+    enabled: false
 
 # OpenAI-compatible model gateway and lesson turn endpoint.
 gateway:
