@@ -128,6 +128,28 @@ jobs:
       # board replace external services; Docker is real.
       - run: make custom-runtime-harness
 
+  prebuilt-runtime-harness:
+    name: prebuilt-runtime-harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.22.0
+      - run: make helm-deps
+      # Proves the external/prebuilt runtime path without live credentials:
+      # factoryctl runtime-context/runtime-pin, a local-registry digest-pinned
+      # image, builder disabled/provider none config load and 503 build API,
+      # merged chart pull secrets, and coding/verify through the dispatcher.
+      # Fake model, GitHub API, opencode and board replace external services;
+      # Docker and Helm are real.
+      - run: make prebuilt-runtime-harness
+
   guard:
     name: guard
     runs-on: ubuntu-latest

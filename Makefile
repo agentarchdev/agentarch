@@ -261,6 +261,19 @@ second-repo-harness:
 custom-runtime-harness:
 	go run ./scripts/acceptance/second-repo --root . --custom-runtime
 
+# Prove the external/prebuilt runtime path without live credentials. It renders
+# the build context with `factoryctl runtime-context`, builds and pushes to an
+# ephemeral local registry under localhost:<port>/team/runtimes, writes and
+# checks an external pin with `factoryctl runtime-pin`, loads the config tree
+# with the builder disabled/provider none, renders the chart's merged pull
+# secrets, checks the disabled build API returns 503/401 with no worker
+# activity, and runs the dispatcher, wrappers and handoff scenarios. Docker,
+# Helm chart dependencies (make helm-deps), and first-run base/registry pulls
+# are required; fake model, GitHub API, opencode and board replace external
+# services.
+prebuilt-runtime-harness:
+	go run ./scripts/acceptance/second-repo --root . --prebuilt-runtime
+
 verify: lint test openapi runtime-builder-test factory-validate recipe-validate install-helper-test helm-lint helm-template chart-render-matrix egress-policy
 
 # ==============================================================================

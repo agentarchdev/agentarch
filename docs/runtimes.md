@@ -9,15 +9,18 @@ The workspace's `checks:` (or the recipe's defaults) supplies the language
 commands, so there is no per-language runtime matrix.
 
 This document covers the recipe schema, the harness base, egress metadata, the
-build and pin lifecycle, and local validation. Team configuration authoring is
-in [Team-owned agent configuration](team-config.md).
+platform-hosted and external/prebuilt build and pin lifecycle, registry and
+pull-secret configuration, and local validation. Team configuration authoring
+is in [Team-owned agent configuration](team-config.md).
 
 ## The platform harness base
 
 The generic base is defined in `runtimes/harness-base/Dockerfile` and published
 by `.github/workflows/harness-base-image.yml` as
-`ghcr.io/agentarchdev/agentarch/harness-base`. It is the only image a recipe may
-build from.
+`ghcr.io/agentarchdev/agentarch/harness-base`. A recipe must build from the
+platform's configured harness base reference at its exact digest (or a
+declared mirror repository serving that same digest); it cannot name any other
+base image.
 
 What it carries:
 
@@ -54,9 +57,13 @@ platforms:
   - linux/amd64
   - linux/arm64
 published_commit: 378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6
+# Optional equivalent repositories serving the same digest, for example an
+# internal mirror in an air-gapped or private-registry cluster:
+# mirrors:
+#   - registry.internal.example.com:5000/team/harness-base
 ```
 
-The validator compares a recipe's `base` field against this exact
+The validator compares a recipe's `base` field against the configured
 `repository@digest`. Version `0.1.0` was published from main `378f119` by
 `harness-base-image.yml` run `50145497681` (multi-arch index with provenance
 and an SBOM); `runtimes/recipes/go-helm.yaml` carries the same digest. Set
@@ -64,6 +71,18 @@ and an SBOM); `runtimes/recipes/go-helm.yaml` carries the same digest. Set
 or its alias `control-plane.runtimeBuilder.harnessBase`) to the same reference
 when running runtime recipes. The builder and factory validation share this
 single configuration value, so they cannot drift.
+
+A platform repository holding its base in an internal registry sets
+`repository` to that internal path (and may list upstream or other equivalent
+paths under `mirrors`); `repository` is the reference `RUNTIME_HARNESS_BASE`
+and the builder's default base. To switch to a mirrored repository, change
+`repository` (and the manifest `mirrors` list as needed), update the platform's
+`RUNTIME_HARNESS_BASE`, and merge reviewed recipe and pin updates that carry
+the new repository at the exact same digest. A re-tag or a proxy that serves
+different bytes at the digest is rejected; the loader never falls back from a
+digest to a tag. Until the recipe and pin updates merge and a new snapshot
+publishes, recipes on the old repository are not selectable. The base-update
+sweep tracks the digest only.
 
 **Never set `RUNTIME_HARNESS_BASE`, `--harness-base`, or the chart's
 `runtimeHarnessBase` to an all-zero/all-`f` placeholder digest.** The loader
@@ -138,7 +157,7 @@ platforms:                         # optional; default amd64 + arm64
 | Field | Rules |
 | --- | --- |
 | `name` | Required; lowercase letters, digits, dot, underscore or dash; must equal the file stem. |
-| `base` | Required; digest-pinned reference to the platform harness base repository, and its digest must equal the current `RUNTIME_HARNESS_BASE` / `runtimes/harness-base.yaml` digest. A tag, another repository, another digest, an all-zero/all-`f` placeholder in a live load, or an unconfigured platform base is rejected. |
+| `base` | Required; digest-pinned reference to the platform harness base repository (or a repository listed under `mirrors` in `runtimes/harness-base.yaml`), and its digest must equal the current `RUNTIME_HARNESS_BASE` / `runtimes/harness-base.yaml` digest. A tag, an unlisted repository, another digest, an all-zero/all-`f` placeholder in a live load, or an unconfigured platform base is rejected. |
 | `setup` | Ordered command list; at most 64 entries, each at most 4,096 bytes and non-blank. Commands run during the image build; they are not run per pod. |
 | `env` | Map of at most 64 entries; names match `[A-Za-z_][A-Za-z0-9_]*`, at most 128 bytes; values at most 4,096 bytes. Injected into the run pod. Names reserved by the adapter (`AGENTARCH_*`, `OPENAI_*`, `GIT_TOKEN`, `HOME`, proxy variables) are rejected. |
 | `defaults.gate_commands` | Optional coding gate commands; each list entry follows the same non-blank, 4,096-byte, 32-entry bounds as workspace `checks:`. |
@@ -197,12 +216,37 @@ builder: external                    # optional advisory: agentarch or external
 platform builder pins keep emitting `build_id` without `builder`. External pins
 from reviewed company CI builds use `builder: external`, omit `build_id`, and
 may name any digest-pinned repository whose host or host/path prefix (including
-`host:port`) is in the image allow-list. Render the platform-controlled build
-context with
+`host:port`) is in the image allow-list:
+
+```yaml
+runtime: workbench
+recipe: runtimes/workbench.yaml
+recipe_digest: sha256:<64 hex>
+base: registry.internal.example.com:5000/team/harness-base@sha256:<64 hex>
+image: registry.internal.example.com:5000/team/runtimes/workbench@sha256:<64 hex>
+platforms:
+  - linux/amd64
+  - linux/arm64
+built_from_commit: <40-hex commit or 64-hex sha256>   # optional
+built_at: 2026-12-17T00:00:00Z                       # optional
+provenance: <reference>                              # optional
+sbom: <reference>                                    # optional
+signature: unsigned                                  # optional: signed, unsigned or failed
+builder: external
+```
+
+Render the platform-controlled build context with
 `factoryctl runtime-context --file runtimes/<name>.yaml --harness-base <base> --out <dir>`
-and write or drift-check the pin with `factoryctl runtime-pin --source <repo> --runtime <name> --image <repo>@sha256:<64 hex> --harness-base <base> --allowed-registries <entry> [--check]`.
-Metadata values are single-line, bounded and secret-screened; the pin file is
-at most 4096 bytes.
+and write or drift-check the pin with
+`factoryctl runtime-pin --source <repo> --runtime <name> --image <repo>@sha256:<64 hex> --harness-base <base> --allowed-registries <entry> [--check]`.
+`runtime-pin` validates the recipe bytes, base digest, platforms and image
+allow-list before writing `runtimes/pins/<name>.yaml`; `--check` prints a diff
+and exits non-zero on drift. Metadata values are single-line, bounded and
+secret-screened; the pin file is at most 4096 bytes. External pin approval is
+the reviewed configuration-repository pull request; AgentArch records the
+declared provenance/SBOM/signature metadata but cannot verify that an external
+image was actually built from the recipe or base (see
+[Limits and operational notes](#pin-pr-lifecycle-rollback-and-limits)).
 
 The loader activates a runtime only when every condition holds:
 
@@ -372,7 +416,14 @@ platform repository, `make recipe-validate` validates
 the same command. The reusable `factory-validate.yml` workflow accepts a
 `runtime-harness-base` input for configuration repositories that contain
 `runtimes/`; it requires a validator image that supports `--harness-base` or
-`validator-image: source` at a ref that supports it.
+`validator-image: source` at a ref that supports it. For an internal or
+mirrored harness base, set `--harness-base` / `runtime-harness-base` to the
+mirror repository at the manifest digest; recipe and pin bytes still use that
+exact repository and digest, and the deployment's `RUNTIME_HARNESS_BASE` must
+match it. The platform builder's context step accepts the manifest `repository`
+or a repository listed under `mirrors` at the same digest. The generated
+scaffold workflow inputs and `factoryctl init --harness-base` accept the same
+mirror reference.
 
 ## Local custom-runtime acceptance proof
 
@@ -419,31 +470,171 @@ What is simulated or local-only:
 This proof complements, and does not replace, the builder and pin-lifecycle
 tests that cover the platform-hosted build and pin pull-request flow.
 
-## Build and pin lifecycle
+## Local prebuilt-runtime proof
+
+`make prebuilt-runtime-harness` runs
+`go run ./scripts/acceptance/second-repo --root . --prebuilt-runtime` (CI job
+`prebuilt-runtime-harness`, which installs Helm and runs `make helm-deps`). It
+is the credential-free local proof for the external/prebuilt path:
+
+- renders the build context with `factoryctl runtime-context` against the
+  fixture recipe and published harness-base manifest, builds `linux/amd64`
+  locally, pushes to an ephemeral local `registry:2` under
+  `localhost:<port>/team/runtimes/node-workbench`, resolves the digest, and
+  generates and drift-checks the external pin (`builder: external`, no
+  `build_id`) with `factoryctl runtime-pin` using
+  `ALLOWED_IMAGE_REGISTRIES=localhost:<port>`;
+- loads the config tree with `factory.Load` using the published harness base
+  and that local registry, proving the runtime is selectable with the builder
+  disabled (`RUNTIME_BUILDER_ENABLED=false`, `RUNTIME_BUILD_PROVIDER=none`);
+- renders the production-example chart with staged
+  `control-plane.runtimeRegistries.pullSecrets` and legacy
+  `images.pullSecrets`, and asserts the merged/deduplicated
+  `imagePullSecrets` appear only on the runtime `SandboxTemplate` pod spec
+  while platform Deployments keep only `images.pullSecrets`;
+- drives all seven `/v1/runtime-builds` routes (create, read, list, cancel,
+  pin, internal poll, internal base-update) through the real HTTP router for
+  both disabled and `enabled=true`/`provider=none` configurations, asserting
+  `503` with the exact detail `runtime builder is not enabled in this
+  deployment`, `401` when unauthenticated or using the wrong token, and no
+  builder dispatch, build mutation or base-state change from `RunOnce`;
+- runs the image dispatcher, both wrappers with production sandbox
+  constraints and workspace-declared commands, the fake model/GitHub/opencode
+  fixtures, and the real handoff service to `Review` and `Blocked`, as in the
+  custom-runtime proof;
+- removes the ephemeral registry container, image tags and scratch files, and
+  prints no secret values.
+
+Limits: the image is built and pushed to a local ephemeral registry and the
+cluster, real registry auth, real harness base recipe install (the fixture
+uses the published base) and any live credential or model are not involved.
+The proof does not validate a company-specific registry login hook; the
+host-free builder tests cover the hook and `runtimes/builder/image-policy.yaml`
+contract.
+
+## External and prebuilt builds (`provider=none`)
+
+The platform-hosted builder is optional. A deployment that builds runtime
+images in its own CI (or imports externally built images) runs with
+`RUNTIME_BUILDER_ENABLED=false` and `RUNTIME_BUILD_PROVIDER=none` (the default;
+`provider=none` is also accepted with `enabled=false`). In that mode the control
+plane holds no registry push credential and dispatches no build workflow. The
+external workflow is:
+
+1. Render the platform-controlled Dockerfile and setup script in company CI:
+
+   ```sh
+   factoryctl runtime-context \
+     --file runtimes/workbench.yaml \
+     --harness-base registry.internal.example.com:5000/team/harness-base@sha256:<64 hex> \
+     --out build-context
+   ```
+
+   Use the platform's configured harness base (or a repository listed under
+   `mirrors` in its `runtimes/harness-base.yaml` at the same digest). The
+   generated `Dockerfile` builds `FROM <base>@sha256:<digest>` and runs
+   `setup.sh` with the same generator and bounds as the platform builder.
+2. Build the image with company CI, push it by digest only to a registry
+   allowed by the platform's `ALLOWED_IMAGE_REGISTRIES` (chart
+   `control-plane.runtimeRegistries.allowedHosts` or legacy
+   `control-plane.factory.allowedImageRegistries`), and capture the resulting
+   digest. Registry authentication stays in the company CI job (workflow
+   secrets or OIDC); the image digest is the only output AgentArch needs.
+3. Write the reviewed external pin with `builder: external` and no `build_id`:
+
+   ```sh
+   factoryctl runtime-pin \
+     --source . \
+     --runtime workbench \
+     --image registry.internal.example.com:5000/team/runtimes/workbench@sha256:<64 hex> \
+     --harness-base registry.internal.example.com:5000/team/harness-base@sha256:<64 hex> \
+     --allowed-registries registry.internal.example.com:5000/team \
+     --built-from-commit <commit> \
+     --built-at 2026-12-17T00:00:00Z \
+     --signature unsigned
+   ```
+
+   Commit the recipe and `runtimes/pins/workbench.yaml` in a reviewed
+   configuration-repository pull request. `factoryctl runtime-pin --check`
+   verifies a CI-produced pin stays in sync with the recipe, image, base and
+   allow-list.
+4. The config loader activates the runtime exactly as for a platform-built pin:
+   recipe digest, base digest, platforms and allow-list must match. The next
+   published snapshot makes the runtime selectable for workspaces. The
+   builder-disabled API still answers `503` on every `/v1/runtime-builds`
+   route; no worker activity occurs.
+
+For a private registry, create pull secrets as Kubernetes Secrets in the
+runtime sandbox namespace and reference them by name in the chart. Pull
+secrets never belong in values or the configuration repository. The chart
+accepts `control-plane.runtimeRegistries.pullSecrets` (runtime-only) and merges
+it with `images.pullSecrets` on the runtime `SandboxTemplate` pod spec only;
+platform Deployments keep `images.pullSecrets`. Registry configuration is
+rendered regardless of builder state:
+
+```yaml
+images:
+  pullSecrets:
+    - name: shared-pull
+control-plane:
+  runtimeRegistries:
+    allowedHosts:
+      - registry.internal.example.com:5000/team
+    defaultRegistry: registry.internal.example.com:5000
+    defaultImagePrefix: team/runtimes
+    pullSecrets:
+      - runtime-pull
+```
+
+Canonical `control-plane.runtimeRegistries.defaultRegistry`,
+`defaultImagePrefix` and `allowedHosts` replace the legacy
+`control-plane.runtimeBuilder.registry`, `imagePrefix` and
+`control-plane.factory.allowedImageRegistries`; set only one form of each
+(they must match if both are set). Built-in defaults remain `ghcr.io` and
+`agentarchdev/agentarch/runtimes`. The runtime builder's `RUNTIME_IMAGE_REGISTRY`
+and `RUNTIME_IMAGE_PREFIX` environment keys are the canonical names, with the
+legacy `RUNTIME_BUILD_REGISTRY` and `RUNTIME_BUILD_IMAGE_PREFIX` still read.
+
+Provider semantics:
+
+- `provider=none` (or `RUNTIME_BUILDER_ENABLED=false`, the default): the build
+  API and worker are effectively disabled. All build routes answer `503` with
+  the exact message `runtime builder is not enabled in this deployment` after
+  authentication runs (unauthenticated requests answer `401` first). The
+  worker makes no GitHub, config-repository or registry calls.
+- `provider=github`: the platform-hosted build path below is enabled and
+  requires the `agentarch-builder` App Secret, a live harness base, the builder
+  registry in the allow-list, a worker, and migration `0005`. `enabled=true`
+  with `provider=none` fails closed at chart render and process startup.
+
+## Build and pin lifecycle (platform-hosted provider)
 
 1. A team or platform author opens a reviewed pull request adding or editing
    `runtimes/<name>.yaml`. `factory-validate.yml` or `factoryctl
    validate-recipe` checks the schema, base digest, bounds and secret-like
    literals.
-2. A caller authorized by `RUNTIME_BUILD_ALLOWED_PRINCIPALS` asks the platform
-   to build the recipe at an exact config-repository commit through
-   `POST /v1/runtime-builds` (or the worker sweeps configured base changes
-   through `POST /v1/internal/runtime-builds/base-updates`). The platform
-   validates the recipe and base digest, fetches the recipe bytes with the
-   builder App's read-only config-repo token, and dispatches the
-   platform-repository workflow `.github/workflows/runtime-build.yml` with
-   those bytes only. The workflow runs `runtimes/builder/build.sh` from the
-   pinned harness-base digest, builds `linux/amd64` and `linux/arm64`, pushes
-   both by digest only (never a mutable tag), records max provenance and an
-   SBOM, and attempts keyless cosign signing best-effort. The builder owns
-   build execution and registry credentials; config repositories hold no push
-   token and run no build workflow, and teams do not publish images themselves.
+2. With `provider=github`, a caller authorized by
+   `RUNTIME_BUILD_ALLOWED_PRINCIPALS` asks the platform to build the recipe at
+   an exact config-repository commit through `POST /v1/runtime-builds` (or the
+   worker sweeps configured base changes through
+   `POST /v1/internal/runtime-builds/base-updates`). The platform validates
+   the recipe and base digest, fetches the recipe bytes with the builder App's
+   read-only config-repo token, and dispatches the platform-repository workflow
+   `.github/workflows/runtime-build.yml` with those bytes only. The workflow
+   runs `runtimes/builder/build.sh` from the pinned harness-base digest, builds
+   `linux/amd64` and `linux/arm64`, pushes both by digest only (never a mutable
+   tag), records max provenance and an SBOM, and attempts keyless cosign
+   signing best-effort. The builder owns build execution and registry
+   credentials; config repositories and the AgentArch control plane hold no
+   registry push credential, and teams do not publish images through
+   AgentArch.
 3. The platform downloads the bounded result artifact, verifies the digest,
    then opens a reviewed, non-draft pull request adding or updating
    `runtimes/pins/<name>.yaml` for that recipe digest, base and image digest
    through the dedicated `agentarch-builder` GitHub App. A newer pin proposal
    for the same runtime closes the superseded open pin PR. Until the pin
-   merges, the recipe is not selectable.
+   merges, the recipe is not selectable. A deployment using `provider=none`
+   instead follows [External and prebuilt builds](#external-and-prebuilt-builds-providernone).
 4. Editing a recipe changes its digest and invalidates the pin; the runtime is
    not selectable again until a new pin for the new digest and image merges.
    Updating the platform harness base detects recipes still on the old base
@@ -486,8 +677,13 @@ The build endpoints are part of the control-plane API and OpenAPI contract:
   failure) leaves the recorded base unchanged so the next sweep retries;
   permanent skips such as never-pinned or invalid recipes do not block
   advancing state.
-- A disabled builder answers `503` on every build route, including reads and
-  internal endpoints.
+- A disabled builder (including `provider=none`, whose effective state is
+  disabled) answers `503` on every build route, including reads and internal
+  endpoints, with the exact detail
+  `runtime builder is not enabled in this deployment`. Authentication runs
+  before the disabled check, so a missing or invalid bearer token answers `401`
+  first. An enabled builder without a live harness base, config-repo reader or
+  allowed registry fails closed at create time.
 
 User-facing build routes require an authenticated principal listed in
 `RUNTIME_BUILD_ALLOWED_PRINCIPALS` (chart
@@ -508,16 +704,38 @@ scrubbed of credential-like values and bounded; full logs remain in the GitHub
 Actions run, which is linked from the build record.
 
 The builder is configured with `control-plane.runtimeBuilder.*` chart values
-(non-secret ConfigMap environment): `enabled`, `platformRepository`,
-`workflowRef`, `workflowFile`, `registry`, `imagePrefix`, `harnessBase`,
-`configRepository`, `configRepositories`, `concurrency`, `buildTimeout`,
-`pollInterval`, `allowedPrincipals`, and `appSecret`. It is disabled by
-default. Enabling it requires a live harness base, the builder registry in
-`ALLOWED_IMAGE_REGISTRIES` / `control-plane.factory.allowedImageRegistries`,
-and the `agentarch-builder` App Secret in the release namespace; the chart
-validates these combinations before rendering. The workflow must exist at
+(non-secret ConfigMap environment): `enabled`, `provider`, `platformRepository`,
+`workflowRef`, `workflowFile`, legacy `registry` and `imagePrefix`,
+`harnessBase`, `configRepository`, `configRepositories`, `concurrency`,
+`buildTimeout`, `pollInterval`, `allowedPrincipals`, and `appSecret`. Registry
+configuration is owned by `control-plane.runtimeRegistries.*` (`allowedHosts`,
+`defaultRegistry`, `defaultImagePrefix`, `pullSecrets`) and rendered as
+`ALLOWED_IMAGE_REGISTRIES`, `RUNTIME_IMAGE_REGISTRY` and
+`RUNTIME_IMAGE_PREFIX`; legacy `control-plane.factory.allowedImageRegistries`
+and `control-plane.runtimeBuilder.registry`/`imagePrefix` are accepted and must
+match the canonical keys when both are set. `RUNTIME_BUILD_REGISTRY` and
+`RUNTIME_BUILD_IMAGE_PREFIX` remain readable environment aliases. The builder
+is disabled by default (`provider=none` when disabled). Enabling it with
+`provider=github` requires a live harness base, the builder registry in the
+allow-list, a workflow worker, and the `agentarch-builder` App Secret in the
+release namespace; the chart validates these combinations before rendering.
+`enabled=true` with `provider=none` fails closed. The workflow must exist at
 `<platformRepository>:<workflowRef>/.github/workflows/<workflowFile>` (default
 `agentarchdev/agentarch`, `main`, `runtime-build.yml`).
+
+Registry push authentication for the platform workflow is the platform
+repository's hook (`REGISTRY_LOGIN_HOOK`, default
+`runtimes/builder/registry-login.sh`). The default hook logs in only to
+`ghcr.io` with the job-scoped `GITHUB_TOKEN`; replace or wrap it in the
+platform repository for ECR/GCR/ACR/Artifactory or private registries using
+workflow secrets or short-lived OIDC credentials. The hook must not print
+credentials or push images, and the workflow still checks the requested image
+repository against the checked-out `runtimes/builder/image-policy.yaml`
+(`registry` and `image_prefix`) before login. Change the policy file and the
+control-plane registry values together. AgentArch itself holds no registry
+push credential; pull secrets for runtime pods are operator-managed Kubernetes
+Secrets referenced by name, never values in the configuration repository or
+chart values.
 
 ### Pin PR lifecycle, rollback and limits
 
@@ -534,9 +752,30 @@ is unavailable; the loader never falls back to a mutable tag or an older image.
 
 Limits and operational notes:
 
-- Builds require GitHub Actions availability, quota and outbound internet from
-  the platform repository; an air-gapped or GitHub-less install cannot build
-  until an in-cluster/self-hosted `Builder` adapter is added.
+- Builds with `provider=github` require GitHub Actions availability, quota and
+  outbound internet from the platform repository. `provider=none` removes that
+  dependency for prebuilt images; an air-gapped or GitHub-less install can use
+  the external/prebuilt workflow with mirrored base/runtime images and pull
+  secrets instead.
+- External pins trust the reviewed configuration-repository pull request and
+  the configured image allow-list. AgentArch cannot verify that an external
+  image was actually built from the recipe/base or that its registry digest
+  corresponds to the claimed provenance or SBOM; `provenance`, `sbom`,
+  `signature` and `built_from_commit` are recorded metadata, not enforced.
+  CODEOWNERS and review are the control. Rollback for an external pin is the
+  same reviewed Git revert or new pin merge described above.
+- A company-customized platform workflow or registry login hook is the trust
+  root for pushes and can drift from upstream. The control plane still
+  validates the recipe, base, path and requested repository, and the workflow
+  still enforces its checked-out image policy, but changes to the workflow or
+  hook must be reviewed in the platform repository.
+- A mirrored base repository must serve the exact expected digest. A re-tag or
+  non-mirroring proxy fails validation/verification closed, and switching
+  repository or mirror is an operator migration with reviewed recipe+pin PRs.
+- Pull secrets apply to runtime pods in the sandbox namespace and can grant
+  access to any registry they cover; scope each secret per registry/host and
+  keep least privilege. Chart values contain secret names only; manage secret
+  contents with External Secrets, Sealed Secrets or your GitOps secret flow.
 - `linux/arm64` is QEMU-emulated and slower; the workflow bounds CPUs, memory,
   loop-mounted BuildKit state disk and stage time, and the control plane caps
   build timeout at one hour. The configured `buildTimeout` is passed as the

@@ -3,7 +3,8 @@
 A team owns the agents its workspace runs: their instructions, model choice,
 skills, and the optional board mapping, run policy, runtime image and MCP
 servers. A configuration repository may also declare runtime recipes and pins
-under `runtimes/`; the platform builds them from its generic harness base. The
+under `runtimes/`; the platform builds them from its generic harness base (or a
+deployment uses the external/prebuilt workflow with `provider=none`). The
 platform owns the harness base it publishes, the model catalogue, the
 credentials, and the store that versions a workspace's configuration. Teams
 write YAML in the company's configuration repository; the platform publishes
@@ -331,7 +332,10 @@ cover every placeholder:
 - config runtime (when `--runtime` is used): edit `runtimes/<name>.yaml`
   setup commands, defaults and egress metadata. Without `--runtime-image` the
   runtime is not selected until a matching pin exists; with it, confirm the pin
-  image is the platform-built digest.
+  image is the reviewed digest from the platform builder (`provider=github`)
+  or external CI (`factoryctl runtime-context` + `runtime-pin`,
+  `builder: external`, no `build_id`) and that the platform registry allow-list
+  permits its repository.
 
 `factoryctl init` refuses an existing non-empty directory or any existing
 generated file unless `--force` is passed; unrelated files are preserved.
@@ -543,9 +547,24 @@ Rules enforced by the loader (full schema and lifecycle in
   secret-like literals;
 - a recipe is selectable only while a pin matches its exact bytes digest,
   base, platforms and name, and the pin image is digest-pinned from a registry
-  in `ALLOWED_IMAGE_REGISTRIES`; a missing, stale or disallowed pin makes the
+  (host or host/path prefix, including `host:port`) in
+  `ALLOWED_IMAGE_REGISTRIES`; a missing, stale or disallowed pin makes the
   runtime unavailable with a named reason and never falls back to a catalogue
   image;
+- the platform builder is disabled by default (`RUNTIME_BUILDER_ENABLED=false`,
+  `RUNTIME_BUILD_PROVIDER=none`). A company CI can instead render the context
+  with `factoryctl runtime-context`, build/push by digest, and write a reviewed
+  pin with `factoryctl runtime-pin`: an external pin uses `builder: external`,
+  omits `build_id`, and may record optional `built_from_commit`, `built_at`,
+  `provenance`, `sbom` and `signature` metadata, all bounded and secret-screened
+  but advisory (not enforced for activation). The reviewed pin pull request
+  and image allow-list are the trust controls;
+- a deployment with `provider=github` builds and proposes pins; a
+  `provider=none` deployment holds no registry push credential. Runtime pull
+  secrets are operator-managed Kubernetes Secrets referenced by name through
+  `control-plane.runtimeRegistries.pullSecrets` (merged with
+  `images.pullSecrets` only on the runtime `SandboxTemplate`); never put secret
+  values in the configuration repository or chart values;
 - `kind: coding` or `kind: verify` is required on an agent that uses a config
   runtime and rejected on a catalogue bundle; both roles use the same pinned
   image via the dispatcher;
@@ -561,7 +580,12 @@ The first built-in recipe is `runtimes/recipes/go-helm.yaml` (scaffolded with
 is the published harness-base `0.1.0` digest pinned in
 `runtimes/harness-base.yaml`. Use that published reference for a live
 `RUNTIME_HARNESS_BASE`; all-zero/all-`f` placeholder digests are rejected for
-live configuration.
+live configuration. For an internal mirror, set the platform manifest
+`repository` (or list the mirror under `mirrors`) and configure
+`RUNTIME_HARNESS_BASE` / chart `control-plane.factory.runtimeHarnessBase` to
+the mirror repository at that exact digest; recipe and pin `base` values must
+use the same mirror reference. A mirror that serves different bytes at the
+digest fails closed.
 
 ### Runtime image and compute (`runtime.yaml`)
 
@@ -582,7 +606,14 @@ runner. The bundle still supplies the model allowance, environment entries and
 skill contract; `runtime.yaml` changes only the image. For a coding or verify
 bundle the team pin may repeat the catalogue's digest but may not diverge from
 it. A config runtime under `runtimes/` is different: its image comes only from
-its pin, so `runtime.yaml` naming that runtime is refused.
+its pin, so `runtime.yaml` naming that runtime is refused. Runtime image
+allow-list and registry defaults come from the platform chart
+(`control-plane.runtimeRegistries.allowedHosts`, `defaultRegistry`,
+`defaultImagePrefix`; legacy `control-plane.factory.allowedImageRegistries` and
+`control-plane.runtimeBuilder.registry`/`imagePrefix` remain accepted), and
+runtime pull secrets are referenced by name under
+`control-plane.runtimeRegistries.pullSecrets`; teams never supply secret
+values or registry credentials.
 
 A tag is rejected because a moving tag would make the snapshot's digest lie
 about what runs. An unknown bundle and a registry outside the allow-list are
@@ -1019,8 +1050,8 @@ uses, so review and publish agree.
 | `--policy-max-timeout-seconds` | Ceiling on a workspace's `policy.timeout.max_seconds`. An integer. | `POLICY_MAX_TIMEOUT_SECONDS` in the image (unset), then the loader default, 86400. |
 | `--policy-max-budget-usd` | Ceiling on a workspace's `policy.budget_usd.max`. A number. | `POLICY_MAX_BUDGET_USD` in the image (unset), then the loader default, 50. |
 | `--allowed-registries` | Comma-separated registries a `runtime.yaml` image or runtime pin image may come from. `docker.io` is the registry for a reference with no host. | `ALLOWED_IMAGE_REGISTRIES` in the image (unset), an empty list: no team or pinned image is allowed. |
-| `--harness-base` | Current platform harness base reference `<repository>@sha256:<64 hex>` that every `runtimes/<name>.yaml` recipe must build from. An all-zero/all-`f` placeholder digest is rejected. | `RUNTIME_HARNESS_BASE` in the process; if unset, a tree with recipes fails closed. |
-| `--harness-base-manifest` | Path to the platform's `runtimes/harness-base.yaml`, used when `--harness-base` and `RUNTIME_HARNESS_BASE` are empty. With `validate-recipe` this also accepts a pre-publication placeholder digest; live configured bases never do. | No manifest: the base comes from the flag or environment. |
+| `--harness-base` | Current platform harness base reference `<repository>@sha256:<64 hex>` that every `runtimes/<name>.yaml` recipe must build from. The repository may be the manifest `repository` or a repository listed under `mirrors` at the same digest. An all-zero/all-`f` placeholder digest is rejected. | `RUNTIME_HARNESS_BASE` in the process; if unset, a tree with recipes fails closed. |
+| `--harness-base-manifest` | Path to the platform's `runtimes/harness-base.yaml`, used when `--harness-base` and `RUNTIME_HARNESS_BASE` are empty. The manifest's `repository` is the configured base by default; mirrored repository entries are validated as digest-less equivalent repositories and can be passed explicitly as `--harness-base` with the manifest digest. With `validate-recipe` this also accepts a pre-publication placeholder digest; live configured bases never do. | No manifest: the base comes from the flag or environment. |
 | `--mcp-hosts` | Comma-separated MCP endpoint hosts an `mcp.yaml` may name. | `MCP_ALLOWED_HOSTS` in the image (unset), an empty list: no host is allowed. |
 
 The two allow-lists fail closed: an empty list refuses the definition rather
@@ -1070,7 +1101,10 @@ The reusable workflow's inputs map to the flags above:
 `policy-max-timeout-seconds`, `policy-max-budget-usd`, `allowed-registries`,
 `runtime-harness-base`, and `mcp-hosts`; leave one unset to use the loader
 default (or, for `runtime-harness-base`, to fail closed only when a tree
-contains `runtimes/`). To run an
+contains `runtimes/`). For a mirrored or internal harness base, pass the mirror
+repository at the platform manifest digest in `runtime-harness-base` and allow
+the runtime image registry in `allowed-registries`; a recipe or pin using a
+different repository or digest fails validation. To run an
 unreleased commit of the platform instead of a published image, set
 `validator-image: source`; the workflow checks out `validator-repository` at
 `validator-ref` and runs `go run ./cmd/factoryctl` (needs Go and the module
@@ -1278,7 +1312,7 @@ the version it started with.
 | --- | --- |
 | `factory/<workspace>/**` (including `runtime.yaml`, `mcp.yaml`, `skills/`, `squad.yaml`, `members.yaml`, `lessons/`) | the workspace's team |
 | `runtimes/<name>.yaml` (recipe) | the requesting team, with platform review and build |
-| `runtimes/pins/<name>.yaml` (pin) | platform, opened by the runtime builder as a reviewed pull request |
+| `runtimes/pins/<name>.yaml` (pin) | platform review; opened by the runtime builder when `provider=github`, or by reviewed company CI/external build when `provider=none` |
 | `runtimes/harness-base.yaml` and `runtimes/harness-base/` (platform repository) | platform |
 | `factory/catalog.yaml` | platform |
 | `.github/workflows/factory-validate.yml` | platform |
@@ -1302,9 +1336,11 @@ with the real teams):
 A company's configuration repository keeps the same shape: one folder per
 workspace, CODEOWNERS naming the owning team for each folder, and the platform
 as reviewer for the catalogue and for runtime pins. Recipe files under
-`runtimes/` are reviewed configuration, and a pin's `image` digest is written
-by the platform builder, never hand-picked by a team. Credentials are never in
-the tree: the board token, MCP tokens and provider keys are Kubernetes Secrets.
+`runtimes/` are reviewed configuration, and a pin's `image` digest comes from
+the platform builder or a reviewed external CI build, never hand-picked from a
+mutable tag by a team. Credentials are never in the tree: the board token, MCP
+tokens, provider keys, registry push credentials and runtime pull secrets are
+Kubernetes Secrets or workflow-side credentials.
 
 A team's change to an already-enabled `factory/<workspace>/` needs no platform
 file change. Adding a new workspace does: its folder alone publishes nothing,

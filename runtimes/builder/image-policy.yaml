@@ -3,7 +3,18 @@
 # This file is checked out with the platform workflow at the trusted workflow
 # ref. The workflow rejects any dispatch whose image_repository does not equal
 # <registry>/<image_prefix>/<runtime_name>, so a direct workflow_dispatch can
-# never redirect the job token to another registry or path. Change this file
-# and the control plane's control-plane.runtimeBuilder.* values together.
+# never redirect the job token to another registry or path. Registry login is
+# a separate platform-controlled hook (REGISTRY_LOGIN_HOOK, default
+# runtimes/builder/registry-login.sh). The default hook refuses to send the
+# job-scoped GITHUB_TOKEN anywhere except ghcr.io; a private/internal registry
+# must replace or wrap the hook with workflow-side secrets or short-lived OIDC
+# credentials and must never print credentials or push images itself.
+#
+# Registry hosts may include a port (for example
+# registry.internal.example.com:5000) when the operator owns or mirrors the
+# registry; AgentArch cannot verify that a mirrored image implements the same
+# policy, so review policy and login hook changes together with the control
+# plane's control-plane.runtimeRegistries.* values and recipe base/pin mirror
+# migration.
 registry: ghcr.io
 image_prefix: agentarchdev/agentarch/runtimes

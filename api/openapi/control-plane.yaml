@@ -343,7 +343,10 @@ paths:
         active build for the same runtime, returns 409. An identical build
         content key returns the existing build with 202 instead of spending a
         second build. The platform never runs recipe setup in the control plane
-        and never writes the configuration repository default branch.
+        and never writes the configuration repository default branch. This path
+        is the platform-hosted provider (`provider=github`); with
+        `provider=none` or the builder disabled, the route answers 503 with the
+        exact disabled detail after authentication.
       tags:
         - runtime-builds
       parameters:
@@ -393,7 +396,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '503':
-          description: Runtime builder is disabled or not configured.
+          description: Runtime builder is disabled (including provider=none) or not configured. When disabled, the problem detail is `runtime builder is not enabled in this deployment`; authentication runs before the disabled check, so missing or invalid credentials answer 401 first.
           content:
             application/problem+json:
               schema:
@@ -452,7 +455,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '503':
-          description: Runtime builder is disabled.
+          description: Runtime builder is disabled (including provider=none). When disabled, the problem detail is `runtime builder is not enabled in this deployment`; authentication runs before the disabled check, so missing or invalid credentials answer 401 first.
           content:
             application/problem+json:
               schema:
@@ -479,7 +482,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '503':
-          description: Runtime builder is disabled.
+          description: Runtime builder is disabled (including provider=none). When disabled, the problem detail is `runtime builder is not enabled in this deployment`; authentication runs before the disabled check, so missing or invalid credentials answer 401 first.
           content:
             application/problem+json:
               schema:
@@ -522,7 +525,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '503':
-          description: Runtime builder is disabled.
+          description: Runtime builder is disabled (including provider=none). When disabled, the problem detail is `runtime builder is not enabled in this deployment`; authentication runs before the disabled check, so missing or invalid credentials answer 401 first.
           content:
             application/problem+json:
               schema:
@@ -565,7 +568,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '503':
-          description: Runtime builder is disabled.
+          description: Runtime builder is disabled (including provider=none). When disabled, the problem detail is `runtime builder is not enabled in this deployment`; authentication runs before the disabled check, so missing or invalid credentials answer 401 first.
           content:
             application/problem+json:
               schema:
@@ -612,7 +615,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '503':
-          description: Runtime builder is disabled or not configured.
+          description: Runtime builder is disabled (including provider=none) or not configured. When disabled, the problem detail is `runtime builder is not enabled in this deployment`; authentication runs before the disabled check, so missing or invalid credentials answer 401 first.
           content:
             application/problem+json:
               schema:
@@ -651,7 +654,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '503':
-          description: Runtime builder is disabled.
+          description: Runtime builder is disabled (including provider=none). When disabled, the problem detail is `runtime builder is not enabled in this deployment`; authentication runs before the disabled check, so missing or invalid credentials answer 401 first.
           content:
             application/problem+json:
               schema:

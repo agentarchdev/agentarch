@@ -179,14 +179,20 @@ toolchain into setup, env and default gate/verify commands.
 
 The base image is published as `0.1.0`
 (`ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25`)
-and pinned in `runtimes/harness-base.yaml` and the first recipe. No runtime
-image has been built and pinned from the Go/Helm recipe yet, so the catalogue
-bundles and their pinned `0.6.0` images above remain what current runs use.
-Never configure an all-zero/all-`f` placeholder as a live `RUNTIME_HARNESS_BASE`,
+and pinned in `runtimes/harness-base.yaml` and the first recipe. A deployment
+can mirror the base repository (listed under `mirrors` in the manifest or set
+as the manifest `repository`) and must configure `RUNTIME_HARNESS_BASE`, recipe
+and pin to the same repository at that exact digest. The runtime builder is
+optional (`provider=github`); the default `provider=none` supports external or
+prebuilt images rendered with `factoryctl runtime-context` and pinned with
+`factoryctl runtime-pin`. No runtime image has been built and pinned from the
+Go/Helm recipe in a live deployment yet, so the catalogue bundles and their
+pinned `0.6.0` images above remain what current runs use. Never configure an
+all-zero/all-`f` placeholder as a live `RUNTIME_HARNESS_BASE`,
 `--harness-base` or chart `runtimeHarnessBase`; the loader rejects it. The
-recipe schema, base-digest enforcement, pin activation, snapshots and local
-validation are documented in
-[Runtime recipes and the platform harness base](runtimes.md).
+recipe schema, base-digest and mirror enforcement, external and platform pin
+activation, registry/pull-secret configuration, snapshots and local validation
+are documented in [Runtime recipes and the platform harness base](runtimes.md).
 
 ## The GitHub App
 
@@ -377,6 +383,18 @@ handoff logic are real. Details are in
 `scripts/acceptance/second-repo/README.md`; the local proof and its limits are
 recorded in `docs/runtimes.md`.
 
+`make prebuilt-runtime-harness` (CI job `prebuilt-runtime-harness`) runs the
+same harness with `--prebuilt-runtime` to prove the external/prebuilt workflow
+with no live credentials. It renders the build context with `factoryctl
+runtime-context` and the external pin with `factoryctl runtime-pin`, pushes to
+an ephemeral `registry:2` under `localhost:<port>/team/runtimes`, loads the
+config with `RUNTIME_BUILDER_ENABLED=false`/`RUNTIME_BUILD_PROVIDER=none`,
+renders the chart's merged runtime pull secrets on the `SandboxTemplate` only,
+asserts all build routes return `503` with the exact disabled detail (and
+`401` before auth) with zero worker activity, and runs the dispatcher, both
+wrappers and real handoffs. Helm and Docker are real; the model gateway,
+GitHub API, `opencode` harness and board remain fakes.
+
 The golden-set evaluation runner still masks the baked charts for its matrix;
 this check deliberately does not, because it covers the chart-injection and
 module-cache defects that previously surfaced only on a real cluster at the
@@ -432,15 +450,16 @@ What that does **not** prove:
   when the model did not touch workflows. The wrapper returns the named
   workflow-permission refusal; recovery requires a fresh run on the current
   base branch.
-- **No runtime image is pinned from the first recipe yet.** The harness-base
-  image `0.1.0` is published and pinned, and the platform runtime builder is
-  implemented (`POST /v1/runtime-builds`, `.github/workflows/runtime-build.yml`,
-  `runtimes/builder/build.sh`), but the Go/Helm recipe has not been built and
-  pinned by a live builder deployment. The builder validates the recipe and
-  base digest, runs setup commands and a multi-arch digest-only build on
-  ephemeral GitHub-hosted runners with no platform secrets, and opens a
-  reviewed pin PR through the separate `agentarch-builder` App. The catalogue's
-  Go/Helm bundles continue to run the pinned `0.6.0` coding and verify images
-  until a runtime pin merges and a snapshot publishes.
+- **No runtime image is pinned from the first recipe in a live deployment
+  yet.** The harness-base image `0.1.0` is published and pinned, the platform
+  runtime builder is implemented (`POST /v1/runtime-builds`,
+  `.github/workflows/runtime-build.yml`, `runtimes/builder/build.sh`), and the
+  external/prebuilt path (local registry, `factoryctl runtime-context`/
+  `runtime-pin`, disabled builder/503, chart pull secrets) is proven locally
+  without credentials. The Go/Helm recipe has not been built and pinned by a
+  live builder deployment or a real external CI registry workflow, and no
+  Kubernetes cluster run has selected a config-runtime snapshot. The
+  catalogue's Go/Helm bundles continue to run the pinned `0.6.0` coding and
+  verify images until a runtime pin merges and a snapshot publishes.
 - Cosign signing is optional in the image workflow. Digest pinning is the
   supply-chain control; a signature, when present, is an extra.

@@ -50,7 +50,7 @@ pre-created Secret referenced by `tunnel.existingSecret` (key
 in any profile and never prints the token; for production, create it out of
 band or through External Secrets and see
 [deploy/README.md](../deploy/README.md#cloudflare-tunnel-optional) and
-[install-checklist.md](install-checklist.md#6-configure-the-tunnel-dns-and-route).
+[install-checklist.md](install-checklist.md#cloudflare-tunnel-only-when-tunnelenabledtrue).
 
 The provider Secret is created only when missing, so re-running the install keeps
 the running deployment's credentials stable. The first run needs
@@ -209,6 +209,43 @@ has no live credential for tests. Fake-provider tests cover the Secret keys,
 RSA/PEM validation, exact permission maps and token scoping; a live dispatch
 and pin PR require the operator's App.
 
+### Runtime registry credentials and pull secrets
+
+AgentArch holds **no registry push credential**. With the default
+`provider=none` (external/prebuilt workflow), a company CI job builds and pushes
+the runtime image using its own workflow secrets or OIDC federation; the only
+output the control plane consumes is the digest-pinned pin in the reviewed
+configuration repository. With `provider=github`, the platform repository's
+`runtime-build` workflow authenticates the push through its checked-out
+registry login hook (`REGISTRY_LOGIN_HOOK`, default
+`runtimes/builder/registry-login.sh`, which only sends the job-scoped
+`GITHUB_TOKEN` to `ghcr.io`). Replacing that hook for ECR/GCR/ACR/Artifactory
+or a private registry is a platform-repository change and must keep credentials
+inside workflow secrets or short-lived OIDC tokens, never in the recipe,
+dispatch inputs, build context or logs.
+
+Runtime pull secrets are ordinary operator-managed Kubernetes Secrets in the
+runtime sandbox namespace (the chart's `sandbox` namespace / `SANDBOX_NAMESPACE`,
+normally the release namespace). They are `.dockerconfigjson` Secrets created
+out of band, with External Secrets, or by
+`scripts/install/prepare-secrets.sh --pull-secret <name>` from
+`pull/<name>/.dockerconfigjson` under `~/.secure/agentarch/`. The chart and
+configuration repository reference them **by name only**:
+
+- `images.pullSecrets` applies to platform Deployments, Jobs, the controller
+  and the runtime `SandboxTemplate` (merged with the runtime-only list).
+- `control-plane.runtimeRegistries.pullSecrets` adds runtime-only names and is
+  rendered only on the runtime `SandboxTemplate` pod spec; platform Deployments
+  never receive those names.
+- Both accept a plain string or `{name: ...}`, deduplicate, and reject secret
+  values or malformed names at chart validation.
+
+A pull secret can grant access to any allowed registry it covers; scope each
+secret to one registry/host and least privilege. The chart never creates the
+Secret in any profile and never prints its contents. Changing a secret value
+requires updating the Kubernetes Secret (and rolling pods if the kubelet has
+cached the old pull credential).
+
 MCP credentials follow the same rule. The tree names a slot, never a Secret, and
 the platform reads the token from the Secret
 `agentarch-mcp-<workspace>-<slot>` (key `token`). A missing Secret fails create
@@ -235,7 +272,7 @@ bounds creation to `agentarch-factory-*` objects.
 | `FACTORY_SOURCE_DIR` | ConfigMap `FACTORY_SOURCE_DIR` | Directory of team definitions for the in-process sync; empty disables it in favour of `factoryctl sync`. |
 | `FACTORY_SYNC_INTERVAL` | ConfigMap `FACTORY_SYNC_INTERVAL` | Republish interval for the in-process sync; default `30s`. |
 | `FACTORY_WORKSPACES` | ConfigMap `FACTORY_WORKSPACES` | Comma-separated publication allow-list. Empty publishes nothing. |
-| `ALLOWED_IMAGE_REGISTRIES` | ConfigMap `ALLOWED_IMAGE_REGISTRIES` | Comma-separated registries a `runtime.yaml` image may come from. Empty refuses every team image. |
+| `ALLOWED_IMAGE_REGISTRIES` | ConfigMap `ALLOWED_IMAGE_REGISTRIES` | Comma-separated registries a `runtime.yaml` image or runtime pin image may come from. Empty refuses every team or pinned image. Chart key `control-plane.runtimeRegistries.allowedHosts` (legacy `control-plane.factory.allowedImageRegistries` accepted). |
 | `MCP_ALLOWED_HOSTS` | ConfigMap `MCP_ALLOWED_HOSTS` | Comma-separated hosts an `mcp.yaml` endpoint may name. Empty approves no host. |
 | `GITHUB_BOARD_LOGINS` | ConfigMap `GITHUB_BOARD_LOGINS`, chart key `githubBoardLogins` | Comma-separated platform-owned GitHub logins (for example the token-workspace board account) excluded from the pull webhook's human-reviewer check even when GitHub types them as `User`. The local umbrella chart sets `agentarch-board`; empty excludes no login, leaving a token-board account typed `User` acceptable. |
 | `POLICY_MAX_TIMEOUT_SECONDS` | ConfigMap `POLICY_MAX_TIMEOUT_SECONDS` | Platform ceiling on a workspace's timeout maximum; default `86400`. |

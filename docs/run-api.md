@@ -1188,10 +1188,23 @@ contract in `api/openapi/control-plane.yaml`:
 
 Only a `WORKFLOW_WORKER=true` process dispatches workflows, polls runs and
 opens pin pull requests; API replicas validate, persist, cancel and read. The
-build states, failure taxonomy, pin PR lifecycle, rollback, and limits are in
-[runtimes.md › Requesting a build](runtimes.md#requesting-a-build). A disabled
-builder answers `503` on every route; an enabled builder without a live harness
+build states, failure taxonomy, pin PR lifecycle, rollback, external/prebuilt
+workflow, provider semantics, and limits are in
+[runtimes.md › Requesting a build](runtimes.md#requesting-a-build) and
+[runtimes.md › External and prebuilt builds](runtimes.md#external-and-prebuilt-builds-providernone).
+
+A disabled builder (`RUNTIME_BUILDER_ENABLED=false`, the default, or
+`RUNTIME_BUILD_PROVIDER=none` when the effective state is disabled) answers
+`503` on every build route, including reads, cancel, pin retry and both internal
+routes, with the exact problem detail
+`runtime builder is not enabled in this deployment`. Authentication runs before
+the disabled check, so a missing or invalid bearer token answers `401` first.
+With `provider=none` the worker performs no GitHub, config-repository or
+registry activity. An enabled `provider=github` builder without a live harness
 base, config-repo reader or allowed registry fails closed at create time.
+`RUNTIME_BUILDER_ENABLED=true` with `RUNTIME_BUILD_PROVIDER=none` fails startup
+and chart render; the disabled builder path is also proven without live
+credentials by `make prebuilt-runtime-harness`.
 
 ## Configuration
 
@@ -1249,12 +1262,14 @@ The control plane reads:
 | `FACTORY_SOURCE_DIR` | empty | Directory of team-owned definitions to publish. Empty disables the in-process sync, and `factoryctl sync` is the writer. |
 | `FACTORY_SYNC_INTERVAL` | `30s` | How often the in-process sync republishes. A failed sync leaves the previous pointer in place. |
 | `FACTORY_WORKSPACES` | empty | Comma-separated publication allow-list. Empty publishes nothing: a folder a team merged cannot run until the platform names it here. A non-empty list publishes exactly those folders and skips the rest. |
-| `ALLOWED_IMAGE_REGISTRIES` | empty | Comma-separated registries a `runtime.yaml` image or runtime pin image may come from. Empty refuses every team or pinned image; a catalogue-only tree still loads. Chart key `control-plane.factory.allowedImageRegistries`. |
+| `ALLOWED_IMAGE_REGISTRIES` | empty | Comma-separated registries a `runtime.yaml` image or runtime pin image may come from (host or host/path prefix, including `host:port`). Empty refuses every team or pinned image; a catalogue-only tree still loads. Chart key `control-plane.runtimeRegistries.allowedHosts` (legacy `control-plane.factory.allowedImageRegistries` accepted; values must match when both are set). |
 | `RUNTIME_HARNESS_BASE` | empty | Current platform harness base reference `<repository>@sha256:<64 hex>` that every `runtimes/<name>.yaml` recipe must build from; set it to the published digest in `runtimes/harness-base.yaml` when running runtime recipes. Empty refuses a tree containing recipes; a tree without `runtimes/` still loads. An all-zero/all-`f` placeholder is rejected. Chart key `control-plane.factory.runtimeHarnessBase`. |
-| `RUNTIME_BUILDER_ENABLED` | `false` | Enable the platform-hosted runtime builder routes and worker. Chart key `control-plane.runtimeBuilder.enabled`. |
+| `RUNTIME_BUILDER_ENABLED` | `false` | Enable the platform-hosted runtime builder routes and worker. Requires `RUNTIME_BUILD_PROVIDER=github` when true; `true` with `none` fails startup. Chart key `control-plane.runtimeBuilder.enabled`. |
+| `RUNTIME_BUILD_PROVIDER` | `none` when disabled, `github` when enabled and omitted | Build provider: `none` (external/prebuilt workflow, no worker or push credential) or `github` (platform-hosted workflow dispatch). Chart key `control-plane.runtimeBuilder.provider`; `enabled=false` with `provider=none` is the default, and `enabled=true` with `provider=none` fails closed. |
+| `RUNTIME_IMAGE_REGISTRY` / `RUNTIME_IMAGE_PREFIX` | `ghcr.io` / `agentarchdev/agentarch/runtimes` | Canonical registry and path prefix for derived runtime images (`<registry>/<prefix>/<runtime>`), rendered from `control-plane.runtimeRegistries.defaultRegistry` / `defaultImagePrefix`. The registry must be in `ALLOWED_IMAGE_REGISTRIES`. |
+| `RUNTIME_BUILD_REGISTRY` / `RUNTIME_BUILD_IMAGE_PREFIX` | empty | Legacy aliases for `RUNTIME_IMAGE_REGISTRY` / `RUNTIME_IMAGE_PREFIX`; still read when the canonical key is empty and still rendered as compatibility aliases by older chart paths. The chart rejects conflicting canonical and legacy values. |
 | `RUNTIME_BUILD_PLATFORM_REPOSITORY` | `agentarchdev/agentarch` | Platform repository hosting the build workflow (`owner/repo`). |
 | `RUNTIME_BUILD_WORKFLOW_REF` / `RUNTIME_BUILD_WORKFLOW_FILE` | `main` / `runtime-build.yml` | Workflow ref and file dispatched by the control plane. |
-| `RUNTIME_BUILD_REGISTRY` / `RUNTIME_BUILD_IMAGE_PREFIX` | `ghcr.io` / `agentarchdev/agentarch/runtimes` | Registry and path prefix for derived runtime images (`<registry>/<prefix>/<runtime>`). The registry must be in `ALLOWED_IMAGE_REGISTRIES`. |
 | `RUNTIME_BUILD_CONFIG_REPOSITORY` | `agentarchdev/agentarch-config` | Default configured config repository; `RUNTIME_BUILD_CONFIG_REPOSITORIES` adds comma-separated alternatives. |
 | `RUNTIME_BUILD_CONCURRENCY` | `1` | Maximum concurrent active builds dispatched by the worker. |
 | `RUNTIME_BUILD_TIMEOUT` / `RUNTIME_BUILD_POLL_INTERVAL` | `45m` / `10s` | Bounded build timeout (capped at `60m`) and workflow polling cadence. |

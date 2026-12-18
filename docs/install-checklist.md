@@ -249,8 +249,10 @@ you do not need draft lesson pull requests.
 
 ### Optional runtime builder App (`agentarch-builder`)
 
-The platform-hosted runtime builder (disabled by default) needs a dedicated
-App with two installations:
+Skip this App for the external/prebuilt workflow (`provider=none`, the
+default): AgentArch then holds no registry push credential and dispatches no
+build workflow. The platform-hosted `provider=github` runtime builder (disabled
+by default) needs a dedicated App with two installations:
 
 - **Platform repository** (`agentarchdev/agentarch` or your fork): `Actions:
   read and write` and `Metadata: read`, installation ID stored as
@@ -335,17 +337,37 @@ Set at least:
 - Run networking and egress: `networkPolicy.external.gateway` and
   `networkPolicy.external.collector` CIDRs/selectors and ports;
   `egressProxy` bundled or external settings; `sandbox.initImage` digest.
-- Runtime builder (optional, off by default): `control-plane.runtimeBuilder.enabled:
-  true`, a live `control-plane.factory.runtimeHarnessBase` (or
+- Runtime registry and builder (optional): registry configuration always
+  renders. Set `control-plane.runtimeRegistries.allowedHosts` (host or
+  `host/path` prefixes, including `host:port`) to every registry a runtime
+  image or pin may use, `defaultRegistry` / `defaultImagePrefix` for derived
+  image paths (defaults `ghcr.io` and `agentarchdev/agentarch/runtimes`), and
+  `pullSecrets` for runtime-only pull-secret names; legacy
+  `control-plane.factory.allowedImageRegistries` and
+  `control-plane.runtimeBuilder.registry`/`imagePrefix` are accepted but must
+  match the canonical values if both are set. Runtime pull secrets are
+  pre-created Kubernetes Secrets in the sandbox namespace referenced by name
+  only; `images.pullSecrets` still applies to platform workloads. For the
+  external/prebuilt workflow keep `control-plane.runtimeBuilder.enabled: false`
+  and `provider: none` (the default): AgentArch holds no registry push
+  credential, and company CI uses `factoryctl runtime-context`/`runtime-pin`
+  to build and pin images. For the platform-hosted builder set
+  `control-plane.runtimeBuilder.enabled: true`, `provider: github`, a live
+  `control-plane.factory.runtimeHarnessBase` (or
   `control-plane.runtimeBuilder.harnessBase`) equal to the published digest in
-  `runtimes/harness-base.yaml`, `control-plane.runtimeBuilder.allowedPrincipals`
-  set to the operators allowed to request builds, `registry` present in
-  `control-plane.factory.allowedImageRegistries`, and `appSecret:
+  `runtimes/harness-base.yaml` (or a declared mirror at that digest),
+  `allowedPrincipals` set to the operators allowed to request builds, the
+  builder registry present in the allow-list, and `appSecret:
   agentarch-builder`. Keep a workflow worker enabled (`worker.enabled` or
-  `workflowWorker: true`). Migration `0005_runtime_builds.sql` is required; the
-  published `v0.4.0` `database.migrate.image` predates it, so override it with
-  a build containing `0005` (or apply `cmd/migrate` from this tree) before
-  enabling the builder.
+  `workflowWorker: true`). Enabling with `provider: none` fails render and
+  startup. Migration `0005_runtime_builds.sql` is required for the
+  platform-hosted builder; the published `v0.4.0` `database.migrate.image`
+  predates it, so override it with a build containing `0005` (or apply
+  `cmd/migrate` from this tree) before enabling the builder. For a custom
+  internal registry with `provider: github`, also review the platform
+  repository's `runtimes/builder/registry-login.sh` hook and
+  `runtimes/builder/image-policy.yaml`; workflow-side registry credentials or
+  OIDC stay in the platform repository.
 - Edge and tunnel: `tunnel.enabled`, `tunnel.existingSecret`, `tunnel.tokenKey`,
   `tunnel.replicas`, image digest and scheduling; and/or `ingress.enabled`,
   `ingress.className`, `ingress.host`, `ingress.annotations` (keep the 1 MiB
@@ -363,9 +385,12 @@ Set at least:
 
 Keep Secret names consistent with step 5: `existingSecret`,
 `tunnel.existingSecret` (dedicated tunnel Secret or the control-plane Secret),
-`ingress.tls.secretName`, `images.pullSecrets`, and
-`control-plane.factory.gitSync.existingSecret`. Never put secret values in the
-values file; see the values reference in
+`ingress.tls.secretName`, `images.pullSecrets`,
+`control-plane.runtimeRegistries.pullSecrets`, and
+`control-plane.factory.gitSync.existingSecret`. Pull secrets are referenced by
+name only and must exist in the namespace where runtime pods are created; see
+[secrets.md › Runtime registry credentials and pull secrets](secrets.md#runtime-registry-credentials-and-pull-secrets).
+Never put secret values in the values file; see the values reference in
 [deploy/README.md](../deploy/README.md#values-reference).
 
 ## 5. Prepare the namespace and pre-install Secrets

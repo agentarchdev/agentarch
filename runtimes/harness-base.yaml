@@ -3,7 +3,8 @@
 # The generic base image carries both wrappers behind the dispatcher
 # entrypoint, opencode, git and common tools, the non-root/read-only sandbox
 # contract, and no language toolchains or repository caches. Runtime recipes
-# may build only from this base.
+# must build from the configured base repository at this exact digest (or a
+# repository listed under mirrors serving the same digest).
 #
 # Published 2026-12-17 from main 378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6 by
 # harness-base-image.yml run 50145497681 (linux/amd64 and linux/arm64 index,
@@ -11,6 +12,12 @@
 # validation enforces exact digest equality against this pin. Pins reference
 # the digest only; a tag is mutable. Never configure an all-zero/all-f
 # placeholder as a live RUNTIME_HARNESS_BASE or chart runtimeHarnessBase.
+#
+# mirrors lists optional equivalent repositories serving the same digest (for
+# example an internal mirror). Each entry is a repository without @sha256; the
+# configured base always carries this digest. To move to a mirror, change
+# repository (or configure the mirror reference), update RUNTIME_HARNESS_BASE,
+# and merge reviewed recipe and pin base updates at the same digest.
 repository: ghcr.io/agentarchdev/agentarch/harness-base
 digest: sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25
 version: 0.1.0
@@ -18,3 +25,5 @@ platforms:
   - linux/amd64
   - linux/arm64
 published_commit: 378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6
+# mirrors:
+#   - registry.internal.example.com:5000/team/harness-base
