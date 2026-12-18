@@ -39,6 +39,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runValidate(args[1:], stdout, stderr)
 	case "validate-recipe":
 		return runValidateRecipe(args[1:], stdout, stderr)
+	case "runtime-pin":
+		return runRuntimePin(args[1:], stdout, stderr)
+	case "runtime-context":
+		return runRuntimeContext(args[1:], stdout, stderr)
 	case "sync":
 		return runSync(args[1:], stdout, stderr)
 	case "board-view":
@@ -461,6 +465,8 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  init       scaffold a new configuration repository tree")
 	fmt.Fprintln(w, "  validate   validate a factory source tree (workspaces, runtime recipes and pins)")
 	fmt.Fprintln(w, "  validate-recipe validate one runtime recipe against the platform harness base")
+	fmt.Fprintln(w, "  runtime-pin render or check a reviewed external runtime pin")
+	fmt.Fprintln(w, "  runtime-context render the platform Dockerfile and setup.sh for external CI")
 	fmt.Fprintln(w, "  sync       publish a validated tree as versioned snapshots and pointers")
 	fmt.Fprintln(w, "  board-init create or ensure a GitHub project, its Status options and board view")
 	fmt.Fprintln(w, "  board-view create or update a GitHub project view")

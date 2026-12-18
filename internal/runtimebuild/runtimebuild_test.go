@@ -627,6 +627,39 @@ func TestRenderPinValidatedByFactory(t *testing.T) {
 		factory.RecipeDigest(changed), []string{"ghcr.io"}, testBaseRef); len(errs) == 0 {
 		t.Fatalf("pin accepted a stale recipe digest")
 	}
+	if !strings.Contains(string(pinBytes), "build_id: rb_1234") || strings.Contains(string(pinBytes), "builder:") {
+		t.Fatalf("builder pin must keep build_id and omit builder:\n%s", pinBytes)
+	}
+}
+
+func TestRenderPinRejectsInvalidMetadataBounds(t *testing.T) {
+	base := PinInput{
+		Runtime:      testRuntime,
+		RecipePath:   "runtimes/workbench.yaml",
+		RecipeDigest: testRecipeDigest,
+		Base:         testBaseRef,
+		Image:        "ghcr.io/agentarchdev/agentarch/runtimes/workbench@" + testImageDigest,
+		Platforms:    []string{"linux/amd64", "linux/arm64"},
+		BuildID:      "rb_1234",
+	}
+	if _, err := RenderPin(base); err != nil {
+		t.Fatalf("RenderPin(valid) error: %v", err)
+	}
+	oversized := base
+	oversized.BuildID = strings.Repeat("x", factory.MaxPinBuildIDBytes+1)
+	if _, err := RenderPin(oversized); err == nil || !strings.Contains(err.Error(), "build_id") {
+		t.Fatalf("RenderPin(oversized build_id) = %v, want build_id error", err)
+	}
+	secret := base
+	secret.Provenance = "ghp_abcdefghijklmnopqrstuvwxyz0123"
+	if _, err := RenderPin(secret); err == nil || !strings.Contains(err.Error(), "provenance") {
+		t.Fatalf("RenderPin(secret provenance) = %v, want provenance error", err)
+	}
+	badSignature := base
+	badSignature.Signature = "verified"
+	if _, err := RenderPin(badSignature); err == nil || !strings.Contains(err.Error(), "signature") {
+		t.Fatalf("RenderPin(invalid signature) = %v, want signature error", err)
+	}
 }
 
 func TestScrubAndTruncate(t *testing.T) {

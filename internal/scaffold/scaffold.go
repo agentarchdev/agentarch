@@ -374,7 +374,7 @@ func replacements(opts Options) []string {
 				opts.Runtime, opts.Runtime, opts.RuntimeImage, opts.HarnessBase))
 		} else {
 			items = append(items, fmt.Sprintf(
-				"runtime binding: runtime %q is not selected until a matching pin exists; request a platform build, then set runtime: %s, kind: coding/verify and workspace checks as needed",
+				"runtime binding: runtime %q is not selected until a matching pin exists; request a platform build (or build externally with factoryctl runtime-context and write the pin with factoryctl runtime-pin), then set runtime: %s, kind: coding/verify and workspace checks as needed",
 				opts.Runtime, opts.Runtime))
 		}
 	}
@@ -409,6 +409,10 @@ func runtimeNextSteps(opts Options) []string {
 	}
 	return []string{
 		fmt.Sprintf("Validate a recipe directly: factoryctl validate-recipe --file %s/runtimes/%s.yaml --harness-base %s",
+			opts.Dir, opts.Runtime, opts.HarnessBase),
+		fmt.Sprintf("Render the platform build context for external CI: factoryctl runtime-context --file %s/runtimes/%s.yaml --harness-base %s --out <dir>",
+			opts.Dir, opts.Runtime, opts.HarnessBase),
+		fmt.Sprintf("Write or check an external pin after CI pushes a digest: factoryctl runtime-pin --source %s --runtime %s --image <repository>@sha256:<64 hex> --harness-base %s --allowed-registries <registry-or-host/path> [--check]",
 			opts.Dir, opts.Runtime, opts.HarnessBase),
 	}
 }
