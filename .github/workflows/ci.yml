@@ -59,8 +59,9 @@ jobs:
           version: v3.22.0
       # The resolved subcharts are gitignored, so a fresh checkout has none.
       # Run the same target `make verify` uses: it builds from the committed
-      # Chart.lock only when a dependency is missing or wrong, keeping CI and
-      # local checks on one code path.
+      # Chart.lock only when a dependency is not ok/unpacked (missing, wrong
+      # version, misnamed or otherwise stale), keeping CI and local checks on
+      # one code path.
       - run: make helm-deps
       - name: Install YAML parser
         run: python3 -m pip install --disable-pip-version-check pyyaml
