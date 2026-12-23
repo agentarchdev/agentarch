@@ -79,7 +79,7 @@ func TestTokenRefusesARepositoryThePlatformDidNotChoose(t *testing.T) {
 	minter := &Minter{
 		Credentials:  stubCredentials{},
 		Tokens:       nil,
-		Repositories: map[string]string{"ws-1": "agentarchdev/agentarch"},
+		Repositories: map[string][]string{"ws-1": {"agentarchdev/agentarch"}},
 	}
 	// The mapping check runs before any credential work, so a nil token
 	// source never panics here.
@@ -87,6 +87,20 @@ func TestTokenRefusesARepositoryThePlatformDidNotChoose(t *testing.T) {
 	_, err := minter.Token(context.Background(), "ws-1", "attacker/agentarch")
 	if err == nil || !strings.Contains(err.Error(), "is configured for agentarchdev/agentarch") {
 		t.Fatalf("Token() error = %v, want the mapping refusal", err)
+	}
+}
+
+func TestTokenAllowsAnyRepositoryInWorkspaceAllowlist(t *testing.T) {
+	minter := &Minter{
+		Credentials:  stubCredentials{},
+		Repositories: map[string][]string{"ws-1": {"acme/one", "acme/two"}},
+	}
+	if !repositoryAllowed(minter.Repositories["ws-1"], "ACME/Two") {
+		t.Fatal("repositoryAllowed() = false, want a case-insensitive match")
+	}
+	_, err := minter.Token(context.Background(), "ws-1", "acme/three")
+	if err == nil || !strings.Contains(err.Error(), "acme/one, acme/two") {
+		t.Fatalf("Token() error = %v, want the allowlist refusal naming both repositories", err)
 	}
 }
 

@@ -506,6 +506,9 @@ control-plane:
     policyMaxTimeoutSeconds: 86400
     policyMaxBudgetUSD: 50
     git:
+      # Map of workspace = owner/repo or workspace = [owner/repo, ...]. A
+      # workspace may maintain several repositories; each run works on the
+      # repository of the card that started it.
       repositories: {}
     gitSync:
       enabled: false

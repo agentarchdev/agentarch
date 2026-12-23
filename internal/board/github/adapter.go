@@ -73,9 +73,10 @@ func (a *Adapter) ReadCard(ctx context.Context, ref board.ItemRef) (board.Card, 
 		return board.Card{}, fmt.Errorf("%w: item %q has no content", board.ErrItemAbsent, ref.Item)
 	}
 	return board.Card{
-		Title: strings.TrimSpace(item.Content.Title),
-		Body:  strings.TrimSpace(item.Content.Body),
-		URL:   strings.TrimSpace(item.Content.URL),
+		Title:      strings.TrimSpace(item.Content.Title),
+		Body:       strings.TrimSpace(item.Content.Body),
+		URL:        strings.TrimSpace(item.Content.URL),
+		Repository: strings.TrimSpace(item.Content.Repository.NameWithOwner),
 	}, nil
 }
 
@@ -452,12 +453,13 @@ type fieldValue struct {
 }
 
 type content struct {
-	TypeName string   `json:"__typename"`
-	ID       string   `json:"id"`
-	Title    string   `json:"title"`
-	Body     string   `json:"body"`
-	URL      string   `json:"url"`
-	Comments comments `json:"comments"`
+	TypeName   string     `json:"__typename"`
+	ID         string     `json:"id"`
+	Title      string     `json:"title"`
+	Body       string     `json:"body"`
+	URL        string     `json:"url"`
+	Repository repository `json:"repository"`
+	Comments   comments   `json:"comments"`
 }
 
 type comments struct {
@@ -561,11 +563,17 @@ const projectCardQuery = `query ProjectItemCard($item: ID!) {
           title
           body
           url
+          repository {
+            nameWithOwner
+          }
         }
         ... on PullRequest {
           title
           body
           url
+          repository {
+            nameWithOwner
+          }
         }
         ... on DraftIssue {
           title

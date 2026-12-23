@@ -20,6 +20,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
+	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -133,6 +134,9 @@ type StartRunRequest struct {
 	Branch     string
 	PRUpdate   bool
 	PRFeedback *runs.PRFeedback
+	// Repository optionally pins the owner/name this run works on. Empty
+	// resolves it from the follow-up feedback, verify target, or card issue.
+	Repository string
 }
 
 // Start states. A start reports what exists, not what an error suggests.
@@ -175,6 +179,8 @@ type StartRunOutcome struct {
 	// Outcome is the run service's classification (for example coding_busy or
 	// policy_rejected) when a start was refused.
 	Outcome string
+	// Repository is the resolved owner/name the started run clones.
+	Repository string
 }
 
 // UnconfiguredStageRequest is the one-time comment for a column the squad does
@@ -275,11 +281,16 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 	if req.BudgetUSD > 0 {
 		budget = &req.BudgetUSD
 	}
+	repository, err := a.resolveRunRepository(ctx, req)
+	if err != nil {
+		return StartRunOutcome{}, err
+	}
 	request := runcreate.Request{
 		WorkspaceID:       req.Card.Workspace,
 		ProjectID:         req.Card.Project,
 		SpecID:            req.Card.Item,
 		Agent:             req.Agent,
+		Repository:        repository,
 		BudgetUSD:         budget,
 		ExternalRef:       reference,
 		Stage:             req.Stage,
@@ -345,7 +356,53 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		State:          StartCreated,
 		RunID:          result.Creation.Run.ID,
 		TimeoutSeconds: result.Creation.Run.TimeoutSeconds,
+		Repository:     repository,
 	}, nil
+}
+
+// resolveRunRepository picks the repository one card-started run works on. A
+// pull-request follow-up keeps its feedback repository; a verify run checks
+// the target run's repository; every other card starts on the repository of
+// its own issue. Empty leaves runcreate to resolve the workspace's single
+// repository (or refuse a multi-repository workspace).
+func (a *Activities) resolveRunRepository(ctx context.Context, req StartRunRequest) (string, error) {
+	if repository := strings.TrimSpace(req.Repository); repository != "" {
+		return repository, nil
+	}
+	if req.PRFeedback != nil {
+		if repository := strings.TrimSpace(req.PRFeedback.Repository); repository != "" {
+			return repository, nil
+		}
+	}
+	if runID := strings.TrimSpace(req.TargetRunID); runID != "" && a.RunMeta != nil {
+		meta, err := a.RunMeta.Get(ctx, runID)
+		switch {
+		case err == nil && strings.TrimSpace(meta.Repository) != "":
+			return strings.TrimSpace(meta.Repository), nil
+		case err == nil, errors.Is(err, runmeta.ErrNotFound):
+		default:
+			return "", err
+		}
+	}
+	if a.Boards == nil {
+		return "", nil
+	}
+	adapter, err := a.Boards(ctx, req.Card.Workspace)
+	if err != nil {
+		return "", err
+	}
+	if adapter == nil {
+		return "", nil
+	}
+	reader, ok := adapter.(board.CardReader)
+	if !ok {
+		return "", nil
+	}
+	card, err := reader.ReadCard(ctx, itemRef(req.Card))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(card.Repository), nil
 }
 
 // logStartFailure records a create the card could not act on, with the facts it

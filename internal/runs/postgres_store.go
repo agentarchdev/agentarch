@@ -121,6 +121,7 @@ func NewPostgresStoreWithOptions(db postgres.DB, opts PostgresStoreOptions) *Pos
 type storedRun struct {
 	Run
 	WorkspaceID string      `json:"workspace_id,omitempty"`
+	Repository  string      `json:"repository,omitempty"`
 	ProjectID   string      `json:"project_id,omitempty"`
 	SpecID      string      `json:"spec_id,omitempty"`
 	Agent       string      `json:"agent,omitempty"`
@@ -139,6 +140,7 @@ func encodeRun(r Run) ([]byte, error) {
 	return json.Marshal(storedRun{
 		Run:         r,
 		WorkspaceID: r.WorkspaceID,
+		Repository:  r.Repository,
 		ProjectID:   r.ProjectID,
 		SpecID:      r.SpecID,
 		Agent:       r.Agent,
@@ -161,6 +163,7 @@ func decodeRun(payload []byte) (Run, error) {
 	}
 	r := stored.Run
 	r.WorkspaceID = stored.WorkspaceID
+	r.Repository = stored.Repository
 	r.ProjectID = stored.ProjectID
 	r.SpecID = stored.SpecID
 	r.Agent = stored.Agent

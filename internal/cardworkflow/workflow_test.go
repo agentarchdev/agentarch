@@ -149,10 +149,15 @@ type fakeBoard struct {
 	dedupeComments bool
 	resolved       []string
 	contentID      string
+	cardRepo       string
 }
 
 func (f *fakeBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
 	return board.Item{ContentID: f.contentID}, nil
+}
+
+func (f *fakeBoard) ReadCard(context.Context, board.ItemRef) (board.Card, error) {
+	return board.Card{Title: "Card", Body: "Body", Repository: f.cardRepo}, nil
 }
 
 func (f *fakeBoard) Move(context.Context, board.ItemRef, string) error {

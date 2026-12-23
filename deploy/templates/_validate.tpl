@@ -631,8 +631,21 @@ in the release is rendered (000-validate.yaml calls this template).
 {{- end -}}
 {{- end -}}
 {{- range $workspace, $repo := ($cpFactory.git.repositories | default dict) -}}
-{{- if not (regexMatch "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" (toString $repo)) -}}
-{{- fail (printf "control-plane.factory.git.repositories.%s must be owner/repo (got %q)" $workspace (toString $repo)) -}}
+{{- if kindIs "slice" $repo -}}
+{{- if eq (len $repo) 0 -}}
+{{- fail (printf "control-plane.factory.git.repositories.%s must name at least one owner/repo" $workspace) -}}
+{{- end -}}
+{{- range $entry := $repo -}}
+{{- if not (regexMatch "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" (toString $entry)) -}}
+{{- fail (printf "control-plane.factory.git.repositories.%s entries must be owner/repo (got %q)" $workspace (toString $entry)) -}}
+{{- end -}}
+{{- end -}}
+{{- else if kindIs "string" $repo -}}
+{{- if not (regexMatch "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" $repo) -}}
+{{- fail (printf "control-plane.factory.git.repositories.%s must be owner/repo (got %q)" $workspace $repo) -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "control-plane.factory.git.repositories.%s must be owner/repo or a list of owner/repo" $workspace) -}}
 {{- end -}}
 {{- end -}}
 {{- if eq (toString ($cp.workflowWorker | default false)) "true" -}}

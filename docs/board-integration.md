@@ -451,9 +451,9 @@ handoff, not at create, so the run still spends its budget first.
   `Comment` re-read before acting, so a retry cannot move a card twice or post
   its comment twice; if retries run out, the run records
   `board_move_unconfirmed:`.
-- **PR feedback has no queue, automatic redelivery, or approval path.** A busy
-  coding slot, unavailable PR state, or refused start stops the update without
-  consuming the head; a later delivery can retry. The edge receives no automatic
+- **PR feedback has no queue, automatic redelivery, or approval path.** An
+  unavailable PR state or refused start stops the update without consuming the
+  head; a later delivery can retry. The edge receives no automatic
   GitHub redelivery, and a manual redelivery with the same delivery id is
   acknowledged without side effects. Follow-ups never mark a PR ready, approve,
   merge, or dismiss a review. The App must subscribe to `check_run` with

@@ -396,7 +396,7 @@ func (s prFeedbackStops) CommentPR(
 // buildGitTokens returns the coding runs' repository credential minter. It is
 // independent of the board App: the coding App writes one repository, while
 // the board App reads project items.
-func buildGitTokens(logger *slog.Logger, namespace string, repositories map[string]string) (runworkflow.GitTokens, error) {
+func buildGitTokens(logger *slog.Logger, namespace string, repositories map[string][]string) (runworkflow.GitTokens, error) {
 	if len(repositories) == 0 {
 		// A deployment with no coding workspace needs no credential. The
 		// minter is still returned so a coding create fails with the

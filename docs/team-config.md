@@ -1306,7 +1306,7 @@ the version it started with.
 | `on_success`/`on_failure` names a missing, self, non-work failure, or cyclic edge | Validation fails naming the stage field and the column or cycle; the tree publishes nothing. |
 | `members.yaml` repeats an id or login | Validation fails naming the file and field; no snapshot is published. |
 | Pull-request follow-up names a branch outside `agentarch/run-*`, mismatched feedback, or a non-coding agent | The follow-up is refused with `422` (invalid); the card records a skip/stop and posts one marked comment, and no run is queued. |
-| Workspace coding slot is busy during a PR feedback update | The card records a `coding_busy` skip and posts one marked comment; nothing queues or retries automatically, but the skip does not consume the head, so a later delivery for the same head can retry. |
+| A transient start refusal happens during a PR feedback update | The card records a skip and posts one marked comment; nothing queues or retries automatically, but the skip does not consume the head, so a later delivery for the same head can retry. |
 | Definition changes while a run is in flight | The run keeps its recorded `config_version`; the next create uses the new one. |
 | Source is not a Git checkout | Published normally; no repository or commit is recorded, and the sync prints `source unknown@unknown`. |
 | More than five versions for one workspace | The sync retains five, ordered by creation time then object name, and never deletes the current pointer's target. |

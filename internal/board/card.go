@@ -8,6 +8,9 @@ type Card struct {
 	Title string
 	Body  string
 	URL   string
+	// Repository is the owner/name of the repository the issue or pull
+	// request belongs to. It is empty on a draft issue.
+	Repository string
 }
 
 // CardReader reads one card's content. It is a separate seam from Board so a

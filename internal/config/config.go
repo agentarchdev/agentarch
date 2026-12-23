@@ -736,16 +736,19 @@ func MCPAllowedHosts() ([]string, error) {
 }
 
 // GitRepositories returns GIT_REPOSITORIES: the platform-owned
-// workspace-to-repository map a coding run clones, in the form
-// "workspace=owner/repo,workspace2=owner/repo2". It is platform configuration
-// so a team file cannot aim a run at another repository. Empty disables
-// coding runs; create refuses one with that workspace named.
-func GitRepositories() (map[string]string, error) {
+// workspace-to-repository allowlist a coding or verify run may clone, in the
+// form "workspace=owner/repo,workspace=owner/repo2,workspace2=owner/repo3".
+// Repeating a workspace adds another repository to that workspace's list. It
+// is platform configuration so a team file cannot aim a run at another
+// repository. Empty disables repository runs; create refuses one with that
+// workspace named.
+func GitRepositories() (map[string][]string, error) {
 	raw := strings.TrimSpace(os.Getenv("GIT_REPOSITORIES"))
-	repositories := map[string]string{}
+	repositories := map[string][]string{}
 	if raw == "" {
 		return repositories, nil
 	}
+	seen := map[string]map[string]bool{}
 	for _, part := range strings.Split(raw, ",") {
 		name, repository, found := strings.Cut(strings.TrimSpace(part), "=")
 		name = strings.TrimSpace(name)
@@ -761,7 +764,15 @@ func GitRepositories() (map[string]string, error) {
 				"invalid GIT_REPOSITORIES %q: repository %q is not owner/repo", raw, repository,
 			)
 		}
-		repositories[name] = repository
+		key := strings.ToLower(repository)
+		if seen[name] == nil {
+			seen[name] = map[string]bool{}
+		}
+		if seen[name][key] {
+			continue
+		}
+		seen[name][key] = true
+		repositories[name] = append(repositories[name], repository)
 	}
 	return repositories, nil
 }

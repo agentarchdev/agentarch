@@ -12,7 +12,7 @@ import (
 
 // newCodingHarness turns the fake workspace's coder agent into a coding agent
 // and optionally configures the platform's repository mapping.
-func newCodingHarness(t *testing.T, repositories map[string]string) *harness {
+func newCodingHarness(t *testing.T, repositories map[string][]string) *harness {
 	t.Helper()
 	h := newHarnessWithDeps(t, func(d *httpapi.Deps) {
 		d.Repositories = repositories
@@ -38,7 +38,7 @@ func newCodingHarness(t *testing.T, repositories map[string]string) *harness {
 }
 
 func TestCreateCodingRunPinsRepositoryAndBounds(t *testing.T) {
-	h := newCodingHarness(t, map[string]string{"ws-1": "agentarchdev/agentarch"})
+	h := newCodingHarness(t, map[string][]string{"ws-1": {"agentarchdev/agentarch"}})
 
 	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-coding")
 	if rec.Code != http.StatusCreated {
@@ -86,7 +86,7 @@ func TestCreateCodingRunWithoutARepositoryIsRefused(t *testing.T) {
 }
 
 func TestCreateCodingRunWithoutAPolicyDefaultsInsideTheCap(t *testing.T) {
-	h := newCodingHarness(t, map[string]string{"ws-1": "agentarchdev/agentarch"})
+	h := newCodingHarness(t, map[string][]string{"ws-1": {"agentarchdev/agentarch"}})
 	h.factory.setPolicy(nil)
 
 	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-no-policy")
@@ -103,7 +103,7 @@ func TestCreateCodingRunWithoutAPolicyDefaultsInsideTheCap(t *testing.T) {
 }
 
 func TestCreateCodingRunRefusesATimeoutPastTheBundleCap(t *testing.T) {
-	h := newCodingHarness(t, map[string]string{"ws-1": "agentarchdev/agentarch"})
+	h := newCodingHarness(t, map[string][]string{"ws-1": {"agentarchdev/agentarch"}})
 	h.factory.mu.Lock()
 	coder := h.factory.snapshot.Agents["coder"]
 	coder.MaxExecutionSeconds = 1200
@@ -120,29 +120,25 @@ func TestCreateCodingRunRefusesATimeoutPastTheBundleCap(t *testing.T) {
 	}
 }
 
-func TestCreateCodingRunRefusesASecondActiveRun(t *testing.T) {
-	h := newCodingHarness(t, map[string]string{"ws-1": "agentarchdev/agentarch"})
+func TestCreateCodingRunAllowsASecondActiveRun(t *testing.T) {
+	h := newCodingHarness(t, map[string][]string{"ws-1": {"agentarchdev/agentarch"}})
 
 	first := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-first")
 	if first.Code != http.StatusCreated {
 		t.Fatalf("first status = %d, want 201; body %s", first.Code, first.Body.String())
 	}
-
 	second := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-second")
-	if second.Code != http.StatusTooManyRequests {
-		t.Fatalf("second status = %d, want 429; body %s", second.Code, second.Body.String())
+	if second.Code != http.StatusCreated {
+		t.Fatalf("second status = %d, want 201; body %s", second.Code, second.Body.String())
 	}
-	if !strings.Contains(second.Body.String(), "already has an active coding run") {
-		t.Fatalf("body = %s, want the active-run refusal", second.Body.String())
-	}
-	if starts := h.workflow.started(); len(starts) != 1 {
-		t.Fatalf("workflow starts = %d, want only the first", len(starts))
+	if starts := h.workflow.started(); len(starts) != 2 {
+		t.Fatalf("workflow starts = %d, want 2 concurrent runs", len(starts))
 	}
 }
 
 // A finished run frees the workspace for the next one.
 func TestCreateCodingRunAllowsASecondRunAfterTheFirstFinishes(t *testing.T) {
-	h := newCodingHarness(t, map[string]string{"ws-1": "agentarchdev/agentarch"})
+	h := newCodingHarness(t, map[string][]string{"ws-1": {"agentarchdev/agentarch"}})
 
 	first := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-first")
 	if first.Code != http.StatusCreated {
@@ -161,5 +157,47 @@ func TestCreateCodingRunAllowsASecondRunAfterTheFirstFinishes(t *testing.T) {
 	second := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-second")
 	if second.Code != http.StatusCreated {
 		t.Fatalf("second status = %d, want 201; body %s", second.Code, second.Body.String())
+	}
+}
+
+func TestCreateCodingRunSupportsMultipleRepositories(t *testing.T) {
+	repositories := map[string][]string{
+		"ws-1": {"agentarchdev/agentarch", "agentarchdev/other"},
+	}
+	h := newCodingHarness(t, repositories)
+
+	rec := h.do(t, "POST", "/v1/runs", userToken, bodyWithoutModel, "idem-missing-repo")
+	if rec.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(rec.Body.String(), "allows multiple repositories") {
+		t.Fatalf("missing repository status = %d body = %s, want 422 asking for repository", rec.Code, rec.Body.String())
+	}
+
+	bodyOne := `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder","repository":"agentarchdev/agentarch"}`
+	bodyTwo := `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder","repository":"agentarchdev/other"}`
+	first := h.do(t, "POST", "/v1/runs", userToken, bodyOne, "idem-repo-one")
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first status = %d, want 201; body %s", first.Code, first.Body.String())
+	}
+	second := h.do(t, "POST", "/v1/runs", userToken, bodyTwo, "idem-repo-two")
+	if second.Code != http.StatusCreated {
+		t.Fatalf("second status = %d, want 201; body %s", second.Code, second.Body.String())
+	}
+	third := h.do(t, "POST", "/v1/runs", userToken, bodyOne, "idem-repo-one-again")
+	if third.Code != http.StatusCreated {
+		t.Fatalf("same-repository status = %d, want 201; body %s", third.Code, third.Body.String())
+	}
+
+	starts := h.workflow.started()
+	if len(starts) != 3 || starts[0].Repository != "agentarchdev/agentarch" ||
+		starts[1].Repository != "agentarchdev/other" ||
+		starts[2].Repository != "agentarchdev/agentarch" {
+		t.Fatalf("workflow starts = %+v, want concurrent runs across both repositories", starts)
+	}
+
+	bodyUnknown := `{"workspace_id":"ws-1","project_id":"proj-1","spec_id":"spec-1","agent":"coder","repository":"agentarchdev/three"}`
+	unknown := h.do(t, "POST", "/v1/runs", userToken, bodyUnknown, "idem-repo-three")
+	if unknown.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(unknown.Body.String(), "not configured for repository") {
+		t.Fatalf("unknown repository status = %d body = %s, want 422 allowlist refusal", unknown.Code, unknown.Body.String())
 	}
 }

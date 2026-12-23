@@ -787,13 +787,13 @@ separate durable per-card cap is three automatic follow-ups (`PRFixCount`, with
 the last 16 records kept as `pr_fixes`).
 
 A started follow-up and the terminal skips (`closed`, `merged`, `stale_head`,
-`cap`) durably consume the head key. Transient skips (`coding_busy`,
-unavailable PR state, refused start) record their ledger entry and marked
+`cap`) durably consume the head key. Transient skips (unavailable PR state,
+refused start) record their ledger entry and marked
 comments but leave the head key unconsumed, so a later delivery for the same
 head can retry without colliding with the earlier attempt. A PR that
 is closed, merged, or has a moved head or head branch, an unavailable PR
-state, a card at its cap, a workspace whose coding slot is busy, a refused
-start, or an agent that is not a coding agent stops the update with one marked
+state, a card at its cap, a refused start, or an agent that is not a coding
+agent stops the update with one marked
 card comment and one marked PR comment; nothing is queued or polled. A
 follow-up run's terminal outcome is always recorded: a wrapper no-change
 result reports `agentarch-run: stopped no_change` and `pr_fix_stopped` with

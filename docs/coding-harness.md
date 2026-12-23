@@ -110,19 +110,24 @@ is missing from the index or has no `SKILL.md`.
 | Coding bundle | `factory/catalog.yaml` | `kind: coding`, digest-pinned image, `deepseek-flash`, `gate_commands`, `max_execution_seconds`, `resources` |
 | Config runtime | `runtimes/<name>.yaml` + `runtimes/pins/<name>.yaml`, agent `kind: coding` | one digest-pinned image for coding and verification; `AGENTARCH_RUNNER_ROLE` selects the wrapper; recipe env and defaults; see [Runtime recipes](runtimes.md) |
 | Gate and acceptance commands | workspace `factory.yaml` `checks:`, else catalogue `gate_commands` / verify `checks`, else recipe `defaults` | pinned in the snapshot; injected as `AGENTARCH_GATE_COMMANDS` and `AGENTARCH_VERIFY_COMMANDS` |
-| Workspace repository | `GIT_REPOSITORIES` (`control-plane.factory.git.repositories` in `deploy/values.yaml`) | `ws-name=owner/repo` |
+| Workspace repositories | `GIT_REPOSITORIES` (`control-plane.factory.git.repositories` in `deploy/values.yaml`) | `ws-name=owner/repo`, repeated for more repositories (chart accepts a string or list) |
 | Network policy | `deploy/values.yaml` → `networkPolicy.enabled` | `true` (default): deny inbound and admit only DNS, the gateway, the Collector and the egress proxy |
 | Egress allow-list | `deploy/values.yaml` → `egressProxy.hosts` | exact hostnames; GitHub and the Go module proxy by default |
 | Success column | the workspace's `factory.yaml` | `Review` |
 | Bounds | the workspace's `factory.yaml` | `timeout.default_seconds: 1800`, `max_seconds: 2400`; `budget_usd.default: 5`, `max: 20` |
 
-The repository map is platform configuration, not a team setting: a team file
-cannot name a repository to clone. A coding workspace with no entry is refused
-at create with a message naming the missing mapping, before a key is minted.
+The repository allowlist is platform configuration, not a team setting: a team
+file cannot name a repository to clone. A coding workspace with no entry is
+refused at create with a message naming the missing mapping, before a key is
+minted. A workspace may maintain several repositories: a card-started run uses
+the repository of the card's issue or pull request, which must be on the
+workspace allowlist. A direct API create names `repository` when the workspace
+allows more than one, and may omit it when the workspace allows exactly one.
 
-One coding run per workspace is allowed at a time. A second create is refused
-with `429 Too Many Requests` and the active run id; there is no queue. Finish
-or cancel the active run first.
+Coding runs are concurrent: a workspace may run several pods at once across or
+within its repositories, bounded by cluster capacity rather than a workspace
+queue. Each run clones its resolved repository, mints its own repository-scoped
+GitHub App token, and opens its own branch and pull request.
 
 ## Image access
 

@@ -341,8 +341,11 @@ func nextFeedbackLabelToken(value string) (string, int) {
 
 // Run is one agent run.
 type Run struct {
-	ID          string       `json:"id"`
-	WorkspaceID string       `json:"-"`
+	ID          string `json:"id"`
+	WorkspaceID string `json:"-"`
+	// Repository is the platform-allowed repository this run clones. It stays
+	// hidden from the public read and is persisted for token refresh.
+	Repository  string       `json:"-"`
 	ProjectID   string       `json:"-"`
 	SpecID      string       `json:"-"`
 	Agent       string       `json:"-"`

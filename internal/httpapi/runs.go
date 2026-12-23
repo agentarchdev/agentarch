@@ -42,6 +42,7 @@ type createRequest struct {
 	Model          *string           `json:"model"`
 	BudgetUSD      *float64          `json:"budget_usd"`
 	TimeoutSeconds *int              `json:"timeout_seconds"`
+	Repository     *string           `json:"repository"`
 	ExternalRef    *runs.ExternalRef `json:"external_ref"`
 }
 
@@ -61,6 +62,8 @@ func (req createRequest) validate() error {
 		return errors.New("budget_usd must be greater than 0")
 	case req.TimeoutSeconds != nil && *req.TimeoutSeconds < 1:
 		return errors.New("timeout_seconds must be at least 1")
+	case req.Repository != nil && strings.TrimSpace(*req.Repository) == "":
+		return errors.New("repository must not be empty when provided")
 	case req.ExternalRef != nil && req.ExternalRef.Provider != "github":
 		return errors.New("external_ref.provider must be github")
 	case req.ExternalRef != nil && req.ExternalRef.Board == "":
@@ -73,7 +76,7 @@ func (req createRequest) validate() error {
 }
 
 // runCreateRequest carries the validated body into the creation service. The
-// public contract has eight fields; the service's internal request may grow
+// public contract fields stay explicit; the service's internal request may grow
 // without widening this one. The requested_by principal comes only from the
 // verified request context, never from the body.
 func (req createRequest) runCreateRequest(caller principal.Principal) runcreate.Request {
@@ -85,6 +88,7 @@ func (req createRequest) runCreateRequest(caller principal.Principal) runcreate.
 		Model:          req.Model,
 		BudgetUSD:      req.BudgetUSD,
 		TimeoutSeconds: req.TimeoutSeconds,
+		Repository:     derefString(req.Repository),
 		ExternalRef:    req.ExternalRef,
 		RequestedBy:    caller,
 	}
@@ -159,6 +163,13 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 	outcome = result.Outcome
 	w.Header().Set("Location", "/v1/runs/"+result.Creation.Run.ID)
 	writeJSON(w, http.StatusCreated, runCreated{Run: result.Creation.Run, Key: result.Creation.Key})
+}
+
+func derefString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
 }
 
 func (h *handlers) getRun(w http.ResponseWriter, r *http.Request) {

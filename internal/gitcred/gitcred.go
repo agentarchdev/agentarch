@@ -102,9 +102,10 @@ type Minter struct {
 	Credentials CredentialProvider
 	// Tokens exchanges the App JWT for an installation token.
 	Tokens *githubapp.Source
-	// Repositories is the platform-owned workspace-to-repository map. It is
-	// the only source of a clone target, so a team file cannot choose one.
-	Repositories map[string]string
+	// Repositories is the platform-owned workspace-to-repository allowlist.
+	// It is the only source of a clone target, so a team file cannot choose
+	// one outside it.
+	Repositories map[string][]string
 	// Permissions is the subset the run's token carries. Empty uses the
 	// coding set: contents and pull_requests write, checks and metadata read.
 	Permissions map[string]string
@@ -131,45 +132,11 @@ var readOnlyPermissionSet = map[string]string{
 
 // Token implements the workflow's GitTokens seam. It mints the coding token.
 func (m *Minter) Token(ctx context.Context, workspace, repository string) (string, error) {
-	// The handler resolved the repository from the platform map; this check
-	// keeps a caller from minting for a repository the platform did not
-	// choose.
-	if mapped := strings.TrimSpace(m.Repositories[workspace]); mapped != "" && mapped != repository {
-		return "", fmt.Errorf(
-			"git access: workspace %q is configured for %s, not %s", workspace, mapped, repository,
-		)
-	}
-	if strings.TrimSpace(repository) == "" {
-		return "", fmt.Errorf("git access: workspace %q has no repository configured", workspace)
-	}
-	owner, name, ok := splitRepository(repository)
-	if !ok {
-		return "", fmt.Errorf("git access: repository %q is not owner/name", repository)
-	}
-	if m.Credentials == nil || m.Tokens == nil {
-		return "", fmt.Errorf("%w: the git credential source is not configured", ErrNotConfigured)
-	}
-	creds, err := m.Credentials.Credentials(ctx, workspace)
-	if err != nil {
-		return "", err
-	}
 	permissions := m.Permissions
 	if len(permissions) == 0 {
 		permissions = permissionSet
 	}
-	token, _, err := m.Tokens.ScopedToken(ctx, githubapp.Credentials{
-		AppID:          creds.AppID,
-		InstallationID: creds.InstallationID,
-		PrivateKey:     creds.PrivateKey,
-	}, githubapp.Scope{
-		Repositories: []string{name},
-		Permissions:  permissions,
-	})
-	if err != nil {
-		return "", fmt.Errorf("mint git token for workspace %q: %w", workspace, err)
-	}
-	_ = owner // The token is scoped by installation; owner is checked by the clone.
-	return token, nil
+	return m.mint(ctx, workspace, repository, permissions)
 }
 
 // ReadOnlyToken implements the workflow's GitTokens seam for verify runs. The
@@ -180,10 +147,13 @@ func (m *Minter) ReadOnlyToken(ctx context.Context, workspace, repository string
 
 // mint resolves the credential and exchanges it for a repository-scoped
 // installation token carrying exactly permissions.
-func (m *Minter) mint(ctx context.Context, workspace, repository string, permissions map[string]string) (string, error) {
-	if mapped := strings.TrimSpace(m.Repositories[workspace]); mapped != "" && mapped != repository {
+func (m *Minter) mint(
+	ctx context.Context, workspace, repository string, permissions map[string]string,
+) (string, error) {
+	if allowed := m.Repositories[workspace]; len(allowed) > 0 && !repositoryAllowed(allowed, repository) {
 		return "", fmt.Errorf(
-			"git access: workspace %q is configured for %s, not %s", workspace, mapped, repository,
+			"git access: workspace %q is configured for %s, not %s",
+			workspace, strings.Join(allowed, ", "), repository,
 		)
 	}
 	if strings.TrimSpace(repository) == "" {
@@ -200,19 +170,32 @@ func (m *Minter) mint(ctx context.Context, workspace, repository string, permiss
 	if err != nil {
 		return "", err
 	}
-	token, _, err := m.Tokens.ScopedToken(ctx, githubapp.Credentials{
+	scope := githubapp.Scope{
+		Repositories: []string{name},
+		Permissions:  permissions,
+	}
+	appCreds := githubapp.Credentials{
 		AppID:          creds.AppID,
 		InstallationID: creds.InstallationID,
 		PrivateKey:     creds.PrivateKey,
-	}, githubapp.Scope{
-		Repositories: []string{name},
-		Permissions:  permissions,
-	})
+	}
+	token, _, err := m.Tokens.ScopedToken(ctx, appCreds, scope)
 	if err != nil {
 		return "", fmt.Errorf("mint git token for workspace %q: %w", workspace, err)
 	}
 	_ = owner // The token is scoped by installation; owner is checked by the clone.
 	return token, nil
+}
+
+// repositoryAllowed reports whether repository is in the workspace allowlist.
+// GitHub owner and repository names are compared case-insensitively.
+func repositoryAllowed(allowed []string, repository string) bool {
+	for _, candidate := range allowed {
+		if strings.EqualFold(strings.TrimSpace(candidate), strings.TrimSpace(repository)) {
+			return true
+		}
+	}
+	return false
 }
 
 // splitRepository separates owner/name and rejects a malformed value.

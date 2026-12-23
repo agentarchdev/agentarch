@@ -1104,6 +1104,14 @@ components:
             the platform's RUN_KEY_TTL window applies. A value above the
             workspace's timeout.max_seconds is refused with 422, never
             clamped.
+        repository:
+          type: string
+          minLength: 1
+          description: |
+            Optional repository (owner/repo) from the workspace's platform
+            allowlist. Omit it when the workspace allows one repository; a
+            workspace with several repositories requires the choice. Card
+            runs take the repository of their issue.
         external_ref:
           $ref: '#/components/schemas/ExternalRef'
     RunApproval:

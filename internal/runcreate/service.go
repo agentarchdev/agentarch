@@ -38,8 +38,8 @@ type Deps struct {
 	Keys       litellm.Client
 	Workflow   runs.Workflow
 	Factory    factory.Provider
-	// Repositories is the platform-owned workspace-to-repository map.
-	Repositories map[string]string
+	// Repositories is the platform-owned workspace-to-repository allowlist.
+	Repositories map[string][]string
 	// SandboxNamespace is where run Sandboxes live. Empty uses control-plane.
 	SandboxNamespace string
 	// KeyTTL is the fallback execution window when neither the run nor the
@@ -68,21 +68,19 @@ type DecisionStore interface {
 }
 
 // Service owns run creation. It is safe for concurrent use: creates that share
-// an Idempotency-Key serialize on that key, then replay. Coding creates also
-// serialize in one workspace so the one-active-coding-run guard holds across
-// concurrent API replicas sharing a durable store.
+// an Idempotency-Key serialize on that key, then replay. Different cards and
+// repositories create independently, so a workspace may run several coding
+// pods at once.
 type Service struct {
-	deps           Deps
-	locks          *keyLocks
-	workspaceLocks *keyLocks
+	deps  Deps
+	locks *keyLocks
 }
 
 // New returns a service. A nil Logger discards failures the client cannot see.
 func New(d Deps) *Service {
 	return &Service{
-		deps:           d,
-		locks:          newKeyLocks(),
-		workspaceLocks: newKeyLocks(),
+		deps:  d,
+		locks: newKeyLocks(),
 	}
 }
 
@@ -120,6 +118,11 @@ type Request struct {
 	// run record; empty and zero mean "no gate was crossed".
 	Attempt    int
 	ApprovedBy string
+	// Repository selects one of the workspace's allowed repositories. Empty
+	// uses the only allowed repository when the workspace has one; a card
+	// passes the repository of its issue, and a direct API create names it
+	// when the workspace allows more than one.
+	Repository string
 	// FailureColumn is the failure column the caller pinned for this run. A
 	// card passes the column it will classify the run's failure against, so the
 	// run and the card cannot read different values across a publish. Empty
@@ -465,57 +468,6 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		}
 	}
 
-	// One coding run per workspace. Two runs on one repository race on
-	// branches and pull requests, double the spend, and both need review.
-	// There is no queue, so a second create is refused with the active run.
-	// Serialize coding creates in this workspace from this check through
-	// workflow start (and any failed-start cleanup), so a second replica
-	// cannot pass the check while the first is still creating or starting.
-	// The lease token also fences persistence and start: a replica that lost
-	// the workspace lease must neither store nor start its coding run.
-	var workspaceLease runs.Lease
-	if resolved.kind == factory.KindCoding {
-		unlockWorkspace := s.workspaceLocks.lock(req.WorkspaceID)
-		defer unlockWorkspace()
-		if locker, ok := s.deps.Store.(runs.Locker); ok {
-			lease, err := locker.LockWorkspaceCoding(ctx, req.WorkspaceID)
-			if err != nil {
-				s.logErrorArgs("acquire coding workspace lock failed", err, "workspace_id", req.WorkspaceID)
-				return Result{}, &Failure{
-					Status:  500,
-					Problem: "could not check for an active coding run",
-					Outcome: "error",
-					Err:     err,
-				}
-			}
-			workspaceLease = lease
-			defer lease.Release()
-		}
-		activeID, activeErr := s.activeCodingRun(ctx, req.WorkspaceID)
-		if activeErr != nil {
-			s.logErrorArgs("read active coding run failed", activeErr, "workspace_id", req.WorkspaceID)
-			return Result{}, &Failure{
-				Status:  500,
-				Problem: "could not check for an active coding run",
-				Outcome: "error",
-				Err:     activeErr,
-			}
-		}
-		if activeID != "" {
-			return Result{}, &Failure{
-				Status: 429,
-				Problem: fmt.Sprintf(
-					"workspace %q already has an active coding run run-%s; wait for it or cancel it",
-					req.WorkspaceID, activeID,
-				),
-				Outcome: "coding_busy",
-				// The refusal is decided before an id is allocated, so a
-				// caller's reservation may go back without settling anything.
-				Refused: true,
-			}
-		}
-	}
-
 	id, err := newID()
 	if err != nil {
 		s.logError("allocate a run id failed", err)
@@ -662,6 +614,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	run := runs.Run{
 		ID:          id,
 		WorkspaceID: req.WorkspaceID,
+		Repository:  resolved.repository,
 		ProjectID:   req.ProjectID,
 		SpecID:      req.SpecID,
 		Agent:       req.Agent,
@@ -718,13 +671,9 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		)
 	}
 
-	createCtx := ctx
-	if workspaceLease != nil {
-		createCtx = runs.WithWorkspaceLease(ctx, workspaceLease)
-	}
 	var mintedKey string
 	creation, err = s.deps.Store.Create(
-		createCtx,
+		ctx,
 		run,
 		idempotencyKey,
 		requestHash,
@@ -908,28 +857,6 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		namespace := s.deps.SandboxNamespace
 		if namespace == "" {
 			namespace = defaultSandboxNamespace
-		}
-		// The workspace lease can expire while metadata is written or the
-		// process is paused. Verify and renew it immediately before the
-		// workflow starts; a replica that lost it cleans up its stored record
-		// and key instead of starting a second active coding run.
-		if workspaceLease != nil {
-			if err := workspaceLease.Validate(ctx); err != nil {
-				kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
-				s.endFailedClaimRun(ctx, creation.Run.ID)
-				releaseDirectClaim(context.WithoutCancel(ctx))
-				s.logErrorArgs("verify coding workspace lease before start failed",
-					err, "run_id", creation.Run.ID, "workspace_id", req.WorkspaceID)
-				return Result{}, &Failure{
-					Status:   500,
-					Problem:  "could not start the run workflow",
-					Outcome:  "start_failed",
-					Err:      err,
-					RunID:    creation.Run.ID,
-					Recorded: true,
-					Kept:     kept,
-				}
-			}
 		}
 		if err := s.deps.Workflow.Start(ctx, runs.StartRequest{
 			Run:             creation.Run,
@@ -1122,7 +1049,9 @@ func (s *Service) ensureRunMeta(ctx context.Context, run runs.Run, repository st
 		return errors.New("run metadata recorder is not configured")
 	}
 	if repository == "" {
-		repository = s.deps.Repositories[run.WorkspaceID]
+		if allowed := s.deps.Repositories[run.WorkspaceID]; len(allowed) == 1 {
+			repository = allowed[0]
+		}
 	}
 	record := runMetaRecord(run, repository)
 	if _, err := s.deps.RunMeta.Record(ctx, record); err != nil {
@@ -1250,48 +1179,6 @@ func (s *Service) logErrorArgs(message string, err error, args ...any) {
 	if s.deps.Logger != nil {
 		s.deps.Logger.Error(message, append(args, "error", err)...)
 	}
-}
-
-// activeCodingRun returns the id of a coding run in workspace that has not
-// reached a terminal state. The store holds the record written at create; the
-// projection holds the workflow's current status. A run the projection no
-// longer knows is treated as gone, so an expired workflow history does not
-// wedge the workspace forever.
-func (s *Service) activeCodingRun(ctx context.Context, workspace string) (string, error) {
-	var (
-		all []runs.Run
-		err error
-	)
-	if lister, ok := s.deps.Store.(runs.CodingRunLister); ok {
-		all, err = lister.CodingRuns(ctx, workspace)
-	} else {
-		all, err = s.deps.Store.All(ctx)
-	}
-	if err != nil {
-		return "", err
-	}
-	for _, stored := range all {
-		if stored.WorkspaceID != workspace || !stored.Definition.Coding() {
-			continue
-		}
-		status := stored.Status
-		if s.deps.Projection != nil {
-			current, readErr := s.deps.Projection.Get(ctx, stored.ID)
-			switch {
-			case readErr == nil:
-				status = current.Status
-			case errors.Is(readErr, runs.ErrNotFound):
-				// The workflow record is gone; nothing is running.
-				continue
-			default:
-				return "", readErr
-			}
-		}
-		if !status.Terminal() {
-			return stored.ID, nil
-		}
-	}
-	return "", nil
 }
 
 // newID returns a random RFC 4122 version 4 UUID.

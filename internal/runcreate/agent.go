@@ -196,15 +196,12 @@ func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent,
 		verify:              agent.Verify(),
 	}
 	if agent.Coding() || agent.Verify() {
-		// The repository is platform configuration. A coding workspace with
-		// no entry is refused before a key is minted: a run that cannot
-		// clone has nothing to do.
-		repository := strings.TrimSpace(s.deps.Repositories[req.WorkspaceID])
-		if repository == "" {
-			return resolvedAgent{}, &rejection{problem: fmt.Sprintf(
-				"workspace %q runs a %s bundle but has no repository configured; add it to the control plane's repository map",
-				req.WorkspaceID, agent.Kind,
-			)}
+		// The repository allowlist is platform configuration. A repository
+		// workspace with no entry is refused before a key is minted: a run
+		// that cannot clone has nothing to do.
+		repository, err := s.resolveRepository(req, agent.Kind)
+		if err != nil {
+			return resolvedAgent{}, err
 		}
 		resolved.repository = repository
 		if agent.Coding() {
@@ -273,6 +270,39 @@ func (s *Service) selectLessons(snapshot factory.Snapshot, req Request) ([]lesso
 		refs = append(refs, selected.Ref)
 	}
 	return selection.Lessons, refs
+}
+
+// resolveRepository picks the workspace's clone target. An explicit request
+// repository must be in the workspace allowlist; an omitted one uses the only
+// entry, and a workspace with several repositories requires the request to
+// name one.
+func (s *Service) resolveRepository(req Request, kind string) (string, error) {
+	allowed := s.deps.Repositories[req.WorkspaceID]
+	if len(allowed) == 0 {
+		return "", &rejection{problem: fmt.Sprintf(
+			"workspace %q runs a %s bundle but has no repository configured; add it to the control plane's repository map",
+			req.WorkspaceID, kind,
+		)}
+	}
+	requested := strings.TrimSpace(req.Repository)
+	if requested != "" {
+		for _, candidate := range allowed {
+			if strings.EqualFold(strings.TrimSpace(candidate), requested) {
+				return strings.TrimSpace(candidate), nil
+			}
+		}
+		return "", &rejection{problem: fmt.Sprintf(
+			"workspace %q is not configured for repository %q; allowed repositories: %s",
+			req.WorkspaceID, requested, strings.Join(allowed, ", "),
+		)}
+	}
+	if len(allowed) == 1 {
+		return strings.TrimSpace(allowed[0]), nil
+	}
+	return "", &rejection{problem: fmt.Sprintf(
+		"workspace %q allows multiple repositories; set repository to one of: %s",
+		req.WorkspaceID, strings.Join(allowed, ", "),
+	)}
 }
 
 // resourcesFromFactory copies a bundle's resource profile into the run's

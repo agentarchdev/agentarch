@@ -116,7 +116,7 @@ func TestDirectAPIRunAcquiresCardClaimAsRunHolder(t *testing.T) {
 	svc := newService(store, keys, starter, externalSnapshot())
 	svc.deps.Claims = claims
 	svc.deps.Decisions = decisions
-	svc.deps.Repositories = map[string]string{"ws": "agentarchdev/agentarch"}
+	svc.deps.Repositories = map[string][]string{"ws": {"agentarchdev/agentarch"}}
 
 	req := Request{WorkspaceID: "ws", Agent: "coder", ExternalRef: externalRef()}
 	result, err := svc.Create(context.Background(), req, "k-direct", "h-direct")
@@ -272,7 +272,7 @@ func TestCreatePropagatesLedgerFailureAndCleansUp(t *testing.T) {
 	svc := newService(store, keys, starter, externalSnapshot())
 	svc.deps.Claims = claims
 	svc.deps.Decisions = decisions
-	svc.deps.Repositories = map[string]string{"ws": "agentarchdev/agentarch"}
+	svc.deps.Repositories = map[string][]string{"ws": {"agentarchdev/agentarch"}}
 
 	_, err := svc.Create(context.Background(), Request{
 		WorkspaceID: "ws", Agent: "coder", ExternalRef: externalRef(),

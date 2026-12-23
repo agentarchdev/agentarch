@@ -162,7 +162,7 @@ func newService(store runs.Store, keys litellm.Client, starter *fakeStarter, sna
 		Keys:           keys,
 		Workflow:       starter,
 		Factory:        &fakeFactory{snapshot: snapshot},
-		Repositories:   map[string]string{"ws": "agentarchdev/agentarch"},
+		Repositories:   map[string][]string{"ws": {"agentarchdev/agentarch"}},
 		KeyTTL:         time.Minute,
 		StartupTimeout: time.Minute,
 		RunMeta:        newFakeRunMeta(),
@@ -274,28 +274,23 @@ func TestCreateReportsWhatExistsWhenItFails(t *testing.T) {
 		assertFacts(t, err, facts{recorded: false, refused: true})
 	})
 
-	t.Run("active-run error", func(t *testing.T) {
-		store := newFaultStore()
-		store.allErr = errors.New("store unavailable")
-		svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindCoding))
-		_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
-		assertFacts(t, err, facts{recorded: false, refused: false})
-	})
-
-	t.Run("busy coding queue", func(t *testing.T) {
+	t.Run("concurrent coding run is allowed", func(t *testing.T) {
 		store := newFaultStore()
 		ctx := context.Background()
-		// An active coding run in the same workspace is what the queue check
-		// finds: the run itself needs no workflow.
 		if _, err := store.MemoryStore.Create(ctx, runs.Run{
 			ID: "run-active", WorkspaceID: "ws", Status: runs.StatusRunning,
 			Definition: runs.AgentConfig{Name: "coder", Kind: factory.KindCoding},
 		}, "other", "hash", func(context.Context) (string, error) { return "sk-x", nil }); err != nil {
 			t.Fatalf("seed an active run: %v", err)
 		}
-		svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindCoding))
-		_, err := svc.Create(ctx, Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1")
-		assertFacts(t, err, facts{recorded: false, refused: true})
+		starter := &fakeStarter{}
+		svc := newService(store, &fakeKeys{}, starter, testSnapshot(factory.KindCoding))
+		if _, err := svc.Create(ctx, Request{WorkspaceID: "ws", Agent: "coder"}, "k1", "h1"); err != nil {
+			t.Fatalf("Create() beside an active run error = %v, want success", err)
+		}
+		if starter.calls != 1 {
+			t.Fatalf("started %d workflows, want 1", starter.calls)
+		}
 	})
 
 	t.Run("id allocation error", func(t *testing.T) {

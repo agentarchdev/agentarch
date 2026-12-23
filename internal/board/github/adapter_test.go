@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -254,6 +255,30 @@ func TestRead(t *testing.T) {
 	}
 	if got := header.Get("Authorization"); got != "Bearer token-1" {
 		t.Fatalf("Authorization = %q, want the configured token", got)
+	}
+}
+
+const projectCardWithRepository = `{"data":{"item":{"id":"PVTI_1","project":{"id":"PVT_1","number":7},"content":{"title":"Fix docs","body":"Review the docs","url":"https://github.com/repocompanion/site/issues/3","repository":{"nameWithOwner":"repocompanion/site"}}}}}`
+
+func TestReadCardReturnsTheRepository(t *testing.T) {
+	fake, srv := newFakeServer(t, responseSpec{body: projectCardWithRepository})
+	adapter := newAdapter(t, fake, srv)
+
+	card, err := adapter.ReadCard(context.Background(), testRef)
+	if err != nil {
+		t.Fatalf("ReadCard() unexpected error: %v", err)
+	}
+	if card.Title != "Fix docs" || card.Body != "Review the docs" ||
+		card.Repository != "repocompanion/site" {
+		t.Fatalf("ReadCard() = %+v, want title, body, and repository", card)
+	}
+	requests := fake.captured()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(requests))
+	}
+	if !strings.Contains(requests[0].gql.Query, "repository {") ||
+		!strings.Contains(requests[0].gql.Query, "nameWithOwner") {
+		t.Fatalf("query does not request repository:\n%s", requests[0].gql.Query)
 	}
 }
 

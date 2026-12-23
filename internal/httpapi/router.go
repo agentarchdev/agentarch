@@ -60,10 +60,10 @@ type Deps struct {
 	// missing snapshot rejects the create before a key is minted or a pod
 	// exists.
 	Factory factory.Provider
-	// Repositories is the platform-owned workspace-to-repository map. A
-	// coding workspace must name one entry; a team file cannot choose a
-	// repository.
-	Repositories map[string]string
+	// Repositories is the platform-owned workspace-to-repository allowlist.
+	// A coding workspace must name at least one entry; a team file cannot
+	// choose a repository outside the list.
+	Repositories map[string][]string
 	// SandboxNamespace is where run Sandboxes live. Empty uses control-plane.
 	SandboxNamespace string
 	// UserAuth authenticates user-facing routes.

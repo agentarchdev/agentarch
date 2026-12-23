@@ -18,7 +18,14 @@
 {{- $repositories := list }}
 {{- $git := $factory.git | default dict }}
 {{- range $workspace := keys ($git.repositories | default dict) | sortAlpha }}
-{{- $repositories = append $repositories (printf "%s=%s" $workspace (index $git.repositories $workspace)) }}
+{{- $value := index $git.repositories $workspace }}
+{{- if kindIs "slice" $value }}
+{{- range $repository := $value }}
+{{- $repositories = append $repositories (printf "%s=%s" $workspace (toString $repository)) }}
+{{- end }}
+{{- else }}
+{{- $repositories = append $repositories (printf "%s=%s" $workspace (toString $value)) }}
+{{- end }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
