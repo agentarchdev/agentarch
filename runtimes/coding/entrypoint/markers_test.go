@@ -61,7 +61,7 @@ func TestWriteResultMarkersFramesTheBlockWithAFreshNonce(t *testing.T) {
 
 func TestWriteFailureMarkersFramesStageAndBoundedReason(t *testing.T) {
 	var first bytes.Buffer
-	writeFailureMarkers(&first, StageGate, boundOutcomeReason("gate failed: make verify: exit status 2"))
+	writeFailureMarkers(&first, StageGate, boundOutcomeReason("gate failed: make verify: exit status 2"), nil)
 	lines := strings.Split(strings.TrimSuffix(first.String(), "\n"), "\n")
 	if len(lines) != 3 {
 		t.Fatalf("failure markers = %q, want a framed outcome block", first.String())
@@ -82,7 +82,7 @@ func TestWriteFailureMarkersFramesStageAndBoundedReason(t *testing.T) {
 	}
 
 	var second bytes.Buffer
-	writeFailureMarkers(&second, StageHarness, "harness crashed")
+	writeFailureMarkers(&second, StageHarness, "harness crashed", nil)
 	secondNonce, _ := strings.CutPrefix(strings.Split(second.String(), "\n")[0], MarkerBeginPrefix)
 	if secondNonce == nonce {
 		t.Fatalf("two failure blocks reused nonce %q", nonce)

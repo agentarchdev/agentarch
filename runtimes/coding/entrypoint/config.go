@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -64,7 +65,11 @@ type Config struct {
 	OpenAIBaseURL string
 	OpenAIAPIKey  string
 	GitToken      string
-	Home          string
+	Home string
+	// ReportDir is the writable directory outside the checkout where the
+	// harness may leave text report files for the card (summary.md,
+	// checks.md, notes.md). It defaults to $HOME/agentarch-report.
+	ReportDir string
 
 	// WorkDir holds the clone. The pod mounts its emptyDir here.
 	WorkDir string
@@ -138,6 +143,7 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		OpenAIAPIKey:   strings.TrimSpace(get("OPENAI_API_KEY")),
 		GitToken:       strings.TrimSpace(get("GIT_TOKEN")),
 		Home:           strings.TrimSpace(get("HOME")),
+		ReportDir:      strings.TrimSpace(get("AGENTARCH_REPORT_DIR")),
 		WorkDir:        defaultWorkDir,
 		BaseBranch:     defaultBase,
 		GitHubAPI:      defaultGitHubAPI,
@@ -181,6 +187,9 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 	}
 	if cfg.Home == "" {
 		cfg.Home = "/home/agent"
+	}
+	if cfg.ReportDir == "" {
+		cfg.ReportDir = filepath.Join(cfg.Home, "agentarch-report")
 	}
 	cfg.RepoDir = cfg.WorkDir + "/repo"
 

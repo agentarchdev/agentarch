@@ -28,7 +28,7 @@ const maxOutcomeReasonRunes = 400
 func main() {
 	cfg, err := ConfigFromEnv(os.Getenv, os.Stdout)
 	if err != nil {
-		writeFailureMarkers(os.Stdout, StageConfig, boundOutcomeReason(err.Error()))
+		writeFailureMarkers(os.Stdout, StageConfig, boundOutcomeReason(err.Error()), nil)
 		fmt.Fprintf(os.Stderr, "coding harness: %v\n", err)
 		os.Exit(2)
 	}
@@ -38,7 +38,7 @@ func main() {
 	result, err := Run(ctx, cfg)
 	if err != nil {
 		stage, reason := outcomeForError(err)
-		writeFailureMarkers(os.Stdout, stage, reason)
+		writeFailureMarkers(os.Stdout, stage, reason, collectReportFiles(cfg.ReportDir))
 		fmt.Fprintf(os.Stderr, "coding harness: %v\n", err)
 		os.Exit(1)
 	}
@@ -70,11 +70,19 @@ func boundOutcomeReason(raw string) string {
 // writeFailureMarkers prints a fresh-nonce framed outcome marker for a failed
 // run. The nonce is generated after the child processes have exited, so
 // harness stdout in the same pod log cannot forge a failure stage or reason.
-func writeFailureMarkers(w io.Writer, stage, reason string) {
+func writeFailureMarkers(w io.Writer, stage, reason string, report *Report) {
 	nonce := markerNonce()
 	fmt.Fprintf(w, "%s%s\n", MarkerBeginPrefix, nonce)
 	fmt.Fprintf(w, "%s%s\n", OutcomePrefix, FormatFailureOutcome(stage, reason))
+	writeReportMarker(w, report)
 	fmt.Fprintf(w, "%s%s\n", MarkerEndPrefix, nonce)
+}
+
+// writeReportMarker prints the report as one base64-encoded JSON marker line.
+func writeReportMarker(w io.Writer, report *Report) {
+	if encoded := encodeReportMarker(report); encoded != "" {
+		fmt.Fprintf(w, "%s%s\n", ReportPrefix, encoded)
+	}
 }
 
 // FormatFailureOutcome is the one-line outcome body shared with tests.
@@ -109,6 +117,7 @@ func writeResultMarkers(w io.Writer, result Result) {
 	if len(result.Lessons) > 0 {
 		fmt.Fprintf(w, "%s%s\n", LessonsPrefix, strings.Join(result.Lessons, ","))
 	}
+	writeReportMarker(w, result.Report)
 	fmt.Fprintf(w, "%s%s\n", MarkerEndPrefix, nonce)
 }
 
@@ -133,4 +142,5 @@ const (
 	HeadCommitPrefix  = "agentarch-run: head-commit "
 	LessonsPrefix     = "agentarch-run: lessons "
 	StoppedPrefix     = "agentarch-run: stopped "
+	ReportPrefix      = "agentarch-run: report "
 )

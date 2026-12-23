@@ -327,6 +327,40 @@ func TestOneEventStartsOneRun(t *testing.T) {
 	}
 }
 
+func TestStartCommentAnnouncesAgentAndRepository(t *testing.T) {
+	creator := &fakeCreator{}
+	board := &fakeBoard{cardRepo: "repocompanion/site"}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board)}
+	if err := run(t, testInput(), []CardEvent{event("d1", "development")}, acts); err != nil {
+		t.Fatalf("CardWorkflow() unexpected error: %v", err)
+	}
+	if len(board.bodies) != 1 {
+		t.Fatalf("card comments = %d, want one start comment", len(board.bodies))
+	}
+	body := board.bodies[0]
+	for _, want := range []string{
+		"Agent `coder` will work on this card.",
+		"- Stage: `development`",
+		"- Repository: `repocompanion/site`",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("start comment = %q, want %q", body, want)
+		}
+	}
+}
+
+func TestCardRepositoryIsPassedToRunCreate(t *testing.T) {
+	creator := &fakeCreator{}
+	board := &fakeBoard{cardRepo: "repocompanion/site"}
+	acts := &Activities{Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board)}
+	if err := run(t, testInput(), []CardEvent{event("d1", "development")}, acts); err != nil {
+		t.Fatalf("CardWorkflow() unexpected error: %v", err)
+	}
+	if creator.count() != 1 || creator.requests[0].Repository != "repocompanion/site" {
+		t.Fatalf("create requests = %+v, want the card repository", creator.requests)
+	}
+}
+
 // The same delivery twice is one event: the workflow answers the duplicate
 // from its own bounded list before the record is even asked.
 func TestDuplicateDeliveryIsOneRun(t *testing.T) {

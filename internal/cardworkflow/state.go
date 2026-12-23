@@ -250,6 +250,9 @@ type CardState struct {
 	// PRFeedbackPatch gates the pull-request feedback auto-fix path and is
 	// carried across handoffs like the other behavior bits.
 	PRFeedbackPatch int `json:"pr_feedback_patch,omitempty"`
+	// StartCommentPatch gates the card comment posted when a stage starts a
+	// run; old card histories keep replaying without the extra comment.
+	StartCommentPatch int `json:"start_comment_patch,omitempty"`
 	// PRFixCount is the card's durable count of started automatic PR follow-up
 	// runs. It is independent of the human rework attempt cap and caps at
 	// MaxPRFixes.

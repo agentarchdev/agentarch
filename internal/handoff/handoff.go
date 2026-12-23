@@ -22,6 +22,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board/githubapp"
 	"github.com/agentarchdev/agentarch/internal/boardconfig"
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
+	"github.com/agentarchdev/agentarch/internal/credscan"
 	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lesson"
 )
@@ -362,7 +363,7 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	if err := s.verifyClaim(ctx, req); err != nil {
 		return outcome, err
 	}
-	if err := adapter.Comment(ctx, req.Ref, Body(req), req.RunID); err != nil {
+	if err := adapter.Comment(ctx, req.Ref, bodyWithMarker(Body(req), req.RunID), handoffMarker(req.RunID)); err != nil {
 		return outcome, classify(fmt.Errorf("comment on card %s: %w", req.Ref.Item, err))
 	}
 	outcome.Commented = true
@@ -563,6 +564,17 @@ func (s *Service) readArtifact(ctx context.Context, runID string) Artifact {
 	return buildArtifact(headLog, tail.Text, tail.Truncated, s.GrafanaURL)
 }
 
+// handoffMarker is the hidden marker that makes a terminal comment
+// idempotent. It is distinct from the run id alone, because a start comment
+// also names the run id; matching that would suppress the terminal comment.
+func handoffMarker(runID string) string {
+	return "agentarch-handoff:" + runID
+}
+
+func bodyWithMarker(body, runID string) string {
+	return body + "\n\n<!-- " + handoffMarker(runID) + " -->"
+}
+
 // Body is the comment text. It names the run id because that id is also the
 // dedupe marker, and it names the cost because a person watching a board cares
 // what the work spent. The run's answer follows in a collapsed block; when it
@@ -601,6 +613,11 @@ func Body(req Request) string {
 			reason = "no reason was reported"
 		}
 		fmt.Fprintf(&b, "- Outcome: **failed** at stage `%s`: %s\n", stage, reason)
+	} else if req.Status != "succeeded" {
+		if reason := strings.TrimSpace(req.Artifact.FailureReason); reason != "" {
+			reason = strings.Join(strings.Fields(strings.ReplaceAll(reason, "`", "'")), " ")
+			fmt.Fprintf(&b, "- Reason: %s\n", reason)
+		}
 	}
 	if req.Verification != nil {
 		result := req.Verification.Result
@@ -632,6 +649,9 @@ func Body(req Request) string {
 	if line := lessonsLine(req); line != "" {
 		fmt.Fprintf(&b, "- Lessons: %s\n", line)
 	}
+	if report := req.Artifact.Report; report != nil {
+		writeReport(&b, report)
+	}
 	if req.Artifact.Answer != "" {
 		b.WriteString("\n")
 		b.WriteString(artifactBlock(req.Artifact))
@@ -649,6 +669,41 @@ func Body(req Request) string {
 		fmt.Fprintf(&b, "- Trace: <%s>\n", req.Artifact.TraceURL)
 	}
 	return b.String()
+}
+
+// writeReport renders the bounded text-only agent report on the card. HTML
+// angle brackets are escaped so untrusted report text cannot become markup.
+func writeReport(b *strings.Builder, report *Report) {
+	summary := sanitizeReportMarkdown(report.Summary)
+	if summary != "" {
+		b.WriteString("\n### Agent report\n\n")
+		b.WriteString(summary)
+		b.WriteString("\n")
+	}
+	writeReportDetail(b, "Checks", report.Checks)
+	writeReportDetail(b, "Changes", report.Changes)
+	writeReportDetail(b, "Commits", report.Commits)
+	writeReportDetail(b, "Agent notes", report.Notes)
+}
+
+func writeReportDetail(b *strings.Builder, title, value string) {
+	text := sanitizeReportMarkdown(value)
+	if text == "" {
+		return
+	}
+	fence := fenceFor(text)
+	fmt.Fprintf(b, "\n<details>\n<summary>%s</summary>\n\n%stext\n%s\n%s\n\n</details>\n",
+		title, fence, text, fence)
+}
+
+func sanitizeReportMarkdown(raw string) string {
+	text := strings.TrimSpace(credscan.Redact(strings.ReplaceAll(raw, "\r\n", "\n")))
+	if text == "" {
+		return ""
+	}
+	text = strings.ReplaceAll(text, "<", "&lt;")
+	text = strings.ReplaceAll(text, ">", "&gt;")
+	return text
 }
 
 // lessonsLine formats the cited lessons for the one-line comment trace. Each

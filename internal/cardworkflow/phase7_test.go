@@ -120,11 +120,12 @@ func TestVerifyStageRefusesMissingHeadCommitWithoutStarting(t *testing.T) {
 		t.Fatalf("state runs = %+v, want no verify run", state.Runs)
 	}
 	posted := card.posted()
-	if len(posted) != 1 || !strings.Contains(posted[0], "no head commit to verify") {
-		t.Fatalf("comments = %v, want the head-commit refusal", posted)
+	if len(posted) != 2 || !strings.Contains(posted[0], "will work on this card") ||
+		!strings.Contains(posted[1], "no head commit to verify") {
+		t.Fatalf("comments = %v, want the start notice and head-commit refusal", posted)
 	}
-	if !strings.Contains(posted[0], "verify-refused:verify:1") {
-		t.Fatalf("refusal = %q, want its fenced marker", posted[0])
+	if !strings.Contains(posted[1], "verify-refused:verify:1") {
+		t.Fatalf("refusal = %q, want its fenced marker", posted[1])
 	}
 }
 
@@ -150,8 +151,9 @@ func TestVerifyStageRefusesWithoutPullRequest(t *testing.T) {
 		t.Fatalf("started %d runs, want only development", creator.count())
 	}
 	posted := card.posted()
-	if len(posted) != 1 || !strings.Contains(posted[0], "no linked pull request") {
-		t.Fatalf("comments = %v, want the pull-request refusal", posted)
+	if len(posted) != 2 || !strings.Contains(posted[0], "will work on this card") ||
+		!strings.Contains(posted[1], "no linked pull request") {
+		t.Fatalf("comments = %v, want the start notice and pull-request refusal", posted)
 	}
 }
 

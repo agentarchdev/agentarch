@@ -90,3 +90,45 @@ func TestBodyNamesFailureOutcomeStageAndReason(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildArtifactReadsWrapperStderrFailureReason(t *testing.T) {
+	log := "some harness output\ncoding harness: gate failed: make verify: exit status 2\n"
+	artifact := BuildArtifact(log, "")
+	if artifact.FailureReason != "gate failed: make verify: exit status 2" {
+		t.Fatalf("FailureReason = %q, want the wrapper stderr reason", artifact.FailureReason)
+	}
+}
+
+func TestBodyNamesFailedRunReasonWithoutOutcomeMarker(t *testing.T) {
+	body := Body(Request{
+		RunID:       "run-1",
+		WorkspaceID: "ws-1",
+		Status:      "failed",
+		Coding:      true,
+		Artifact: Artifact{
+			Absent:        "the run produced no pull request",
+			FailureReason: "gate failed: make verify: exit status 2",
+		},
+	})
+	if !strings.Contains(body, "- Reason: gate failed: make verify: exit status 2") {
+		t.Fatalf("Body() = %q, want the failed run reason", body)
+	}
+}
+
+func TestBodyDoesNotRepeatOutcomeReason(t *testing.T) {
+	body := Body(Request{
+		RunID:       "run-1",
+		WorkspaceID: "ws-1",
+		Status:      "failed",
+		Coding:      true,
+		Outcome: &RunOutcome{
+			Result: "failed",
+			Stage:  "gate",
+			Reason: "gate failed: make verify: exit status 2",
+		},
+		Artifact: Artifact{FailureReason: "gate failed: make verify: exit status 2"},
+	})
+	if strings.Contains(body, "- Reason:") {
+		t.Fatalf("Body() repeated the outcome as a Reason line: %q", body)
+	}
+}

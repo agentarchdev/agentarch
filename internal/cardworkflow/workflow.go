@@ -2,6 +2,7 @@ package cardworkflow
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"go.temporal.io/sdk/temporal"
@@ -42,6 +43,9 @@ const (
 	patchIntakeCommand = "slice-5-intake-command:"
 	// patchPRFeedback gates the non-column pull-request feedback event.
 	patchPRFeedback = "slice-6-pr-feedback:"
+	// patchStartComment gates the card notice posted when a stage starts a
+	// run, so older card histories replay without that extra activity.
+	patchStartComment = "slice-start-comment"
 )
 
 // The gate is gated like the others, and the reason is a recorded history: the
@@ -73,6 +77,7 @@ type cardPatches struct {
 	rework          bool
 	claim           bool
 	prFeedback      bool
+	startComment    bool
 }
 
 // askVersion takes one version answer and records it as a bit in the state.
@@ -92,6 +97,7 @@ func storedPatches(state *CardState) cardPatches {
 		rework:          state.ReworkPatch == 1,
 		claim:           state.ClaimPatch == 1,
 		prFeedback:      state.PRFeedbackPatch == 1,
+		startComment:    state.StartCommentPatch == 1,
 	}
 }
 
@@ -182,6 +188,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		state.ReworkPatch = askVersion(ctx, patchRework)
 		state.ClaimPatch = askVersion(ctx, patchClaim)
 		state.PRFeedbackPatch = askVersion(ctx, patchPRFeedback)
+		state.StartCommentPatch = askVersion(ctx, patchStartComment)
 	}
 	patches := storedPatches(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {
@@ -649,5 +656,28 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		return err
 	}
 	state.Runs[stageScope(column, attempt)] = started.RunID
+	if patches.startComment && started.State == StartCreated && strings.TrimSpace(started.RunID) != "" {
+		body := renderStartComment(agent, column, attempt, started.RunID, started.Repository)
+		if err := commentCard(ctx, state, in.Card,
+			"start:"+stageScope(column, attempt), body); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// renderStartComment tells the card that an agent picked up the work and which
+// run and repository it is using. The terminal outcome posts follow on the same
+// card thread.
+func renderStartComment(agent, column string, attempt int, runID, repository string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Agent `%s` will work on this card.\n\n", agent)
+	fmt.Fprintf(&b, "- Run: `%s`\n", runID)
+	fmt.Fprintf(&b, "- Stage: `%s`\n", column)
+	fmt.Fprintf(&b, "- Attempt: %d\n", attempt)
+	if repository = strings.TrimSpace(repository); repository != "" {
+		fmt.Fprintf(&b, "- Repository: `%s`\n", repository)
+	}
+	b.WriteString("\nOutcome will be posted here when the run finishes.")
+	return b.String()
 }

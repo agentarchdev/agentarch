@@ -129,6 +129,25 @@ within its repositories, bounded by cluster capacity rather than a workspace
 queue. Each run clones its resolved repository, mints its own repository-scoped
 GitHub App token, and opens its own branch and pull request.
 
+## Run report spool
+
+The coding wrapper gives the harness a writable report directory outside the
+checkout, `$HOME/agentarch-report` (`AGENTARCH_REPORT_DIR`). The harness may
+leave three optional Markdown files there:
+
+- `summary.md` — a concise human summary of the change,
+- `checks.md` — check/test highlights,
+- `notes.md` — anything else the person reviewing the card should know.
+
+The wrapper bounds each file, never commits it, and emits a framed report marker
+with the pushed diffstat and commit subjects. The control plane redacts
+credential-shaped text, bounds every field, escapes HTML, and renders the
+text-only report on the card as `Agent report` plus collapsed `Checks`,
+`Changes`, `Commits`, and `Agent notes` sections. A failed run also posts its
+bounded failure reason. Older wrapper images that predate the report marker
+still get a bounded checks summary extracted from the pod log. Binary
+artifacts, images, and video are intentionally out of scope.
+
 ## Image access
 
 The run pod pulls `ghcr.io/agentarchdev/agentarch/coding-harness` by digest with

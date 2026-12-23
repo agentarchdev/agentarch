@@ -2,6 +2,7 @@ package handoff
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -9,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/agentarchdev/agentarch/internal/credscan"
 )
 
 const (
@@ -57,8 +60,15 @@ const (
 	// maxOutcomeReasonRunes bounds a failure reason parsed from the marker.
 	maxOutcomeReasonRunes = 400
 	maxOutcomeStageLength = 64
-	outcomeSucceeded      = "succeeded"
-	outcomeFailed         = "failed"
+	// reportPrefix carries the bounded structured report a wrapper collected
+	// from the run's report directory. The body is base64-encoded JSON so one
+	// marker line stays safe in a pod log.
+	reportPrefix        = "agentarch-run: report "
+	maxReportMarkerSize = 64 << 10
+	maxReportFieldRunes = 4000
+	maxReportCheckLines = 20
+	outcomeSucceeded    = "succeeded"
+	outcomeFailed       = "failed"
 	// Verification markers from the read-only verify runner.
 	verificationPassPrefix     = "agentarch-run: verification-pass"
 	verificationFailPrefix     = "agentarch-run: verification-fail"
@@ -117,6 +127,23 @@ type Artifact struct {
 	// Outcome is the wrapper's structured success/failure outcome. Nil for
 	// shell runs and older wrapper images that predate outcome markers.
 	Outcome *RunOutcome
+	// FailureReason is the bounded reason a failed run reported, from the
+	// structured outcome marker or the wrapper's final stderr line.
+	FailureReason string
+	// Report is the optional structured text report the agent left in its
+	// report directory (summary, checks, notes, changes, commits).
+	Report *Report
+}
+
+// Report is the bounded text-only result of one run. It is the agent-facing
+// report spool rendered on the card; binary artifacts and images are out of
+// scope for this text-first slice.
+type Report struct {
+	Summary string `json:"summary,omitempty"`
+	Checks  string `json:"checks,omitempty"`
+	Notes   string `json:"notes,omitempty"`
+	Changes string `json:"changes,omitempty"`
+	Commits string `json:"commits,omitempty"`
 }
 
 // Verification is the structured result a verify run emitted.
@@ -193,6 +220,21 @@ func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Art
 	artifact.BaseCommit = lastMarker(markerLog, baseCommitPrefix)
 	artifact.Verification = verificationFromLog(markerLog)
 	artifact.Outcome = outcomeFromLog(markerLog)
+	artifact.Report = reportFromLog(markerLog)
+	if checks := checksFromLog(tail); checks != "" {
+		if artifact.Report == nil {
+			artifact.Report = &Report{}
+		}
+		if strings.TrimSpace(artifact.Report.Checks) == "" {
+			artifact.Report.Checks = checks
+		}
+	}
+	if artifact.Outcome != nil && artifact.Outcome.Result == outcomeFailed {
+		artifact.FailureReason = artifact.Outcome.Reason
+	} else if artifact.FailureReason = failureReasonFromLog(tail); artifact.FailureReason != "" {
+		// Older wrapper images print their failure to stderr without the
+		// structured outcome marker; the comment still shows the reason.
+	}
 	if strings.TrimSpace(tail) == "" {
 		artifact.Absent = "the run pod's log is empty"
 		return artifact
@@ -329,6 +371,114 @@ func outcomeFromLog(log string) *RunOutcome {
 		reason = string(runes[:maxOutcomeReasonRunes-3]) + "..."
 	}
 	return &RunOutcome{Result: outcomeFailed, Stage: stage, Reason: reason}
+}
+
+// reportFromLog parses the last framed report marker. Malformed, oversized or
+// empty reports are ignored; valid fields are bounded and credential-redacted
+// before they can reach a card comment.
+func reportFromLog(log string) *Report {
+	value := lastMarker(log, reportPrefix)
+	if value == "" || len(value) > maxReportMarkerSize {
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(value)
+	if err != nil || len(raw) > maxReportMarkerSize {
+		return nil
+	}
+	var report Report
+	if err := json.Unmarshal(raw, &report); err != nil {
+		return nil
+	}
+	report.Summary = boundReportText(report.Summary)
+	report.Checks = boundReportText(report.Checks)
+	report.Notes = boundReportText(report.Notes)
+	report.Changes = boundReportText(report.Changes)
+	report.Commits = boundReportText(report.Commits)
+	if report == (Report{}) {
+		return nil
+	}
+	return &report
+}
+
+// boundReportText redacts credentials and bounds one report field for the
+// card comment.
+func boundReportText(raw string) string {
+	text := strings.TrimSpace(credscan.Redact(strings.ReplaceAll(raw, "\r\n", "\n")))
+	if text == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(text) <= maxReportFieldRunes {
+		return text
+	}
+	runes := []rune(text)
+	return string(runes[:maxReportFieldRunes-3]) + "..."
+}
+
+var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+var checksLinePattern = regexp.MustCompile(`^(AUDIT|PASS\b|FAIL\b|ok\s|\?\s|--- (FAIL|PASS|SKIP)|go (test|vet|build|fmt)|make\s|npm\s|yarn\s|pnpm\s|cargo\s|pytest\b|dotnet\s|mvn\s|gradle\s|bundle\s|python3? -m (unittest|pytest)|rake\s|mix\s)`)
+
+// checksFromLog extracts a bounded summary of test/build lines from logs
+// written by older wrapper images that predate the report marker.
+func checksFromLog(log string) string {
+	lines := make([]string, 0, maxReportCheckLines)
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(log, "\n") {
+		line := strings.TrimSpace(ansiEscape.ReplaceAllString(raw, ""))
+		if line == "" || strings.HasPrefix(line, "agentarch-run:") || strings.HasPrefix(line, "coding harness:") {
+			continue
+		}
+		if !checksLinePattern.MatchString(line) {
+			continue
+		}
+		if len([]rune(line)) > 240 {
+			line = string([]rune(line)[:240]) + "..."
+		}
+		if seen[line] {
+			continue
+		}
+		seen[line] = true
+		lines = append(lines, line)
+		if len(lines) == maxReportCheckLines {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return boundReportText(strings.Join(lines, "\n"))
+}
+
+// failureReasonFromLog reads the wrapper's last stderr line when an older
+// image fails before emitting the structured outcome marker. The wrapper
+// prints this line after the harness exits, so the last match is its own.
+func failureReasonFromLog(log string) string {
+	const prefix = "coding harness: "
+	reason := ""
+	for _, line := range strings.Split(log, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), prefix)
+		if !ok {
+			continue
+		}
+		if trimmed := strings.TrimSpace(rest); trimmed != "" {
+			reason = trimmed
+		}
+	}
+	return boundOutcomeReason(reason)
+}
+
+// boundOutcomeReason collapses whitespace and bounds a failure reason for a
+// card comment, matching the marker parser's limit.
+func boundOutcomeReason(raw string) string {
+	reason := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if reason == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(reason) <= maxOutcomeReasonRunes {
+		return reason
+	}
+	runes := []rune(reason)
+	return string(runes[:maxOutcomeReasonRunes-3]) + "..."
 }
 
 // validOutcomeStage accepts a short lowercase stage token.

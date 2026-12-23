@@ -21,7 +21,14 @@ board says it is. The workspace's mapping comes from `factory.yaml` `board:` and
 is pinned into the run at create; the credential comes from the Secret
 `agentarch-board-<workspace_id>`, read at handoff time. The ConfigMap of the
 same name is a one-release fallback for a run created before the mapping was
-pinned; a current run does not read it.
+pinned; a current run does not read it. When a card stage starts a run, the
+card posts one start comment naming the agent, run id, stage, attempt, and
+repository; a failed terminal run's outcome comment carries the bounded failure
+reason from the wrapper's structured outcome or its final stderr line. The
+terminal comment also renders the bounded text-only report from the run's report
+spool (`Agent report`, `Checks`, `Changes`, `Commits`, `Agent notes`), redacted
+and HTML-escaped, with checks extracted from the pod log when an older wrapper
+emits no report marker.
 
 ### Outbound handoff
 

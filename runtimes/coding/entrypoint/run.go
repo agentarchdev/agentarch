@@ -29,6 +29,9 @@ type Result struct {
 	// Stopped is a no-change stop a follow-up reports instead of opening a new
 	// pull request. Empty for a run that pushed.
 	Stopped string
+	// Report is the bounded text report collected from the report directory
+	// and the pushed diff.
+	Report *Report
 }
 
 // gitCredentialPatterns are the shapes a secret would take in a diff. A hit
@@ -113,6 +116,11 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if err != nil {
 		return Result{}, atStage(StageSetup, err)
 	}
+	if strings.TrimSpace(cfg.ReportDir) != "" {
+		if err := os.MkdirAll(cfg.ReportDir, 0o755); err != nil {
+			return Result{}, atStage(StageSetup, fmt.Errorf("create report directory %s: %w", cfg.ReportDir, err))
+		}
+	}
 	taskPath, err := writeTaskFile(cfg)
 	if err != nil {
 		return Result{}, atStage(StageSetup, err)
@@ -152,6 +160,7 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 				HeadCommit: baseCommit,
 				Lessons:    lessonIDs(cfg.Lessons),
 				Stopped:    "no_change",
+				Report:     collectReport(ctx, cfg, baseCommit),
 			}, nil
 		}
 		return Result{}, atStage(StageHarness, errors.New("the run produced no changes; no pull request was opened"))
@@ -180,6 +189,7 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		BaseCommit:     baseCommit,
 		HeadCommit:     headCommit,
 		Lessons:        lessonIDs(cfg.Lessons),
+		Report:         collectReport(ctx, cfg, baseCommit),
 	}, nil
 }
 
@@ -316,6 +326,10 @@ func writeTaskFile(cfg Config) (string, error) {
 	}
 	b.WriteString("- Run the gate and acceptance commands locally when you can; the wrapper reports a failure rather than accepting a claim.\n")
 	b.WriteString("- Commit with a short imperative subject. The wrapper commits anything you leave uncommitted.\n")
+	if strings.TrimSpace(cfg.ReportDir) != "" {
+		fmt.Fprintf(&b, "- Optional card report: write a concise Markdown summary to `%s/summary.md`, check/test highlights to `%s/checks.md`, and notes to `%s/notes.md`. These files are outside the checkout and are not committed; keep each under 4,000 characters and include no secrets.\n",
+			cfg.ReportDir, cfg.ReportDir, cfg.ReportDir)
+	}
 	b.WriteString("- Do not commit anything under `ledger/`, `.agents/`, or `.factory/`.\n")
 	if cfg.FollowUp() {
 		b.WriteString("- This is a follow-up on the existing pull request branch. Commit on top of its head; never rewrite history.\n")
@@ -557,6 +571,9 @@ func harnessEnv(cfg Config, configPath string) []string {
 		"OPENCODE_MODEL="+cfg.Model,
 		"AGENTARCH_MODEL="+cfg.Model,
 	)
+	if strings.TrimSpace(cfg.ReportDir) != "" {
+		env = append(env, "AGENTARCH_REPORT_DIR="+cfg.ReportDir)
+	}
 	return env
 }
 

@@ -317,8 +317,11 @@ func TestHandoffMovesThenComments(t *testing.T) {
 	if len(b.comments) != 1 {
 		t.Fatalf("comments = %d, want 1", len(b.comments))
 	}
-	if b.markers[0] != "run-1" {
-		t.Fatalf("marker = %q, want the run id", b.markers[0])
+	if b.markers[0] != "agentarch-handoff:run-1" {
+		t.Fatalf("marker = %q, want the handoff marker", b.markers[0])
+	}
+	if !strings.Contains(b.comments[0], "<!-- agentarch-handoff:run-1 -->") {
+		t.Fatalf("comment = %q, want the hidden handoff marker", b.comments[0])
 	}
 	if !strings.Contains(b.comments[0], "run-1") || !strings.Contains(b.comments[0], "1.5000") {
 		t.Fatalf("comment = %q, want the run id and the budget", b.comments[0])
