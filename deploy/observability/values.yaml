@@ -18,6 +18,10 @@ controlPlane:
   enabled: false
   host: ""
   port: 9090
+  # Scrape the platform release's own control-plane Service in the platform
+  # namespace instead of a host endpoint.
+  inCluster:
+    enabled: false
 
 # ServiceMonitors for the platform components that already expose metrics.
 # Each can be turned off when its component is not installed.
@@ -149,6 +153,9 @@ kube-prometheus-stack:
             memory: 32Mi
 
   kube-state-metrics:
+    # Expose the run pod labels the running-tasks dashboard joins by pod.
+    metricLabelsAllowlist:
+      - pods=[agentarch.run/id,agentarch.workspace,agentarch.project,app.kubernetes.io/name]
     resources:
       requests:
         cpu: 20m
@@ -167,7 +174,7 @@ kube-prometheus-stack:
         memory: 128Mi
 
   grafana:
-    # The six dashboards in dashboards/ are the ones this profile ships.
+    # The dashboards in dashboards/ are the ones this profile ships.
     defaultDashboardsEnabled: false
     # The chart's helm-test pod has no place in a local stack.
     testFramework:

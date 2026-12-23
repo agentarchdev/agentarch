@@ -467,10 +467,12 @@ kubectl -n observability get secret agentarch-grafana-admin \
   -o jsonpath='{.data.admin-password}' | base64 -d
 ```
 
-Grafana opens on <http://localhost:13001> with six dashboards: runs and
-outcomes, platform health, model spend, board handoff, pod resources and
-capacity, and generations. The generations dashboard reads a run's prompt,
-completion, model, and tokens from its Tempo spans. The control plane publishes
+Grafana opens on <http://localhost:13001> with seven dashboards: running tasks
+and agents, runs and outcomes, platform health, model spend, board handoff, pod
+resources and capacity, and generations. The generations dashboard reads a
+run's prompt, completion, model, and tokens from its Tempo spans. On an
+in-cluster k3s control plane use `make observability-k3s` instead of
+`make observability`. The control plane publishes
 metrics only when `METRICS_ADDR` is set, so run the acceptance (or a manual
 process) with `METRICS_ADDR=:9090` to feed them:
 

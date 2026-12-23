@@ -1,3 +1,24 @@
+{{- if .Values.controlPlane.inCluster.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: control-plane-in-cluster
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: agentarch-observability
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Values.targets.platformNamespace | quote }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: control-plane
+      app.kubernetes.io/instance: {{ .Values.targets.releaseLabel | quote }}
+      app.kubernetes.io/component: api
+  endpoints:
+    - port: metrics
+      interval: 15s
+{{- end }}
 {{- if .Values.controlPlane.enabled }}
 # The control plane runs on the host in the local profile, so Prometheus
 # reaches it through a Service without a selector and an Endpoints object that

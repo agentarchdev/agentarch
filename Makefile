@@ -312,6 +312,7 @@ verify: lint test openapi runtime-builder-test factory-validate recipe-validate 
 # ==============================================================================
 OBSERVABILITY_NAMESPACE ?= observability
 OBSERVABILITY_RELEASE ?= agentarch-observability
+OBSERVABILITY_VALUES ?= deploy/observability/values-local.yaml
 
 # Resolve the observability dependencies from deploy/observability/Chart.lock.
 # Like helm-deps, this registers the HTTPS repositories only when a build is
@@ -360,8 +361,13 @@ observability-log-check:
 observability: observability-deps
 	bash scripts/observability/bootstrap-grafana-secret.sh $(OBSERVABILITY_NAMESPACE)
 	helm upgrade --install $(OBSERVABILITY_RELEASE) deploy/observability \
-		-f deploy/observability/values-local.yaml \
+		-f $(OBSERVABILITY_VALUES) \
 		-n $(OBSERVABILITY_NAMESPACE) --create-namespace --timeout 15m
+
+# In-cluster k3s profile: scrape the platform's own control-plane Service and
+# read containerd CRI pod logs.
+observability-k3s: OBSERVABILITY_VALUES=deploy/observability/values-k3s.yaml
+observability-k3s: observability
 
 # Tear the release down and remove what Helm leaves behind: the namespace, its
 # Grafana admin Secret, and Prometheus's volume. The CRDs the kube-prometheus-stack

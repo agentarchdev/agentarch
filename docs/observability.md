@@ -27,9 +27,18 @@ Prerequisites: the dev cluster from [dev-environment.md](dev-environment.md),
 make observability
 ```
 
-The target creates the Grafana admin Secret (only when it is missing), then runs
-`helm upgrade --install` with `deploy/observability/values-local.yaml`. That
-values file enables the host control-plane target; the base values leave it off.
+For a control plane already running in the cluster on k3s with containerd, use
+the in-cluster profile instead:
+
+```sh
+make observability-k3s
+```
+
+Both targets create the Grafana admin Secret (only when it is missing), then
+run `helm upgrade --install`. `values-local.yaml` enables the host
+control-plane target for Colima; `values-k3s.yaml` scrapes the platform's
+in-cluster control-plane Service and reads CRI pod logs. The base values leave
+the control-plane target off.
 
 `make observability` resolves the chart dependencies itself. To do that step
 alone, or to validate without a cluster:
@@ -111,11 +120,10 @@ it is the address pods use to reach the host; override it in
 `values-local.yaml` (`controlPlane.host`) or pass `--set
 controlPlane.host=<address>`.
 
-For an in-cluster control plane there is nothing to scrape at the host gateway,
-so set `controlPlane.enabled: false`; the chart renders no ServiceMonitor of its
-own for the platform's `agentarch-control-plane` Service, because that Service
-belongs to the `agentarch` release. Add a ServiceMonitor selecting it, or point
-`controlPlane.host` at the Service's cluster address.
+For an in-cluster control plane, set `controlPlane.enabled: false` and
+`controlPlane.inCluster.enabled: true`; the chart renders a ServiceMonitor that
+selects the platform's own `agentarch-control-plane` Service in
+`targets.platformNamespace`. `values-k3s.yaml` sets this profile.
 
 The `Endpoints` object is deprecated in Kubernetes 1.33+; the chart still uses
 it because the ServiceMonitor needs an address to scrape and `EndpointSlice`
@@ -196,12 +204,13 @@ Temporal UI is the place to look for those.
 
 ## Dashboards
 
-The six dashboards are plain JSON in `deploy/observability/dashboards/` and
+The seven dashboards are plain JSON in `deploy/observability/dashboards/` and
 are rendered into labelled ConfigMaps by `templates/dashboards.yaml`. Grafana's
 dashboard sidecar loads them; there is nothing to import by hand.
 
 | UID | Title | Answers |
 | --- | --- | --- |
+| `agentarch-running` | Running tasks and agents | running and pending agent pods, in-flight runs, active workspaces, Temporal task completions |
 | `agentarch-runs` | Runs and outcomes | create outcomes, terminal statuses, wall-clock duration, startup results |
 | `agentarch-platform` | Platform health | scrape health, API latency by route, Temporal service latencies, key revokes, Temporal query results, gateway reconciliations |
 | `agentarch-spend` | Model spend | spend per classified run, budget classification, and where the per-request detail lives |
@@ -414,7 +423,7 @@ make observability-log-check  # needs the release: writes a fixture key to a pod
 ```
 
 `make observability-verify` runs `helm lint` with and without the local values,
-renders the chart, parses all six dashboards, asserts the rendered Alloy
+renders the chart, parses all seven dashboards, asserts the rendered Alloy
 ClusterRole has neither a `secrets` nor a `pods/log` rule, and runs the
 redaction fixtures against the rendered expression.
 

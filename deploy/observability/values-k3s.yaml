@@ -1,0 +1,19 @@
+# In-cluster k3s overrides: the control plane runs as a Deployment in the
+# platform namespace and the node's container runtime is containerd, so pod
+# logs use the CRI framing and the Docker log directory is not mounted.
+
+targets:
+  platformNamespace: control-plane
+
+controlPlane:
+  enabled: false
+  inCluster:
+    enabled: true
+
+logs:
+  format: cri
+
+alloy:
+  alloy:
+    mounts:
+      dockercontainers: false
