@@ -85,6 +85,10 @@ data:
 
   BOARD_PROVIDER: {{ $board.provider | default "" | quote }}
   BOARD_API_URL: {{ $board.apiURL | default "https://api.github.com" | quote }}
+  {{- $outboxEnabled := true }}
+  {{- if hasKey $board "outboxEnabled" }}{{ $outboxEnabled = $board.outboxEnabled }}{{ end }}
+  BOARD_OUTBOX_ENABLED: {{ $outboxEnabled | quote }}
+  BOARD_OUTBOX_RATE_PER_SECOND: {{ $board.outboxRatePerSecond | default 2 | quote }}
   GITHUB_BOARD_LOGINS: {{ $cp.githubBoardLogins | default "" | quote }}
   GRAFANA_URL: {{ $cp.grafanaURL | default "" | quote }}
 

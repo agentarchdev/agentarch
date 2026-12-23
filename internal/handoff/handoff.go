@@ -303,7 +303,7 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 		return Outcome{}, fmt.Errorf("credential for workspace %q: %w", req.WorkspaceID, err)
 	}
 
-	adapter := s.NewBoard(boardconfig.Workspace{Credentials: creds}, token)
+	adapter := s.NewBoard(boardconfig.Workspace{Name: req.WorkspaceID, Credentials: creds}, token)
 	item, err := adapter.Read(ctx, req.Ref)
 	if err != nil {
 		// A card the token cannot see is a scoping fact, not a transient

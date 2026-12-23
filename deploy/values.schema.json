@@ -579,7 +579,9 @@
           "type": "object",
           "properties": {
             "provider": { "type": "string" },
-            "apiURL": { "type": "string" }
+            "apiURL": { "type": "string" },
+            "outboxEnabled": { "type": "boolean" },
+            "outboxRatePerSecond": { "type": "number", "exclusiveMinimum": 0, "maximum": 100 }
           }
         },
         "githubBoardLogins": { "type": "string" },

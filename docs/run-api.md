@@ -1245,6 +1245,8 @@ The control plane reads:
 | `RUNTIME_MODE` | `sandbox` | Runtime adapter. `kagent` is accepted by parsing but not implemented. |
 | `BOARD_PROVIDER` | empty | Board handoff provider. Empty lands no cards. `github` is the only accepted value; any other value fails startup. |
 | `BOARD_API_URL` | `https://api.github.com` | Board API base. The adapter appends `/graphql`, and the App token source appends its installation token path. A stub endpoint works the same way. |
+| `BOARD_OUTBOX_ENABLED` | `true` | Route board moves and comments through the Postgres outbox with coalescing, marker deduplication, per-workspace pacing, and backoff. `false` keeps writes inline. |
+| `BOARD_OUTBOX_RATE_PER_SECOND` | `2` | Per-workspace board write pacing the outbox worker applies, with a burst of 5. Must be above 0 and at most 100. |
 | `GRAFANA_URL` | empty | Grafana web UI base for the card comment's trace link. The link opens the provisioned Tempo datasource (uid `tempo`). Empty omits the link. Chart key `control-plane.grafanaURL` (subchart `grafanaURL`). |
 | `SANDBOX_NAMESPACE` | `control-plane` | Namespace for the run Sandbox and its Secret. |
 | `SANDBOX_TEMPLATE` | `agent-run` | SandboxTemplate blueprint for a run. |

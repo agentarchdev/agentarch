@@ -1066,3 +1066,28 @@ func TestRunGatewayURL(t *testing.T) {
 		})
 	}
 }
+
+func TestBoardOutboxSettings(t *testing.T) {
+	t.Setenv("BOARD_OUTBOX_ENABLED", "")
+	if enabled, err := BoardOutboxEnabled(); err != nil || !enabled {
+		t.Fatalf("default BoardOutboxEnabled() = %v, %v, want true", enabled, err)
+	}
+	t.Setenv("BOARD_OUTBOX_ENABLED", "false")
+	if enabled, err := BoardOutboxEnabled(); err != nil || enabled {
+		t.Fatalf("BoardOutboxEnabled(false) = %v, %v", enabled, err)
+	}
+	t.Setenv("BOARD_OUTBOX_ENABLED", "sometimes")
+	if _, err := BoardOutboxEnabled(); err == nil {
+		t.Fatal("BoardOutboxEnabled(sometimes) error = nil, want refusal")
+	}
+	t.Setenv("BOARD_OUTBOX_RATE_PER_SECOND", "")
+	if rate, err := BoardOutboxRatePerSecond(); err != nil || rate != 2 {
+		t.Fatalf("default BoardOutboxRatePerSecond() = %v, %v, want 2", rate, err)
+	}
+	for _, raw := range []string{"0", "-1", "1000", "fast"} {
+		t.Setenv("BOARD_OUTBOX_RATE_PER_SECOND", raw)
+		if _, err := BoardOutboxRatePerSecond(); err == nil {
+			t.Fatalf("BoardOutboxRatePerSecond(%q) error = nil, want refusal", raw)
+		}
+	}
+}

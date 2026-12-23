@@ -627,6 +627,7 @@ traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contr
 | `control-plane.runtimeBuilder.allowedPrincipals` | `[]` | Comma-joined `RUNTIME_BUILD_ALLOWED_PRINCIPALS` allow-list for the user build routes. Empty denies real principals; `*` is an explicit allow-all opt-in. |
 | `control-plane.runtimeBuilder.appSecret` | `agentarch-builder` | Kubernetes Secret name (in the release namespace) holding the builder App keys; never a values/ConfigMap credential. |
 | `control-plane.board.provider` / `apiURL` | `""` / `https://api.github.com` | Board provider settings (`BOARD_PROVIDER`, `BOARD_API_URL`). |
+| `control-plane.board.outboxEnabled` / `outboxRatePerSecond` | `true` / `2` | Durable board write outbox (`BOARD_OUTBOX_ENABLED`, `BOARD_OUTBOX_RATE_PER_SECOND`); false keeps writes inline. |
 | `control-plane.githubBoardLogins` | `""` | Comma-separated bot logins excluded from human review (`GITHUB_BOARD_LOGINS`). |
 | `control-plane.grafanaURL` | `""` | Optional dashboard link (`GRAFANA_URL`). |
 

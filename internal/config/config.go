@@ -469,6 +469,34 @@ func BoardProvider() (string, error) {
 	return raw, nil
 }
 
+// BoardOutboxEnabled returns BOARD_OUTBOX_ENABLED. The durable outbox is on
+// by default when a board is configured; false keeps writes inline.
+func BoardOutboxEnabled() (bool, error) {
+	raw := strings.TrimSpace(os.Getenv("BOARD_OUTBOX_ENABLED"))
+	if raw == "" {
+		return true, nil
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid BOARD_OUTBOX_ENABLED %q: must be true or false", raw)
+	}
+	return value, nil
+}
+
+// BoardOutboxRatePerSecond returns BOARD_OUTBOX_RATE_PER_SECOND, the per
+// workspace pacing the outbox worker applies to board writes. Zero uses 2.
+func BoardOutboxRatePerSecond() (float64, error) {
+	raw := strings.TrimSpace(os.Getenv("BOARD_OUTBOX_RATE_PER_SECOND"))
+	if raw == "" {
+		return 2, nil
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil || value <= 0 || value > 100 {
+		return 0, fmt.Errorf("invalid BOARD_OUTBOX_RATE_PER_SECOND %q: must be a number above 0 and at most 100", raw)
+	}
+	return value, nil
+}
+
 // BoardAPIURL returns BOARD_API_URL, the base of the tracker's API. The GitHub
 // adapter appends /graphql, and the App token source appends the installation
 // path, so one base serves both. Empty means api.github.com.

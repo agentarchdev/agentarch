@@ -126,6 +126,37 @@ tokens, comment visibility, concurrent writers, and rate limits. The outbound
 path has been proven against a live project with both a static token and an
 App installation credential.
 
+## Batched, paced board writes
+
+When `BOARD_PROVIDER=github`, the control plane routes board moves and comments
+through a Postgres-backed outbox (`board_outbox`, migration
+`0006_board_outbox.sql`) instead of calling GitHub inline from every activity:
+
+- A pending move for one card is coalesced into a single job whose payload is
+  the newest column, so a burst of stage updates costs one GraphQL read/write/
+  read sequence.
+- A comment is keyed by its marker (and card item), so a retried handoff or
+  repeated webhook reuses the same queued job instead of posting again. A
+  transient terminal failure is reopened by the next retry.
+- One worker per `WORKFLOW_WORKER` process claims due jobs with
+  `FOR UPDATE SKIP LOCKED`, applies a per-workspace token bucket (default 2
+  writes/second, burst 5), and retries transient failures with exponential
+  backoff (2s doubling to a 1-minute cap, up to 5 attempts). GitHub's 403/429
+  rate-limit responses are recognized separately from permission denials and
+  honor `Retry-After` / `X-RateLimit-Reset` up to 5 minutes.
+- The adapter still performs the same read-before-write and read-back
+  confirmation for every move and comment; the outbox only schedules the work
+  and preserves claim fencing in the workflow before enqueueing. A workflow
+  activity waits for the job result, including the board error classification
+  (`ErrAccessDenied`, `ErrColumnAbsent`, `ErrItemAbsent`, `ErrUnconfirmed`).
+
+`BOARD_OUTBOX_ENABLED=false` returns to inline writes. `BOARD_OUTBOX_RATE_PER_SECOND`
+sets the per-workspace pacing (default `2`, range above 0 through 100). The
+outbox worker starts only with `WORKFLOW_WORKER=true` and a configured board;
+API-only replicas still enqueue nothing because they run no activities. Reads
+(`Read`, `ReadCard`, `ResolveColumns`) remain direct so handoff and claim
+decisions never rely on a stale local cache.
+
 ## Creating a board view
 
 `factoryctl board-view` creates or updates one saved view on a GitHub Projects
@@ -193,7 +224,9 @@ it started unless told otherwise.
 
 - Concurrency. GitHub's update carries no precondition, so two writers on one
   item are not exercised and cannot be detected by this adapter.
-- Rate limits, secondary limits, or backoff. The run makes about ten calls.
+- Rate limits, secondary limits, or backoff from the live GitHub API. The
+  adapter maps 403/429 rate-limit responses and the outbox paces and backs off
+  writes, but the live smoke check does not trigger a real limit.
 - Webhooks, signature verification, or a card that starts a run. This tool
   exercises only the outbound handoff; the signed inbound board and
   pull-request webhooks are described above.

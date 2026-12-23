@@ -132,6 +132,10 @@ func GrantRuntime(ctx context.Context, db DB, role string) error {
 			// Runtime build records and the single-row base state are
 			// read/written by the control-plane worker and API.
 			`GRANT SELECT, INSERT, UPDATE, DELETE ON runtime_builds, runtime_build_idempotency, runtime_base_state TO ` + quotedRole,
+			// The durable board outbox is enqueued by activities and drained
+			// by the workflow worker.
+			`GRANT SELECT, INSERT, UPDATE ON board_outbox TO ` + quotedRole,
+			`GRANT USAGE ON SEQUENCE board_outbox_id_seq TO ` + quotedRole,
 		}
 		for _, stmt := range stmts {
 			if _, err := tx.Exec(ctx, stmt); err != nil {

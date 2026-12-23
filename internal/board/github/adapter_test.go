@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/agentarchdev/agentarch/internal/board"
 )
@@ -150,8 +151,9 @@ type capturedRequest struct {
 }
 
 type responseSpec struct {
-	status int
-	body   string
+	status  int
+	body    string
+	headers map[string]string
 }
 
 type fakeServer struct {
@@ -193,6 +195,9 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		spec.status = http.StatusOK
 	}
 	w.Header().Set("Content-Type", "application/json")
+	for name, value := range spec.headers {
+		w.Header().Set(name, value)
+	}
 	w.WriteHeader(spec.status)
 	_, _ = io.WriteString(w, spec.body)
 }
@@ -694,6 +699,49 @@ func TestForbiddenIsAccessDenied(t *testing.T) {
 			_, err := adapter.Read(context.Background(), testRef)
 			if !errors.Is(err, board.ErrAccessDenied) {
 				t.Fatalf("Read() error = %v, want board.ErrAccessDenied", err)
+			}
+		})
+	}
+}
+
+func TestRateLimitIsRetryableAndKeepsRetryAfter(t *testing.T) {
+	cases := []struct {
+		name    string
+		spec    responseSpec
+		readErr bool
+	}{
+		{
+			name: "429 retry-after",
+			spec: responseSpec{status: http.StatusTooManyRequests, body: `{"message":"slow down"}`,
+				headers: map[string]string{"Retry-After": "30"}},
+		},
+		{
+			name: "403 exhaustion",
+			spec: responseSpec{status: http.StatusForbidden, body: `{"message":"API rate limit exceeded"}`,
+				headers: map[string]string{"X-RateLimit-Remaining": "0"}},
+		},
+		{
+			name: "graphql rate limit message",
+			spec: responseSpec{status: http.StatusOK, body: `{"errors":[{"message":"API rate limit exceeded for installation"}]}`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, srv := newFakeServer(t, tc.spec)
+			adapter := New(Config{Endpoint: srv.URL}, srv.Client())
+			_, err := adapter.Read(context.Background(), testRef)
+			if err == nil {
+				t.Fatal("Read() error = nil, want a rate limit error")
+			}
+			if errors.Is(err, board.ErrAccessDenied) {
+				t.Fatalf("Read() error = %v, want rate limit, not access denied", err)
+			}
+			var limited *board.RateLimitError
+			if !errors.As(err, &limited) {
+				t.Fatalf("Read() error = %v, want *board.RateLimitError", err)
+			}
+			if tc.name == "429 retry-after" && limited.RetryAfter != 30*time.Second {
+				t.Fatalf("RetryAfter = %s, want 30s", limited.RetryAfter)
 			}
 		})
 	}

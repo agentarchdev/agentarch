@@ -570,6 +570,10 @@ control-plane:
   board:
     provider: ""
     apiURL: https://api.github.com
+    # Route board writes through the Postgres outbox (coalescing, pacing,
+    # marker deduplication). False keeps writes inline.
+    outboxEnabled: true
+    outboxRatePerSecond: 2
   githubBoardLogins: ""
   grafanaURL: ""
 

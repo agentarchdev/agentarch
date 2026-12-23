@@ -10,6 +10,7 @@ package board
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // ItemRef names an item on a board.
@@ -68,3 +69,20 @@ var (
 	// handoff's attempts without changing the answer.
 	ErrAccessDenied = errors.New("board: access denied")
 )
+
+// RateLimitError reports a tracker rate limit or secondary limit. It is
+// transient and carries the provider's requested wait time, when one was sent.
+type RateLimitError struct {
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e *RateLimitError) Error() string {
+	if e == nil {
+		return "board: rate limited"
+	}
+	if e.Message == "" {
+		return "board: rate limited"
+	}
+	return "board: rate limited: " + e.Message
+}

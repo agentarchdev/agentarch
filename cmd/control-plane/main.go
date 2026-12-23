@@ -30,6 +30,7 @@ import (
 	boardgithub "github.com/agentarchdev/agentarch/internal/board/github"
 	"github.com/agentarchdev/agentarch/internal/board/githubapp"
 	"github.com/agentarchdev/agentarch/internal/boardconfig"
+	"github.com/agentarchdev/agentarch/internal/boardoutbox"
 	"github.com/agentarchdev/agentarch/internal/boardroute"
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
@@ -186,7 +187,7 @@ func buildKubeClient() (kubeclient.Interface, error) {
 // buildHandoff returns the board handoff runner, or nil when the deployment
 // has no board. It fails closed on an unsupported provider: a stack that names
 // one should not silently land no cards.
-func buildHandoff(logger *slog.Logger, namespace string) (*handoff.Service, error) {
+func buildHandoff(logger *slog.Logger, namespace string, queue boardoutbox.Queue) (*handoff.Service, error) {
 	provider, err := config.BoardProvider()
 	if err != nil {
 		return nil, err
@@ -227,8 +228,9 @@ func buildHandoff(logger *slog.Logger, namespace string) (*handoff.Service, erro
 		Logs:       handoff.PodLogs{Client: typed, Namespace: namespace},
 		GrafanaURL: grafanaURL,
 		Logger:     logger,
-		NewBoard: func(_ boardconfig.Workspace, token string) board.Board {
-			return boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil)
+		NewBoard: func(ws boardconfig.Workspace, token string) board.Board {
+			adapter := boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil)
+			return boardoutbox.Wrap(queue, ws.Name, provider, adapter)
 		},
 		NewCardReader: func(token string) board.CardReader {
 			return boardgithub.New(boardgithub.Config{Endpoint: graphqlURL, Token: token}, nil)
@@ -639,6 +641,14 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	outboxEnabled, err := config.BoardOutboxEnabled()
+	if err != nil {
+		return err
+	}
+	outboxRate, err := config.BoardOutboxRatePerSecond()
+	if err != nil {
+		return err
+	}
 	runtimeBuilderConfig, err := config.RuntimeBuilder()
 	if err != nil {
 		return err
@@ -697,7 +707,13 @@ func run(logger *slog.Logger) error {
 		Logger:                  logger,
 	})
 
-	handoffRunner, err := buildHandoff(logger, namespace)
+	var outboxStore *boardoutbox.Postgres
+	var outboxQueue boardoutbox.Queue
+	if outboxEnabled {
+		outboxStore = boardoutbox.NewPostgres(dbPool)
+		outboxQueue = outboxStore
+	}
+	handoffRunner, err := buildHandoff(logger, namespace, outboxQueue)
 	if err != nil {
 		return err
 	}
@@ -705,9 +721,19 @@ func run(logger *slog.Logger) error {
 		handoffRunner.Claims = claimStore
 		handoffRunner.Decisions = decisions
 	}
-	cardBoards, err := buildCardBoards(logger, namespace)
+	rawCardBoards, err := buildCardBoards(logger, namespace)
 	if err != nil {
 		return err
+	}
+	cardBoards := rawCardBoards
+	if outboxQueue != nil && rawCardBoards != nil {
+		cardBoards = func(ctx context.Context, workspace string) (board.Board, error) {
+			raw, err := rawCardBoards(ctx, workspace)
+			if err != nil {
+				return nil, err
+			}
+			return boardoutbox.Wrap(outboxQueue, workspace, handoff.ProviderGitHub, raw), nil
+		}
 	}
 	deliveries := delivery.K8s{Client: factoryClient, Namespace: namespace}
 	// The leader turn calls the same gateway the run pods call, with a key it
@@ -937,6 +963,17 @@ func run(logger *slog.Logger) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if outboxEnabled && runWorker && outboxStore != nil && rawCardBoards != nil {
+		outboxWorker := boardoutbox.NewWorker(outboxStore, boardoutbox.Boards(rawCardBoards), boardoutbox.WorkerOptions{
+			RatePerSecond: outboxRate,
+			Logger:        logger,
+		})
+		go outboxWorker.Run(ctx)
+		logger.Info("board outbox worker started", "rate_per_second", outboxRate)
+	} else if outboxEnabled {
+		logger.Info("board outbox worker disabled: WORKFLOW_WORKER is false or no board is configured")
+	}
 
 	// The platform-hosted runtime builder. The API process validates and
 	// records requests; only the WORKFLOW_WORKER process dispatches, polls and

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/agentarchdev/agentarch/internal/board"
 )
@@ -359,6 +360,13 @@ func (a *Adapter) execute(ctx context.Context, query string, variables any, out 
 
 	payload, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return rateLimitError(resp, snippet(payload))
+	case resp.StatusCode == http.StatusForbidden && isRateLimited(resp, payload):
+		// GitHub uses 403 for both a refused scope and a primary/secondary
+		// rate limit. Only the headers or body distinguish them; treating a
+		// limit as a missing permission would stop retries for good.
+		return rateLimitError(resp, snippet(payload))
 	case resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout:
 		return ambiguous("HTTP %d", resp.StatusCode)
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
@@ -380,6 +388,9 @@ func (a *Adapter) execute(ctx context.Context, query string, variables any, out 
 	}
 	if len(envelope.Errors) > 0 {
 		message := envelope.Errors[0].Message
+		if isRateLimitMessage(message) {
+			return rateLimitError(resp, message)
+		}
 		if permissionErrorMessage(message) {
 			return fmt.Errorf("%w: %s", board.ErrAccessDenied, message)
 		}
@@ -395,6 +406,54 @@ func (a *Adapter) execute(ctx context.Context, query string, variables any, out 
 		return ambiguous("decode data: %v", err)
 	}
 	return nil
+}
+
+// isRateLimited reports whether a 403 response carries GitHub's rate-limit
+// signals instead of a permission refusal.
+func isRateLimited(resp *http.Response, payload []byte) bool {
+	if strings.TrimSpace(resp.Header.Get("Retry-After")) != "" {
+		return true
+	}
+	if strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" {
+		return true
+	}
+	return isRateLimitMessage(string(payload))
+}
+
+func isRateLimitMessage(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "rate-limit") ||
+		strings.Contains(lower, "abuse detection")
+}
+
+// rateLimitError reads Retry-After or the reset timestamp and bounds the wait
+// so a bad header cannot park a job for longer than the outbox's own ceiling.
+func rateLimitError(resp *http.Response, message string) error {
+	delay := time.Duration(0)
+	if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
+		if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
+			delay = time.Duration(seconds) * time.Second
+		} else if when, err := http.ParseTime(raw); err == nil {
+			if wait := time.Until(when); wait > 0 {
+				delay = wait
+			}
+		}
+	}
+	if delay <= 0 {
+		if raw := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")); raw != "" {
+			if unix, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				if wait := time.Until(time.Unix(unix, 0)); wait > 0 {
+					delay = wait
+				}
+			}
+		}
+	}
+	const maxRetryAfter = 5 * time.Minute
+	if delay > maxRetryAfter {
+		delay = maxRetryAfter
+	}
+	return &board.RateLimitError{RetryAfter: delay, Message: message}
 }
 
 type itemVariables struct {
