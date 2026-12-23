@@ -316,6 +316,7 @@ var _ = io.Discard
 // credential, whether it is configured on the runner process or the Config.
 func TestChecksDoNotReceiveGitToken(t *testing.T) {
 	t.Setenv("GIT_TOKEN", "ghs_inherited_secret")
+	t.Setenv("AGENTARCH_GIT_TOKEN_FILE", "/run/git-token/token")
 	bare, first, _ := testRepo(t)
 	server, _ := reviewServer(t, http.StatusOK, "no issues found")
 	cfg := Config{
@@ -332,7 +333,7 @@ func TestChecksDoNotReceiveGitToken(t *testing.T) {
 		Home:          filepath.Join(t.TempDir(), "home"),
 		WorkDir:       t.TempDir(),
 		CloneURL:      bare,
-		Checks:        []string{`test -z "${GIT_TOKEN+x}"`},
+		Checks:        []string{`test -z "${GIT_TOKEN+x}" && test -z "${AGENTARCH_GIT_TOKEN_FILE+x}"`},
 		HTTP:          server.Client(),
 		Log:           io.Discard,
 	}

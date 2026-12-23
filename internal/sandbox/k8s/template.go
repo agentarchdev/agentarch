@@ -121,6 +121,9 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 	if len(req.MCPServers) > 0 {
 		mounts = append(mounts, volumeMount{name: volumeMCP, path: mcpPath, readOnly: true})
 	}
+	if (req.Kind == "coding" || req.Kind == "verify") && req.GitToken != "" {
+		mounts = append(mounts, volumeMount{name: volumeGitToken, path: gitTokenPath, readOnly: true})
+	}
 	if err := ensureMounts(container, mounts); err != nil {
 		return err
 	}
@@ -159,6 +162,22 @@ func injectRunEnv(podTemplate map[string]any, runEnv []map[string]any, req sandb
 					"secretName": secretName,
 					"items": []any{
 						map[string]any{"key": mcpFile, "path": mcpFile},
+					},
+				},
+			},
+		})
+	}
+	if (req.Kind == "coding" || req.Kind == "verify") && req.GitToken != "" {
+		// Mount only the repository token so a long run can pick up a rotated
+		// token from the stable file without exposing the other Secret keys.
+		volumes = append(volumes, volume{
+			name: volumeGitToken,
+			source: map[string]any{
+				"secret": map[string]any{
+					"secretName":  secretName,
+					"defaultMode": int64(0o444),
+					"items": []any{
+						map[string]any{"key": secretKeyGit, "path": gitTokenFile},
 					},
 				},
 			},

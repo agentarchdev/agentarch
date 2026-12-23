@@ -62,6 +62,9 @@ func TestCreateRunsTheCodingHarness(t *testing.T) {
 		t.Fatalf("%s = %v, want the run id", envRunID, got)
 	}
 	assertSecretRef(t, env, envGitToken, "run-"+testRunID, secretKeyGit)
+	if got := env[envGitTokenFile]["value"]; got != gitTokenPath+"/"+gitTokenFile {
+		t.Fatalf("%s = %v, want the mounted token file path", envGitTokenFile, got)
+	}
 
 	resources, found, _ := unstructured.NestedMap(container, "resources")
 	if !found {
@@ -108,6 +111,31 @@ func TestCreateWritesTheGitTokenOnlyToTheRunSecret(t *testing.T) {
 	stringData, _, _ := unstructured.NestedStringMap(secret.Object, "stringData")
 	if stringData[secretKeyGit] != "ghs_theinstallationtoken" {
 		t.Fatalf("Secret %s = %q, want the run token", secretKeyGit, stringData[secretKeyGit])
+	}
+}
+
+func TestRefreshGitTokenUpdatesTheRunSecretInPlace(t *testing.T) {
+	client := newFakeClient(t, templateObject())
+	adapter := newTestAdapter(t, client)
+	ctx := context.Background()
+	ref, err := adapter.Create(ctx, codingRequest())
+	if err != nil {
+		t.Fatalf("Create() unexpected error: %v", err)
+	}
+	if err := adapter.RefreshGitToken(ctx, ref, "ghs_rotated"); err != nil {
+		t.Fatalf("RefreshGitToken() unexpected error: %v", err)
+	}
+	secret, err := client.Resource(secretGVR).Namespace(testNamespace).
+		Get(ctx, "run-"+testRunID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get Secret unexpected error: %v", err)
+	}
+	data, _, _ := unstructured.NestedStringMap(secret.Object, "data")
+	if got := data[secretKeyGit]; got != "Z2hzX3JvdGF0ZWQ=" {
+		t.Fatalf("Secret %s = %q, want the base64 rotated token", secretKeyGit, got)
+	}
+	if err := adapter.RefreshGitToken(ctx, ref, ""); err == nil {
+		t.Fatal("RefreshGitToken(empty) succeeded, want refusal")
 	}
 }
 

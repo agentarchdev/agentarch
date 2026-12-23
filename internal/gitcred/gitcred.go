@@ -136,19 +136,32 @@ func (m *Minter) Token(ctx context.Context, workspace, repository string) (strin
 	if len(permissions) == 0 {
 		permissions = permissionSet
 	}
-	return m.mint(ctx, workspace, repository, permissions)
+	return m.mint(ctx, workspace, repository, permissions, false)
 }
 
 // ReadOnlyToken implements the workflow's GitTokens seam for verify runs. The
 // token reads the one repository and can never write it.
 func (m *Minter) ReadOnlyToken(ctx context.Context, workspace, repository string) (string, error) {
-	return m.mint(ctx, workspace, repository, readOnlyPermissionSet)
+	return m.mint(ctx, workspace, repository, readOnlyPermissionSet, false)
+}
+
+// RefreshToken mints a fresh token for a live run, bypassing the cache. The
+// workflow calls it before the client-side 30-minute lifetime expires.
+func (m *Minter) RefreshToken(ctx context.Context, workspace, repository string, readOnly bool) (string, error) {
+	permissions := m.Permissions
+	if readOnly {
+		permissions = readOnlyPermissionSet
+	}
+	if len(permissions) == 0 {
+		permissions = permissionSet
+	}
+	return m.mint(ctx, workspace, repository, permissions, true)
 }
 
 // mint resolves the credential and exchanges it for a repository-scoped
 // installation token carrying exactly permissions.
 func (m *Minter) mint(
-	ctx context.Context, workspace, repository string, permissions map[string]string,
+	ctx context.Context, workspace, repository string, permissions map[string]string, fresh bool,
 ) (string, error) {
 	if allowed := m.Repositories[workspace]; len(allowed) > 0 && !repositoryAllowed(allowed, repository) {
 		return "", fmt.Errorf(
@@ -179,7 +192,12 @@ func (m *Minter) mint(
 		InstallationID: creds.InstallationID,
 		PrivateKey:     creds.PrivateKey,
 	}
-	token, _, err := m.Tokens.ScopedToken(ctx, appCreds, scope)
+	var token string
+	if fresh {
+		token, _, err = m.Tokens.ScopedTokenFresh(ctx, appCreds, scope)
+	} else {
+		token, _, err = m.Tokens.ScopedToken(ctx, appCreds, scope)
+	}
 	if err != nil {
 		return "", fmt.Errorf("mint git token for workspace %q: %w", workspace, err)
 	}

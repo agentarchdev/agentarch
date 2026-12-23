@@ -182,3 +182,63 @@ func TestTokenRequiresTheAppFields(t *testing.T) {
 		t.Fatalf("error = %v, want the missing fields named", err)
 	}
 }
+
+func TestTokenCacheHonorsClientTTLAndRefreshes(t *testing.T) {
+	_, pemKey := testKey(t)
+	minted := 0
+	now := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		minted++
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"token":"ghs_%d","expires_at":%q}`,
+			minted, now.Add(time.Hour).Format(time.RFC3339))
+	}))
+	defer server.Close()
+	src := New(server.URL, server.Client())
+	src.now = func() time.Time { return now }
+	creds := Credentials{AppID: "123", InstallationID: "456", PrivateKey: pemKey}
+
+	if token, err := src.Token(context.Background(), creds); err != nil || token != "ghs_1" {
+		t.Fatalf("first token = %q, %v", token, err)
+	}
+	now = now.Add(20 * time.Minute)
+	if token, err := src.Token(context.Background(), creds); err != nil || token != "ghs_1" {
+		t.Fatalf("cached token at 20m = %q, %v, want ghs_1", token, err)
+	}
+	now = now.Add(6 * time.Minute)
+	if token, err := src.Token(context.Background(), creds); err != nil || token != "ghs_2" || minted != 2 {
+		t.Fatalf("refreshed token at 26m = %q minted=%d err=%v, want ghs_2", token, minted, err)
+	}
+}
+
+func TestScopedTokenIsCachedAndFreshBypassesCache(t *testing.T) {
+	_, pemKey := testKey(t)
+	minted := 0
+	expiry := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		minted++
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"token":"ghs_scoped_%d","expires_at":%q}`, minted, expiry)
+	}))
+	defer server.Close()
+	src := New(server.URL, server.Client())
+	creds := Credentials{AppID: "123", InstallationID: "456", PrivateKey: pemKey}
+	scope := Scope{Repositories: []string{"repo"}, Permissions: map[string]string{"contents": "write"}}
+
+	first, _, err := src.ScopedToken(context.Background(), creds, scope)
+	if err != nil {
+		t.Fatalf("ScopedToken: %v", err)
+	}
+	second, _, err := src.ScopedToken(context.Background(), creds, scope)
+	if err != nil || second != first || minted != 1 {
+		t.Fatalf("cached scoped token = %q minted=%d err=%v, want reused ghs_scoped_1", second, minted, err)
+	}
+	fresh, _, err := src.ScopedTokenFresh(context.Background(), creds, scope)
+	if err != nil || fresh == first || minted != 2 {
+		t.Fatalf("fresh scoped token = %q minted=%d err=%v, want new ghs_scoped_2", fresh, minted, err)
+	}
+	third, _, err := src.ScopedToken(context.Background(), creds, scope)
+	if err != nil || third != fresh || minted != 2 {
+		t.Fatalf("cache after fresh = %q minted=%d err=%v, want ghs_scoped_2", third, minted, err)
+	}
+}

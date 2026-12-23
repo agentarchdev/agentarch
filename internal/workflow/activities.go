@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -57,6 +58,11 @@ type Activities struct {
 	// PollInterval is how often the watch activities read Sandbox state.
 	// Zero uses DefaultPollInterval.
 	PollInterval time.Duration
+	// GitTokenRefreshInterval is how often a live coding/verify run refreshes
+	// its repository token. Zero uses DefaultGitTokenRefreshInterval.
+	GitTokenRefreshInterval time.Duration
+	// Logger records best-effort token refresh failures. Nil discards them.
+	Logger *slog.Logger
 	// SpendSettle is the pause before re-reading spend when the first read
 	// is below the budget. Phase 3 measured the spend accounting lag at about
 	// one second. Zero disables the re-read.
@@ -406,12 +412,81 @@ func envVars(env []runs.EnvVar) []sandbox.EnvVar {
 	return converted
 }
 
+// DefaultGitTokenRefreshInterval rotates a live run's repository token before
+// the platform's 30-minute token policy can expire it.
+const DefaultGitTokenRefreshInterval = 20 * time.Minute
+
+// tokenRefreshAt returns the next refresh deadline after one attempt. A failed
+// refresh is retried after a minute without failing the run; the pod still has
+// the previous token while it is valid.
+func (a *Activities) tokenRefreshAt(ctx context.Context, ref sandbox.RunRef) time.Time {
+	interval := a.GitTokenRefreshInterval
+	if interval <= 0 {
+		interval = DefaultGitTokenRefreshInterval
+	}
+	if err := a.refreshGitTokenOnce(ctx, ref); err != nil {
+		if a.Logger != nil {
+			a.Logger.Error("refresh run git token failed", "run", ref.Name, "error", err)
+		}
+		return time.Now().Add(time.Minute)
+	}
+	return time.Now().Add(interval)
+}
+
+func (a *Activities) refreshGitTokenOnce(ctx context.Context, ref sandbox.RunRef) error {
+	if a.Store == nil || a.GitTokens == nil || a.Runtime == nil {
+		return nil
+	}
+	refresher, ok := a.Runtime.(sandbox.GitTokenRefresher)
+	if !ok {
+		return nil
+	}
+	runID := strings.TrimPrefix(ref.Name, "run-")
+	if runID == "" || runID == ref.Name {
+		return nil
+	}
+	run, err := a.Store.Get(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if !run.Definition.Coding() && !run.Definition.Verify() {
+		return nil
+	}
+	repository := strings.TrimSpace(run.Repository)
+	if repository == "" {
+		return nil
+	}
+	readOnly := run.Definition.Verify()
+	mint := a.GitTokens.Token
+	if readOnly {
+		mint = a.GitTokens.ReadOnlyToken
+	}
+	if fresh, ok := a.GitTokens.(interface {
+		RefreshToken(context.Context, string, string, bool) (string, error)
+	}); ok {
+		token, err := fresh.RefreshToken(ctx, run.WorkspaceID, repository, readOnly)
+		if err != nil {
+			return err
+		}
+		return refresher.RefreshGitToken(ctx, ref, token)
+	}
+	token, err := mint(ctx, run.WorkspaceID, repository)
+	if err != nil {
+		return err
+	}
+	return refresher.RefreshGitToken(ctx, ref, token)
+}
+
 // WaitReady watches until the Sandbox is running or has already reached a
 // terminal state. It is one activity per run, so the poll loop never adds
 // workflow history.
 func (a *Activities) WaitReady(ctx context.Context, ref sandbox.RunRef) (sandbox.RunState, error) {
 	interval := a.pollInterval()
+	nextTokenRefresh := time.Now().Add(a.gitTokenRefreshInterval())
 	for {
+		if !time.Now().Before(nextTokenRefresh) {
+			nextTokenRefresh = a.tokenRefreshAt(ctx, ref)
+		}
 		activity.RecordHeartbeat(ctx, ref.Name)
 
 		state, err := a.Runtime.Status(ctx, ref)
@@ -447,7 +522,11 @@ func (a *Activities) WaitReady(ctx context.Context, ref sandbox.RunRef) (sandbox
 func (a *Activities) AwaitFinished(ctx context.Context, ref sandbox.RunRef) (sandbox.RunState, error) {
 	interval := a.pollInterval()
 	last := sandbox.RunPending
+	nextTokenRefresh := time.Now().Add(a.gitTokenRefreshInterval())
 	for {
+		if !time.Now().Before(nextTokenRefresh) {
+			nextTokenRefresh = a.tokenRefreshAt(ctx, ref)
+		}
 		activity.RecordHeartbeat(ctx, ref.Name, string(last))
 
 		state, err := a.Runtime.Status(ctx, ref)
@@ -946,6 +1025,13 @@ func (a *Activities) key(ctx context.Context, runID string) (string, error) {
 		)
 	}
 	return key, nil
+}
+
+func (a *Activities) gitTokenRefreshInterval() time.Duration {
+	if a.GitTokenRefreshInterval > 0 {
+		return a.GitTokenRefreshInterval
+	}
+	return DefaultGitTokenRefreshInterval
 }
 
 func (a *Activities) pollInterval() time.Duration {

@@ -27,8 +27,15 @@ A coding run is a shell run with three additions:
   `agentarch-harness` (or `agentarch-verify` for `verify`).
 - **A repository and a token.** The control plane mints a GitHub App
   installation token for the run, narrowed to the one repository and the
-  permissions a branch and a draft pull request need. The token is written to
-  the run Secret as `GIT_TOKEN` and reaches only the wrapper.
+  permissions a branch and a draft pull request need, and treats it as a
+  30-minute credential: the token cache stops serving it before then and a live
+  pod's mounted token file is re-minted every 20 minutes while the run waits.
+  The token is written to the run Secret as `GIT_TOKEN`, mounted read-only at
+  `/run/git-token/token` (path in `AGENTARCH_GIT_TOKEN_FILE`) and reaches only
+  the wrapper. Git and GitHub API calls read the file at call time, so a
+  long-running run keeps working past the original token's age without a pod
+  restart; the wrapper still scrubs both the environment value and the file
+  path from harness/check subprocesses.
 - **A card.** After approval and before the pod exists, the workflow reads the
   card's title, body, and URL with the workspace's board credential. The body
   becomes untrusted task text in `task.md`; an unreadable or empty card fails
@@ -295,9 +302,17 @@ run could read every board the board App can see.
 
 Rotating the App ID or installation id follows the same pattern: update the
 Secret, then restart the control plane so a reader that cached nothing does not
-keep an old value. Tokens already minted stay valid for at most one hour and
-cannot be revoked individually; revoking the installation or rotating keys is
-the control that matters.
+keep an old value.
+
+The platform treats installation tokens as 30-minute credentials even though
+GitHub reports a one-hour expiry: cached tokens are refreshed after 25 minutes
+(30 minutes minus the 5-minute margin), scoped run tokens are shared per
+repository only within that window, and a live coding or verify run has its
+run Secret rotated every 20 minutes. The run pod reads the mounted token file
+for each git or API call, so rotation reaches it in place. Tokens already
+minted still have GitHub's one-hour upper bound and cannot be revoked
+individually; revoking the installation or rotating keys is the control that
+matters.
 
 ## Network policy and the egress proxy
 

@@ -146,7 +146,10 @@ sees it.
 
 Each token is minted through `githubapp.Source.ScopedToken`, scoped to the
 single repository `agentarch-config` with exactly `contents: write`,
-`pull_requests: write` and `metadata: read`. It has no `issues`, `workflows`,
+`pull_requests: write` and `metadata: read`; the source caches installation and
+scoped tokens for at most 25 minutes (the platform's 30-minute policy minus its
+5-minute refresh margin) and live run tokens are rotated into the run Secret
+every 20 minutes. It has no `issues`, `workflows`,
 `actions`, `secrets`, `administration` or organization permission, so pull
 request labels are omitted and the App cannot mark a lesson PR ready, approve
 it, merge it or bypass the `protect main` ruleset. The writer path only creates

@@ -65,7 +65,10 @@ type Config struct {
 	OpenAIBaseURL string
 	OpenAIAPIKey  string
 	GitToken      string
-	Home string
+	// GitTokenFile is the mounted Secret file the credential helper reads at
+	// each git/API call, so a long run picks up a rotated token.
+	GitTokenFile string
+	Home         string
 	// ReportDir is the writable directory outside the checkout where the
 	// harness may leave text report files for the card (summary.md,
 	// checks.md, notes.md). It defaults to $HOME/agentarch-report.
@@ -142,6 +145,7 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		OpenAIBaseURL:  strings.TrimSpace(get("OPENAI_BASE_URL")),
 		OpenAIAPIKey:   strings.TrimSpace(get("OPENAI_API_KEY")),
 		GitToken:       strings.TrimSpace(get("GIT_TOKEN")),
+		GitTokenFile:   strings.TrimSpace(get("AGENTARCH_GIT_TOKEN_FILE")),
 		Home:           strings.TrimSpace(get("HOME")),
 		ReportDir:      strings.TrimSpace(get("AGENTARCH_REPORT_DIR")),
 		WorkDir:        defaultWorkDir,
@@ -206,7 +210,7 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("OPENAI_BASE_URL is not set; the run has no model gateway")
 	case cfg.OpenAIAPIKey == "":
 		return Config{}, fmt.Errorf("OPENAI_API_KEY is not set; the run has no model key")
-	case cfg.GitToken == "":
+	case cfg.GitToken == "" && cfg.GitTokenFile == "":
 		return Config{}, fmt.Errorf("GIT_TOKEN is not set; the run has no repository credential")
 	case strings.TrimSpace(cfg.CardTitle) == "" && strings.TrimSpace(cfg.CardBody) == "":
 		return Config{}, fmt.Errorf("AGENTARCH_TASK is not set; the run has no card body")

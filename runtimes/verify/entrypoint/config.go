@@ -33,6 +33,7 @@ const (
 	envOpenAIBase       = "OPENAI_BASE_URL"
 	envOpenAIKey        = "OPENAI_API_KEY"
 	envGitToken         = "GIT_TOKEN"
+	envGitTokenFile     = "AGENTARCH_GIT_TOKEN_FILE"
 	envHome             = "HOME"
 	envChecks           = "AGENTARCH_VERIFY_COMMANDS"
 	envCloneURL         = "AGENTARCH_CLONE_URL"
@@ -61,6 +62,7 @@ type Config struct {
 	OpenAIBaseURL    string
 	OpenAIAPIKey     string
 	GitToken         string
+	GitTokenFile     string
 	Home             string
 	WorkDir          string
 	RepoDir          string
@@ -102,6 +104,7 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		OpenAIBaseURL:    strings.TrimSpace(get(envOpenAIBase)),
 		OpenAIAPIKey:     strings.TrimSpace(get(envOpenAIKey)),
 		GitToken:         strings.TrimSpace(get(envGitToken)),
+		GitTokenFile:     strings.TrimSpace(get(envGitTokenFile)),
 		Home:             strings.TrimSpace(get(envHome)),
 		WorkDir:          defaultWorkDir,
 		Timeout:          defaultTimeout,
@@ -134,7 +137,9 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		{envModel, cfg.Model, "the run has no model"},
 		{envOpenAIBase, cfg.OpenAIBaseURL, "the run has no model gateway"},
 		{envOpenAIKey, cfg.OpenAIAPIKey, "the run has no model key"},
-		{envGitToken, cfg.GitToken, "the run has no repository credential"},
+	}
+	if cfg.GitToken == "" && cfg.GitTokenFile == "" {
+		return Config{}, fmt.Errorf("%s is not set; the run has no repository credential", envGitToken)
 	}
 	for _, field := range required {
 		if field.value == "" {

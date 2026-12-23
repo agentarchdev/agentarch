@@ -40,6 +40,10 @@ const (
 	clockSkew = time.Minute
 	// refreshMargin is how long before expiry a cached token is replaced.
 	refreshMargin = 5 * time.Minute
+	// defaultTokenTTL is the platform's client-side token lifetime policy:
+	// GitHub issues installation tokens for an hour, and the platform treats
+	// them as valid for 30 minutes and mints a fresh one before then.
+	defaultTokenTTL = 30 * time.Minute
 )
 
 // Credentials are one workspace's App identity. Token, when set, is used
@@ -61,14 +65,18 @@ type Source struct {
 	endpoint string
 	client   doer
 	now      func() time.Time
+	// tokenTTL is the client-side cache lifetime for a minted token,
+	// independent of the longer expiry GitHub reports.
+	tokenTTL time.Duration
 
 	mu    sync.Mutex
 	cache map[string]cached
 }
 
 type cached struct {
-	token   string
-	expires time.Time
+	token      string
+	expires    time.Time
+	cacheUntil time.Time
 }
 
 // New returns a Source. An empty endpoint means api.github.com; a nil client
@@ -80,7 +88,10 @@ func New(endpoint string, client doer) *Source {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &Source{endpoint: endpoint, client: client, now: time.Now, cache: map[string]cached{}}
+	return &Source{
+		endpoint: endpoint, client: client, now: time.Now,
+		tokenTTL: defaultTokenTTL, cache: map[string]cached{},
+	}
 }
 
 // Scope narrows an installation token. Repositories names the one repository a
@@ -90,9 +101,9 @@ type Scope struct {
 	Permissions  map[string]string `json:"permissions"`
 }
 
-// ScopedToken mints an installation token narrowed to scope. It is not cached:
-// a coding run's credential is minted per run, lives for an hour, and must not
-// be recycled across runs. The caller owns the lifetime.
+// ScopedToken returns a repository-scoped token for creds and scope, minting
+// one when the cache has nothing valid under the client-side 30-minute TTL.
+// Concurrent runs of the same repository share the cached credential.
 func (s *Source) ScopedToken(ctx context.Context, creds Credentials, scope Scope) (string, time.Time, error) {
 	if creds.AppID == "" || creds.InstallationID == "" || creds.PrivateKey == "" {
 		return "", time.Time{}, fmt.Errorf("github app: app id, installation id, and private key are all required")
@@ -104,7 +115,69 @@ func (s *Source) ScopedToken(ctx context.Context, creds Credentials, scope Scope
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("github app: encode token scope: %w", err)
 	}
-	return s.mint(ctx, creds, s.now(), body)
+	key := "scoped:" + creds.InstallationID + ":" + string(body)
+	now := s.now()
+	if entry, ok := s.cachedToken(key, now); ok {
+		return entry.token, entry.expires, nil
+	}
+	return s.mintScoped(ctx, creds, body, key, now)
+}
+
+// ScopedTokenFresh bypasses the cache and mints a new scoped token. The
+// control plane calls it to rotate a long-running pod's credential before the
+// client-side TTL expires.
+func (s *Source) ScopedTokenFresh(ctx context.Context, creds Credentials, scope Scope) (string, time.Time, error) {
+	if creds.AppID == "" || creds.InstallationID == "" || creds.PrivateKey == "" {
+		return "", time.Time{}, fmt.Errorf("github app: app id, installation id, and private key are all required")
+	}
+	if len(scope.Repositories) == 0 {
+		return "", time.Time{}, errors.New("github app: a scoped token needs at least one repository")
+	}
+	body, err := json.Marshal(scope)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("github app: encode token scope: %w", err)
+	}
+	key := "scoped:" + creds.InstallationID + ":" + string(body)
+	return s.mintScoped(ctx, creds, body, key, s.now())
+}
+
+func (s *Source) mintScoped(
+	ctx context.Context, creds Credentials, body []byte, key string, now time.Time,
+) (string, time.Time, error) {
+	token, expires, err := s.mint(ctx, creds, now, body)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	s.storeToken(key, token, expires, now)
+	return token, expires, nil
+}
+
+// cachedToken returns a token whose cache lifetime still has the refresh
+// margin left.
+func (s *Source) cachedToken(key string, now time.Time) (cached, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.cache[key]
+	if !ok || !entry.cacheUntil.After(now.Add(refreshMargin)) {
+		return cached{}, false
+	}
+	return entry, true
+}
+
+// storeToken caches a minted token for at most the configured client TTL,
+// never beyond the expiry GitHub reported.
+func (s *Source) storeToken(key, token string, expires, now time.Time) {
+	cacheUntil := expires
+	ttl := s.tokenTTL
+	if ttl <= 0 {
+		ttl = defaultTokenTTL
+	}
+	if until := now.Add(ttl); until.Before(cacheUntil) {
+		cacheUntil = until
+	}
+	s.mu.Lock()
+	s.cache[key] = cached{token: token, expires: expires, cacheUntil: cacheUntil}
+	s.mu.Unlock()
 }
 
 // Token returns a usable credential for creds, minting one if the cache has
@@ -118,21 +191,15 @@ func (s *Source) Token(ctx context.Context, creds Credentials) (string, error) {
 	}
 
 	now := s.now()
-	s.mu.Lock()
-	if entry, ok := s.cache[creds.InstallationID]; ok && entry.expires.After(now.Add(refreshMargin)) {
-		s.mu.Unlock()
+	key := "install:" + creds.InstallationID
+	if entry, ok := s.cachedToken(key, now); ok {
 		return entry.token, nil
 	}
-	s.mu.Unlock()
-
 	token, expires, err := s.mint(ctx, creds, now, []byte("{}"))
 	if err != nil {
 		return "", err
 	}
-
-	s.mu.Lock()
-	s.cache[creds.InstallationID] = cached{token: token, expires: expires}
-	s.mu.Unlock()
+	s.storeToken(key, token, expires, now)
 	return token, nil
 }
 

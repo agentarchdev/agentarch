@@ -46,6 +46,42 @@ func (f *fakeGitTokens) ReadOnlyToken(_ context.Context, workspace, repository s
 	return f.readToken, f.err
 }
 
+func (f *fakeGitTokens) RefreshToken(_ context.Context, workspace, repository string, readOnly bool) (string, error) {
+	f.got = [2]string{workspace, repository}
+	if readOnly {
+		f.readOnly++
+		if f.readToken == "" {
+			return f.token, f.err
+		}
+		return f.readToken, f.err
+	}
+	f.tokens++
+	return "ghs_refreshed", f.err
+}
+
+func TestActivitiesRefreshGitTokenForLiveRepositoryRun(t *testing.T) {
+	env := newTestEnv(t)
+	tokens := &fakeGitTokens{token: "ghs_test"}
+	env.activities.GitTokens = tokens
+	run, err := env.store.Get(context.Background(), testRunID)
+	if err != nil {
+		t.Fatalf("get seeded run: %v", err)
+	}
+	run.Repository = "agentarchdev/agentarch"
+	run.Definition = runs.AgentConfig{Name: "coder", Kind: "coding"}
+	if err := env.store.Update(context.Background(), run); err != nil {
+		t.Fatalf("update seeded run: %v", err)
+	}
+	if err := env.activities.refreshGitTokenOnce(context.Background(), sandbox.RunRef{Name: "run-" + testRunID}); err != nil {
+		t.Fatalf("refreshGitTokenOnce() error = %v", err)
+	}
+	env.runtime.mu.Lock()
+	defer env.runtime.mu.Unlock()
+	if len(env.runtime.refreshedToken) != 1 || env.runtime.refreshedToken[0] != "ghs_refreshed" {
+		t.Fatalf("refreshed tokens = %v, want ghs_refreshed", env.runtime.refreshedToken)
+	}
+}
+
 // A coding run reads the card after approval and before the Sandbox. The card
 // text is the run's task, not a hidden prompt.
 func TestRunWorkflowReadsTheCardIntoTheRun(t *testing.T) {

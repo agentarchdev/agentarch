@@ -25,12 +25,13 @@ import (
 const testRunID = "11111111-1111-4111-8111-111111111111"
 
 type fakeRuntime struct {
-	mu          sync.Mutex
-	states      []sandbox.RunState
-	statusCalls int
-	creates     []sandbox.RunRequest
-	createErr   error
-	statusErr   error
+	mu             sync.Mutex
+	states         []sandbox.RunState
+	statusCalls    int
+	creates        []sandbox.RunRequest
+	refreshedToken []string
+	createErr      error
+	statusErr      error
 	// statusErrAfter fails Status once this many successful calls have
 	// happened. Zero fails every call when statusErr is set.
 	statusErrAfter int
@@ -73,6 +74,13 @@ func (f *fakeRuntime) Cancel(context.Context, sandbox.RunRef) error {
 }
 
 func (f *fakeRuntime) Delete(context.Context, sandbox.RunRef) error { return nil }
+
+func (f *fakeRuntime) RefreshGitToken(_ context.Context, _ sandbox.RunRef, token string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshedToken = append(f.refreshedToken, token)
+	return nil
+}
 
 func (f *fakeRuntime) createRequests() []sandbox.RunRequest {
 	f.mu.Lock()

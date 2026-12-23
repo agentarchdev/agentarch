@@ -57,6 +57,7 @@ const (
 	envWorkspace        = "AGENTARCH_WORKSPACE"
 	envAgent            = "AGENTARCH_AGENT"
 	envGitToken         = "GIT_TOKEN"
+	envGitTokenFile     = "AGENTARCH_GIT_TOKEN_FILE"
 	envTargetRunID      = "AGENTARCH_TARGET_RUN_ID"
 	envTargetCommit     = "AGENTARCH_TARGET_COMMIT"
 	envTargetPRURL      = "AGENTARCH_TARGET_PR_URL"
@@ -105,11 +106,14 @@ const (
 	volumeHome      = "agentarch-home"
 	volumeSkills    = "agentarch-skills"
 	volumeMCP       = "agentarch-mcp"
+	volumeGitToken  = "agentarch-git-token"
 	volumeWorkspace = "agentarch-workspace"
 
-	skillsPath = "/skills"
-	mcpPath    = "/run/secrets"
-	mcpFile    = "mcp.json"
+	skillsPath   = "/skills"
+	mcpPath      = "/run/secrets"
+	mcpFile      = "mcp.json"
+	gitTokenPath = "/run/git-token"
+	gitTokenFile = "token"
 	// The shell runner has no OTel SDK, so the adapter renders the OTLP/JSON
 	// forms it needs. Both are JSON-encoded here: an identifier or model
 	// cannot break the payload the pod posts.
@@ -157,6 +161,7 @@ var (
 		envWorkspace:        true,
 		envAgent:            true,
 		envGitToken:         true,
+		envGitTokenFile:     true,
 		envTargetRunID:      true,
 		envTargetCommit:     true,
 		envTargetPRURL:      true,
@@ -393,6 +398,45 @@ func (a *Adapter) Create(ctx context.Context, req sandbox.RunRequest) (sandbox.R
 
 	return sandbox.RunRef{Namespace: a.namespace, Name: name}, nil
 }
+
+// RefreshGitToken updates the run Secret's repository credential in place.
+// The pod reads the mounted token file at each git operation, so a refresh
+// reaches a long-running run without restarting it.
+func (a *Adapter) RefreshGitToken(ctx context.Context, ref sandbox.RunRef, token string) error {
+	if strings.TrimSpace(token) == "" {
+		return errors.New("sandbox: refreshed git token is empty")
+	}
+	if ref.Namespace != "" && ref.Namespace != a.namespace {
+		return fmt.Errorf("sandbox: namespace %q is outside the adapter namespace %q",
+			ref.Namespace, a.namespace)
+	}
+	if strings.TrimSpace(ref.Name) == "" {
+		return errors.New("sandbox: run ref name is required")
+	}
+	secret, err := a.client.Resource(secretGVR).Namespace(a.namespace).
+		Get(ctx, ref.Name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read run Secret %s/%s for token refresh: %w", a.namespace, ref.Name, err)
+	}
+	data, _, err := unstructured.NestedStringMap(secret.Object, "data")
+	if err != nil {
+		return fmt.Errorf("decode run Secret %s/%s: %w", a.namespace, ref.Name, err)
+	}
+	if data == nil {
+		data = map[string]string{}
+	}
+	data[secretKeyGit] = base64.StdEncoding.EncodeToString([]byte(token))
+	if err := unstructured.SetNestedStringMap(secret.Object, data, "data"); err != nil {
+		return fmt.Errorf("encode refreshed token: %w", err)
+	}
+	if _, err := a.client.Resource(secretGVR).Namespace(a.namespace).
+		Update(ctx, secret, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("update run Secret %s/%s for token refresh: %w", a.namespace, ref.Name, err)
+	}
+	return nil
+}
+
+var _ sandbox.GitTokenRefresher = (*Adapter)(nil)
 
 // Status reads the Sandbox conditions and maps them to a run state. While the
 // Sandbox is not terminal it also inspects the run pod, so an image the
@@ -678,12 +722,18 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 			map[string]any{"name": envCardURL, "value": req.CardURL},
 		)
 		if req.GitToken != "" {
-			env = append(env, map[string]any{
-				"name": envGitToken,
-				"valueFrom": map[string]any{
-					"secretKeyRef": map[string]any{"name": secretName, "key": secretKeyGit},
+			env = append(env,
+				map[string]any{
+					"name": envGitToken,
+					"valueFrom": map[string]any{
+						"secretKeyRef": map[string]any{"name": secretName, "key": secretKeyGit},
+					},
 				},
-			})
+				map[string]any{
+					"name":  envGitTokenFile,
+					"value": gitTokenPath + "/" + gitTokenFile,
+				},
+			)
 		}
 		if req.Kind == "coding" && len(req.Lessons) > 0 {
 			if payload, err := json.Marshal(req.Lessons); err == nil {

@@ -224,6 +224,14 @@ func writeGitIdentity(cfg Config) error {
 	}
 	helper := filepath.Join(cfg.Home, ".git-credential-agentarch")
 	script := "#!/bin/sh\necho username=x-access-token\necho \"password=${GIT_TOKEN}\"\n"
+	if strings.TrimSpace(cfg.GitTokenFile) != "" {
+		script = "#!/bin/sh\necho username=x-access-token\n" +
+			"if [ -r \"${AGENTARCH_GIT_TOKEN_FILE}\" ]; then\n" +
+			"  printf 'password=%s\\n' \"$(cat \"${AGENTARCH_GIT_TOKEN_FILE}\")\"\n" +
+			"else\n" +
+			"  echo \"password=${GIT_TOKEN}\"\n" +
+			"fi\n"
+	}
 	if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
 		return fmt.Errorf("write git credential helper: %w", err)
 	}
@@ -552,10 +560,11 @@ func runHarness(ctx context.Context, cfg Config, configPath, taskPath string) er
 // harnessEnv is os.Environ without the repository token and the claims JWT.
 func harnessEnv(cfg Config, configPath string) []string {
 	scrubbed := map[string]bool{
-		"GIT_TOKEN":            true,
-		"GITHUB_TOKEN":         true,
-		"GH_TOKEN":             true,
-		"AGENTARCH_CLAIMS_JWT": true,
+		"GIT_TOKEN":                true,
+		"GITHUB_TOKEN":             true,
+		"GH_TOKEN":                 true,
+		"AGENTARCH_CLAIMS_JWT":     true,
+		"AGENTARCH_GIT_TOKEN_FILE": true,
 	}
 	env := make([]string, 0, len(os.Environ())+4)
 	for _, entry := range os.Environ() {
@@ -780,7 +789,7 @@ func openPullRequest(ctx context.Context, cfg Config, baseCommit string) (PullRe
 	if err != nil {
 		return PullRequest{}, fmt.Errorf("build pull request: %w", err)
 	}
-	applyGitHubHeaders(request, cfg.GitToken)
+	applyGitHubHeaders(request, currentGitToken(cfg))
 	response, err := cfg.HTTP.Do(request)
 	if err != nil {
 		return PullRequest{}, fmt.Errorf("create pull request: %w", err)
@@ -811,7 +820,7 @@ func findPullRequest(ctx context.Context, cfg Config, owner, repo string) (*Pull
 	if err != nil {
 		return nil, fmt.Errorf("build pull request lookup: %w", err)
 	}
-	applyGitHubHeaders(request, cfg.GitToken)
+	applyGitHubHeaders(request, currentGitToken(cfg))
 	response, err := cfg.HTTP.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("find pull request: %w", err)
@@ -829,6 +838,19 @@ func findPullRequest(ctx context.Context, cfg Config, owner, repo string) (*Pull
 		return nil, nil
 	}
 	return &pulls[0], nil
+}
+
+// currentGitToken reads the rotated token file when one is mounted, falling
+// back to the startup environment for older pod contracts.
+func currentGitToken(cfg Config) string {
+	if path := strings.TrimSpace(cfg.GitTokenFile); path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			if token := strings.TrimSpace(string(raw)); token != "" {
+				return token
+			}
+		}
+	}
+	return cfg.GitToken
 }
 
 func applyGitHubHeaders(request *http.Request, token string) {

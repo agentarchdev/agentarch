@@ -111,13 +111,15 @@ func TestRenderHarnessConfigUsesTheGatewayAndOneExplicitModel(t *testing.T) {
 
 func TestHarnessEnvScrubsTheRepositoryToken(t *testing.T) {
 	t.Setenv("GIT_TOKEN", "should-not-leak")
+	t.Setenv("AGENTARCH_GIT_TOKEN_FILE", "/run/git-token/token")
 	t.Setenv("AGENTARCH_CLAIMS_JWT", "also-secret")
 	t.Setenv("GOMODCACHE", "/home/agent/go/pkg/mod")
 	t.Setenv("GOPROXY", "file:///opt/agentarch/gomodcache/cache/download,https://proxy.golang.org|direct")
 	env := harnessEnv(Config{Home: "/home/agent", Model: "deepseek-flash"}, "/tmp/config.json")
 	preserved := map[string]bool{}
 	for _, entry := range env {
-		if strings.HasPrefix(entry, "GIT_TOKEN=") || strings.HasPrefix(entry, "AGENTARCH_CLAIMS_JWT=") {
+		if strings.HasPrefix(entry, "GIT_TOKEN=") || strings.HasPrefix(entry, "AGENTARCH_CLAIMS_JWT=") ||
+			strings.HasPrefix(entry, "AGENTARCH_GIT_TOKEN_FILE=") {
 			t.Fatalf("harness environment leaked %q", entry)
 		}
 		for _, name := range []string{"GOMODCACHE=", "GOPROXY="} {

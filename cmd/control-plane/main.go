@@ -851,6 +851,7 @@ func run(logger *slog.Logger) error {
 		cards = cardRunner{service: handoffRunner}
 	}
 	activities := &runworkflow.Activities{
+		Logger:      logger,
 		Runtime:     runtime,
 		Keys:        keys,
 		Store:       store,

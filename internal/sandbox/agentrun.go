@@ -18,6 +18,14 @@ var ErrNotImplemented = errors.New("sandbox: runtime adapter not implemented")
 // so callers test for it with errors.Is.
 var ErrRunNotFound = errors.New("sandbox: run not found")
 
+// GitTokenRefresher is an optional runtime capability that rotates the
+// repository credential in a live run's Secret before its client-side TTL
+// expires. The token is written only to the run Secret; it never enters
+// workflow history or the run record.
+type GitTokenRefresher interface {
+	RefreshGitToken(ctx context.Context, ref RunRef, token string) error
+}
+
 // AgentRun is the runtime-neutral seam between the control plane and whichever
 // sandbox runtime is selected by runtime.mode. The control plane never talks
 // to agent-sandbox or kagent CRDs directly; the adapter for the selected

@@ -112,6 +112,14 @@ func writeGitIdentity(cfg Config) error {
 	}
 	helper := filepath.Join(cfg.Home, ".git-credential-agentarch")
 	script := "#!/bin/sh\necho username=x-access-token\necho \"password=${GIT_TOKEN}\"\n"
+	if strings.TrimSpace(cfg.GitTokenFile) != "" {
+		script = "#!/bin/sh\necho username=x-access-token\n" +
+			"if [ -r \"${AGENTARCH_GIT_TOKEN_FILE}\" ]; then\n" +
+			"  printf 'password=%s\\n' \"$(cat \"${AGENTARCH_GIT_TOKEN_FILE}\")\"\n" +
+			"else\n" +
+			"  echo \"password=${GIT_TOKEN}\"\n" +
+			"fi\n"
+	}
 	if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
 		return fmt.Errorf("write git credential helper: %w", err)
 	}
@@ -352,7 +360,7 @@ func runChecks(ctx context.Context, cfg Config, result *Result) error {
 	// The runner keeps GIT_TOKEN for its own read-only fetch, but a check is
 	// repository code: it gets no repository credential in its environment.
 	checkEnv := []string{"HOME=" + cfg.Home, "CI=true"}
-	unsetEnv := []string{"GIT_TOKEN"}
+	unsetEnv := []string{"GIT_TOKEN", "AGENTARCH_GIT_TOKEN_FILE"}
 	for _, command := range cfg.Checks {
 		output, err := execCommand(ctx, cfg, cfg.RepoDir, checkEnv, unsetEnv, "sh", "-c", command)
 		passed := err == nil
