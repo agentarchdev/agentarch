@@ -434,6 +434,15 @@ checks:
 
 lessons:
   on_merge: true                 # default false; opt in to outcome lessons
+
+intake:                          # optional card intake paths
+  issues:
+    labels: [agentarch]          # opened/labeled issue must carry one
+    stage: Todo                  # non-human squad stage
+  signal:
+    stage: Todo                  # enables POST /v1/intake/signal
+  revert:
+    stage: Todo                  # optional fix card on merged revert
 ```
 
 Rules the loader enforces:
@@ -473,6 +482,11 @@ Rules the loader enforces:
   platform fallback. A supplied value above the workspace max is refused with
   `422`, never clamped, and the effective value is checked against the platform
   ceilings too.
+- `intake.*.stage` must name a squad stage with action `agent`, `leader`, or
+  `verify`; human/none or unknown stages are rejected. `intake.issues.labels`
+  must list one to twenty unique non-empty labels. Issue and generic-signal
+  intake require the repository to be in `GIT_REPOSITORIES` for the workspace
+  and the matching intake block to be enabled.
 - `lessons.on_merge: true` opts the workspace into outcome lessons: a merged
   linked pull request records a `pull_request_merged` / `pr_merged` signal and
   runs the same one-call lesson turn used for rejections. Omitting it keeps

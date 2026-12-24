@@ -303,3 +303,66 @@ board:
 	}
 
 }
+
+func TestIntakeSettingsRequireNonHumanStages(t *testing.T) {
+	squad := `leader: coder
+members:
+  - role: writer
+    agent: coder
+stages:
+  - column: Todo
+    action: agent
+    role: writer
+  - column: Review
+    action: human
+    approvers: [alice]
+`
+	valid := `runtime: stub-shell
+model: deepseek-chat
+intake:
+  issues:
+    labels: [agentarch]
+    stage: Todo
+  signal:
+    stage: Todo
+  revert:
+    stage: Todo
+`
+	root := writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": valid, "ws/squad.yaml": squad}))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	intake := tree.Workspaces[0].Settings.Intake
+	if intake == nil || intake.Issues == nil || intake.Issues.Stage != "Todo" ||
+		intake.Signal == nil || intake.Signal.Stage != "Todo" ||
+		intake.Revert == nil || intake.Revert.Stage != "Todo" {
+		t.Fatalf("intake = %+v, want all stages", intake)
+	}
+
+	human := `runtime: stub-shell
+model: deepseek-chat
+intake:
+  signal:
+    stage: Review
+`
+	root = writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": human, "ws/squad.yaml": squad}))
+	_, err = Load(root, LoadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "intake.signal.stage") ||
+		!strings.Contains(err.Error(), "human stage") {
+		t.Fatalf("human intake stage error = %v, want refusal", err)
+	}
+
+	missingLabel := `runtime: stub-shell
+model: deepseek-chat
+intake:
+  issues:
+    labels: []
+    stage: Todo
+`
+	root = writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": missingLabel, "ws/squad.yaml": squad}))
+	_, err = Load(root, LoadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "intake.issues.labels") {
+		t.Fatalf("missing labels error = %v, want labels finding", err)
+	}
+}

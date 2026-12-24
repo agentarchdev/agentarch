@@ -46,6 +46,9 @@ const (
 	// configured non-human column. It carries a system principal, never an
 	// approval.
 	EventPull = "backlog_pull"
+	// EventIntake creates or wakes a card from issue, signed signal, or revert
+	// fix-card intake in a configured non-human column.
+	EventIntake = "intake"
 )
 
 // CardRef names one card and derives its claim.

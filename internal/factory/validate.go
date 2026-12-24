@@ -243,6 +243,88 @@ func validateSettings(file string, settings Settings, catalog Catalog, runtimes 
 	errs = append(errs, validateBoard(file, settings.Board)...)
 	errs = append(errs, validatePolicy(file, settings.Policy, opts.maxTimeoutSeconds(), opts.maxBudgetUSD())...)
 	errs = append(errs, validateWorkspaceChecks(file, settings.Checks)...)
+	errs = append(errs, validateIntakeSettings(file, settings.Intake)...)
+	return errs
+}
+
+func validateIntakeSettings(file string, intake *IntakeSettings) []error {
+	if intake == nil {
+		return nil
+	}
+	var errs []error
+	if intake.Issues != nil {
+		if strings.TrimSpace(intake.Issues.Stage) == "" {
+			errs = append(errs, fieldError(file, "intake.issues.stage", "is required"))
+		}
+		if len(intake.Issues.Labels) == 0 {
+			errs = append(errs, fieldError(file, "intake.issues.labels", "must list at least one label"))
+		}
+		if len(intake.Issues.Labels) > 20 {
+			errs = append(errs, fieldError(file, "intake.issues.labels", "must have at most 20 labels, got %d", len(intake.Issues.Labels)))
+		}
+		seen := make(map[string]bool, len(intake.Issues.Labels))
+		for i, raw := range intake.Issues.Labels {
+			label := strings.TrimSpace(raw)
+			switch {
+			case label == "":
+				errs = append(errs, fieldError(file, fmt.Sprintf("intake.issues.labels[%d]", i), "must not be empty"))
+			case len([]rune(label)) > 50:
+				errs = append(errs, fieldError(file, fmt.Sprintf("intake.issues.labels[%d]", i), "must be at most 50 characters"))
+			case seen[strings.ToLower(label)]:
+				errs = append(errs, fieldError(file, fmt.Sprintf("intake.issues.labels[%d]", i), "label %q is listed more than once", label))
+			default:
+				seen[strings.ToLower(label)] = true
+			}
+		}
+	}
+	if intake.Signal != nil && strings.TrimSpace(intake.Signal.Stage) == "" {
+		errs = append(errs, fieldError(file, "intake.signal.stage", "is required"))
+	}
+	if intake.Revert != nil && strings.TrimSpace(intake.Revert.Stage) == "" {
+		errs = append(errs, fieldError(file, "intake.revert.stage", "is required"))
+	}
+	return errs
+}
+
+// validateIntakeAgainstSquad requires every intake stage to name a non-human
+// squad stage, so intake can never synthesize an approval.
+func validateIntakeAgainstSquad(file string, intake *IntakeSettings, squad *Squad) []error {
+	if intake == nil {
+		return nil
+	}
+	var errs []error
+	check := func(field, stageName string) {
+		if strings.TrimSpace(stageName) == "" {
+			return
+		}
+		if squad == nil {
+			errs = append(errs, fieldError(file, field, "requires squad.yaml so the stage names a non-human column"))
+			return
+		}
+		for _, stage := range squad.Stages {
+			if stage.Column != strings.TrimSpace(stageName) {
+				continue
+			}
+			switch stage.Action {
+			case SquadActionAgent, SquadActionLeader, SquadActionVerify:
+				return
+			default:
+				errs = append(errs, fieldError(file, field,
+					"column %q is a %s stage; intake only starts agent, leader, or verify stages", stage.Column, stage.Action))
+				return
+			}
+		}
+		errs = append(errs, fieldError(file, field, "column %q has no stage in squad.yaml", stageName))
+	}
+	if intake.Issues != nil {
+		check("intake.issues.stage", intake.Issues.Stage)
+	}
+	if intake.Signal != nil {
+		check("intake.signal.stage", intake.Signal.Stage)
+	}
+	if intake.Revert != nil {
+		check("intake.revert.stage", intake.Revert.Stage)
+	}
 	return errs
 }
 

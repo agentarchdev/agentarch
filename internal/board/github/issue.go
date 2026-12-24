@@ -325,6 +325,7 @@ type issueNode struct {
 	ID           string     `json:"id"`
 	Number       int        `json:"number"`
 	URL          string     `json:"url"`
+	Title        string     `json:"title"`
 	Body         string     `json:"body"`
 	ProjectItems subItems   `json:"projectItems"`
 	SubIssues    subIssues  `json:"subIssues"`
@@ -482,6 +483,7 @@ const searchIssuesQuery = `query SearchIssues($q: String!) {
         id
         number
         url
+        title
         body
         projectItems(first: 20) {
           nodes {

@@ -65,6 +65,8 @@ func (h *handlers) githubHook(w http.ResponseWriter, r *http.Request) {
 		h.handleCheckRunDelivery(w, r, body)
 	case webhook.EventProjectsV2Item, webhook.EventIssueComment:
 		h.handleBoardDelivery(w, r, body, eventName)
+	case webhook.EventIssues:
+		h.handleIssueDelivery(w, r, body, eventName)
 	default:
 		writeAccepted(w)
 	}

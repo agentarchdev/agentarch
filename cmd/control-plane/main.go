@@ -1097,6 +1097,27 @@ func run(logger *slog.Logger) error {
 	if pullHookSecret == "" {
 		logger.Info("github pull webhook disabled: GITHUB_PULL_WEBHOOK_SECRET is unset")
 	}
+	signalSecret, err := config.IntakeSignalSecret()
+	if err != nil {
+		return err
+	}
+	if signalSecret == "" {
+		logger.Info("signal intake disabled: INTAKE_SIGNAL_SECRET is unset")
+	}
+	var intakeCards httpapi.CardCreatorResolver
+	if rawCardBoards != nil {
+		intakeCards = func(ctx context.Context, workspace string) (board.CardCreator, error) {
+			adapter, err := rawCardBoards(ctx, workspace)
+			if err != nil {
+				return nil, err
+			}
+			creator, ok := adapter.(board.CardCreator)
+			if !ok {
+				return nil, fmt.Errorf("workspace %q board adapter cannot create cards", workspace)
+			}
+			return creator, nil
+		}
+	}
 	if hookSecret != "" && len(factoryWorkspaces) == 0 {
 		logger.Warn("github webhook is configured but FACTORY_WORKSPACES is empty; board deliveries will be ignored as unrouted")
 	}
@@ -1265,6 +1286,8 @@ func run(logger *slog.Logger) error {
 		FactoryReports:          factoryReports,
 		Checks:                  checkStatuses,
 		PRRead:                  lessonPRRead,
+		IntakeCards:             intakeCards,
+		SignalSecret:            []byte(signalSecret),
 	})
 
 	// The public half of the claims key, for any workload that verifies a

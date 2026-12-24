@@ -153,6 +153,31 @@ func (k K8s) RecordIntake(ctx context.Context, intake Intake) (bool, error) {
 	return k.createRecord(ctx, id, map[string]string{DataRecord: string(raw)})
 }
 
+// GetIntake reads a previously recorded intake. A missing record is not an
+// error: found is false. It never writes.
+func (k K8s) GetIntake(ctx context.Context, deliveryID string) (Intake, bool, error) {
+	if k.Client == nil {
+		return Intake{}, false, errors.New("delivery: recorder has no Kubernetes client")
+	}
+	id := strings.TrimSpace(deliveryID)
+	if id == "" {
+		return Intake{}, false, errors.New("delivery: delivery id is required")
+	}
+	object, err := k.Client.CoreV1().ConfigMaps(k.Namespace).
+		Get(ctx, Name(id), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return Intake{}, false, nil
+	}
+	if err != nil {
+		return Intake{}, false, err
+	}
+	var intake Intake
+	if err := json.Unmarshal([]byte(object.Data[DataRecord]), &intake); err != nil {
+		return Intake{}, false, err
+	}
+	return intake, true, nil
+}
+
 func (k K8s) createRecord(ctx context.Context, id string, data map[string]string) (bool, error) {
 	if k.Client == nil {
 		return false, errors.New("delivery: recorder has no Kubernetes client")

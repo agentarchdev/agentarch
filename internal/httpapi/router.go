@@ -139,6 +139,12 @@ type Deps struct {
 	// PRRead reads one pull request by number for merged-revert intake.
 	// Nil leaves merged reverts acknowledged without a lesson signal.
 	PRRead PullRequestReader
+	// IntakeCards resolves a workspace's board card creator for issue, signal,
+	// and revert fix-card intake. Nil leaves those intake paths refused.
+	IntakeCards CardCreatorResolver
+	// SignalSecret is the HMAC secret for POST /v1/intake/signal. Empty leaves
+	// the route answering 503.
+	SignalSecret []byte
 }
 
 // New builds the run API router. Register /healthz and /version on the
@@ -222,6 +228,11 @@ func New(d Deps) *http.ServeMux {
 	// HMAC secret and is likewise outside the user bearer auth.
 	mux.Handle("POST /v1/hooks/github/pull", instrument(
 		d.Metrics, "githubPullHook", http.HandlerFunc(h.githubPullHook),
+	))
+	// Signed generic signal intake. Like the GitHub hooks it verifies the raw
+	// body with HMAC rather than the user bearer.
+	mux.Handle("POST /v1/intake/signal", instrument(
+		d.Metrics, "intakeSignal", http.HandlerFunc(h.signalIntake),
 	))
 	return mux
 }

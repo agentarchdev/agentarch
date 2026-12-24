@@ -439,7 +439,8 @@ paths:
         the signature once, the handler dispatches pull_request and
         pull_request_review deliveries to pull-request lesson intake,
         check_run deliveries to bounded pull-request feedback ingress, and
-        projects_v2_item and issue_comment deliveries to board intake; any
+        projects_v2_item and issue_comment deliveries to board intake, and
+        issues deliveries (opened/labeled) to configured issue card intake; any
         other verified event is acknowledged with 202. Board and check_run
         deliveries are deduplicated by X-GitHub-Delivery. A completed failing
         check_run from a human sender for a linked open pull request on an
@@ -490,6 +491,58 @@ paths:
           description: Missing or invalid signature.
         '503':
           description: The deployment has no webhook secret configured.
+  /v1/intake/signal:
+    post:
+      operationId: intakeSignal
+      summary: Create one card from a signed generic signal
+      description: |
+        Verifies an HMAC-SHA256 signature over the raw body with
+        INTAKE_SIGNAL_SECRET, then creates (or finds by its deterministic marker)
+        one issue card in the configured workspace's board stage and wakes the
+        card workflow. The repository must be in the workspace's
+        GIT_REPOSITORIES allow-list and the workspace must configure
+        intake.signal.stage. Replaying the same Idempotency-Key and body returns
+        202; the same key with a different body returns 409. It never creates a
+        run directly or synthesizes a human approval.
+      tags:
+        - hooks
+      security: []
+      parameters:
+        - name: X-Hub-Signature-256
+          in: header
+          required: true
+          description: HMAC-SHA256 over the raw request body.
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Client key that makes signal retries safe (1-255 chars).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SignalIntake'
+      responses:
+        '202':
+          description: Card created, found, or replayed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntakeAccepted'
+        '401':
+          description: Missing or invalid signature.
+        '409':
+          description: Idempotency-Key reused with a different body or the card exists in another column.
+        '422':
+          description: Request shape, repository allow-list, workspace, or size validation failed.
+        '503':
+          description: Signal intake or card creation is not configured.
   /v1/runtime-builds:
     post:
       operationId: createRuntimeBuild
@@ -1321,6 +1374,49 @@ components:
           type: string
         run_id:
           type: string
+    SignalIntake:
+      type: object
+      additionalProperties: false
+      required:
+        - repository
+        - title
+      properties:
+        workspace:
+          type: string
+          description: Optional workspace id; omitted resolves the unique workspace allowed for the repository.
+        repository:
+          type: string
+          pattern: '^[^/]+/[^/]+$'
+        title:
+          type: string
+          minLength: 1
+          maxLength: 300
+        body:
+          type: string
+          maxLength: 8000
+        url:
+          type: string
+          format: uri
+          maxLength: 1024
+        source:
+          type: string
+          maxLength: 100
+    IntakeAccepted:
+      type: object
+      additionalProperties: false
+      properties:
+        workspace:
+          type: string
+        project:
+          type: string
+        item:
+          type: string
+        issue:
+          type: string
+        url:
+          type: string
+        created:
+          type: boolean
     RuntimeBuildCreate:
       type: object
       additionalProperties: false

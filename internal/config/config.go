@@ -419,6 +419,13 @@ func GitHubWebhookSecret() (string, error) {
 	return serviceToken("GITHUB_WEBHOOK_SECRET")
 }
 
+// IntakeSignalSecret returns INTAKE_SIGNAL_SECRET, the HMAC secret the signed
+// generic intake endpoint POST /v1/intake/signal verifies. Empty disables the
+// route.
+func IntakeSignalSecret() (string, error) {
+	return serviceToken("INTAKE_SIGNAL_SECRET")
+}
+
 // GitHubPullWebhookSecret returns GITHUB_PULL_WEBHOOK_SECRET, the HMAC secret
 // the dedicated pull-request route POST /v1/hooks/github/pull verifies. It is
 // separate from the unified App route's secret so rotating or disabling the

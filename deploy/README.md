@@ -189,6 +189,7 @@ production. `devSecrets` exists only for the local profile and is rejected when
 | `claimsPrivateKey` | yes | mounted at `/etc/agentarch/claims/claims-private-key.pem`; production sets `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE` and never the inline env |
 | `githubWebhookSecret` | optional (the pre-install helper requires it unconditionally) | unified GitHub webhook route (`GITHUB_WEBHOOK_SECRET`) |
 | `githubPullWebhookSecret` | optional | dedicated pull webhook route (`GITHUB_PULL_WEBHOOK_SECRET`) |
+| `intakeSignalSecret` | optional | signed generic signal intake route (`INTAKE_SIGNAL_SECRET`) |
 | `tunnelToken` | optional, when `tunnel.enabled=true` | cloudflared tunnel token read by the chart-managed tunnel Deployment (`tunnel.existingSecret`/`tunnel.tokenKey`); never rendered, logged, or passed in argv |
 | `temporalApiKey` | optional | `TEMPORAL_API_KEY` via `secretKeyRef`; never logged |
 | `temporalTlsCa` | when Temporal TLS uses a private CA | mounted as `/etc/agentarch/temporal/ca.crt` |

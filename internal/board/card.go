@@ -25,3 +25,36 @@ type CardReader interface {
 type ColumnReader interface {
 	ResolveColumns(ctx context.Context, ref ItemRef, names []string) (map[string]string, error)
 }
+
+// CardDraft asks the tracker to ensure one project card backed by an issue.
+// When ExistingIssue is set the adapter adopts that issue instead of creating
+// one; otherwise Marker makes issue creation idempotent across retries.
+type CardDraft struct {
+	Board      string
+	Repository string
+	Column     string
+	Title      string
+	Body       string
+	Marker     string
+	// ExistingIssue adopts an issue that already exists (for example from an
+	// issues webhook) instead of creating a new one.
+	ExistingIssue *IssueRef
+	// ExistingTitle and ExistingBody are optional metadata for an adopted
+	// issue; the adapter reads the issue back when it needs them.
+	ExistingTitle string
+	ExistingBody  string
+}
+
+// CreatedCard is the confirmed card and issue an intake path landed on.
+type CreatedCard struct {
+	Ref     ItemRef
+	Issue   IssueRef
+	Column  string
+	Created bool
+}
+
+// CardCreator ensures an issue exists and is an item in the configured board
+// and column, confirming each write by reading the tracker back.
+type CardCreator interface {
+	EnsureIssueCard(ctx context.Context, draft CardDraft) (CreatedCard, error)
+}

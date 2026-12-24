@@ -203,6 +203,12 @@ func (h *handlers) handleMergedRevert(
 		writeProblem(w, r, http.StatusInternalServerError, "could not record the revert decision")
 		return
 	}
+	if _, err := h.revertFixCard(r.Context(), meta.Workspace, result.Repository, snapshot,
+		target.PullRequest, targetPR.Title, signal.PullRequestURL, revertURL, reason, eventKey); err != nil {
+		h.hookError(r, "create revert fix card failed", err)
+		writeProblem(w, r, http.StatusInternalServerError, "could not create the revert fix card")
+		return
+	}
 	if resolveRole(meta, snapshot) == "" {
 		if writer, ok := deps.Rejections.(rejectionRecordWriter); ok {
 			original := result

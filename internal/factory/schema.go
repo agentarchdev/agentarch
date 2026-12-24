@@ -176,6 +176,35 @@ type Settings struct {
 	Checks *WorkspaceChecks `yaml:"checks" json:"checks,omitempty"`
 	// Lessons configures optional learning behavior for this workspace.
 	Lessons *LessonSettings `yaml:"lessons" json:"lessons,omitempty"`
+	// Intake configures optional card creation from issues, signed external
+	// signals, and merged reverts.
+	Intake *IntakeSettings `yaml:"intake" json:"intake,omitempty"`
+}
+
+// IntakeSettings opts a workspace into bounded card intake paths.
+type IntakeSettings struct {
+	Issues *IssueIntakeSettings  `yaml:"issues" json:"issues,omitempty"`
+	Signal *SignalIntakeSettings `yaml:"signal" json:"signal,omitempty"`
+	Revert *RevertIntakeSettings `yaml:"revert" json:"revert,omitempty"`
+}
+
+// IssueIntakeSettings creates cards from opened/labeled GitHub issues that
+// carry one of Labels. Stage is the non-human squad column the new card lands
+// in.
+type IssueIntakeSettings struct {
+	Labels []string `yaml:"labels" json:"labels,omitempty"`
+	Stage  string   `yaml:"stage" json:"stage,omitempty"`
+}
+
+// SignalIntakeSettings creates cards from the signed generic signal endpoint.
+type SignalIntakeSettings struct {
+	Stage string `yaml:"stage" json:"stage,omitempty"`
+}
+
+// RevertIntakeSettings optionally creates a fix card when a merged revert
+// pull request reverts a linked run pull request.
+type RevertIntakeSettings struct {
+	Stage string `yaml:"stage" json:"stage,omitempty"`
 }
 
 // LessonSettings toggles optional lesson sources. OnMerge is off by default so

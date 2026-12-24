@@ -33,6 +33,12 @@ Shared pieces for the control-plane API and worker Deployments.
       name: {{ include "agentarch.secretName" . | quote }}
       key: githubPullWebhookSecret
       optional: true
+- name: INTAKE_SIGNAL_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "agentarch.secretName" . | quote }}
+      key: intakeSignalSecret
+      optional: true
 - name: TEMPORAL_API_KEY
   valueFrom:
     secretKeyRef:

@@ -38,7 +38,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] **P0** Verification environment ready
 - [x] **P1** Reporting/operations gaps (F-01/F-03/F-04/F-06)
 - [x] **P2** Original F-11 cross-card priority puller (design first)
-- [ ] **P3** F-07 issue and alert intake
+- [x] **P3** F-07 issue and alert intake
 - [ ] **P4** F-08 reviewer assignment/escalation/wait visibility
 - [ ] **P5** F-09 verification rubric/model separation/negative acceptance suite
 - [ ] **P6** F-10 configurable gate-fix loop default 0
@@ -150,19 +150,33 @@ Done:
 
 ## P3 — F-07 issue and alert intake
 
-Scope:
-- Issues webhook intake: opened/labeled issue mapped to a card in a configured workspace/stage, repository allow-list, bounded fields.
-- Signed generic signal endpoint for Alertmanager/Sentry/support tools creating a card through the same intake path.
-- Optional revert fix-card behavior if configured.
-- Reuse delivery dedupe, idempotency, redaction, and board safety checks.
+Status: complete (2026-12-24).
 
-Tests:
-- Signature/auth tests for GitHub issues and the generic endpoint.
-- Reject tests: unknown workspace/repo, disallowed sender, missing label/stage, oversized body, unknown fields.
-- Replay tests: same delivery creates one card; conflicting body is 409.
-- Fake-board tests for bounded card content and untrusted text handling.
-- Live: open/label issue and send signed alert; verify one card, no redelivery duplicate, no run for unrouted workspaces.
-- Regression: production-failure and merged-revert intake unchanged.
+Done:
+- Added strict `intake` workspace config (`intake.issues.labels/stage`,
+  `intake.signal.stage`, optional `intake.revert.stage`); every stage must be a
+  non-human squad stage, labels are bounded and unique.
+- Added GitHub `issues` opened/labeled webhook intake on the unified hook:
+  human-sender check, repository allow-list to one workspace, configured label
+  match, bounded/redacted title+body/url, delivery dedupe with 409 on a
+  differing body, and adoption of the issue as a project card in the configured
+  stage.
+- Added `POST /v1/intake/signal` HMAC-verified; strict bounded JSON,
+  `Idempotency-Key` required, workspace/repository allow-list, deterministic
+  `Intake-Key:` issue marker dedupe, replay 202 / body conflict 409, card wake
+  through the card workflow (system principal, never an approval).
+- Added `board.CardCreator` and GitHub `EnsureIssueCard` to create/adopt issues,
+  add them to the project, move unset cards into the configured Status column,
+  and confirm every write by read-back.
+- Optional `intake.revert` fix card: merged revert pull requests for linked runs
+  create one bounded revert-fix card through the same path alongside the lesson
+  signal.
+- Wired `INTAKE_SIGNAL_SECRET` (chart optional `intakeSignalSecret`) and
+  intake card resolver; updated OpenAPI/docs/secrets and tests for issue hook,
+  signal endpoint, reject/ignore, replay/conflict, credential redaction, card
+  creator, revert fix card, and config validation.
+
+Tests: full `go test ./...`, Postgres suite, and `make verify` passed.
 
 ## P4 — F-08 reviewer assignment, escalation, wait visibility
 
