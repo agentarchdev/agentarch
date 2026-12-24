@@ -7,7 +7,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board"
 )
 
-const intakeProjectOK = `{"data":{"viewer":{"projectV2":{"id":"PVT_1","field":{"id":"F_status","name":"Status","options":[{"id":"opt_todo","name":"Todo"},{"id":"opt_done","name":"Done"}]}}},"repository":{"id":"R_1"}}}`
+const intakeProjectOK = `{"data":{"repository":{"id":"R_1","owner":{"projectV2":{"id":"PVT_1","field":{"id":"F_status","name":"Status","options":[{"id":"opt_todo","name":"Todo"},{"id":"opt_done","name":"Done"}]}}}}}}`
 
 func TestEnsureIssueCardCreatesConfirmsAndMovesNewIssue(t *testing.T) {
 	itemEmpty := `{"data":{"item":{"id":"PVTI_new","project":{"id":"PVT_1","number":7,"field":{"id":"F_status","name":"Status","options":[{"id":"opt_todo","name":"Todo"}]}},"fieldValueByName":null,"content":{"__typename":"Issue","comments":{"totalCount":0}}}}}`

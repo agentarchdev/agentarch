@@ -43,10 +43,16 @@ func (a *Adapter) EnsureIssueCard(ctx context.Context, draft board.CardDraft) (b
 	if err := a.execute(ctx, intakeProjectQuery, vars, &data, readRequest); err != nil {
 		return board.CreatedCard{}, err
 	}
-	if data.Viewer.ProjectV2 == nil || data.Viewer.ProjectV2.ID == "" {
+	var project *struct {
+		ID    string             `json:"id"`
+		Field *singleSelectField `json:"field"`
+	}
+	if data.Repository != nil {
+		project = data.Repository.Owner.ProjectV2
+	}
+	if project == nil || project.ID == "" {
 		return board.CreatedCard{}, fmt.Errorf("%w: project #%d was not found", board.ErrItemAbsent, number)
 	}
-	project := data.Viewer.ProjectV2
 	if project.Field == nil {
 		return board.CreatedCard{}, fmt.Errorf("%w: project %q has no single-select %q field", board.ErrColumnAbsent, boardNumber, columnField)
 	}
@@ -236,35 +242,46 @@ type intakeProjectVariables struct {
 }
 
 type intakeProjectData struct {
-	Viewer struct {
-		ProjectV2 *struct {
-			ID    string             `json:"id"`
-			Field *singleSelectField `json:"field"`
-		} `json:"projectV2"`
-	} `json:"viewer"`
 	Repository *struct {
-		ID string `json:"id"`
+		ID    string `json:"id"`
+		Owner struct {
+			ProjectV2 *struct {
+				ID    string             `json:"id"`
+				Field *singleSelectField `json:"field"`
+			} `json:"projectV2"`
+		} `json:"owner"`
 	} `json:"repository"`
 }
 
 const intakeProjectQuery = `query IntakeBoard($number: Int!, $owner: String!, $name: String!) {
-  viewer {
-    projectV2(number: $number) {
-      id
-      field(name: "Status") {
-        ... on ProjectV2SingleSelectField {
-          id
-          name
-          options {
-            id
-            name
-          }
+  repository(owner: $owner, name: $name) {
+    id
+    owner {
+      ... on Organization {
+        projectV2(number: $number) {
+          ...IntakeProject
+        }
+      }
+      ... on User {
+        projectV2(number: $number) {
+          ...IntakeProject
         }
       }
     }
   }
-  repository(owner: $owner, name: $name) {
-    id
+}
+
+fragment IntakeProject on ProjectV2 {
+  id
+  field(name: "Status") {
+    ... on ProjectV2SingleSelectField {
+      id
+      name
+      options {
+        id
+        name
+      }
+    }
   }
 }`
 
