@@ -351,12 +351,14 @@ func TestMergedRevertCreatesOptionalFixCard(t *testing.T) {
 	reader.pr.Base.Repo.FullName = pullRepo
 	creator := newFakeCardCreator()
 	cardStarter := &fakeStarter{}
+	deliveries := &fakeDeliveries{}
 	h, rejections, lessonStarter := pullHarness(t, func(d *httpapi.Deps) {
 		d.Repositories = map[string][]string{"ws-1": {pullRepo}}
 		d.PRRead = reader
 		d.IntakeCards = func(context.Context, string) (board.CardCreator, error) { return creator, nil }
 		d.CardStarter = cardStarter
 		d.BoardRoutes = intakeRouteIndex(t)
+		d.Deliveries = deliveries
 	})
 	h.factory.mu.Lock()
 	h.factory.snapshot.Settings.Intake = &factory.IntakeSettings{Revert: &factory.RevertIntakeSettings{Stage: "Todo"}}
@@ -388,6 +390,13 @@ func TestMergedRevertCreatesOptionalFixCard(t *testing.T) {
 	}
 	if rejections.signalCount() != 1 || len(lessonStarter.lesson()) != 1 {
 		t.Fatalf("revert signal/lesson changed: signals=%d lessons=%v", rejections.signalCount(), lessonStarter.lesson())
+	}
+	replay := pullDo(t, h.handler, pullSecret, webhook.EventPullRequest, "delivery-revert-fix", body)
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("replay status = %d, want 202", replay.Code)
+	}
+	if creator.callCount() != 1 || len(cardStarter.events) != 1 {
+		t.Fatalf("replay created another revert card: creator calls=%d card events=%d", creator.callCount(), len(cardStarter.events))
 	}
 }
 

@@ -50,6 +50,19 @@ func (h *handlers) handleMergedRevert(
 	deliveryID string,
 ) {
 	deps := h.deps
+	recordID := "revert:" + strings.TrimSpace(deliveryID)
+	if deps.Deliveries != nil && recordID != "revert:" {
+		handled, err := deps.Deliveries.Handled(r.Context(), recordID)
+		if err != nil {
+			h.hookError(r, "read revert delivery record failed", err)
+			writeProblem(w, r, http.StatusInternalServerError, "could not read the delivery record")
+			return
+		}
+		if handled {
+			writeAccepted(w)
+			return
+		}
+	}
 	targetRepo := strings.TrimSpace(target.Repository)
 	if targetRepo == "" {
 		targetRepo = result.Repository
@@ -226,7 +239,7 @@ func (h *handlers) handleMergedRevert(
 				return
 			}
 		}
-		writeAccepted(w)
+		h.recordRevertDelivery(w, r, recordID)
 		return
 	}
 	if deps.LessonStarter == nil {
@@ -238,6 +251,17 @@ func (h *handlers) handleMergedRevert(
 		h.hookError(r, "start revert lesson workflow failed", err)
 		writeProblem(w, r, http.StatusInternalServerError, "could not start the revert lesson workflow")
 		return
+	}
+	h.recordRevertDelivery(w, r, recordID)
+}
+
+func (h *handlers) recordRevertDelivery(w http.ResponseWriter, r *http.Request, recordID string) {
+	if h.deps.Deliveries != nil {
+		if _, err := h.deps.Deliveries.Record(r.Context(), recordID); err != nil {
+			h.hookError(r, "record revert delivery failed", err)
+			writeProblem(w, r, http.StatusInternalServerError, "could not record the delivery")
+			return
+		}
 	}
 	writeAccepted(w)
 }
