@@ -151,11 +151,6 @@ func TestClassifyPullIgnoresWhatMustNotStartALesson(t *testing.T) {
 		`"user": {
       "login": "alice"`, `"user": {
       "login": "agentarch-board[bot]"`, 1)
-	mergedBody := strings.NewReplacer(
-		`"merged": false`, `"merged": true`,
-		`"merged_at": null`, `"merged_at": "2026-12-13T15:10:00Z"`,
-	).Replace(string(readPullFixture(t, "pull_request.closed.json")))
-
 	tests := []struct {
 		name string
 		body string
@@ -164,14 +159,10 @@ func TestClassifyPullIgnoresWhatMustNotStartALesson(t *testing.T) {
 		{name: "commented", body: reviewBody, want: "review_state"},
 		{name: "approved", body: approvedBody, want: "review_state"},
 		{name: "bot author", body: botBody, want: "bot_actor"},
-		{name: "merged close", body: mergedBody, want: "merged"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			event := EventPullRequestReview
-			if tt.name == "merged close" {
-				event = EventPullRequest
-			}
 			result, err := DecodePull(event, "d", []byte(tt.body), now)
 			if err != nil {
 				t.Fatalf("DecodePull() unexpected error: %v", err)
@@ -319,5 +310,20 @@ func TestRunIDFromPullPrefersBranchAndFallsBackToBody(t *testing.T) {
 	pull.Body = ""
 	if got := RunIDFromPull(pull); got != "" {
 		t.Fatalf("RunIDFromPull(empty branch suffix) = %q, want empty", got)
+	}
+}
+
+func TestClassifyPullMergedCloseTargetsTheCardFailurePath(t *testing.T) {
+	body := strings.NewReplacer(
+		`"merged": false`, `"merged": true`,
+		`"merged_at": null`, `"merged_at": "2026-12-13T15:10:00Z"`,
+	).Replace(string(readPullFixture(t, "pull_request.closed.json")))
+	result, err := DecodePull(EventPullRequest, "d", []byte(body), time.Now())
+	if err != nil {
+		t.Fatalf("DecodePull() unexpected error: %v", err)
+	}
+	class := ClassifyPull(result)
+	if !class.Eligible() || class.Kind != PullMerged || class.Disposition != DispositionPRMerged {
+		t.Fatalf("classification = %+v, want eligible pr_merged", class)
 	}
 }

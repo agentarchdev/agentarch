@@ -21,6 +21,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/prmarker"
+	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
@@ -73,6 +74,22 @@ type Activities struct {
 	// PRStops posts the marked card and PR comments for a follow-up run that
 	// stopped without changes. Nil records the ledger stop without comments.
 	PRStops PRStopWriter
+	// Rejections and LessonStarter emit a verify-failure rejection signal and
+	// start the lesson workflow when a verifier fails. Optional; nil leaves
+	// verify lessons off.
+	Rejections    VerifyRejectionRecorder
+	LessonStarter LessonWorkflowStarter
+}
+
+// VerifyRejectionRecorder writes the create-only rejection signal for a
+// verify failure. *rejection.K8s satisfies it in production.
+type VerifyRejectionRecorder interface {
+	RecordSignal(ctx context.Context, signal rejection.Signal) (bool, error)
+}
+
+// LessonWorkflowStarter starts LessonWorkflow by rejection id.
+type LessonWorkflowStarter interface {
+	StartLesson(ctx context.Context, rejectionID string) error
 }
 
 // PRStopWriter posts the marked comments for a stopped pull-request follow-up.
@@ -213,6 +230,9 @@ func (a *Activities) RecordPRFeedbackStop(ctx context.Context, req PRFeedbackSto
 
 func prStopComment(feedback runs.PRFeedback, reason, detail string) string {
 	subject := fmt.Sprintf("Pull-request auto-fix stopped for %s#%d", feedback.Repository, feedback.PullRequestNumber)
+	if feedback.Source == runs.FeedbackSourceRework {
+		subject = fmt.Sprintf("Rework follow-up stopped for %s#%d", feedback.Repository, feedback.PullRequestNumber)
+	}
 	context := fmt.Sprintf(
 		"source: %s; head: %s; disposition: stopped %s",
 		feedback.SourceLabel(), strings.TrimSpace(feedback.HeadSHA), reason,
@@ -377,7 +397,7 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		TargetPRNumber:   targetPRNumber(in.TargetPullRequest),
 		TargetBaseCommit: targetPRBaseCommit(in.TargetPullRequest),
 		Branch:           in.Branch,
-		Feedback:         formatPRFeedback(in.PRFeedback),
+		Feedback:         combineFeedback(in.Feedback, formatPRFeedback(in.PRFeedback)),
 		Checks:           append([]string(nil), in.Definition.Checks...),
 		GateCommands:     append([]string(nil), in.Definition.GateCommands...),
 		SkillsConfigMap:  in.SkillsConfigMap,
@@ -806,6 +826,18 @@ func targetPRBaseCommit(pr *runs.PullRequest) string {
 	return strings.TrimSpace(pr.BaseCommit)
 }
 
+// combineFeedback joins a rework note and pull-request feedback without
+// dropping either; the wrapper bounds the final value again.
+func combineFeedback(parts ...string) string {
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if text := strings.TrimSpace(part); text != "" {
+			cleaned = append(cleaned, text)
+		}
+	}
+	return strings.Join(cleaned, "\n\n")
+}
+
 // formatPRFeedback renders bounded feedback facts for the wrapper. The wrapper
 // treats the value as untrusted input and keeps it out of its rules.
 func formatPRFeedback(feedback *runs.PRFeedback) string {
@@ -828,8 +860,10 @@ func formatPRFeedback(feedback *runs.PRFeedback) string {
 	if feedback.CheckName != "" || feedback.CheckConclusion != "" {
 		fmt.Fprintf(&b, "Check: %s (%s) by %s\n", feedback.CheckName, feedback.CheckConclusion, feedback.CheckApp)
 	}
-	if feedback.Reviewer != "" || feedback.ReviewState != "" {
+	if feedback.ReviewState != "" && feedback.Reviewer != "" {
 		fmt.Fprintf(&b, "Review: %s by %s\n", feedback.ReviewState, feedback.Reviewer)
+	} else if feedback.Reviewer != "" {
+		fmt.Fprintf(&b, "Reviewer: %s\n", feedback.Reviewer)
 	}
 	if text := strings.TrimSpace(feedback.Text); text != "" {
 		fmt.Fprintf(&b, "Details:\n%s\n", text)
@@ -851,23 +885,27 @@ type VerificationRecordRequest struct {
 	PullRequestURL    string
 	PullRequestNumber int64
 	PullRequestRepo   string
+	Workspace         string
+	Repository        string
 	VerifierAgent     string
 	VerifierModel     string
 	VerifierImage     string
 	Result            string
 	Findings          []byte
+	Reason            string
 }
 
 // RecordVerification appends verification_recorded with both implementer and
 // verifier identity, the exact checked commit, result and findings.
 func (a *Activities) RecordVerification(ctx context.Context, req VerificationRecordRequest) error {
-	if a.Decisions == nil {
-		return nil
-	}
 	if req.FencingToken != 0 {
 		if err := a.verifyCardFence(ctx, req.CardKey, req.ClaimID, req.FencingToken); err != nil {
 			return err
 		}
+	}
+	if a.Decisions == nil {
+		a.recordVerifyLesson(ctx, req)
+		return nil
 	}
 	implementerModel, implementerImage := "", ""
 	if a.Store != nil && req.TargetRunID != "" {
@@ -913,7 +951,119 @@ func (a *Activities) RecordVerification(ctx context.Context, req VerificationRec
 		PullRequestRepo:   req.PullRequestRepo,
 		Outcome:           outcome,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	a.recordVerifyLesson(ctx, req)
+	return nil
+}
+
+// recordVerifyLesson turns a failed independent verification into a bounded
+// rejection signal and starts the lesson workflow. It is best effort: the
+// verification ledger remains the authoritative result and a lesson-store
+// outage must not turn a recorded verify failure into an unrecorded one.
+func (a *Activities) recordVerifyLesson(ctx context.Context, req VerificationRecordRequest) {
+	if a.Rejections == nil || a.LessonStarter == nil || !strings.EqualFold(strings.TrimSpace(req.Result), "fail") {
+		return
+	}
+	workspace := strings.TrimSpace(req.Workspace)
+	repository := strings.TrimSpace(req.PullRequestRepo)
+	if repository == "" {
+		repository = strings.TrimSpace(req.Repository)
+	}
+	if workspace == "" || repository == "" || req.PullRequestNumber <= 0 || strings.TrimSpace(req.RunID) == "" {
+		return
+	}
+	runID := strings.TrimSpace(req.TargetRunID)
+	if runID == "" {
+		runID = strings.TrimSpace(req.RunID)
+	}
+	reason := verificationFailureReason(req)
+	reviewer := sanitizeReviewer(req.VerifierAgent)
+	occurred := req.OccurredAt.UTC()
+	if occurred.IsZero() {
+		occurred = time.Now().UTC()
+	}
+	eventKey := strings.ToLower(repository) + "#verify-" + strings.TrimSpace(req.RunID)
+	signal := rejection.Signal{
+		RejectionID:      rejection.ID(rejection.SourceVerify, eventKey),
+		Source:           rejection.SourceVerify,
+		ProviderEventKey: eventKey,
+		DeliveryID:       "verify-" + strings.TrimSpace(req.RunID),
+		Workspace:        workspace,
+		RunID:            runID,
+		Repository:       repository,
+		PullRequest:      int(req.PullRequestNumber),
+		PullRequestURL:   strings.TrimSpace(req.PullRequestURL),
+		Reviewer:         reviewer,
+		ReceivedAt:       occurred,
+		Disposition:      rejection.DispositionVerifyFailed,
+		Reason:           reason,
+	}
+	if _, err := a.Rejections.RecordSignal(ctx, signal); err != nil {
+		if a.Logger != nil {
+			a.Logger.Warn("record verify rejection signal failed", "verify_run", req.RunID, "error", err)
+		}
+		return
+	}
+	if err := a.LessonStarter.StartLesson(ctx, signal.RejectionID); err != nil && a.Logger != nil {
+		a.Logger.Warn("start verify lesson workflow failed", "verify_run", req.RunID, "error", err)
+	}
+}
+
+// verificationFailureReason extracts a bounded single-line reason from the
+// failed verification findings, falling back to the wrapper's outcome reason.
+func verificationFailureReason(req VerificationRecordRequest) string {
+	var findings struct {
+		Issues []string `json:"issues"`
+		Review string   `json:"review"`
+	}
+	if len(req.Findings) > 0 {
+		_ = json.Unmarshal(req.Findings, &findings)
+	}
+	parts := make([]string, 0, 2)
+	if len(findings.Issues) > 0 {
+		parts = append(parts, strings.Join(findings.Issues, "; "))
+	} else if reason := strings.TrimSpace(req.Reason); reason != "" {
+		parts = append(parts, reason)
+	}
+	if review := strings.TrimSpace(findings.Review); review != "" {
+		parts = append(parts, "review: "+review)
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "verification failed")
+	}
+	text := strings.Join(strings.Fields(strings.Join(parts, " ")), " ")
+	if len([]rune(text)) > rejection.MaxReasonChars {
+		runes := []rune(text)
+		text = strings.TrimSpace(string(runes[:rejection.MaxReasonChars-3])) + "..."
+	}
+	return text
+}
+
+func sanitizeReviewer(raw string) string {
+	var b strings.Builder
+	lastHyphen := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			b.WriteRune(r)
+			lastHyphen = false
+		case r == '-' || r == '_' || r == ' ':
+			if b.Len() > 0 && !lastHyphen {
+				b.WriteByte('-')
+				lastHyphen = true
+			}
+		}
+	}
+	value := strings.Trim(b.String(), "-")
+	if len(value) > 39 {
+		value = strings.Trim(value[:39], "-")
+	}
+	if value == "" {
+		return "verifier"
+	}
+	return value
 }
 
 // RecordDecisionRequest is the serializable ledger write a run makes.

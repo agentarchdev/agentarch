@@ -25,6 +25,7 @@ type gateBoard struct {
 	comments []string
 	markers  []string
 	posted   map[string]bool
+	moves    []string
 }
 
 func newGateBoard() *gateBoard {
@@ -35,7 +36,18 @@ func (b *gateBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
 	return board.Item{}, nil
 }
 
-func (b *gateBoard) Move(context.Context, board.ItemRef, string) error { return nil }
+func (b *gateBoard) Move(_ context.Context, _ board.ItemRef, column string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.moves = append(b.moves, column)
+	return nil
+}
+
+func (b *gateBoard) moved() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.moves...)
+}
 
 // Comment records the comment and then confirms the marker, the way the real
 // adapter does: the board reads its thread back and looks for the marker in the

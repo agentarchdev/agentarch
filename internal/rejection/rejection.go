@@ -78,11 +78,14 @@ var ErrNotFound = errors.New("rejection: record not found")
 const (
 	SourcePullRequestReview = "pull_request_review"
 	SourcePullRequest       = "pull_request"
+	SourceBoardReview       = "board_review"
+	SourceVerify            = "verify"
 
 	TriggerPRChangesRequested = "pr_changes_requested"
 	TriggerPRClosedUnmerged   = "pr_closed_unmerged"
 	TriggerApprovalRejected   = "approval_rejected"
 	TriggerBoardRework        = "board_rework"
+	TriggerVerifyFailed       = "verify_failed"
 )
 
 // Signal dispositions.
@@ -90,6 +93,8 @@ const (
 	DispositionReviewChangesRequested = "review_changes_requested"
 	DispositionPRClosedUnmerged       = "pr_closed_unmerged"
 	DispositionReviewDismissed        = "review_dismissed"
+	DispositionBoardReview            = "board_review"
+	DispositionVerifyFailed           = "verify_failed"
 	DispositionStale                  = "stale"
 )
 
@@ -263,6 +268,10 @@ type Signal struct {
 	Reviewer         string    `json:"reviewer"`
 	ReceivedAt       time.Time `json:"received_at"`
 	Disposition      string    `json:"disposition"`
+	// Reason is the bounded review/failure reason carried by board-review and
+	// verify-failure signals. GitHub PR-review sources read the reason from
+	// the pull request instead and leave this empty.
+	Reason string `json:"reason,omitempty"`
 }
 
 // EventKey is the shared rejection identity (source plus repository-scoped
@@ -324,6 +333,7 @@ func (s Signal) Validate() error {
 		{"provider_event_key", s.ProviderEventKey},
 		{"run_id", s.RunID}, {"workspace", s.Workspace}, {"repository", s.Repository},
 		{"reviewer", s.Reviewer}, {"delivery_id", s.DeliveryID}, {"pull_request_url", s.PullRequestURL},
+		{"reason", s.Reason},
 	} {
 		max := 1024
 		if f.name == "rejection_id" {
@@ -332,6 +342,8 @@ func (s Signal) Validate() error {
 			max = 64
 		} else if f.name == "provider_event_key" {
 			max = 512
+		} else if f.name == "reason" {
+			max = MaxReasonChars
 		}
 		if err := boundedLine(f.name, f.value, max); err != nil {
 			return err
@@ -741,7 +753,7 @@ func validateCandidate(candidate any) error {
 
 func validSource(source string) bool {
 	switch source {
-	case SourcePullRequestReview, SourcePullRequest:
+	case SourcePullRequestReview, SourcePullRequest, SourceBoardReview, SourceVerify:
 		return true
 	}
 	return false
@@ -750,7 +762,7 @@ func validSource(source string) bool {
 func validTrigger(trigger string) bool {
 	switch trigger {
 	case TriggerPRChangesRequested, TriggerPRClosedUnmerged,
-		TriggerApprovalRejected, TriggerBoardRework:
+		TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed:
 		return true
 	}
 	return false
@@ -759,7 +771,8 @@ func validTrigger(trigger string) bool {
 func validDisposition(disposition string) bool {
 	switch disposition {
 	case DispositionReviewChangesRequested, DispositionPRClosedUnmerged,
-		DispositionReviewDismissed, DispositionStale:
+		DispositionReviewDismissed, DispositionBoardReview,
+		DispositionVerifyFailed, DispositionStale:
 		return true
 	}
 	return false

@@ -35,6 +35,7 @@ const (
 	PullReviewChangesRequested PullKind = "review_changes_requested"
 	PullReviewDismissed        PullKind = "review_dismissed"
 	PullClosedUnmerged         PullKind = "pr_closed_unmerged"
+	PullMerged                 PullKind = "pr_merged"
 )
 
 // Dispositions recorded on a rejection signal. They mirror rejection.Signal's
@@ -44,6 +45,7 @@ const (
 	DispositionReviewChangesRequested = "review_changes_requested"
 	DispositionPRClosedUnmerged       = "pr_closed_unmerged"
 	DispositionReviewDismissed        = "review_dismissed"
+	DispositionPRMerged               = "pr_merged"
 	DispositionStale                  = "stale"
 )
 
@@ -356,8 +358,11 @@ func ClassifyPull(result PullResult, excludedLogins ...string) PullClassificatio
 			return c
 		}
 		if result.PullRequest.IsMerged() {
-			c.Ignored = "merged"
-			c.IgnoredDetail = fmt.Sprintf("pull request #%d was merged", result.PullRequest.Number)
+			// A merged pull request completes the task out of band. The card
+			// route fails the issue with reason "PR was merged"; the lesson
+			// loop never treats a merge as a rejection.
+			c.Kind = PullMerged
+			c.Disposition = DispositionPRMerged
 			return c
 		}
 		if !IsHumanExcluding(result.Sender, excludedLogins...) {

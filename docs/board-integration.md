@@ -82,8 +82,19 @@ to `error`. A draft issue cannot be commented on; see
   pull request is joined to its coding run by branch/body markers and durable
   run metadata; stale-head reviews and unresolved roles start no lesson, and
   configured platform board logins (`GITHUB_BOARD_LOGINS`, chart
-  `githubBoardLogins`) are excluded from the human-reviewer check. An eligible
-  delivery writes one create-only rejection signal and starts
+  `githubBoardLogins`) are excluded from the human-reviewer check. A merged
+  pull request is also joined to its card from run metadata and signals the
+  card on a non-column `pr_merged` event; the card fails with a marked comment
+  and the exact reason `PR was merged`, moves to its failure column when one is
+  configured, records `card_failed` in the ledger, and starts no new run. A
+  merge does not create a rejection signal or lesson. A human board rejection
+  (Review→Todo or another already-run stage) writes a `board_review` signal
+  (trigger `board_rework`) with the best-effort human reason from the linked
+  PR review/comments; an independent verify failure writes a `verify` signal
+  (trigger `verify_failed`) with the bounded findings against the implementing
+  run. All lesson signals start `lesson-<rejection id>` by deterministic
+  workflow id. An eligible PR delivery writes one create-only rejection signal
+  and starts
   `lesson-<rejection id>`, or on dismissal `lesson-retire-<rejection id>`, by
   deterministic workflow id. The lesson turn makes one tool-free model call
   through a capped ephemeral key and writes one create-only outcome; a valid
@@ -99,9 +110,10 @@ to `error`. A draft issue cannot be commented on; see
   head commit, and starts at most three follow-up coding runs per card
   (independent of `max_attempts`) on the linked `agentarch/run-*` branch and
   existing open pull request, after verifying a same-repository head and a
-  card-owned pull-request link whose branch and original run match. Transient
-  busy, unavailable, or refused skips leave the head retryable; started
-  follow-ups and terminal skips consume it. The full ingress, ledger, comment,
+  card-owned pull-request link whose branch and original run match. A merged
+  pull request fails the card with reason `PR was merged` instead of starting a
+  follow-up. Transient busy, unavailable, or refused skips leave the head
+  retryable; started follow-ups and terminal skips consume it. The full ingress, ledger, comment,
   and wrapper rules are in
   [Run API › Pull-request feedback auto-fix](run-api.md#pull-request-feedback-auto-fix)
   and [Coding harness](coding-harness.md).

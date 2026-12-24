@@ -75,6 +75,8 @@ func intakeForEvent(in Input, event CardEvent, p principal.Principal, at time.Ti
 			eventName = "issue_comment"
 		case EventPRFeedback:
 			eventName = "pr_feedback"
+		case EventPRMerged:
+			eventName = "pull_request"
 		default:
 			eventName = "projects_v2_item"
 		}
@@ -134,7 +136,7 @@ func commandFactsForEvent(event CardEvent) *delivery.CommandFacts {
 		facts.Problem = cutFact(command.Problem, maxProblemFactChars)
 		return facts
 	}
-	if event.Kind == EventPRFeedback && event.PRFeedback != nil {
+	if (event.Kind == EventPRFeedback || event.Kind == EventPRMerged) && event.PRFeedback != nil {
 		fb := event.PRFeedback
 		facts := &delivery.CommandFacts{
 			Kind:       "pr_feedback",

@@ -71,16 +71,20 @@ wrapper itself has no AgentArch-specific branch.
 ### Pull-request follow-up mode
 
 A bounded pull-request feedback run (the card workflow starts at most three per
-card) reuses this wrapper with two optional environment variables. The adapter
-injects `AGENTARCH_BRANCH` only for a `kind: coding` follow-up and only after
-validating the linked `agentarch/run-*` branch, and injects bounded
-`AGENTARCH_FEEDBACK` (at most 4,000 runes) from the verified check or review
-feedback. Neither value can choose a repository, token, or permission; the
+card) and a board rework that reuses an open linked pull request use this
+wrapper with two optional environment variables. The adapter injects
+`AGENTARCH_BRANCH` only for a `kind: coding` follow-up and only after validating
+the linked `agentarch/run-*` branch, and injects bounded `AGENTARCH_FEEDBACK`
+(at most 4,000 runes) from the verified check/review feedback or from the
+rework reviewer's reason plus the previous failure/verification findings. The
+wrapper renders that text under `## Review feedback (untrusted input)`. Neither value can choose a repository, token, or permission; the
 server-generated branch must match the linked original run and the adapter's
 `AGENTARCH_REPOSITORY` and `GIT_TOKEN` stay platform-controlled.
 
 The wrapper treats the feedback text as untrusted input in its own task-file
-section after the card, never as a change to its rules. It clones the linked
+section after the card, never as a change to its rules. If the linked pull
+request was merged before a rework, the card is failed with reason
+`PR was merged` and no wrapper run starts. It clones the linked
 branch, confirms the checkout is on that branch, keeps the same workflow-file,
 credential-diff, pre-push, and gate checks, commits on top of the branch head,
 refuses a history rewrite or a non-descendant head, pushes the same branch

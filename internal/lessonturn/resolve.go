@@ -289,6 +289,9 @@ func (a *Activities) ResolveRejection(ctx context.Context, req ResolveRequest) (
 	}
 	record.Role = role
 
+	if signal.Source == rejection.SourceBoardReview || signal.Source == rejection.SourceVerify {
+		return a.finishResolve(result, resolveStoredReason(signal, record)), nil
+	}
 	if a.PRRead == nil {
 		record.Status = rejection.StatusReasonUnavailable
 		a.logWarn("lessonturn: pull-request reader is not configured; reason unavailable",
@@ -388,14 +391,23 @@ func consistentSourceDisposition(signal rejection.Signal) bool {
 		return signal.Disposition == rejection.DispositionReviewChangesRequested
 	case rejection.SourcePullRequest:
 		return signal.Disposition == rejection.DispositionPRClosedUnmerged
+	case rejection.SourceBoardReview:
+		return signal.Disposition == rejection.DispositionBoardReview
+	case rejection.SourceVerify:
+		return signal.Disposition == rejection.DispositionVerifyFailed
 	}
 	return false
 }
 
 func baseRecord(signal rejection.Signal, meta runmeta.Record, now time.Time) rejection.Record {
 	trigger := rejection.TriggerPRChangesRequested
-	if signal.Source == rejection.SourcePullRequest {
+	switch signal.Source {
+	case rejection.SourcePullRequest:
 		trigger = rejection.TriggerPRClosedUnmerged
+	case rejection.SourceBoardReview:
+		trigger = rejection.TriggerBoardRework
+	case rejection.SourceVerify:
+		trigger = rejection.TriggerVerifyFailed
 	}
 	workspace := strings.TrimSpace(meta.Workspace)
 	if workspace == "" {
@@ -429,6 +441,32 @@ func baseRecord(signal rejection.Signal, meta runmeta.Record, now time.Time) rej
 	}
 	if record.ReviewID > 0 && pullURL != "" {
 		record.ReviewURL = fmt.Sprintf("%s#pullrequestreview-%d", pullURL, record.ReviewID)
+	}
+	return record
+}
+
+// resolveStoredReason turns a board-review or verify-failure signal into a
+// record. The reason was bounded and sanitized by the producer before the
+// signal was written; an empty reason stays reasonless so the lesson workflow
+// posts the opt-in card comment.
+func resolveStoredReason(signal rejection.Signal, record rejection.Record) rejection.Record {
+	reason := sanitizeReasonText(signal.Reason)
+	if reason == "" {
+		record.Status = rejection.StatusReasonless
+		record.Reason = ""
+		record.ReasonPresent = false
+	} else {
+		record.Status = rejection.StatusRecorded
+		record.Reason = reason
+		record.ReasonPresent = true
+	}
+	if record.ReviewedAt.IsZero() {
+		record.ReviewedAt = signal.ReceivedAt.UTC()
+	}
+	if strings.TrimSpace(record.PullRequest) != "" {
+		record.ReviewURL = strings.TrimSpace(record.PullRequest)
+	} else if strings.TrimSpace(record.Card) != "" {
+		record.ReviewURL = strings.TrimSpace(record.Card)
 	}
 	return record
 }

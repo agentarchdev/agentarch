@@ -333,3 +333,39 @@ func TestBotReviewStillSignalsNoFollowUp(t *testing.T) {
 		t.Fatalf("bot review status=%d signals=%d followups=%d", response.Code, rejections.signalCount(), starter.count())
 	}
 }
+
+func TestMergedPullSignalsCardFailureEvent(t *testing.T) {
+	starter := &fakeStarter{}
+	h, rejections, lessonStarter := pullHarness(t, func(d *httpapi.Deps) {
+		d.HookSecret = []byte(hookSecret)
+		d.BoardRoutes = reviewRouteIndex(t)
+		d.CardStarter = starter
+		d.Deliveries = &fakeDeliveries{}
+	})
+	meta := defaultRunMeta()
+	meta.Agent = "coder"
+	meta.Stage = "development"
+	meta.Role = "writer"
+	h.runMeta.set(meta)
+	body := minimalClosed(map[string]string{
+		"MERGED": "true", "MERGED_AT": `"2026-12-13T15:10:00Z"`,
+	})
+	response := unifiedHookDo(t, h.handler, hookSecret, webhook.EventPullRequest, "delivery-merged", body)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("status = %d body=%s, want 202", response.Code, response.Body.String())
+	}
+	if rejections.signalCount() != 0 || len(lessonStarter.lesson()) != 0 {
+		t.Fatalf("merged close wrote lesson state: signals=%d lessons=%v", rejections.signalCount(), lessonStarter.lesson())
+	}
+	if starter.count() != 1 {
+		t.Fatalf("card signals = %d, want 1", starter.count())
+	}
+	event := starter.events[0]
+	if event.Kind != cardworkflow.EventPRMerged || event.PRFeedback == nil ||
+		event.PRFeedback.Source != runs.FeedbackSourceMerged ||
+		event.PRFeedback.PullRequestNumber != pullPRNumber ||
+		event.PRFeedback.HeadSHA != pullHeadSHA ||
+		event.PRFeedback.Branch != "agentarch/run-"+pullRunID {
+		t.Fatalf("event = %+v, want a merged PR card event", event)
+	}
+}

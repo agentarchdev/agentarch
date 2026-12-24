@@ -178,6 +178,8 @@ type VerificationResult struct {
 const (
 	FeedbackSourceCheckRun         = "check_run"
 	FeedbackSourceReviewChangesReq = "review_changes_requested"
+	FeedbackSourceRework           = "rework"
+	FeedbackSourceMerged           = "pull_request_merged"
 	MaxPRFeedbackRunes             = 4000
 	MaxPRFeedbackFieldRunes        = 300
 	// MaxPRFeedbackSourceLabelRunes bounds the single-line source label used
@@ -254,6 +256,8 @@ func (f PRFeedback) SourceLabel() string {
 			return boundFeedbackLabel("changes-requested review by "+reviewer, MaxPRFeedbackSourceLabelRunes)
 		}
 		return "changes-requested review"
+	case FeedbackSourceRework:
+		return "board review rework"
 	case FeedbackSourceCheckRun:
 		name := compactFeedbackField(f.CheckName, 100)
 		conclusion := compactFeedbackField(f.CheckConclusion, 40)
@@ -421,11 +425,13 @@ type Run struct {
 	BriefDigest string   `json:"-"`
 	TurnReason  string   `json:"-"`
 	// Branch, PRUpdate and PRFeedback carry a bounded follow-up requested by
-	// pull-request feedback. They stay hidden from the public run read; the
-	// wrapper receives the branch and feedback through the pod environment.
+	// pull-request feedback. Feedback carries bounded review/rework context for
+	// any coding run. They stay hidden from the public run read; the wrapper
+	// receives the branch and feedback through the pod environment.
 	Branch     string      `json:"-"`
 	PRUpdate   bool        `json:"-"`
 	PRFeedback *PRFeedback `json:"-"`
+	Feedback   string      `json:"-"`
 }
 
 // Creation is the outcome of a create attempt.
@@ -586,10 +592,13 @@ type StartRequest struct {
 	CardKey      string
 	FencingToken int64
 	// Branch, PRUpdate and PRFeedback are set only for a follow-up run a card
-	// starts from pull-request feedback.
+	// starts from pull-request feedback or a board rework that reuses the
+	// linked pull request. Feedback carries bounded review/rework context for
+	// any coding run.
 	Branch     string
 	PRUpdate   bool
 	PRFeedback *PRFeedback
+	Feedback   string
 }
 
 // BoardConfig is a workspace's board mapping copied into a run at create.

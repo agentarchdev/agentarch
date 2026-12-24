@@ -50,6 +50,7 @@ const (
 	TriggerPRClosedUnmerged   = "pr_closed_unmerged"
 	TriggerApprovalRejected   = "approval_rejected"
 	TriggerBoardRework        = "board_rework"
+	TriggerVerifyFailed       = "verify_failed"
 )
 
 // Built-in names in the schema.
@@ -185,12 +186,12 @@ func CheckTrigger(trigger string) error {
 	switch trigger {
 	case "":
 		return errors.New("is required")
-	case TriggerPRChangesRequested, TriggerPRClosedUnmerged, TriggerApprovalRejected, TriggerBoardRework:
+	case TriggerPRChangesRequested, TriggerPRClosedUnmerged, TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed:
 		return nil
 	default:
-		return fmt.Errorf("unknown trigger %q: one of %s, %s, %s or %s",
+		return fmt.Errorf("unknown trigger %q: one of %s, %s, %s, %s or %s",
 			trigger, TriggerPRChangesRequested, TriggerPRClosedUnmerged,
-			TriggerApprovalRejected, TriggerBoardRework)
+			TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed)
 	}
 }
 

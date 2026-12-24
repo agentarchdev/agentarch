@@ -36,6 +36,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
 	"github.com/agentarchdev/agentarch/internal/claims"
 	"github.com/agentarchdev/agentarch/internal/config"
+	"github.com/agentarchdev/agentarch/internal/credscan"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/gitcred"
@@ -333,6 +334,95 @@ func (r prFeedbackReader) PullRequestState(
 		BaseRepo: pr.Base.Repo.FullName,
 		URL:      pr.HTMLURL,
 	}, nil
+}
+
+// LatestHumanFeedback returns the most recent non-empty human review or
+// comment on the linked pull request, redacted and bounded. Platform bot
+// comments and the configured board logins are excluded.
+func (r prFeedbackReader) LatestHumanFeedback(
+	ctx context.Context, workspace, repository string, number int, excluded []string,
+) (string, error) {
+	type candidate struct {
+		at   time.Time
+		id   int64
+		body string
+	}
+	var best candidate
+	consider := func(at time.Time, id int64, body string) {
+		body = strings.TrimSpace(credscan.Redact(body))
+		if body == "" {
+			return
+		}
+		if best.body == "" || at.After(best.at) || (at.Equal(best.at) && id > best.id) {
+			best = candidate{at: at, id: id, body: body}
+		}
+	}
+	isHuman := func(user prread.User) bool {
+		login := strings.TrimSpace(user.Login)
+		if login == "" || !strings.EqualFold(strings.TrimSpace(user.Type), "User") {
+			return false
+		}
+		lower := strings.ToLower(login)
+		if strings.HasSuffix(lower, "[bot]") || strings.HasSuffix(lower, "-bot") {
+			return false
+		}
+		for _, name := range excluded {
+			if strings.EqualFold(strings.TrimSpace(name), login) {
+				return false
+			}
+		}
+		return true
+	}
+	parseTime := func(raw string, fallback int64) time.Time {
+		if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(raw)); err == nil {
+			return parsed.UTC()
+		}
+		return time.Unix(fallback, 0).UTC()
+	}
+	reviews, err := r.client.Reviews(ctx, workspace, repository, number)
+	if err != nil {
+		return "", err
+	}
+	for _, review := range reviews {
+		if !isHuman(review.User) {
+			continue
+		}
+		consider(parseTime(review.SubmittedAt, review.ID), review.ID, review.Body)
+	}
+	reviewComments, err := r.client.PullRequestReviewComments(ctx, workspace, repository, number)
+	if err != nil {
+		return "", err
+	}
+	for _, comment := range reviewComments {
+		if !isHuman(comment.User) {
+			continue
+		}
+		consider(parseTime(comment.CreatedAt, comment.ID), comment.ID, comment.Body)
+	}
+	issueComments, err := r.client.IssueComments(ctx, workspace, repository, number)
+	if err != nil {
+		return "", err
+	}
+	for _, comment := range issueComments {
+		if !isHuman(comment.User) {
+			continue
+		}
+		consider(parseTime(firstNonEmptyString(comment.CreatedAt, comment.UpdatedAt), comment.ID), comment.ID, comment.Body)
+	}
+	text := best.body
+	if len([]rune(text)) > 4000 {
+		text = strings.TrimSpace(string([]rune(text)[:3997])) + "..."
+	}
+	return text, nil
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // prHeadLookup adapts the read-only PR client to the card workflow's fallback
@@ -760,11 +850,13 @@ func run(logger *slog.Logger) error {
 		Tokens:      githubapp.New(lessonAPIURLForComments, nil),
 	}, nil)
 	cardActivities := &cardworkflow.Activities{
-		Creator:    creation,
-		Boards:     cardBoards,
-		Deliveries: deliveries,
-		Claims:     claimStore,
-		Decisions:  decisions,
+		Creator:       creation,
+		Boards:        cardBoards,
+		Deliveries:    deliveries,
+		Claims:        claimStore,
+		Decisions:     decisions,
+		Rejections:    rejections,
+		LessonStarter: runworkflow.NewLessonStarter(temporalClient, taskQueue),
 		// A child run's status comes from the same projection a person reads,
 		// so the card settles a child on the status the API would show.
 		Runs:    projection,
@@ -784,6 +876,7 @@ func run(logger *slog.Logger) error {
 	if len(boardLogins) == 0 {
 		logger.Info("no platform board logins excluded from pull reviewers: GITHUB_BOARD_LOGINS is unset")
 	}
+	cardActivities.BoardLogins = boardLogins
 	lessonAPIURL, err := config.BoardAPIURL()
 	if err != nil {
 		return err
@@ -798,6 +891,7 @@ func run(logger *slog.Logger) error {
 		Tokens:      githubapp.New(lessonAPIURL, nil),
 	}, nil)
 	cardActivities.PRReader = prFeedbackReader{client: lessonPRRead}
+	cardActivities.PRFeedback = prFeedbackReader{client: lessonPRRead}
 	cardActivities.PRHeads = prHeadLookup{client: lessonPRRead}
 	cardActivities.PRComments = prFeedbackComments{client: prCommentClient}
 	var lessonCards lessonturn.CardFor
@@ -877,21 +971,23 @@ func run(logger *slog.Logger) error {
 		cards = cardRunner{service: handoffRunner}
 	}
 	activities := &runworkflow.Activities{
-		Logger:      logger,
-		Runtime:     runtime,
-		Keys:        keys,
-		Store:       store,
-		Claims:      signer,
-		CardClaims:  claimStore,
-		Decisions:   decisions,
-		Handoff:     runner,
-		Cards:       cards,
-		GitTokens:   gitTokens,
-		Logs:        logs,
-		Namespace:   namespace,
-		SpendSettle: time.Second,
-		Metrics:     metricSet,
-		PRStops:     prFeedbackStops{boards: cardBoards, pr: prCommentClient},
+		Logger:        logger,
+		Runtime:       runtime,
+		Keys:          keys,
+		Store:         store,
+		Claims:        signer,
+		CardClaims:    claimStore,
+		Decisions:     decisions,
+		Handoff:       runner,
+		Cards:         cards,
+		GitTokens:     gitTokens,
+		Logs:          logs,
+		Namespace:     namespace,
+		SpendSettle:   time.Second,
+		Metrics:       metricSet,
+		PRStops:       prFeedbackStops{boards: cardBoards, pr: prCommentClient},
+		Rejections:    rejections,
+		LessonStarter: runworkflow.NewLessonStarter(temporalClient, taskQueue),
 	}
 
 	if runWorker {

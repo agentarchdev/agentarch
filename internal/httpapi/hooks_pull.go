@@ -200,6 +200,30 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 		return
 	}
 
+	if class.Kind == webhook.PullMerged {
+		feedback := &runs.PRFeedback{
+			Source:            runs.FeedbackSourceMerged,
+			Repository:        result.Repository,
+			PullRequestNumber: result.PullRequest.Number,
+			Branch:            strings.TrimSpace(result.PullRequest.Head.Ref),
+			HeadSHA:           strings.TrimSpace(result.PullRequest.Head.SHA),
+			OriginalRunID:     runID,
+			Actor:             result.Sender.Login,
+			ActorType:         result.Sender.Type,
+			Text:              "PR was merged",
+		}
+		if err := h.signalPRFeedback(
+			r.Context(), result.DeliveryID, meta, feedback, result.Sender,
+			result.Event, result.Action, result.DecisionTime(), true,
+		); err != nil {
+			h.hookError(r, "signal merged pull request failed", err)
+			writeProblem(w, r, http.StatusInternalServerError, "could not deliver the merged pull request to the card")
+			return
+		}
+		writeAccepted(w)
+		return
+	}
+
 	if deps.Rejections == nil {
 		h.hookError(r, "no rejection signal store configured", errors.New("rejection signal recorder is nil"))
 		writeProblem(w, r, http.StatusInternalServerError, "the rejection signal store is not configured")

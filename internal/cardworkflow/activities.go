@@ -66,6 +66,16 @@ type Activities struct {
 	PRReader   PRReader
 	PRHeads    PRHeadResolver
 	PRComments PRCommenter
+	// PRFeedback reads the latest human review/comment text for a board
+	// rework. Optional; without it the previous failure reason still travels.
+	PRFeedback PRFeedbackSource
+	// BoardLogins are platform-owned board logins excluded from human review
+	// text so platform comments are never treated as reviewer feedback.
+	BoardLogins []string
+	// Rejections and LessonStarter emit the board-review rejection signal and
+	// start the lesson workflow. Optional; nil keeps lesson emission off.
+	Rejections    ReworkRejectionRecorder
+	LessonStarter ReworkLessonStarter
 	// RunMeta supplies the linked run's implementation identity when the run
 	// projection no longer holds it (for example after a control-plane restart
 	// or for a seeded acceptance run). Nil falls back to the projection only.
@@ -131,9 +141,12 @@ type StartRunRequest struct {
 	// human attempt key.
 	IdempotencyScope string
 	// Branch, PRUpdate and PRFeedback describe a bounded follow-up run.
+	// Feedback is bounded review/rework context for a coding run without a
+	// pull-request follow-up.
 	Branch     string
 	PRUpdate   bool
 	PRFeedback *runs.PRFeedback
+	Feedback   string
 	// Repository optionally pins the owner/name this run works on. Empty
 	// resolves it from the follow-up feedback, verify target, or card issue.
 	Repository string
@@ -181,6 +194,62 @@ type StartRunOutcome struct {
 	Outcome string
 	// Repository is the resolved owner/name the started run clones.
 	Repository string
+}
+
+// FailCardRequest asks the board mirror to move a card to its failure column
+// and post the marked failure reason. It is used when a linked pull request is
+// merged and the task must fail without starting another run.
+type FailCardRequest struct {
+	Card           CardRef
+	Column         string
+	Reason         string
+	Marker         string
+	PullRequestURL string
+	ClaimID        string
+	FencingToken   int64
+}
+
+// FailCard moves the card to Column (when one is configured) and posts the
+// failure comment. The marker makes a retried activity or repeated merged
+// webhook one comment and one move.
+func (a *Activities) FailCard(ctx context.Context, req FailCardRequest) error {
+	if err := a.verifyFence(ctx, req.Card.Key(), req.ClaimID, req.FencingToken); err != nil {
+		return err
+	}
+	if a.Boards == nil {
+		return nil
+	}
+	adapter, err := a.Boards(ctx, req.Card.Workspace)
+	if err != nil {
+		return err
+	}
+	if adapter == nil {
+		return nil
+	}
+	ref := itemRef(req.Card)
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "the task failed"
+	}
+	if column := strings.TrimSpace(req.Column); column != "" {
+		if err := adapter.Move(ctx, ref, column); err != nil {
+			return fmt.Errorf("move failed card %s to %q: %w", req.Card.Item, column, err)
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "This task failed: %s.\n\n- Reason: %s\n", reason, reason)
+	if url := strings.TrimSpace(req.PullRequestURL); url != "" {
+		fmt.Fprintf(&b, "- Pull request: <%s>\n", url)
+	}
+	b.WriteString("\nNo further run was started automatically.")
+	marker := strings.TrimSpace(req.Marker)
+	if marker != "" {
+		b.WriteString("\n\n<!-- " + marker + " -->")
+	}
+	if err := adapter.Comment(ctx, ref, b.String(), marker); err != nil {
+		return fmt.Errorf("comment failed card %s: %w", req.Card.Item, err)
+	}
+	return nil
 }
 
 // UnconfiguredStageRequest is the one-time comment for a column the squad does
@@ -315,6 +384,7 @@ func (a *Activities) StartRun(ctx context.Context, req StartRunRequest) (StartRu
 		Branch:            req.Branch,
 		PRUpdate:          req.PRUpdate,
 		PRFeedback:        cloneRunsPRFeedback(req.PRFeedback),
+		Feedback:          req.Feedback,
 	}
 	result, err := a.Creator.Create(ctx, request, key, requestHash(request))
 	if err != nil {
@@ -870,6 +940,7 @@ func requestHash(req runcreate.Request) string {
 		req.Branch,
 		strconv.FormatBool(req.PRUpdate),
 		requestHashPRFeedback(req.PRFeedback),
+		req.Feedback,
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])

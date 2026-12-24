@@ -3,6 +3,7 @@ package cardclaim_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -422,5 +423,40 @@ func TestLinkRunConcurrencyPullRequestAndIssue(t *testing.T) {
 	}
 	if _, found, err := store.LookupIssue(ctx, "missing"); err != nil || found {
 		t.Fatalf("LookupIssue missing found=%v err=%v", found, err)
+	}
+}
+
+func TestLookupCardPullRequestsReturnsNewestFirst(t *testing.T) {
+	store, _ := testStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	card := cardref.Ref{Workspace: "ws", Project: "7", Item: "PVTI_multi_pr"}
+	claim, err := store.Acquire(ctx, cardclaim.AcquireRequest{
+		Card: card, ClaimID: card.Key(), Holder: cardclaim.Holder{Kind: "card", ID: card.Key()},
+		Lease: 30 * time.Minute, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("Acquire card: %v", err)
+	}
+	for i, number := range []int64{9, 10} {
+		link := cardclaim.PullRequestLink{
+			CardKey: card.Key(), ClaimID: card.Key(), FencingToken: claim.FencingToken,
+			RunID: "run-" + strconv.FormatInt(number, 10), Repo: "o/r", Number: number,
+			URL:           "https://example.test/o/r/pull/" + strconv.FormatInt(number, 10),
+			HeadCommit:    "head-" + strconv.FormatInt(number, 10),
+			Branch:        "agentarch/run-run-" + strconv.FormatInt(number, 10),
+			OriginalRunID: "run-" + strconv.FormatInt(number, 10),
+			Now:           now.Add(time.Duration(i) * time.Minute),
+		}
+		if err := store.LinkPullRequest(ctx, link); err != nil {
+			t.Fatalf("LinkPullRequest(%d): %v", number, err)
+		}
+	}
+	records, err := store.LookupCardPullRequests(ctx, card.Key())
+	if err != nil {
+		t.Fatalf("LookupCardPullRequests: %v", err)
+	}
+	if len(records) != 2 || records[0].Number != 10 || records[1].Number != 9 {
+		t.Fatalf("records = %+v, want newest PR 10 then 9", records)
 	}
 }

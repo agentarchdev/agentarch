@@ -568,7 +568,7 @@ func cardAtRest(ctx workflow.Context, state CardState, in Input) bool {
 	if stageRunsLive(ctx, &state) {
 		return false
 	}
-	if state.Gate != nil || state.WaitingQuestion != "" {
+	if state.Gate != nil || state.WaitingQuestion != "" || state.Failure != nil {
 		return true
 	}
 	if state.Stage == "" {

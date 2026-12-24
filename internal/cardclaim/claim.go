@@ -190,6 +190,13 @@ type PullRequestLookup interface {
 	LookupPullRequest(ctx context.Context, repo string, number int64) (PullRequestRecord, bool, error)
 }
 
+// CardPullRequestLookup lists a card's linked pull requests, newest first. It
+// is an optional extension of Store used when a rework reuses the card's
+// current pull request; stores that omit it fall back to run metadata.
+type CardPullRequestLookup interface {
+	LookupCardPullRequests(ctx context.Context, cardKey string) ([]PullRequestRecord, error)
+}
+
 // IssueLink maps an issue node to a card.
 type IssueLink struct {
 	IssueNodeID  string    `json:"issue_node_id"`

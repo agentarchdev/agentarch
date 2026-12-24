@@ -150,6 +150,7 @@ type fakeBoard struct {
 	resolved       []string
 	contentID      string
 	cardRepo       string
+	moves          []string
 }
 
 func (f *fakeBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
@@ -160,8 +161,17 @@ func (f *fakeBoard) ReadCard(context.Context, board.ItemRef) (board.Card, error)
 	return board.Card{Title: "Card", Body: "Body", Repository: f.cardRepo}, nil
 }
 
-func (f *fakeBoard) Move(context.Context, board.ItemRef, string) error {
-	return errors.New("fakeBoard: Move is not used")
+func (f *fakeBoard) Move(_ context.Context, _ board.ItemRef, column string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.moves = append(f.moves, column)
+	return nil
+}
+
+func (f *fakeBoard) moved() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.moves...)
 }
 
 func (f *fakeBoard) ResolveColumns(_ context.Context, _ board.ItemRef, names []string) (map[string]string, error) {

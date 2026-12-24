@@ -80,3 +80,13 @@ func TestValidateFollowUpRequestRefusesUnsafeOrMismatchedFields(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateFollowUpRequestAcceptsReworkSourceWithoutPRFixNumber(t *testing.T) {
+	req := validFollowUpRequest()
+	req.PRFeedback.Source = runs.FeedbackSourceRework
+	req.PRFeedback.Number = 0
+	req.PRFeedback.OriginalRunID = "run-1"
+	if problem := validateFollowUpRequest(req); problem != "" {
+		t.Fatalf("rework follow-up refused: %s", problem)
+	}
+}

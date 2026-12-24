@@ -243,7 +243,6 @@ func TestPRFeedbackStopsForClosedStaleUnavailableAndCap(t *testing.T) {
 	}{
 		{name: "branch changed", reader: &fakePRReader{state: PRState{State: "open", HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HeadRef: "agentarch/run-other"}}, reason: "refused", ledgerKind: "pr_fix_skipped"},
 		{name: "closed", reader: &fakePRReader{state: PRState{State: "closed"}}, reason: "closed", ledgerKind: "pr_fix_skipped"},
-		{name: "merged", reader: &fakePRReader{state: PRState{State: "closed", Merged: true}}, reason: "merged", ledgerKind: "pr_fix_skipped"},
 		{name: "stale", reader: &fakePRReader{state: PRState{State: "open", HeadSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}, reason: "stale_head", ledgerKind: "pr_fix_skipped"},
 		{name: "unavailable", reader: &fakePRReader{err: errors.New("github unavailable")}, reason: "refused", ledgerKind: "pr_fix_skipped"},
 		{name: "cap", reader: &fakePRReader{state: PRState{State: "open", HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HeadRef: "agentarch/run-run-1"}}, capCount: MaxPRFixes, reason: "cap", ledgerKind: "pr_fix_skipped"},
@@ -1071,4 +1070,33 @@ func TestPRFeedbackCommentNeutralizesUntrustedSource(t *testing.T) {
 			t.Fatalf("body = %q, want injected marker token escaped", body)
 		}
 	}
+}
+
+func TestPRFeedbackMergedFailsCardWithReason(t *testing.T) {
+	in := testInput()
+	in.FailureColumn = "blocked"
+	in.State = feedbackState(in)
+	creator := &fakeCreator{}
+	board := &fakeBoard{dedupeComments: true}
+	decisions := &recordingDecisions{}
+	acts := &Activities{
+		Creator: creator, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Claims: &scriptedClaims{}, Decisions: decisions,
+		PRReader: &fakePRReader{state: PRState{State: "closed", Merged: true,
+			URL: "https://github.com/agentarchdev/agentarch/pull/7"}},
+	}
+	state := runQueryCard(t, in, []CardEvent{prFeedbackEvent("d1", prFeedbackFixture())}, acts)
+	if creator.count() != 0 {
+		t.Fatalf("follow-up runs = %d, want 0 for a merged PR", creator.count())
+	}
+	if state.Failure == nil || state.Failure.Reason != "PR was merged" || state.Failure.Column != "blocked" {
+		t.Fatalf("state.Failure = %+v, want PR was merged at blocked", state.Failure)
+	}
+	if moves := board.moved(); len(moves) != 1 || moves[0] != "blocked" {
+		t.Fatalf("moves = %v, want one move to blocked", moves)
+	}
+	if board.count() != 1 || !strings.Contains(board.bodies[0], "- Reason: PR was merged") {
+		t.Fatalf("board comments = %v, want the PR merged reason", board.bodies)
+	}
+	assertDecisionID(t, decisions.ids(), "card-failed:pr-merged:agentarchdev/agentarch#7")
 }

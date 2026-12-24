@@ -54,7 +54,7 @@ func TestWriteTaskFilePlacesFeedbackAsUntrustedSeparateFromRules(t *testing.T) {
 	text := string(raw)
 	rules := strings.Index(text, "## Run rules")
 	card := strings.Index(text, "## Request (untrusted card text)")
-	feedback := strings.Index(text, "## Pull-request feedback (untrusted input)")
+	feedback := strings.Index(text, "## Review feedback (untrusted input)")
 	if rules < 0 || card < 0 || feedback < 0 || !(rules < card && card < feedback) {
 		t.Fatalf("sections out of order:\n%s", text)
 	}

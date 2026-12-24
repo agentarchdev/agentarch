@@ -134,6 +134,7 @@ type storedRun struct {
 	Branch      string      `json:"branch,omitempty"`
 	PRUpdate    bool        `json:"pr_update,omitempty"`
 	PRFeedback  *PRFeedback `json:"pr_feedback,omitempty"`
+	Feedback    string      `json:"feedback,omitempty"`
 }
 
 func encodeRun(r Run) ([]byte, error) {
@@ -153,6 +154,7 @@ func encodeRun(r Run) ([]byte, error) {
 		Branch:      r.Branch,
 		PRUpdate:    r.PRUpdate,
 		PRFeedback:  r.PRFeedback,
+		Feedback:    r.Feedback,
 	})
 }
 
@@ -176,6 +178,7 @@ func decodeRun(payload []byte) (Run, error) {
 	r.Branch = stored.Branch
 	r.PRUpdate = stored.PRUpdate
 	r.PRFeedback = stored.PRFeedback
+	r.Feedback = stored.Feedback
 	return r, nil
 }
 

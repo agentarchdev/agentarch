@@ -573,7 +573,7 @@ delivery id. Only the unified route signals automatic follow-ups from a human
 `CHANGES_REQUESTED` review; the dedicated pull route keeps the rejection and
 lesson behavior alone. The pull handler accepts and ignores
 unrelated events, other pull actions, `COMMENTED`/`APPROVED` reviews,
-bot/organization authors, merged closes, and pull requests it cannot join. It
+bot/organization authors, and pull requests it cannot join. It
 also excludes configured platform-owned board logins from the human-reviewer
 check on submitted reviews, dismissals and closed pull requests:
 `GITHUB_BOARD_LOGINS` is a comma-separated list (chart value
@@ -581,9 +581,14 @@ check on submitted reviews, dismissals and closed pull requests:
 is empty no login is excluded and only actor type and the `[bot]`/`-bot` suffix
 are refused. It does no GitHub network call, model call, or pod work.
 
-`pull_request_review/submitted` with `CHANGES_REQUESTED` and a human author, a
-human `pull_request_review/dismissed`, and a human `pull_request/closed` with
-`merged:false` and an empty `merged_at` are joined to a run by the head branch
+A merged `pull_request/closed` is joined to its card from run metadata and
+signals the card's `pr_merged` event, which fails the card with the reason
+`PR was merged`, moves it to the failure column when configured, records
+`card_failed`, and starts no lesson or new run. An unmerged close does not
+signal the card. `pull_request_review/submitted` with `CHANGES_REQUESTED` and a
+human author, a human `pull_request_review/dismissed`, and a human
+`pull_request/closed` with `merged:false` and an empty `merged_at` are joined
+to a run by the head branch
 `agentarch/run-<run id>` (falling back to the PR body's `- Run:` or
 `Implements ... for AgentArch run` markers). The join reads run metadata, checks
 that the repository matches the PR's base repository, and checks the workspace
@@ -609,6 +614,16 @@ than silently keeping mismatched data. The signal carries the delivery id,
 workspace, run, repository, PR, review, reviewer, time, and disposition, with
 no secret. A dismissal records the dismissing sender as reviewer, not the
 original review author.
+
+Board-review rejections and failed independent verifications use the same
+signal and lesson path with their own sources and triggers: a human moving a
+card back to an already-run stage writes a `board_review` signal (trigger
+`board_rework`) carrying the reviewer's login and the bounded reason read from
+the linked PR review/comments (or no reason, which yields the reasonless opt-in
+comment), and a failed verify run writes a `verify` signal (trigger
+`verify_failed`) for the implementing run carrying the bounded verification
+findings. Both resolve the reason from the signal itself, require the linked
+PR/card evidence for the lesson turn, and open only a draft lesson PR.
 
 The handler then starts `LessonWorkflow` (id `lesson-<rejection id>`) or, for a
 dismissal, `LessonRetireWorkflow` (id `lesson-retire-<rejection id>`). A
@@ -786,14 +801,16 @@ follow-up run, scoped by the card claim fence and the idempotency key
 separate durable per-card cap is three automatic follow-ups (`PRFixCount`, with
 the last 16 records kept as `pr_fixes`).
 
-A started follow-up and the terminal skips (`closed`, `merged`, `stale_head`,
-`cap`) durably consume the head key. Transient skips (unavailable PR state,
+A started follow-up and the terminal skips (`closed`, `stale_head`, `cap`)
+durably consume the head key. A merged pull request fails the card with
+`card_failed` and the exact reason `PR was merged` instead of posting a skip;
+no follow-up run starts. Transient skips (unavailable PR state,
 refused start) record their ledger entry and marked
 comments but leave the head key unconsumed, so a later delivery for the same
 head can retry without colliding with the earlier attempt. A PR that
-is closed, merged, or has a moved head or head branch, an unavailable PR
-state, a card at its cap, a refused start, or an agent that is not a coding
-agent stops the update with one marked
+is closed or has a moved head or head branch, an unavailable PR state, a card
+at its cap, a refused start, or an agent that is not a coding agent stops the
+update with one marked
 card comment and one marked PR comment; nothing is queued or polled. A
 follow-up run's terminal outcome is always recorded: a wrapper no-change
 result reports `agentarch-run: stopped no_change` and `pr_fix_stopped` with
@@ -823,7 +840,7 @@ while a retry of the same delivery or stop stays deduped:
 `<!-- pr-fix:<key> -->` for a started update,
 `<!-- pr-fix-skip:<key>:<delivery-token> -->` for a transient skip,
 `<!-- pr-fix-stop:<key>:<delivery-token> -->` for a terminal card skip
-(`closed`, `merged`, `stale_head`, `cap`), and
+(`closed`, `stale_head`, `cap`), and
 `<!-- pr-fix-stop:<key>:run:<run-token> -->` for a terminal follow-up run stop,
 where `<run-token>` is the same 12-character SHA-256 scope token of the run
 id; the stop comment marker is therefore run-scoped even though the stop

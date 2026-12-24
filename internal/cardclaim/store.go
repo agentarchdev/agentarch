@@ -563,6 +563,41 @@ func (s *SQLStore) LookupPullRequest(ctx context.Context, repo string, number in
 	return out, true, nil
 }
 
+// LookupCardPullRequests returns the card's linked pull requests, newest
+// linked first. It is bounded so one card cannot return an unbounded history.
+func (s *SQLStore) LookupCardPullRequests(ctx context.Context, cardKey string) ([]PullRequestRecord, error) {
+	if strings.TrimSpace(cardKey) == "" {
+		return nil, fmt.Errorf("%w: card key is required", ErrInvalid)
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT card_key, run_id, repo, number, url, head_commit, branch, original_run_id
+		FROM claim_pull_requests
+		WHERE card_key = $1
+		ORDER BY linked_at DESC, number DESC
+		LIMIT 16`, cardKey)
+	if err != nil {
+		return nil, fmt.Errorf("lookup card pull requests: %w", err)
+	}
+	defer rows.Close()
+	var out []PullRequestRecord
+	for rows.Next() {
+		var record PullRequestRecord
+		var head *string
+		if err := rows.Scan(&record.CardKey, &record.RunID, &record.Repo, &record.Number,
+			&record.URL, &head, &record.Branch, &record.OriginalRunID); err != nil {
+			return nil, fmt.Errorf("scan card pull request: %w", err)
+		}
+		record.HeadCommit = deref(head)
+		out = append(out, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read card pull requests: %w", err)
+	}
+	return out, nil
+}
+
+var _ CardPullRequestLookup = (*SQLStore)(nil)
+
 // LiveRuns counts runs linked to the card that have not ended.
 func (s *SQLStore) LiveRuns(ctx context.Context, cardKey string) (int, error) {
 	var count int

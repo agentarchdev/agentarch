@@ -438,8 +438,22 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		}
 		return handlePRFeedback(ctx, state, in, event)
 	}
+	if event.Kind == EventPRMerged {
+		state.Events++
+		return handlePRMerged(ctx, state, in, event)
+	}
 
 	column := event.To
+	if state.Failure != nil {
+		if strings.EqualFold(strings.TrimSpace(column), strings.TrimSpace(state.Failure.Column)) {
+			// The platform's own failure move coming back as a webhook is
+			// already recorded; a person's move to a different stage clears
+			// the failure so the card can be worked again.
+			state.Events++
+			return nil
+		}
+		state.Failure = nil
+	}
 
 	// A delivery that leaves a human stage is judged before anything else, and
 	// so is one that arrives while the card is parked: a refusal has to answer
@@ -580,6 +594,70 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	// test, where the execution id is the harness's own.
 	claimID := state.ClaimID
 	cardKey, fencingToken := claimFence(state)
+
+	// A rework run reuses the card's open linked pull request when one exists
+	// and carries the reviewer's reason or the previous failure findings into
+	// the next attempt. A merged linked pull request fails the card instead.
+	var reworkRun *ReworkContextResult
+	if patches.rework && verdict == verdictRework && policy.Stage.Action == factory.SquadActionAgent {
+		runIDs := make([]string, 0, len(state.Runs))
+		seenRunIDs := map[string]bool{}
+		for _, runID := range state.Runs {
+			if runID != "" && !seenRunIDs[runID] {
+				seenRunIDs[runID] = true
+				runIDs = append(runIDs, runID)
+			}
+		}
+		var resolved ReworkContextResult
+		if err := workflow.ExecuteActivity(actx, (*Activities).ResolveReworkContext, ReworkContextRequest{
+			Card:         in.Card,
+			ClaimID:      claimID,
+			FencingToken: fencingToken,
+			Workspace:    in.Card.Workspace,
+			RunIDs:       runIDs,
+			From:         event.From,
+			To:           event.To,
+			Trigger:      trigger,
+			Actor:        event.Actor,
+			ActorType:    event.ActorType,
+		}).Get(actx, &resolved); err != nil {
+			return err
+		}
+		if resolved.Target.Status == PRStatusMerged {
+			pullURL := strings.TrimSpace(resolved.Target.URL)
+			if pullURL == "" {
+				pullURL = fmt.Sprintf("https://github.com/%s/pull/%d",
+					resolved.Target.Repository, resolved.Target.Number)
+			}
+			return failCardForMergedPR(ctx, state, in, event, pullURL,
+				resolved.Target.Number, resolved.Target.Repository)
+		}
+		if trigger == TriggerRejection && strings.TrimSpace(event.Actor) != "" &&
+			strings.TrimSpace(resolved.TargetRunID) != "" &&
+			strings.TrimSpace(resolved.Target.Repository) != "" && resolved.Target.Number > 0 {
+			req := ReworkRejectionRequest{
+				Card:           in.Card,
+				ClaimID:        claimID,
+				FencingToken:   fencingToken,
+				EventKey:       in.Card.Key() + "#rework-" + AttemptKey(column, attempt),
+				DeliveryID:     event.DeliveryID,
+				Workspace:      in.Card.Workspace,
+				RunID:          resolved.TargetRunID,
+				Repository:     resolved.Target.Repository,
+				PullRequest:    resolved.Target.Number,
+				PullRequestURL: resolved.Target.URL,
+				Reviewer:       event.Actor,
+				Reason:         resolved.ReviewReason,
+				OccurredAt:     workflow.Now(ctx),
+			}
+			var ignored any
+			if err := workflow.ExecuteActivity(actx, (*Activities).RecordReworkRejection, req).Get(actx, &ignored); err != nil {
+				return err
+			}
+		}
+		reworkRun = &resolved
+	}
+
 	// The card pins both destinations it will classify this run's outcome
 	// against, so the run lands where the card reads a success/failure even if
 	// the squad is published again while the run is live.
@@ -631,6 +709,40 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		targetPR = target.PullRequest
 	}
 
+	var (
+		reworkFeedback string
+		reworkBranch   string
+		reworkPRUpdate bool
+		reworkPR       *runs.PRFeedback
+		reworkRepo     string
+	)
+	if reworkRun != nil {
+		feedback := reworkRun.Feedback
+		target := reworkRun.Target
+		if target.Status == PRStatusOpen && target.Number > 0 &&
+			strings.TrimSpace(target.Repository) != "" &&
+			strings.TrimSpace(target.Branch) != "" &&
+			strings.TrimSpace(target.HeadSHA) != "" {
+			reworkBranch = target.Branch
+			reworkPRUpdate = true
+			reworkRepo = target.Repository
+			reworkPR = &runs.PRFeedback{
+				Source:            runs.FeedbackSourceRework,
+				Repository:        target.Repository,
+				PullRequestNumber: target.Number,
+				Branch:            target.Branch,
+				HeadSHA:           target.HeadSHA,
+				OriginalRunID:     target.OriginalRunID,
+				Reviewer:          event.Actor,
+				Actor:             event.Actor,
+				ActorType:         event.ActorType,
+				Text:              feedback,
+			}
+		} else {
+			reworkFeedback = feedback
+		}
+	}
+
 	if err := workflow.ExecuteActivity(actx, (*Activities).StartRun, StartRunRequest{
 		Card:              in.Card,
 		Stage:             column,
@@ -652,6 +764,11 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		BriefDigest:       briefDigest,
 		TurnReason:        turnReason,
 		RequestedBy:       requestedBy,
+		Branch:            reworkBranch,
+		PRUpdate:          reworkPRUpdate,
+		PRFeedback:        reworkPR,
+		Feedback:          reworkFeedback,
+		Repository:        reworkRepo,
 	}).Get(actx, &started); err != nil {
 		return err
 	}

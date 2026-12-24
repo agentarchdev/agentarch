@@ -518,9 +518,11 @@ func handlePRFeedback(ctx workflow.Context, state *CardState, in Input, event Ca
 			"pull request is closed",
 			"The pull request is closed. No follow-up run was started.")
 	case PRStatusMerged:
-		return stop("skipped", "merged",
-			"pull request is merged",
-			"The pull request is merged. No follow-up run was started.")
+		pullURL := strings.TrimSpace(resolved.URL)
+		if pullURL == "" {
+			pullURL = fmt.Sprintf("https://github.com/%s/pull/%d", repo, number)
+		}
+		return failCardForMergedPR(ctx, state, in, event, pullURL, number, repo)
 	case PRStatusStale:
 		return stop("skipped", "stale_head",
 			"feedback targets an older head commit",

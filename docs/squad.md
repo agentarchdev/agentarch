@@ -266,6 +266,27 @@ The delivery that follows a stage is classified as data, in this order:
 3. **Anything else** advances the card into the target stage.
 
 Either rework bumps the attempt and starts the target stage under the new one.
+Before starting, the card resolves its newest linked pull request from the
+claim's pull-request links. An open same-repository pull request is reused:
+the next attempt is a follow-up on the same `agentarch/run-*` branch and pull
+request, keeping the PR, commit history, and review thread together, and the
+run carries the latest human review/comment text plus the previous failure or
+verification findings into `task.md` as bounded untrusted **Review feedback**.
+A merged linked pull request does not start another run: the card is failed on
+the board with a marked comment whose reason is `PR was merged`, records a
+`card_failed` ledger entry, and starts nothing. A closed or absent pull request
+falls back to a fresh run with the same feedback text.
+
+For a human rejection from a gate column, the reason is read best-effort from
+the latest human review or comment on the linked pull request; when no written
+reason exists the next run still names the reviewer and columns, and the lesson
+loop posts its one reasonless opt-in comment instead of inventing a reason. A
+board rejection also writes a `board_review` rejection signal (trigger
+`board_rework`) and starts `LessonWorkflow`. An independent verify failure
+writes a `verify` rejection signal (trigger `verify_failed`) against the
+implementing run and starts the same lesson workflow; a failed verify still
+lands on the failure column and starts its rework attempt under the same rules.
+
 At `limits.max_attempts` the card refuses before any side effect: nothing
 starts, the run that asked for the rework has already been paid for, one comment
 says which stage and cap stopped it, and the card records `ReworkStop`. A card
@@ -318,13 +339,15 @@ repositories, current head, and card-owned `claim_pull_requests` link (branch
 and original run must match) with a read-only client, deduplicates durably per
 `(repository, pull request, head SHA)`, and starts at most one follow-up
 coding run per update on the same `agentarch/run-*` branch and pull request.
-A started follow-up and terminal skips (closed, merged, stale, cap) consume the
+A started follow-up and terminal skips (closed, stale, cap) consume the
 head; transient skips (busy, unavailable, refused start) leave it retryable. A
-separate durable per-card cap of three automatic follow-ups applies regardless
-of `limits.max_attempts`; closed, merged, stale, unavailable, capped, busy,
-refused, no-change, failed, canceled, timed-out, budget-exhausted, and
-workflow-error updates are recorded as skips or stops with one marked card
-comment and one marked PR comment, and nothing is queued or polled. The card
+merged pull request fails the card with reason `PR was merged` and no follow-up
+run is started. A separate durable per-card cap of three automatic follow-ups
+applies regardless of `limits.max_attempts`; closed, stale, unavailable,
+capped, busy, refused, no-change, failed, canceled, timed-out,
+budget-exhausted, and workflow-error updates are recorded as skips or stops
+with one marked card comment and one marked PR comment, and nothing is queued
+or polled. The card
 settles each started follow-up record to `succeeded` or `stopped` when its run
 ends. The follow-up reuses the linked
 original run's role and agent (falling back to the current stage policy, then

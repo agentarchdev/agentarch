@@ -143,11 +143,13 @@ type Input struct {
 	Lessons    []lesson.Selected  `json:"lessons,omitempty"`
 	LessonRefs []lesson.LessonRef `json:"lesson_refs,omitempty"`
 	// Branch, PRUpdate and PRFeedback describe a follow-up run a card started
-	// for pull-request feedback. Branch is restricted to the linked run branch;
-	// PRFeedback is bounded untrusted input, never rules.
+	// for pull-request feedback or a board rework that reuses the linked pull
+	// request. Branch is restricted to the linked run branch; PRFeedback and
+	// Feedback are bounded untrusted input, never rules.
 	Branch     string           `json:"branch,omitempty"`
 	PRUpdate   bool             `json:"pr_update,omitempty"`
 	PRFeedback *runs.PRFeedback `json:"pr_feedback,omitempty"`
+	Feedback   string           `json:"feedback,omitempty"`
 }
 
 // InputFromRequest builds the workflow input from the control plane's start
@@ -204,6 +206,7 @@ func InputFromRequest(req runs.StartRequest) Input {
 		Branch:            firstNonEmpty(req.Branch, req.Run.Branch),
 		PRUpdate:          req.PRUpdate || req.Run.PRUpdate,
 		PRFeedback:        cloneInputPRFeedback(req.PRFeedback, req.Run.PRFeedback),
+		Feedback:          firstNonEmpty(req.Feedback, req.Run.Feedback),
 	}
 }
 
@@ -236,6 +239,7 @@ func (in Input) run() runs.Run {
 	return runs.Run{
 		ID:                in.RunID,
 		WorkspaceID:       in.WorkspaceID,
+		Repository:        in.Repository,
 		ProjectID:         in.ProjectID,
 		SpecID:            in.SpecID,
 		Agent:             in.Agent,
@@ -267,6 +271,7 @@ func (in Input) run() runs.Run {
 		Branch:            in.Branch,
 		PRUpdate:          in.PRUpdate,
 		PRFeedback:        cloneInputPRFeedback(in.PRFeedback, nil),
+		Feedback:          in.Feedback,
 	}
 }
 
@@ -413,12 +418,18 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			if artifact.HeadCommit != "" {
 				checkedCommit = artifact.HeadCommit
 			}
+			outcomeReason := ""
+			if artifact.Outcome != nil && artifact.Outcome.Result == "failed" {
+				outcomeReason = artifact.Outcome.Reason
+			}
 			req := VerificationRecordRequest{
 				OccurredAt:    sdkworkflow.Now(ctx),
 				RunID:         in.RunID,
 				CardKey:       in.CardKey,
 				ClaimID:       in.ClaimID,
 				FencingToken:  in.FencingToken,
+				Workspace:     in.WorkspaceID,
+				Repository:    in.Repository,
 				TargetRunID:   in.TargetRunID,
 				TargetCommit:  checkedCommit,
 				VerifierAgent: in.Agent,
@@ -426,6 +437,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 				VerifierImage: in.Definition.Image,
 				Result:        artifact.Verification.Result,
 				Findings:      artifact.Verification.Findings,
+				Reason:        outcomeReason,
 				CardProject:   "",
 				CardItem:      "",
 			}

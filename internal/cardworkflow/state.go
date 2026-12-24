@@ -39,6 +39,9 @@ const (
 	// EventPRFeedback is a verified pull-request check failure or human
 	// changes-requested review for a linked coding run. It never moves the card.
 	EventPRFeedback = "pr_feedback"
+	// EventPRMerged is a linked pull request merged while the task is live. It
+	// fails the card with reason "PR was merged" and starts no new run.
+	EventPRMerged = "pr_merged"
 )
 
 // CardRef names one card and derives its claim.
@@ -146,9 +149,21 @@ type CardEvent struct {
 	Repository  string `json:"repository,omitempty"`
 	CommentID   string `json:"comment_id,omitempty"`
 	CommentBody string `json:"comment_body,omitempty"`
-	// PRFeedback carries bounded pull-request feedback facts. It is only set on
-	// EventPRFeedback and never changes the card's stage, gate or attempt.
+	// PRFeedback carries bounded pull-request feedback facts. It is set on
+	// EventPRFeedback and carries the merged pull request on EventPRMerged.
 	PRFeedback *runs.PRFeedback `json:"pr_feedback,omitempty"`
+}
+
+// CardFailure records a terminal failure the platform applied without a run:
+// currently a merged pull request. A person moving the card out of the failed
+// column clears it so the card can be reworked again.
+type CardFailure struct {
+	Reason         string    `json:"reason"`
+	Column         string    `json:"column,omitempty"`
+	PullRequestKey string    `json:"pull_request_key,omitempty"`
+	PullRequestURL string    `json:"pull_request_url,omitempty"`
+	Marker         string    `json:"marker,omitempty"`
+	OccurredAt     time.Time `json:"occurred_at"`
 }
 
 // ClaimLease is the card workflow's carried claim lease.
@@ -241,6 +256,10 @@ type CardState struct {
 	// was reached. It is terminal for rework: a card that stopped does not
 	// start reworking again, whatever the board does next.
 	ReworkStop *ReworkStop `json:"rework_stop,omitempty"`
+	// Failure records a platform-applied terminal failure (a merged pull
+	// request). The card posts one marked failure comment and moves to the
+	// failure column, then starts nothing until a person moves it again.
+	Failure *CardFailure `json:"failure,omitempty"`
 	// Lease is the durable claim lease this execution holds, carried across a
 	// ContinueAsNew handoff.
 	Lease *ClaimLease `json:"lease,omitempty"`

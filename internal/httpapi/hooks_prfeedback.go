@@ -169,9 +169,13 @@ func (h *handlers) signalPRFeedback(
 	}
 	card := cardworkflow.CardRef{Workspace: entry.Workspace, Project: meta.CardProject, Item: meta.CardItem}
 	actor := principal.Resolve(entry.Workspace, sender.Login, sender.Type, entry.Members)
+	kind := cardworkflow.EventPRFeedback
+	if feedback.Source == runs.FeedbackSourceMerged {
+		kind = cardworkflow.EventPRMerged
+	}
 	event := cardworkflow.CardEvent{
 		DeliveryID: deliveryID,
-		Kind:       cardworkflow.EventPRFeedback,
+		Kind:       kind,
 		Actor:      sender.Login,
 		ActorType:  sender.Type,
 		OccurredAt: occurred,

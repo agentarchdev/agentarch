@@ -223,3 +223,30 @@ func TestReadCardActivityUsesWorkflowSafePayload(t *testing.T) {
 		t.Fatalf("ReadCard() unexpected error: %v", err)
 	}
 }
+
+func TestCodingRunCarriesReworkFeedbackToThePod(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+	env.activities.GitTokens = &fakeGitTokens{token: "ghs_test"}
+	env.activities.Cards = &fakeCardReader{card: Card{Title: "Fix it", Body: "Card body"}}
+	withHandoff(env, nil)
+	in := codingInput()
+	in.ApprovalTimeout = 0
+	in.CardTitle = "Fix it"
+	in.CardBody = "Card body"
+	in.Feedback = "Reviewer feedback: the nil branch panics"
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+		"agentarch-run: markers-begin ok",
+		"agentarch-run: branch agentarch/run-run-1",
+		"agentarch-run: head-commit 0123456789abcdef0123456789abcdef01234567",
+		"agentarch-run: pull-request https://github.com/agentarchdev/agentarch/pull/9",
+		"agentarch-run: result implemented",
+		"agentarch-run: markers-end ok",
+	}, "\n")}}
+	if _, err := env.executeInput(t, in, nil); err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	creates := env.runtime.createRequests()
+	if len(creates) != 1 || !strings.Contains(creates[0].Feedback, "the nil branch panics") {
+		t.Fatalf("sandbox feedback = %+v, want the rework feedback", creates)
+	}
+}

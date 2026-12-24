@@ -149,6 +149,9 @@ type Request struct {
 	Branch     string
 	PRUpdate   bool
 	PRFeedback *runs.PRFeedback
+	// Feedback is bounded review/rework context for a card-started coding run
+	// that is not a pull-request follow-up.
+	Feedback string
 }
 
 // Result is a created or replayed run and the metric label for it.
@@ -220,6 +223,9 @@ func (f *Failure) Unwrap() error { return f.Err }
 // Feedback text is untrusted, but no field can choose a repository, branch
 // outside the linked run namespace, token or permission.
 func validateFollowUpRequest(req Request) string {
+	if len([]rune(req.Feedback)) > runs.MaxPRFeedbackRunes {
+		return "review feedback exceeds the bound"
+	}
 	branch := strings.TrimSpace(req.Branch)
 	if !req.PRUpdate {
 		if branch != "" {
@@ -237,7 +243,9 @@ func validateFollowUpRequest(req Request) string {
 	if feedback == nil {
 		return "a pull-request follow-up requires bounded pull-request feedback"
 	}
-	if feedback.Source != runs.FeedbackSourceCheckRun && feedback.Source != runs.FeedbackSourceReviewChangesReq {
+	switch feedback.Source {
+	case runs.FeedbackSourceCheckRun, runs.FeedbackSourceReviewChangesReq, runs.FeedbackSourceRework:
+	default:
 		return "a pull-request follow-up has an unsupported feedback source"
 	}
 	if !runs.ValidRunBranch(feedback.Branch) || strings.TrimSpace(feedback.Branch) != branch {
@@ -271,11 +279,14 @@ func validateFollowUpRequest(req Request) string {
 		branch != runs.RunBranchPrefix+strings.TrimSpace(feedback.OriginalRunID) {
 		return "pull-request follow-up branch must name the linked original run"
 	}
-	if feedback.Number < 1 || feedback.Number > 3 {
+	if feedback.Source != runs.FeedbackSourceRework && (feedback.Number < 1 || feedback.Number > 3) {
 		return "pull-request follow-up number must be between 1 and 3"
 	}
 	if len([]rune(feedback.Text)) > runs.MaxPRFeedbackRunes {
 		return "pull-request feedback text exceeds the bound"
+	}
+	if len([]rune(req.Feedback)) > runs.MaxPRFeedbackRunes {
+		return "review feedback exceeds the bound"
 	}
 	return ""
 }
@@ -658,6 +669,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		Branch:      req.Branch,
 		PRUpdate:    req.PRUpdate,
 		PRFeedback:  clonePRFeedback(req.PRFeedback),
+		Feedback:    req.Feedback,
 	}
 
 	// The key is minted before the pod exists, so it gets the Sandbox lifetime
@@ -874,6 +886,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			Branch:          req.Branch,
 			PRUpdate:        req.PRUpdate,
 			PRFeedback:      clonePRFeedback(req.PRFeedback),
+			Feedback:        req.Feedback,
 		}); err != nil {
 			kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
 			s.endFailedClaimRun(ctx, creation.Run.ID)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/ledger"
+	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 )
@@ -338,5 +339,62 @@ func TestVerifyRunFailureKeepsVerificationDecisionError(t *testing.T) {
 	}
 	if decisions.calls == 0 {
 		t.Fatal("RecordVerification was never attempted")
+	}
+}
+
+type captureVerifyRejections struct {
+	signals []rejection.Signal
+}
+
+func (c *captureVerifyRejections) RecordSignal(_ context.Context, signal rejection.Signal) (bool, error) {
+	c.signals = append(c.signals, signal)
+	return true, nil
+}
+
+type captureVerifyLessons struct {
+	ids []string
+}
+
+func (c *captureVerifyLessons) StartLesson(_ context.Context, rejectionID string) error {
+	c.ids = append(c.ids, rejectionID)
+	return nil
+}
+
+func TestVerifyFailureRecordsRejectionSignalAndStartsLesson(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+	seedTargetRun(t, env)
+	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+		"agentarch-run: verification-fail",
+		`agentarch-run: verification-findings {"issues":["test failed"],"review":"handle the nil case"}`,
+		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
+		"agentarch-run: result verification failed at abcdef0123456789abcdef0123456789abcdef01",
+	}, "\n")}}
+	env.activities.Decisions = &workflowDecisions{}
+	rejections := &captureVerifyRejections{}
+	lessons := &captureVerifyLessons{}
+	env.activities.Rejections = rejections
+	env.activities.LessonStarter = lessons
+	withHandoff(env, nil)
+
+	view, err := env.executeInput(t, verifyInput(), nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed {
+		t.Fatalf("status = %q, want failed", view.Run.Status)
+	}
+	if len(rejections.signals) != 1 {
+		t.Fatalf("signals = %+v, want one verify failure", rejections.signals)
+	}
+	signal := rejections.signals[0]
+	if signal.Source != rejection.SourceVerify || signal.Disposition != rejection.DispositionVerifyFailed ||
+		signal.RunID != "target-run-1" || signal.Workspace != "ws-1" ||
+		signal.Repository != "agentarchdev/agentarch" || signal.PullRequest != 42 ||
+		signal.Reviewer != "verifier" || !strings.Contains(signal.Reason, "test failed") {
+		t.Fatalf("signal = %+v, want verify failure for the target implementation run", signal)
+	}
+	if len(lessons.ids) != 1 || lessons.ids[0] != signal.RejectionID {
+		t.Fatalf("lesson starts = %v, want [%s]", lessons.ids, signal.RejectionID)
 	}
 }

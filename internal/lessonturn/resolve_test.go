@@ -878,3 +878,81 @@ func TestResolveTerminalRejectionResolvesCardURLFromRefs(t *testing.T) {
 		t.Fatalf("record.Validate() = %v", err)
 	}
 }
+
+func TestResolveBoardReviewAndVerifyReasonsFromSignal(t *testing.T) {
+	cases := []struct {
+		name        string
+		source      string
+		disposition string
+		trigger     string
+		reviewer    string
+	}{
+		{name: "board review", source: rejection.SourceBoardReview,
+			disposition: rejection.DispositionBoardReview, trigger: rejection.TriggerBoardRework, reviewer: "alice"},
+		{name: "verify failure", source: rejection.SourceVerify,
+			disposition: rejection.DispositionVerifyFailed, trigger: rejection.TriggerVerifyFailed, reviewer: "verifier"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eventKey := tc.source + "#event-1"
+			signal := rejection.Signal{
+				RejectionID:      rejection.ID(tc.source, eventKey),
+				Source:           tc.source,
+				ProviderEventKey: eventKey,
+				DeliveryID:       "delivery-1",
+				Workspace:        testWorkspace,
+				RunID:            testRunID,
+				Repository:       testRepository,
+				PullRequest:      testPullNumber,
+				PullRequestURL:   "https://github.com/agentarchdev/agentarch/pull/123",
+				Reviewer:         tc.reviewer,
+				ReceivedAt:       time.Date(2026, 12, 13, 15, 30, 0, 0, time.UTC),
+				Disposition:      tc.disposition,
+				Reason:           "The test failed after the nil check was removed.",
+			}
+			acts, _ := resolveHarness(t, signal, testMeta(testConfigVer), snapshotFor(testConfigVer))
+			acts.PRRead = nil
+			result, err := acts.ResolveRejection(context.Background(), ResolveRequest{RejectionID: signal.RejectionID})
+			if err != nil {
+				t.Fatalf("ResolveRejection() error: %v", err)
+			}
+			if result.Status != rejection.StatusRecorded {
+				t.Fatalf("status = %q, want recorded; record=%+v", result.Status, result.Record)
+			}
+			record := result.Record
+			if record.Trigger != tc.trigger || record.Reason != signal.Reason ||
+				record.ReviewedBy != tc.reviewer || record.ReviewURL == "" || record.Role != "writer" {
+				t.Fatalf("record = %+v, want trigger %q and the stored reason", record, tc.trigger)
+			}
+			if err := record.Validate(); err != nil {
+				t.Fatalf("record.Validate() = %v", err)
+			}
+		})
+	}
+}
+
+func TestResolveBoardReviewWithoutReasonIsReasonless(t *testing.T) {
+	eventKey := rejection.SourceBoardReview + "#event-empty"
+	signal := rejection.Signal{
+		RejectionID:      rejection.ID(rejection.SourceBoardReview, eventKey),
+		Source:           rejection.SourceBoardReview,
+		ProviderEventKey: eventKey,
+		DeliveryID:       "delivery-empty",
+		Workspace:        testWorkspace,
+		RunID:            testRunID,
+		Repository:       testRepository,
+		PullRequest:      testPullNumber,
+		PullRequestURL:   "https://github.com/agentarchdev/agentarch/pull/123",
+		Reviewer:         "alice",
+		ReceivedAt:       time.Date(2026, 12, 13, 15, 30, 0, 0, time.UTC),
+		Disposition:      rejection.DispositionBoardReview,
+	}
+	acts, _ := resolveHarness(t, signal, testMeta(testConfigVer), snapshotFor(testConfigVer))
+	result, err := acts.ResolveRejection(context.Background(), ResolveRequest{RejectionID: signal.RejectionID})
+	if err != nil {
+		t.Fatalf("ResolveRejection() error: %v", err)
+	}
+	if result.Status != rejection.StatusReasonless || result.Record.ReasonPresent {
+		t.Fatalf("result = %+v, want reasonless", result)
+	}
+}
