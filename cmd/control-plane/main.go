@@ -31,6 +31,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board/githubapp"
 	"github.com/agentarchdev/agentarch/internal/boardconfig"
 	"github.com/agentarchdev/agentarch/internal/boardoutbox"
+	"github.com/agentarchdev/agentarch/internal/boardpuller"
 	"github.com/agentarchdev/agentarch/internal/boardroute"
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/cardreconciler"
@@ -769,6 +770,14 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	pullerEnabled, err := config.BoardPullerEnabled()
+	if err != nil {
+		return err
+	}
+	pullerInterval, err := config.BoardPullerInterval()
+	if err != nil {
+		return err
+	}
 	outboxRate, err := config.BoardOutboxRatePerSecond()
 	if err != nil {
 		return err
@@ -1124,6 +1133,23 @@ func run(logger *slog.Logger) error {
 		})
 		go conflicts.Run(ctx)
 		logger.Info("pr conflict detector started", "interval", conflicts.Interval().String())
+
+		if pullerEnabled && rawCardBoards != nil && boardRoutes.Len() > 0 {
+			puller := boardpuller.New(boardpuller.Config{
+				Routes:       boardRoutes,
+				Boards:       boardpuller.BoardResolver(rawCardBoards),
+				Claims:       claimStore,
+				Starter:      &cardworkflow.Starter{Client: temporalClient, TaskQueue: taskQueue},
+				Runs:         store,
+				Repositories: repositories,
+				Logger:       logger,
+				Interval:     pullerInterval,
+			})
+			go puller.Run(ctx)
+			logger.Info("backlog puller started", "interval", puller.Interval().String())
+		} else if pullerEnabled {
+			logger.Info("backlog puller enabled but not started: no board, routes, or worker")
+		}
 	}
 
 	if outboxEnabled && runWorker && outboxStore != nil && rawCardBoards != nil {

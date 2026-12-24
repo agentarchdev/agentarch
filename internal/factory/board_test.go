@@ -222,3 +222,84 @@ func TestShippedAcceptanceWorkspaceKeepsItsDigest(t *testing.T) {
 		t.Fatalf("ws-acceptance digest = %s, want %s (the untouched tree must not move)", snapshot.Version, want)
 	}
 }
+
+func TestBoardPullColumnsRequireNonHumanStages(t *testing.T) {
+	valid := `runtime: stub-shell
+model: deepseek-chat
+board:
+  provider: github
+  project_number: "7"
+  success_column: Review
+  failure_column: Blocked
+  pull:
+    columns: [Todo]
+`
+	root := writeTree(t, workspaceFiles(map[string]string{
+		"ws/factory.yaml": valid,
+		"ws/squad.yaml": `leader: coder
+members:
+  - role: writer
+    agent: coder
+stages:
+  - column: Todo
+    action: agent
+    role: writer
+  - column: Review
+    action: human
+    approvers: [alice]
+`,
+	}))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if pull := tree.Workspaces[0].Settings.Board.Pull; pull == nil || len(pull.Columns) != 1 || pull.Columns[0] != "Todo" {
+		t.Fatalf("pull settings = %+v", pull)
+	}
+
+	human := `runtime: stub-shell
+model: deepseek-chat
+board:
+  provider: github
+  project_number: "7"
+  success_column: Review
+  failure_column: Blocked
+  pull:
+    columns: [Review]
+`
+	squad := `leader: coder
+members:
+  - role: writer
+    agent: coder
+stages:
+  - column: Todo
+    action: agent
+    role: writer
+  - column: Review
+    action: human
+    approvers: [alice]
+`
+	root = writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": human, "ws/squad.yaml": squad}))
+	_, err = Load(root, LoadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "board.pull.columns[0]") ||
+		!strings.Contains(err.Error(), "human stage") {
+		t.Fatalf("human pull column error = %v, want refusal naming the human stage", err)
+	}
+
+	unknown := `runtime: stub-shell
+model: deepseek-chat
+board:
+  provider: github
+  project_number: "7"
+  success_column: Review
+  failure_column: Blocked
+  pull:
+    columns: [Missing]
+`
+	root = writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": unknown, "ws/squad.yaml": squad}))
+	_, err = Load(root, LoadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "has no stage") {
+		t.Fatalf("unknown pull column error = %v, want a missing-stage finding", err)
+	}
+
+}

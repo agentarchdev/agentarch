@@ -30,6 +30,7 @@ type Key struct {
 // board, and the policy that workspace published.
 type Entry struct {
 	Workspace     string
+	ProjectNumber string
 	PolicyVersion string
 	Squad         *factory.Squad
 	// Leader is the resolved agent the squad's leader stages call, pinned with
@@ -56,6 +57,8 @@ type Entry struct {
 	// RequiredChecks are the workspace's declared required check names from
 	// the same snapshot, used for review-gate evidence.
 	RequiredChecks []string
+	// PullColumns are the board columns the optional backlog puller may pull.
+	PullColumns []string
 }
 
 // Index is a read model from a board to its workspace. It is safe for
@@ -130,8 +133,17 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 		if snapshot.Members != nil {
 			members = *snapshot.Members
 		}
+		var pullColumns []string
+		if board.Pull != nil {
+			for _, column := range board.Pull.Columns {
+				if trimmed := strings.TrimSpace(column); trimmed != "" {
+					pullColumns = append(pullColumns, trimmed)
+				}
+			}
+		}
 		index.entries[key] = Entry{
 			Workspace:      snapshot.Workspace,
+			ProjectNumber:  project,
 			PolicyVersion:  snapshot.Version,
 			Squad:          &squad,
 			Leader:         leader,
@@ -141,6 +153,7 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 			Members:        members,
 			Policy:         snapshot.Settings.Policy,
 			RequiredChecks: snapshot.Settings.RequiredChecks(),
+			PullColumns:    pullColumns,
 		}
 	}
 	return index, nil
@@ -173,6 +186,33 @@ func (i *Index) Lookup(provider, project string) (Entry, bool) {
 	defer i.mu.RUnlock()
 	entry, ok := i.entries[Key{Provider: provider, Project: strings.TrimSpace(project)}]
 	return entry, ok
+}
+
+// Entries returns the routed boards ordered by provider, project, workspace.
+func (i *Index) Entries() []Entry {
+	if i == nil {
+		return nil
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	keys := make([]Key, 0, len(i.entries))
+	for key := range i.entries {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(a, b int) bool {
+		if keys[a].Provider != keys[b].Provider {
+			return keys[a].Provider < keys[b].Provider
+		}
+		if keys[a].Project != keys[b].Project {
+			return keys[a].Project < keys[b].Project
+		}
+		return i.entries[keys[a]].Workspace < i.entries[keys[b]].Workspace
+	})
+	out := make([]Entry, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, i.entries[key])
+	}
+	return out
 }
 
 // Len reports how many boards are routed.

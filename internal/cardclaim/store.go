@@ -185,6 +185,12 @@ func (s *SQLStore) Acquire(ctx context.Context, req AcquireRequest) (Claim, erro
 	return out, nil
 }
 
+// FindClaim returns a card's claim whether active or not. It is a read, so a
+// failed lookup stays retryable and never mutates the claim.
+func (s *SQLStore) FindClaim(ctx context.Context, cardKey string) (Claim, bool, error) {
+	return getClaim(ctx, s.db, cardKey)
+}
+
 // Renew extends an active claim when holder, claim, and token match.
 func (s *SQLStore) Renew(ctx context.Context, req RenewRequest) (Claim, error) {
 	if req.CardKey == "" || req.Holder.IsZero() || req.FencingToken == 0 {

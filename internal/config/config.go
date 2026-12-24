@@ -58,6 +58,10 @@ const (
 // factory source directory when FACTORY_SYNC_INTERVAL is unset.
 const DefaultFactorySyncInterval = 30 * time.Second
 
+// DefaultBoardPullerInterval is how often the optional backlog puller sweeps
+// configured columns when BOARD_PULLER_INTERVAL is unset.
+const DefaultBoardPullerInterval = 30 * time.Second
+
 // Environments understood by Environment.
 const (
 	EnvDevelopment = "development"
@@ -495,6 +499,35 @@ func BoardOutboxRatePerSecond() (float64, error) {
 		return 0, fmt.Errorf("invalid BOARD_OUTBOX_RATE_PER_SECOND %q: must be a number above 0 and at most 100", raw)
 	}
 	return value, nil
+}
+
+// BoardPullerEnabled returns BOARD_PULLER_ENABLED. The backlog puller is off
+// by default; true starts the optional worker when a board is configured.
+func BoardPullerEnabled() (bool, error) {
+	raw := strings.TrimSpace(os.Getenv("BOARD_PULLER_ENABLED"))
+	if raw == "" {
+		return false, nil
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid BOARD_PULLER_ENABLED %q: must be true or false", raw)
+	}
+	return value, nil
+}
+
+// BoardPullerInterval returns BOARD_PULLER_INTERVAL, or
+// DefaultBoardPullerInterval when unset. Values below one second are refused
+// so a typo cannot hammer the board API.
+func BoardPullerInterval() (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv("BOARD_PULLER_INTERVAL"))
+	if raw == "" {
+		return DefaultBoardPullerInterval, nil
+	}
+	interval, err := time.ParseDuration(raw)
+	if err != nil || interval < time.Second {
+		return 0, fmt.Errorf("invalid BOARD_PULLER_INTERVAL %q: must be a duration of at least 1s such as 30s", raw)
+	}
+	return interval, nil
 }
 
 // BoardAPIURL returns BOARD_API_URL, the base of the tracker's API. The GitHub

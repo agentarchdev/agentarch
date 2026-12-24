@@ -202,7 +202,7 @@ func (h *handlers) handleBoardDelivery(w http.ResponseWriter, r *http.Request, b
 		entry.Workspace, result.Event.Actor, result.Event.ActorType, entry.Members,
 	)
 
-	input := inputForEntry(entry, card)
+	input := entry.CardInput(card)
 	if err := deps.CardStarter.SignalWithStart(r.Context(), input, result.Event); err != nil {
 		h.hookError(r, "signal card workflow failed", err)
 		writeProblem(w, r, http.StatusInternalServerError, "could not deliver the event to the card")
@@ -214,34 +214,9 @@ func (h *handlers) handleBoardDelivery(w http.ResponseWriter, r *http.Request, b
 // inputForEntry builds the pinned card workflow input from one board route
 // entry and card reference.
 func inputForEntry(entry boardroute.Entry, card cardworkflow.CardRef) cardworkflow.Input {
-	return cardworkflow.Input{
-		Card:          card,
-		PolicyVersion: entry.PolicyVersion,
-		Squad:         *entry.Squad,
-		Columns:       columnsFor(*entry.Squad),
-		// The board's failure column travels with the squad: a card reads a
-		// failed move against it when the stage names no on_failure.
-		FailureColumn: entry.FailureColumn,
-		SuccessColumn: entry.SuccessColumn,
-		// The leader agent travels with the squad it was resolved with, so a
-		// leader stage calls the model and prompt this card was pinned to.
-		Leader: cardworkflow.LeaderSpec{
-			Agent:        entry.Leader.Name,
-			Model:        entry.Leader.Model,
-			Instructions: entry.Leader.Instructions,
-		},
-		Lessons:        entry.Lessons,
-		Members:        entry.Members,
-		Policy:         entry.Policy,
-		RequiredChecks: append([]string(nil), entry.RequiredChecks...),
-	}
+	return entry.CardInput(card)
 }
 
-// columnsFor keys the squad's stages by the board's column display name.
-//
-// The option id is left empty here on purpose: the route does not read the
-// board, so it cannot resolve one. The card workflow resolves every configured
-// column on the first event and pins the ids into its state.
 func columnsFor(squad factory.Squad) map[string]cardworkflow.Column {
 	columns := make(map[string]cardworkflow.Column, len(squad.Stages))
 	for _, stage := range squad.Stages {

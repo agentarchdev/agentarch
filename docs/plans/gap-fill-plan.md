@@ -37,7 +37,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] F-12 cost accounting roll-up
 - [x] **P0** Verification environment ready
 - [x] **P1** Reporting/operations gaps (F-01/F-03/F-04/F-06)
-- [ ] **P2** Original F-11 cross-card priority puller (design first)
+- [x] **P2** Original F-11 cross-card priority puller (design first)
 - [ ] **P3** F-07 issue and alert intake
 - [ ] **P4** F-08 reviewer assignment/escalation/wait visibility
 - [ ] **P5** F-09 verification rubric/model separation/negative acceptance suite
@@ -120,16 +120,33 @@ and `make verify` all pass.
 
 ## P2 — Original F-11 cross-card priority puller (design first)
 
-Scope:
-- Write/approve a short design proposal before code: board/Todo query contract, priority ordering, claim/idempotency rules, queue interaction, feature flag default off, crash behavior.
-- Implement an optional puller that selects backlog/Todo cards in priority order, acquires card claims, and starts runs within workspace/repository limits. Never synthesize human approvals.
+Status: complete (2026-12-24).
 
-Tests:
-- Design/ADR review before implementation.
-- Fake-board unit tests: ordering, filtering, empty queue, allow-list.
-- Postgres claim race with two dispatchers: one card starts once; loser does not duplicate.
-- Crash/restart and replay tests for claimed-but-not-started and started-but-unrecorded states.
-- Live/fixture acceptance: multiple Todo cards with priorities; cap frees one slot at a time; verify order and claim fencing.
+Done:
+- Wrote and followed the design proposal in `docs/design/cross-card-puller.md`
+  (board query contract, priority ordering, claim/idempotency rules, queue
+  interaction, feature flag default off, crash behavior).
+- Added optional `board.pull.columns` config; loader accepts only squad stages
+  with actions `agent`, `leader`, or `verify` and rejects `human`/`none` or
+  unknown columns, so the puller can never synthesize an approval.
+- Added GitHub Projects item listing (`board.ItemLister`/`ListItems`) with
+  bounded pagination, Status column filtering, Priority field/number/text and
+  `priority:<value>` label extraction.
+- Added `internal/boardpuller`: orders by priority (P0–P9/numeric/high-medium-low,
+  unprioritised last, createdAt/item tie-breaks), filters by workspace/repository
+  allow-lists and drafts, checks live workspace/repository concurrency capacity,
+  acquires a per-instance durable claim (released after signalling), and sends a
+  system-owned `backlog_pull` event with deterministic delivery id. Oldest-first
+  run queue still handles any create that still hits a cap; the puller never
+  creates runs or keys.
+- Wired the worker behind `BOARD_PULLER_ENABLED` (default false) and
+  `BOARD_PULLER_INTERVAL` (default 30s, min 1s), with Helm values/configmap
+  entries and docs.
+- Tests: fake-board ordering/filtering/empty/allow-list/human-column, cap
+  release one slot at a time, signal-failure claim release and deterministic
+  replay, Postgres two-puller claim race (exactly one signal), Postgres
+  stale-claim recovery and fixture cap order; full unit/Postgres/`make verify`
+  passed.
 
 ## P3 — F-07 issue and alert intake
 

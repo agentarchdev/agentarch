@@ -628,6 +628,7 @@ traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contr
 | `control-plane.runtimeBuilder.appSecret` | `agentarch-builder` | Kubernetes Secret name (in the release namespace) holding the builder App keys; never a values/ConfigMap credential. |
 | `control-plane.board.provider` / `apiURL` | `""` / `https://api.github.com` | Board provider settings (`BOARD_PROVIDER`, `BOARD_API_URL`). |
 | `control-plane.board.outboxEnabled` / `outboxRatePerSecond` | `true` / `2` | Durable board write outbox (`BOARD_OUTBOX_ENABLED`, `BOARD_OUTBOX_RATE_PER_SECOND`); false keeps writes inline. |
+| `control-plane.board.pullerEnabled` / `pullerInterval` | `false` / `30s` | Optional cross-card backlog puller (`BOARD_PULLER_ENABLED`, `BOARD_PULLER_INTERVAL`); off by default and workspaces must also declare `board.pull.columns`. |
 | `control-plane.githubBoardLogins` | `""` | Comma-separated bot logins excluded from human review (`GITHUB_BOARD_LOGINS`). |
 | `control-plane.grafanaURL` | `""` | Optional dashboard link (`GRAFANA_URL`). |
 

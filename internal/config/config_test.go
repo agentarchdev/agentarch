@@ -1091,3 +1091,31 @@ func TestBoardOutboxSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestBoardPullerSettings(t *testing.T) {
+	t.Setenv("BOARD_PULLER_ENABLED", "")
+	enabled, err := BoardPullerEnabled()
+	if err != nil || enabled {
+		t.Fatalf("BoardPullerEnabled default = %v, %v; want false", enabled, err)
+	}
+	t.Setenv("BOARD_PULLER_ENABLED", "true")
+	if enabled, err = BoardPullerEnabled(); err != nil || !enabled {
+		t.Fatalf("BoardPullerEnabled true = %v, %v", enabled, err)
+	}
+	t.Setenv("BOARD_PULLER_ENABLED", "sometimes")
+	if _, err := BoardPullerEnabled(); err == nil || !strings.Contains(err.Error(), "BOARD_PULLER_ENABLED") {
+		t.Fatalf("BoardPullerEnabled invalid error = %v", err)
+	}
+	t.Setenv("BOARD_PULLER_INTERVAL", "")
+	if interval, err := BoardPullerInterval(); err != nil || interval != DefaultBoardPullerInterval {
+		t.Fatalf("BoardPullerInterval default = %v, %v", interval, err)
+	}
+	t.Setenv("BOARD_PULLER_INTERVAL", "500ms")
+	if _, err := BoardPullerInterval(); err == nil || !strings.Contains(err.Error(), "BOARD_PULLER_INTERVAL") {
+		t.Fatalf("BoardPullerInterval too small error = %v", err)
+	}
+	t.Setenv("BOARD_PULLER_INTERVAL", "45s")
+	if interval, err := BoardPullerInterval(); err != nil || interval != 45*time.Second {
+		t.Fatalf("BoardPullerInterval 45s = %v, %v", interval, err)
+	}
+}

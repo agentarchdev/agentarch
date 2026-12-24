@@ -171,6 +171,21 @@ API-only replicas still enqueue nothing because they run no activities. Reads
 (`Read`, `ReadCard`, `ResolveColumns`) remain direct so handoff and claim
 decisions never rely on a stale local cache.
 
+## Optional cross-card backlog puller
+
+When the platform sets `BOARD_PULLER_ENABLED=true` (default off) and a
+workspace declares `board.pull.columns` in `factory.yaml`, a worker on the
+`WORKFLOW_WORKER` process lists those columns in priority order, acquires each
+card's durable claim, and signals the card workflow with a system-owned
+`backlog_pull` event. The workspace must also be on `FACTORY_WORKSPACES`, and a
+candidate card's repository must be in `GIT_REPOSITORIES` for that workspace.
+Priority comes from the project's `Priority` field (single-select, number, or
+text) or a `priority:<value>` label (`P0`–`P9`, `high`/`medium`/`low`, lower
+first; unprioritised last), with creation time then item id as tie-breakers.
+The puller respects pinned workspace/repository concurrency slots and never
+creates runs, keys, or human approvals. `docs/design/cross-card-puller.md`
+records the full query, claim, idempotency, queue, and crash-behavior contract.
+
 ## Creating a board view
 
 `factoryctl board-view` creates or updates one saved view on a GitHub Projects

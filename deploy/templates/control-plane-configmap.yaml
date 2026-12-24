@@ -89,6 +89,8 @@ data:
   {{- if hasKey $board "outboxEnabled" }}{{ $outboxEnabled = $board.outboxEnabled }}{{ end }}
   BOARD_OUTBOX_ENABLED: {{ $outboxEnabled | quote }}
   BOARD_OUTBOX_RATE_PER_SECOND: {{ $board.outboxRatePerSecond | default 2 | quote }}
+  BOARD_PULLER_ENABLED: {{ $board.pullerEnabled | default false | quote }}
+  BOARD_PULLER_INTERVAL: {{ $board.pullerInterval | default "30s" | quote }}
   GITHUB_BOARD_LOGINS: {{ $cp.githubBoardLogins | default "" | quote }}
   GRAFANA_URL: {{ $cp.grafanaURL | default "" | quote }}
 

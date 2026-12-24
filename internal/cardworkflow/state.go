@@ -42,6 +42,10 @@ const (
 	// EventPRMerged is a linked pull request merged while the task is live. It
 	// fails the card with reason "PR was merged" and starts no new run.
 	EventPRMerged = "pr_merged"
+	// EventPull is the optional backlog puller selecting a card in a
+	// configured non-human column. It carries a system principal, never an
+	// approval.
+	EventPull = "backlog_pull"
 )
 
 // CardRef names one card and derives its claim.

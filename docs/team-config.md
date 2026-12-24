@@ -403,6 +403,8 @@ board:
   project_number: "7"            # quoted: the loader rejects an unquoted number
   success_column: Review
   failure_column: Blocked
+  pull:                          # optional; requires BOARD_PULLER_ENABLED=true
+    columns: [Todo]              # must be non-human squad stages
 
 policy:
   timeout:
@@ -438,6 +440,11 @@ Rules the loader enforces:
 
 - `board.provider` must be `github`; `project_number` must be a quoted string;
   `success_column` and `failure_column` are required and must differ.
+- `board.pull.columns` opts a workspace into the optional cross-card backlog
+  puller. Each named column must exist in `squad.yaml` with action `agent`,
+  `leader`, or `verify`; `human`/`none` columns and unknown columns are
+  rejected at load. The platform worker is off by default
+  (`BOARD_PULLER_ENABLED=true` to run it).
 - A run that names an `external_ref` needs a workspace with a `board:` mapping.
   Create compares the request's `board` with the pinned `project_number`; a
   workspace with no mapping, or a card on another project, is refused with

@@ -233,10 +233,17 @@ type CodingChecks struct {
 // BoardSettings is the project and column mapping a workspace declares. It is
 // one shape: an unknown key is rejected at decode.
 type BoardSettings struct {
-	Provider      string `json:"provider"`
-	ProjectNumber string `json:"project_number"`
-	SuccessColumn string `json:"success_column"`
-	FailureColumn string `json:"failure_column"`
+	Provider      string             `json:"provider"`
+	ProjectNumber string             `json:"project_number"`
+	SuccessColumn string             `json:"success_column"`
+	FailureColumn string             `json:"failure_column"`
+	Pull          *BoardPullSettings `yaml:"pull" json:"pull,omitempty"`
+}
+
+// BoardPullSettings opts a workspace into the optional backlog puller. Columns
+// must name non-human squad stages; the puller never synthesizes approvals.
+type BoardPullSettings struct {
+	Columns []string `yaml:"columns" json:"columns,omitempty"`
 }
 
 // agentFile is the strict on-disk shape of one agent definition. It is

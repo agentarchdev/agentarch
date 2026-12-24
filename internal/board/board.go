@@ -41,6 +41,28 @@ type Item struct {
 	ContentID string
 }
 
+// WorkItem is one backlog card returned by a project item listing. Priority
+// is the board's raw priority value (a Priority field value or a
+// priority:<value> label); the puller interprets it.
+type WorkItem struct {
+	Ref        ItemRef
+	Column     string
+	Priority   string
+	Title      string
+	URL        string
+	Repository string
+	ContentID  string
+	Draft      bool
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// ItemLister lists project items in the named columns. It is an optional
+// extension of Board used by the backlog puller.
+type ItemLister interface {
+	ListItems(ctx context.Context, boardID string, columns []string) ([]WorkItem, error)
+}
+
 // Board is the narrow seam to one tracker. The run workflow is its only
 // caller in this slice.
 type Board interface {

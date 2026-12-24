@@ -334,6 +334,7 @@ func loadWorkspace(dir, name string, catalog Catalog, runtimes RuntimeCatalog, o
 		workspace.Squad = squad
 		return nil
 	})
+	errs = append(errs, validateBoardPullAgainstSquad(settingsPath, workspace.Settings.Board, workspace.Squad)...)
 
 	loadOptionalFile(filepath.Join(dir, "members.yaml"), &errs, func(path string) []error {
 		var raw membersFile

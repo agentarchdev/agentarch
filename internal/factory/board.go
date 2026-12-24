@@ -2,6 +2,7 @@ package factory
 
 import (
 	"fmt"
+	"strings"
 
 	yaml "go.yaml.in/yaml/v3"
 )
@@ -52,12 +53,50 @@ func (b *BoardSettings) UnmarshalYAML(node *yaml.Node) error {
 				return err
 			}
 			b.FailureColumn = text
+		case "pull":
+			pull, err := parseBoardPull(key, value)
+			if err != nil {
+				return err
+			}
+			b.Pull = pull
 		default:
 			return &nodeProblem{line: key.Line,
 				problem: fmt.Sprintf("field %s not found in type factory.boardSettings", key.Value)}
 		}
 	}
 	return nil
+}
+
+// parseBoardPull decodes the board.pull block strictly.
+func parseBoardPull(key, value *yaml.Node) (*BoardPullSettings, error) {
+	if value.Kind != yaml.MappingNode {
+		return nil, &nodeProblem{line: key.Line, problem: "must be a mapping with columns"}
+	}
+	seen := make(map[string]bool, len(value.Content)/2)
+	pull := &BoardPullSettings{}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		field, fieldValue := value.Content[i], value.Content[i+1]
+		if seen[field.Value] {
+			return nil, &nodeProblem{line: field.Line, problem: fmt.Sprintf("field pull.%s is defined more than once", field.Value)}
+		}
+		seen[field.Value] = true
+		switch field.Value {
+		case "columns":
+			if fieldValue.Kind != yaml.SequenceNode {
+				return nil, &nodeProblem{line: field.Line, problem: "must be a list of column names"}
+			}
+			for _, node := range fieldValue.Content {
+				if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
+					return nil, &nodeProblem{line: node.Line, problem: "each column must be a string"}
+				}
+				pull.Columns = append(pull.Columns, node.Value)
+			}
+		default:
+			return nil, &nodeProblem{line: field.Line,
+				problem: fmt.Sprintf("field pull.%s not found in type factory.boardPullSettings", field.Value)}
+		}
+	}
+	return pull, nil
 }
 
 // boardScalar requires a scalar string. A column name such as Review is a
@@ -99,6 +138,71 @@ func validateBoard(file string, board *BoardSettings) []error {
 	if board.SuccessColumn != "" && board.FailureColumn == board.SuccessColumn {
 		errs = append(errs, fieldError(file, "board.failure_column",
 			"must differ from success_column %q", board.SuccessColumn))
+	}
+	if board.Pull != nil {
+		errs = append(errs, validateBoardPull(file, board.Pull)...)
+	}
+	return errs
+}
+
+func validateBoardPull(file string, pull *BoardPullSettings) []error {
+	const field = "board.pull.columns"
+	if pull == nil || len(pull.Columns) == 0 {
+		return []error{fieldError(file, field, "must list at least one column when board.pull is declared")}
+	}
+	if len(pull.Columns) > 20 {
+		return []error{fieldError(file, field, "must have at most 20 columns, got %d", len(pull.Columns))}
+	}
+	seen := make(map[string]bool, len(pull.Columns))
+	var errs []error
+	for i, raw := range pull.Columns {
+		name := strings.TrimSpace(raw)
+		itemField := fmt.Sprintf("%s[%d]", field, i)
+		switch {
+		case name == "":
+			errs = append(errs, fieldError(file, itemField, "must not be empty"))
+		case seen[name]:
+			errs = append(errs, fieldError(file, itemField, "column %q is listed more than once", name))
+		default:
+			seen[name] = true
+		}
+	}
+	return errs
+}
+
+// validateBoardPullAgainstSquad refuses pull columns that are missing from the
+// squad or are human/none stages, so the puller can never synthesize an
+// approval.
+func validateBoardPullAgainstSquad(file string, board *BoardSettings, squad *Squad) []error {
+	if board == nil || board.Pull == nil || len(board.Pull.Columns) == 0 {
+		return nil
+	}
+	if squad == nil {
+		return []error{fieldError(file, "board.pull.columns",
+			"requires squad.yaml so each pull column names a non-human stage")}
+	}
+	stages := make(map[string]SquadStage, len(squad.Stages))
+	for _, stage := range squad.Stages {
+		stages[stage.Column] = stage
+	}
+	var errs []error
+	for i, raw := range board.Pull.Columns {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		stage, ok := stages[name]
+		if !ok {
+			errs = append(errs, fieldError(file, fmt.Sprintf("board.pull.columns[%d]", i),
+				"column %q has no stage in squad.yaml", name))
+			continue
+		}
+		switch stage.Action {
+		case SquadActionAgent, SquadActionLeader, SquadActionVerify:
+		default:
+			errs = append(errs, fieldError(file, fmt.Sprintf("board.pull.columns[%d]", i),
+				"column %q is a %s stage; the puller only starts agent, leader, or verify stages", name, stage.Action))
+		}
 	}
 	return errs
 }

@@ -581,6 +581,8 @@
             "provider": { "type": "string" },
             "apiURL": { "type": "string" },
             "outboxEnabled": { "type": "boolean" },
+            "pullerEnabled": { "type": "boolean" },
+            "pullerInterval": { "type": "string" },
             "outboxRatePerSecond": { "type": "number", "exclusiveMinimum": 0, "maximum": 100 }
           }
         },

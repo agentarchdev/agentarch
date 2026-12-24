@@ -1452,6 +1452,8 @@ The control plane reads:
 | `BOARD_API_URL` | `https://api.github.com` | Board API base. The adapter appends `/graphql`, and the App token source appends its installation token path. A stub endpoint works the same way. |
 | `BOARD_OUTBOX_ENABLED` | `true` | Route board moves and comments through the Postgres outbox with coalescing, marker deduplication, per-workspace pacing, and backoff. `false` keeps writes inline. |
 | `BOARD_OUTBOX_RATE_PER_SECOND` | `2` | Per-workspace board write pacing the outbox worker applies, with a burst of 5. Must be above 0 and at most 100. |
+| `BOARD_PULLER_ENABLED` | `false` | Optional cross-card backlog puller worker. Workspaces also opt in with `board.pull.columns`; the puller selects Todo/backlog cards in priority order and signals the existing card workflow. See `docs/design/cross-card-puller.md`. |
+| `BOARD_PULLER_INTERVAL` | `30s` | Sweep interval for the backlog puller. Must be at least `1s`. |
 | `GRAFANA_URL` | empty | Grafana web UI base for the card comment's trace link. The link opens the provisioned Tempo datasource (uid `tempo`). Empty omits the link. Chart key `control-plane.grafanaURL` (subchart `grafanaURL`). |
 | `SANDBOX_NAMESPACE` | `control-plane` | Namespace for the run Sandbox and its Secret. |
 | `SANDBOX_TEMPLATE` | `agent-run` | SandboxTemplate blueprint for a run. |

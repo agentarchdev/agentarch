@@ -574,6 +574,10 @@ control-plane:
     # marker deduplication). False keeps writes inline.
     outboxEnabled: true
     outboxRatePerSecond: 2
+    # Optional cross-card backlog puller (off by default). A workspace must
+    # also opt in with board.pull.columns in factory.yaml.
+    pullerEnabled: false
+    pullerInterval: 30s
   githubBoardLogins: ""
   grafanaURL: ""
 
