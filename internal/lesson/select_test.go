@@ -364,3 +364,24 @@ func TestSelectIsDeterministicAndCarriesRefs(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectExpiryBoundaryIsExclusiveAtExpiresAt(t *testing.T) {
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	active := selectLesson("L-ACTIVE0001")
+	active.ExpiresAt = now.Add(time.Nanosecond)
+	expired := selectLesson("L-EXPIRED001")
+	expired.ExpiresAt = now
+	selection := Select(Input{Lessons: []Lesson{active, expired}, Role: active.Role, Stage: "development", Now: now})
+	if len(selection.Lessons) != 1 || selection.Lessons[0].Lesson.ID != active.ID {
+		t.Fatalf("selection = %+v, want only the lesson expiring after now", selection)
+	}
+	found := false
+	for _, dropped := range selection.Dropped {
+		if dropped.ID == expired.ID && dropped.Rule == "lesson_expired" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("dropped = %+v, want expired boundary lesson dropped", selection.Dropped)
+	}
+}

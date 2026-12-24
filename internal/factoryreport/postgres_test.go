@@ -106,6 +106,12 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 		CardKey: "card-b", Outcome: map[string]any{"turn": 1, "stage": "intake", "spend_usd": 0.0, "spend_known": true, "spend_source": "key"}})
 	appendEntry(ledger.Entry{ID: "queue-1", Kind: "queue_dispatched", OccurredAt: base.Add(100 * time.Second),
 		CardKey: "card-a", RunID: "run-1", Outcome: map[string]any{"wait_seconds": 12.5, "status": "pending"}})
+	appendEntry(ledger.Entry{ID: "lesson-merge", Kind: "lesson_merged", OccurredAt: base.Add(110 * time.Second),
+		PullRequestRepo: "owner/config", PullRequestNumber: 50,
+		Outcome: map[string]any{"lesson_id": "L-PGTEST0001", "workspace": "ws-1", "role": "writer", "trigger": "pr_changes_requested"}})
+	appendEntry(ledger.Entry{ID: "lesson-recurrence", Kind: "rejection_recorded", OccurredAt: base.Add(130 * time.Second),
+		RunID: "run-1", PullRequestRepo: "owner/repo", PullRequestNumber: 9,
+		Outcome: map[string]any{"workspace": "ws-1", "role": "writer", "trigger": "pr_changes_requested"}})
 
 	source := NewPostgresSource(db.Pool)
 	query := Query{Since: base, Until: base.Add(24 * time.Hour)}
@@ -144,6 +150,10 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 		t.Fatalf("queue = %+v, want one dispatched run", report.Queue)
 	}
 	assertNear(t, "queue wait", *report.Queue.MedianWaitSeconds, 12.5)
+	if report.Lessons.RecurrenceEvents != 1 || len(report.Lessons.Recurrences) != 1 ||
+		report.Lessons.Recurrences[0].LessonID != "L-PGTEST0001" {
+		t.Fatalf("lesson recurrences = %+v events=%d", report.Lessons.Recurrences, report.Lessons.RecurrenceEvents)
+	}
 
 	ws1Query := Query{Workspace: "ws-1", Since: base, Until: base.Add(24 * time.Hour)}
 	ws1Snap, err := source.Snapshot(ctx, ws1Query)

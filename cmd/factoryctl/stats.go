@@ -180,8 +180,9 @@ func printFactoryReport(w io.Writer, report factoryreport.Report) {
 		formatOptionalSeconds(report.HumanGates.MedianWaitSeconds),
 		formatOptionalSeconds(report.HumanGates.MedianPendingWaitSeconds),
 	)
-	fmt.Fprintf(w, "lessons: cited_runs=%d citations=%d unique=%d\n",
+	fmt.Fprintf(w, "lessons: cited_runs=%d citations=%d unique=%d near_expiry=%d expired=%d uncited=%d recurrence_events=%d\n",
 		report.Lessons.CitedRuns, report.Lessons.Citations, report.Lessons.Unique,
+		report.Lessons.NearExpiry, report.Lessons.Expired, report.Lessons.Uncited, report.Lessons.RecurrenceEvents,
 	)
 	fmt.Fprintf(w, "queue: queued=%d dispatched=%d median_wait=%s oldest_queued=%s\n",
 		report.Queue.Queued, report.Queue.Dispatched,

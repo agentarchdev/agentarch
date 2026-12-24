@@ -195,7 +195,11 @@ func (h *handlers) reportProductionFailure(w http.ResponseWriter, r *http.Reques
 	actor := decisionActorFor(caller, meta.Workspace, reviewer, principal.ActorUser, snapshot.Members)
 	if err := h.appendIntakeDecision(r.Context(), signal, meta, repository,
 		pullNumber, pullURL, snapshot.Members, actor, map[string]any{
-			"kind": "production_failure",
+			"kind":      "production_failure",
+			"workspace": meta.Workspace,
+			"role":      resolveRole(meta, snapshot),
+			"agent":     meta.Agent,
+			"trigger":   rejection.TriggerProductionFailed,
 		}); err != nil {
 		if deps.Logger != nil {
 			deps.Logger.Error("record production failure decision failed", "run_id", meta.RunID, "error", err)

@@ -848,3 +848,36 @@ func assertNoForbiddenRequests(t *testing.T, requests []recordedRequest) {
 		}
 	}
 }
+
+func TestPublishWritesConfiguredExpiryMetadataAndRejectsOversizedExpiry(t *testing.T) {
+	f := newFakeGitHub(t)
+	seedSquad(t, f)
+	input := testInput()
+	input.ExpiresInDays = 7
+	result, err := f.publisher().Publish(context.Background(), input)
+	if err != nil || result.Status != StatusPublished {
+		t.Fatalf("Publish() = %+v, %v", result, err)
+	}
+	writes := f.writes()
+	var fileRequest struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(writes[1].Body, &fileRequest); err != nil {
+		t.Fatal(err)
+	}
+	content, _ := base64.StdEncoding.DecodeString(fileRequest.Content)
+	var written lesson.Lesson
+	if err := decodeLessonYAML(content, &written); err != nil {
+		t.Fatal(err)
+	}
+	if !written.ExpiresAt.Equal(testNow.Add(7 * 24 * time.Hour)) {
+		t.Fatalf("expires_at = %v, want configured 7-day expiry", written.ExpiresAt)
+	}
+	tooLong := testInput()
+	tooLong.RejectionID = "R-OTHER"
+	tooLong.ExpiresInDays = lesson.MaxExpiryDays + 1
+	rejected, err := f.publisher().Publish(context.Background(), tooLong)
+	if err != nil || rejected.Status != StatusRejected || !strings.Contains(rejected.Message, "expires_in_days") {
+		t.Fatalf("oversized expiry = %+v, %v", rejected, err)
+	}
+}

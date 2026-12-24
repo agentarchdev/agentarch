@@ -82,10 +82,22 @@ type DecisionSample struct {
 	Outcome           map[string]any
 }
 
+// LessonObservation is the bounded lesson metadata the report uses for
+// curation warnings. Lesson text is never needed.
+type LessonObservation struct {
+	ID        string
+	Workspace string
+	Role      string
+	Trigger   string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+}
+
 // Snapshot is the source data for one Query.
 type Snapshot struct {
 	Runs      []RunSample
 	Decisions []DecisionSample
+	Lessons   []LessonObservation
 }
 
 // Source reads the scoreboard inputs. Implementations apply the Query's
@@ -102,7 +114,10 @@ type Reporter interface {
 // Service resolves defaults and computes a report from a Source.
 type Service struct {
 	Source Source
-	Now    func() time.Time
+	// Lessons supplies current lesson metadata for curation warnings. Nil
+	// leaves lessons empty in the report.
+	Lessons LessonSource
+	Now     func() time.Time
 }
 
 // NewService returns a service over source using the wall clock.
@@ -126,6 +141,13 @@ func (s *Service) Report(ctx context.Context, q Query) (Report, error) {
 	snapshot, err := s.Source.Snapshot(ctx, normalized)
 	if err != nil {
 		return Report{}, err
+	}
+	if s.Lessons != nil {
+		lessons, err := s.Lessons.Lessons(ctx)
+		if err != nil {
+			return Report{}, err
+		}
+		snapshot.Lessons = lessons
 	}
 	return Compute(normalized, snapshot), nil
 }
@@ -206,13 +228,55 @@ type HumanGateSummary struct {
 }
 
 // LessonSummary reports lesson citations carried by runs in the window,
-// including a per-lesson citation count so a reviewer can see which lessons
-// are actually being used.
+// per-lesson citation counts, post-merge recurrence of the same trigger/role,
+// and bounded curation warnings. Per-lesson detail stays in the API/CLI and is
+// never emitted as Prometheus labels.
 type LessonSummary struct {
-	CitedRuns int            `json:"cited_runs"`
-	Citations int            `json:"citations"`
-	Unique    int            `json:"unique"`
-	ByLesson  map[string]int `json:"by_lesson,omitempty"`
+	CitedRuns        int                `json:"cited_runs"`
+	Citations        int                `json:"citations"`
+	Unique           int                `json:"unique"`
+	ByLesson         map[string]int     `json:"by_lesson,omitempty"`
+	NearExpiry       int                `json:"near_expiry"`
+	Expired          int                `json:"expired"`
+	Uncited          int                `json:"uncited"`
+	RecurrenceEvents int                `json:"recurrence_events"`
+	Warnings         []LessonWarning    `json:"warnings,omitempty"`
+	Recurrences      []LessonRecurrence `json:"recurrences,omitempty"`
+}
+
+// LessonWarning is one bounded curation warning.
+type LessonWarning struct {
+	LessonID  string    `json:"lesson_id"`
+	Workspace string    `json:"workspace,omitempty"`
+	Kind      string    `json:"kind"`
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	Citations int       `json:"citations"`
+}
+
+// LessonRecurrence counts rejection events with the same workspace, role and
+// trigger after the lesson merged.
+type LessonRecurrence struct {
+	LessonID       string     `json:"lesson_id"`
+	Workspace      string     `json:"workspace,omitempty"`
+	Role           string     `json:"role,omitempty"`
+	Trigger        string     `json:"trigger,omitempty"`
+	MergedAt       time.Time  `json:"merged_at"`
+	Recurrences    int        `json:"recurrences"`
+	LastOccurredAt *time.Time `json:"last_occurred_at,omitempty"`
+}
+
+// Lesson curation warning kinds and windows.
+const (
+	LessonWarningNearExpiry = "near_expiry"
+	LessonWarningExpired    = "expired"
+	LessonWarningUncited    = "uncited"
+	LessonNearExpiryWindow  = 14 * 24 * time.Hour
+	LessonUncitedStaleAfter = 30 * 24 * time.Hour
+)
+
+// LessonSource supplies current lesson metadata for report warnings.
+type LessonSource interface {
+	Lessons(ctx context.Context) ([]LessonObservation, error)
 }
 
 // Compute builds the report from an already-filtered snapshot.
@@ -295,6 +359,7 @@ func Compute(q Query, snapshot Snapshot) Report {
 	if len(lessonCounts) > 0 {
 		report.Lessons.ByLesson = lessonCounts
 	}
+	computeLessonCuration(q, snapshot, lessonCounts, &report)
 
 	// Card attempts and rework events.
 	cardAttempts := map[string]int{}
@@ -519,6 +584,10 @@ func (r Report) MetricValues() map[string]float64 {
 		"lessons_cited_runs":                         float64(r.Lessons.CitedRuns),
 		"lessons_citations":                          float64(r.Lessons.Citations),
 		"lessons_unique":                             float64(r.Lessons.Unique),
+		"lessons_near_expiry":                        float64(r.Lessons.NearExpiry),
+		"lessons_expired":                            float64(r.Lessons.Expired),
+		"lessons_uncited":                            float64(r.Lessons.Uncited),
+		"lessons_recurrence_events":                  float64(r.Lessons.RecurrenceEvents),
 		"cost_recorded_usd":                          r.Cost.RecordedUSD,
 		"cost_budgeted_usd":                          r.Cost.BudgetedUSD,
 		"cost_known_runs":                            float64(r.Cost.KnownRuns),

@@ -84,7 +84,7 @@ func TestStatsCommandRequestsReportAndPrintsSummary(t *testing.T) {
 		"verify: passed=1 failed=1 pending=0 pass_rate=50.0% first_try=1/1 (100.0%)",
 		"pull_requests: opened=2 merged=1 median_open_to_merge=1m30s",
 		"human_gates: approvals=1 refusals=1 escalations=0 pending=0 median_wait=1m0s median_pending_wait=-",
-		"lessons: cited_runs=1 citations=2 unique=1",
+		"lessons: cited_runs=1 citations=2 unique=1 near_expiry=0 expired=0 uncited=0 recurrence_events=0",
 		"lessons_by_id: L-1=1 L-2=2",
 		"queue: queued=1 dispatched=2 median_wait=1m0s oldest_queued=1m30s",
 		"cost: recorded_usd=0.6500 budgeted_usd=5.5000 known_runs=2 not_reported_runs=1 known_leader_turns=1 not_reported_leader_turns=1 cost_per_merged_pr=$90.0000",

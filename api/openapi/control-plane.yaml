@@ -1958,10 +1958,20 @@ components:
     FactoryLessonSummary:
       type: object
       additionalProperties: false
+      description: |
+        Lesson citations in the window, post-merge recurrence of the merged
+        lesson's workspace/role/trigger, and bounded curation warnings for
+        current lessons (near expiry within 14 days, expired, or uncited after
+        30 days). Per-lesson detail stays in this API response and is not a
+        Prometheus label; metrics carry aggregate counts only.
       required:
         - cited_runs
         - citations
         - unique
+        - near_expiry
+        - expired
+        - uncited
+        - recurrence_events
       properties:
         cited_runs:
           type: integer
@@ -1969,10 +1979,70 @@ components:
           type: integer
         unique:
           type: integer
+        near_expiry:
+          type: integer
+        expired:
+          type: integer
+        uncited:
+          type: integer
+        recurrence_events:
+          type: integer
+        warnings:
+          type: array
+          items:
+            $ref: '#/components/schemas/FactoryLessonWarning'
+        recurrences:
+          type: array
+          items:
+            $ref: '#/components/schemas/FactoryLessonRecurrence'
         by_lesson:
           type: object
           additionalProperties:
             type: integer
+    FactoryLessonWarning:
+      type: object
+      additionalProperties: false
+      required:
+        - lesson_id
+        - kind
+        - citations
+      properties:
+        lesson_id:
+          type: string
+        workspace:
+          type: string
+        kind:
+          type: string
+          enum: [near_expiry, expired, uncited]
+        expires_at:
+          type: string
+          format: date-time
+        citations:
+          type: integer
+    FactoryLessonRecurrence:
+      type: object
+      additionalProperties: false
+      required:
+        - lesson_id
+        - merged_at
+        - recurrences
+      properties:
+        lesson_id:
+          type: string
+        workspace:
+          type: string
+        role:
+          type: string
+        trigger:
+          type: string
+        merged_at:
+          type: string
+          format: date-time
+        recurrences:
+          type: integer
+        last_occurred_at:
+          type: string
+          format: date-time
     FactoryQueueSummary:
       type: object
       additionalProperties: false

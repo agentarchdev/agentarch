@@ -358,3 +358,71 @@ func TestComputePendingGateWaitAndEscalations(t *testing.T) {
 	assertNear(t, "pending metric", values["human_gate_pending"], 2)
 	assertNear(t, "pending median metric", values["human_gate_pending_wait_median_seconds"], 6450)
 }
+
+func TestComputeLessonRecurrenceAndCurationWarnings(t *testing.T) {
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	until := base.Add(30 * 24 * time.Hour)
+	q := Query{Since: base, Until: until}
+	snapshot := Snapshot{
+		Runs: []RunSample{
+			{RunID: "run-cited", Kind: "coding", Status: "succeeded", Attempt: 1, LessonIDs: []string{"L-CITED00001"}},
+		},
+		Lessons: []LessonObservation{
+			{ID: "L-NEAR000001", Workspace: "ws", Role: "writer", ExpiresAt: until.Add(LessonNearExpiryWindow), CreatedAt: until.Add(-24 * time.Hour)},
+			{ID: "L-FAR0000001", Workspace: "ws", Role: "writer", ExpiresAt: until.Add(LessonNearExpiryWindow + time.Second), CreatedAt: until.Add(-24 * time.Hour)},
+			{ID: "L-EXPIRD0001", Workspace: "ws", Role: "writer", ExpiresAt: until, CreatedAt: until.Add(-24 * time.Hour)},
+			{ID: "L-UNCITD0001", Workspace: "ws", Role: "writer", ExpiresAt: until.Add(90 * 24 * time.Hour), CreatedAt: until.Add(-LessonUncitedStaleAfter)},
+			{ID: "L-CITED00001", Workspace: "ws", Role: "writer", ExpiresAt: until.Add(90 * 24 * time.Hour), CreatedAt: until.Add(-LessonUncitedStaleAfter)},
+		},
+		Decisions: []DecisionSample{
+			{ID: "merge-L", Kind: "lesson_merged", OccurredAt: base.Add(time.Hour),
+				Outcome: map[string]any{"lesson_id": "L-MERGED0001", "workspace": "ws", "role": "writer", "trigger": "pr_changes_requested"}},
+			{ID: "rej-before", Kind: "rejection_recorded", OccurredAt: base.Add(30 * time.Minute),
+				Outcome: map[string]any{"workspace": "ws", "role": "writer", "trigger": "pr_changes_requested"}},
+			{ID: "rej-1", Kind: "rejection_recorded", OccurredAt: base.Add(2 * time.Hour),
+				Outcome: map[string]any{"workspace": "ws", "role": "writer", "trigger": "pr_changes_requested"}},
+			{ID: "rej-2", Kind: "rejection_recorded", OccurredAt: base.Add(3 * time.Hour),
+				Outcome: map[string]any{"workspace": "ws", "role": "writer", "trigger": "pr_changes_requested"}},
+			{ID: "rej-other", Kind: "rejection_recorded", OccurredAt: base.Add(4 * time.Hour),
+				Outcome: map[string]any{"workspace": "ws", "role": "writer", "trigger": "verify_failed"}},
+			{ID: "rej-wrong-ws", Kind: "rejection_recorded", OccurredAt: base.Add(5 * time.Hour),
+				Outcome: map[string]any{"workspace": "other", "role": "writer", "trigger": "pr_changes_requested"}},
+		},
+	}
+	report := Compute(q, snapshot)
+	lessons := report.Lessons
+	if lessons.NearExpiry != 1 || lessons.Expired != 1 || lessons.Uncited != 1 {
+		t.Fatalf("lesson warnings = %+v, want near=1 expired=1 uncited=1", lessons)
+	}
+	warningFor := func(kind string) LessonWarning {
+		for _, warning := range lessons.Warnings {
+			if warning.Kind == kind {
+				return warning
+			}
+		}
+		t.Fatalf("warning %q missing from %+v", kind, lessons.Warnings)
+		return LessonWarning{}
+	}
+	if got := warningFor(LessonWarningNearExpiry).LessonID; got != "L-NEAR000001" {
+		t.Fatalf("near warning lesson = %q", got)
+	}
+	if got := warningFor(LessonWarningExpired).LessonID; got != "L-EXPIRD0001" {
+		t.Fatalf("expired warning lesson = %q", got)
+	}
+	if got := warningFor(LessonWarningUncited).LessonID; got != "L-UNCITD0001" {
+		t.Fatalf("uncited warning lesson = %q", got)
+	}
+	if lessons.RecurrenceEvents != 2 || len(lessons.Recurrences) != 1 {
+		t.Fatalf("recurrences = %+v events=%d, want 2", lessons.Recurrences, lessons.RecurrenceEvents)
+	}
+	rec := lessons.Recurrences[0]
+	if rec.LessonID != "L-MERGED0001" || rec.Recurrences != 2 || rec.Trigger != "pr_changes_requested" ||
+		rec.LastOccurredAt == nil || !rec.LastOccurredAt.Equal(base.Add(3*time.Hour)) {
+		t.Fatalf("recurrence = %+v", rec)
+	}
+	values := report.MetricValues()
+	assertNear(t, "near expiry metric", values["lessons_near_expiry"], 1)
+	assertNear(t, "expired metric", values["lessons_expired"], 1)
+	assertNear(t, "uncited metric", values["lessons_uncited"], 1)
+	assertNear(t, "recurrence metric", values["lessons_recurrence_events"], 2)
+}

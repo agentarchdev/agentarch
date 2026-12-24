@@ -390,3 +390,44 @@ func TestMergedRevertCreatesOptionalFixCard(t *testing.T) {
 		t.Fatalf("revert signal/lesson changed: signals=%d lessons=%v", rejections.signalCount(), lessonStarter.lesson())
 	}
 }
+
+func TestMergedLessonPullRequestRecordsRecurrenceDecisionIdempotently(t *testing.T) {
+	decisions := &hookDecisions{}
+	h, _, _ := pullHarness(t, func(d *httpapi.Deps) {
+		d.Decisions = decisions
+	})
+	payload, _ := json.Marshal(map[string]any{
+		"action": "closed",
+		"pull_request": map[string]any{
+			"number": 300,
+			"title":  "lesson: add a rule",
+			"body": "- Workspace: ws-1\n- Role: writer\n- Trigger: pr_changes_requested\n" +
+				"- Lesson: L-01J9Z6K3Q8\n- Rejection: R-ABC\n",
+			"html_url":  "https://github.com/agentarchdev/agentarch-config/pull/300",
+			"merged":    true,
+			"merged_at": "2026-12-13T15:10:00Z",
+			"head": map[string]any{"ref": "agentarch/lesson-R-ABC", "sha": "abc",
+				"repo": map[string]any{"full_name": "agentarchdev/agentarch-config"}},
+			"base": map[string]any{"ref": "main", "sha": "base",
+				"repo": map[string]any{"full_name": "agentarchdev/agentarch-config"}},
+		},
+		"repository": map[string]any{"full_name": "agentarchdev/agentarch-config"},
+		"sender":     map[string]any{"login": "alice", "type": "User"},
+	})
+	body := string(payload)
+	for i := 0; i < 2; i++ {
+		response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequest, "d-lesson-merge", body)
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("status = %d body = %s, want 202", response.Code, response.Body.String())
+		}
+	}
+	entries := decisions.recorded()
+	if len(entries) != 1 || entries[0].Kind != "lesson_merged" {
+		t.Fatalf("decisions = %+v, want one lesson_merged", entries)
+	}
+	outcome, _ := entries[0].Outcome.(map[string]any)
+	if outcome["lesson_id"] != "L-01J9Z6K3Q8" || outcome["workspace"] != "ws-1" ||
+		outcome["role"] != "writer" || outcome["trigger"] != "pr_changes_requested" {
+		t.Fatalf("lesson_merged outcome = %+v", outcome)
+	}
+}

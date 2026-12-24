@@ -42,7 +42,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] **P4** F-08 reviewer assignment/escalation/wait visibility
 - [x] **P5** F-09 verification rubric/model separation/negative acceptance suite
 - [x] **P6** F-10 configurable gate-fix loop default 0
-- [ ] **P7** F-06 lesson effectiveness and curation warnings
+- [x] **P7** F-06 lesson effectiveness and curation warnings
 - [ ] **P8** F-13 multiplayer steering design spike
 
 ## P0 — Verification environment ready
@@ -257,15 +257,28 @@ Done:
 
 ## P7 — F-06 lesson effectiveness and curation warnings
 
-Scope:
-- Report/API post-merge recurrence: same rejection trigger per role/agent after a lesson merges.
-- Expiry/curation warnings for lessons nearing expiry or stale without citations; keep per-lesson detail out of Prometheus labels.
+Status: complete (2026-12-24).
 
-Tests:
-- Report tests for merged lesson + later matching rejection recurrence counts.
-- Time-boundary tests for near-expiry/expired lesson selection and warnings.
-- Publisher/loader tests for expiry metadata.
-- Live/fixture: publish lesson, merge, trigger matching rejection, verify report recurrence and warning.
+Done:
+- Report/API lesson summary now includes post-merge recurrence: ledger
+  `lesson_merged` decisions recorded when a lesson publication PR on
+  `agentarch/lesson-*` merges (bounded workspace/role/trigger parsed from PR
+  body, deterministic ledger id), and later `rejection_recorded` decisions now
+  carry workspace/role/agent/trigger (pull, revert, production paths). Report
+  counts same workspace/role/trigger rejections after merge, with per-lesson
+  recurrence detail in JSON/CLI only.
+- Curation warnings: current lesson metadata from published factory snapshots
+  (new `factoryreport.LessonSource` / `FactoryLessonSource` wired in main)
+  yields `near_expiry` (within 14 days of until), `expired` (at/before until),
+  and `uncited` (30+ days old with zero window citations), with detail in
+  JSON/CLI and aggregate gauges only (`lessons_near_expiry`, `lessons_expired`,
+  `lessons_uncited`, `lessons_recurrence_events`; no per-lesson Prometheus
+  labels). OpenAPI, `factoryctl stats`, docs, Grafana tiles updated.
+- Time-boundary tests for lesson selection expiry (exclusive at expires_at) and
+  report warnings/recurrence; Postgres source reads lesson_merged/rejection
+  decisions with workspace outcome matching; publisher test covers custom
+  expiry metadata and oversized expiry rejection.
+- Full unit/Postgres/`make verify` passed.
 
 ## P8 — F-13 multiplayer steering design spike
 

@@ -742,6 +742,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	factoryReports.Lessons = factoryreport.FactoryLessonSource{
+		Provider:   factoryReader,
+		Workspaces: factoryWorkspaces,
+	}
 	factoryRegistries, err := config.AllowedImageRegistries()
 	if err != nil {
 		return err

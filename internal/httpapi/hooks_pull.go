@@ -148,6 +148,15 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 			h.handleMergedRevert(w, r, result, class, target, deliveryID)
 			return
 		}
+		if strings.HasPrefix(strings.TrimSpace(result.PullRequest.Head.Ref), lessonBranchPrefix) {
+			if err := h.recordLessonMerged(r.Context(), result); err != nil {
+				h.hookError(r, "record lesson merge failed", err)
+				writeProblem(w, r, http.StatusInternalServerError, "could not record the merged lesson")
+				return
+			}
+			writeAccepted(w)
+			return
+		}
 	}
 
 	runID := webhook.RunIDFromPull(result.PullRequest)
@@ -249,7 +258,7 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 		writeProblem(w, r, http.StatusInternalServerError, "could not record the rejection signal")
 		return
 	}
-	if err := h.recordRejectionDecision(r.Context(), result, class, signal, meta, snapshot.Members); err != nil {
+	if err := h.recordRejectionDecision(r.Context(), result, class, signal, meta, snapshot); err != nil {
 		h.hookError(r, "record rejection decision failed", err)
 		writeProblem(w, r, http.StatusInternalServerError, "could not record the rejection decision")
 		return
@@ -372,14 +381,14 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 // that share a rejection id stay two decisions.
 func (h *handlers) recordRejectionDecision(
 	ctx context.Context, result webhook.PullResult, class webhook.PullClassification,
-	signal rejection.Signal, meta runmeta.Record, members *factory.MemberDirectory,
+	signal rejection.Signal, meta runmeta.Record, snapshot factory.Snapshot,
 ) error {
 	if h.deps.Decisions == nil {
 		return nil
 	}
 	var directory factory.MemberDirectory
-	if members != nil {
-		directory = *members
+	if snapshot.Members != nil {
+		directory = *snapshot.Members
 	}
 	actor := principal.Resolve(meta.Workspace, result.Sender.Login, result.Sender.Type, directory)
 	outcome := map[string]any{
@@ -387,6 +396,10 @@ func (h *handlers) recordRejectionDecision(
 		"stale":       class.Stale,
 		"kind":        string(class.Kind),
 		"repository":  result.Repository,
+		"workspace":   meta.Workspace,
+		"role":        resolveRole(meta, snapshot),
+		"agent":       meta.Agent,
+		"trigger":     triggerForRejection(signal, class),
 	}
 	_, err := h.deps.Decisions.Append(ctx, ledger.Entry{
 		ID:                "rejection:" + signal.RejectionID + ":" + signal.Action(),
@@ -548,7 +561,7 @@ func (h *handlers) recordMergedLessonSignal(
 	if _, err := deps.Rejections.RecordSignal(ctx, signal); err != nil {
 		return fmt.Errorf("record merged lesson signal: %w", err)
 	}
-	if err := h.recordRejectionDecision(ctx, result, class, signal, meta, snapshot.Members); err != nil {
+	if err := h.recordRejectionDecision(ctx, result, class, signal, meta, snapshot); err != nil {
 		return fmt.Errorf("record merged lesson decision: %w", err)
 	}
 	if resolveRole(meta, snapshot) == "" {
@@ -570,6 +583,25 @@ func (h *handlers) recordMergedLessonSignal(
 	return nil
 }
 
+func triggerForRejection(signal rejection.Signal, class webhook.PullClassification) string {
+	switch signal.Source {
+	case rejection.SourceRevert:
+		return rejection.TriggerPRReverted
+	case rejection.SourceProduction:
+		return rejection.TriggerProductionFailed
+	}
+	switch class.Kind {
+	case webhook.PullClosedUnmerged:
+		return rejection.TriggerPRClosedUnmerged
+	case webhook.PullMerged:
+		return rejection.TriggerPRMerged
+	case webhook.PullReviewDismissed, webhook.PullReviewChangesRequested:
+		return rejection.TriggerPRChangesRequested
+	default:
+		return rejection.TriggerPRChangesRequested
+	}
+}
+
 // resolveRole returns the run's role from metadata, falling back to the
 // workspace squad's unique member bound to the run's agent. An empty result
 // means role_unresolved; the platform never invents a role.
@@ -587,22 +619,7 @@ func buildRoleUnresolvedRecord(
 	signal rejection.Signal,
 	cardURL string,
 ) rejection.Record {
-	trigger := rejection.TriggerPRChangesRequested
-	switch signal.Source {
-	case rejection.SourceRevert:
-		trigger = rejection.TriggerPRReverted
-	case rejection.SourceProduction:
-		trigger = rejection.TriggerProductionFailed
-	default:
-		switch class.Kind {
-		case webhook.PullClosedUnmerged:
-			trigger = rejection.TriggerPRClosedUnmerged
-		case webhook.PullMerged:
-			trigger = rejection.TriggerPRMerged
-		case webhook.PullReviewDismissed:
-			trigger = rejection.TriggerPRChangesRequested
-		}
-	}
+	trigger := triggerForRejection(signal, class)
 	record := rejection.Record{
 		ID:            signal.RejectionID,
 		Workspace:     meta.Workspace,

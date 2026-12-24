@@ -603,12 +603,15 @@ seven days). The response is a `FactoryReport`:
   `median_pending_wait_seconds` cover cards still parked at a human gate at the
   query's `until` time.
 - `lessons`: runs citing at least one lesson, total lesson citations,
-  distinct lesson ids, and `by_lesson` citation counts per lesson id.
-- `queue`: concurrency-queue activity. `queued` counts runs still waiting when
-  the snapshot was read, `dispatched` counts `queue_dispatched` ledger entries
-  in the window, `median_wait_seconds` is their median enqueue-to-start wait,
-  and `oldest_queued_seconds` is the oldest waiting run's age measured against
-  `until` (omitted when no run is queued).
+  per-lesson citation counts (`by_lesson`), curation warnings for current
+  lessons (`near_expiry` within 14 days of `until`, `expired`, and `uncited`
+  after 30 days with zero citations in the window), and post-merge recurrence
+  (`recurrences[]` / `recurrence_events`) counting later `rejection_recorded`
+  events with the merged lesson's workspace, role and trigger. Per-lesson
+  warnings/recurrences stay in the API/CLI response; Prometheus gauges carry
+  only aggregate counts (`lessons_near_expiry`, `lessons_expired`,
+  `lessons_uncited`, `lessons_recurrence_events`).
+
 - `cost`: recorded model spend from terminal runs (`run_spend_recorded`
   ledger entries written before key revocation) and card leader turns
   (`leader_turn_recorded` entries). `recorded_usd` sums only priced rows;
