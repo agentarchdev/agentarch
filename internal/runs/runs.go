@@ -180,6 +180,8 @@ const (
 	FeedbackSourceReviewChangesReq = "review_changes_requested"
 	FeedbackSourceRework           = "rework"
 	FeedbackSourceMerged           = "pull_request_merged"
+	FeedbackSourceMergeConflict    = "pull_request_conflict"
+	FeedbackSourceBaseStale        = "pull_request_base_stale"
 	MaxPRFeedbackRunes             = 4000
 	MaxPRFeedbackFieldRunes        = 300
 	// MaxPRFeedbackSourceLabelRunes bounds the single-line source label used
@@ -258,6 +260,10 @@ func (f PRFeedback) SourceLabel() string {
 		return "changes-requested review"
 	case FeedbackSourceRework:
 		return "board review rework"
+	case FeedbackSourceMergeConflict:
+		return "pull request merge conflict"
+	case FeedbackSourceBaseStale:
+		return "pull request behind base"
 	case FeedbackSourceCheckRun:
 		name := compactFeedbackField(f.CheckName, 100)
 		conclusion := compactFeedbackField(f.CheckConclusion, 40)

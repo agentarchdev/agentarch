@@ -125,15 +125,17 @@ type User struct {
 
 // PullRequest is the pull-request metadata the evidence bundle reads.
 type PullRequest struct {
-	Number   int     `json:"number"`
-	Title    string  `json:"title"`
-	Body     string  `json:"body"`
-	State    string  `json:"state"`
-	HTMLURL  string  `json:"html_url"`
-	Merged   bool    `json:"merged"`
-	MergedAt *string `json:"merged_at"`
-	User     User    `json:"user"`
-	Head     struct {
+	Number         int     `json:"number"`
+	Title          string  `json:"title"`
+	Body           string  `json:"body"`
+	State          string  `json:"state"`
+	HTMLURL        string  `json:"html_url"`
+	Merged         bool    `json:"merged"`
+	MergedAt       *string `json:"merged_at"`
+	Mergeable      *bool   `json:"mergeable"`
+	MergeableState string  `json:"mergeable_state"`
+	User           User    `json:"user"`
+	Head           struct {
 		Ref  string `json:"ref"`
 		SHA  string `json:"sha"`
 		Repo struct {

@@ -85,7 +85,9 @@ The wrapper treats the feedback text as untrusted input in its own task-file
 section after the card, never as a change to its rules. If the linked pull
 request was merged before a rework, the card is failed with reason
 `PR was merged` and no wrapper run starts. It clones the linked
-branch, confirms the checkout is on that branch, keeps the same workflow-file,
+branch, fetches the base branch as `origin/<base>` so a conflict follow-up can
+merge the current base locally without credentials, confirms the checkout is
+on that branch, keeps the same workflow-file,
 credential-diff, pre-push, and gate checks, commits on top of the branch head,
 refuses a history rewrite or a non-descendant head, pushes the same branch
 fast-forward (never force), and reuses the existing open pull request rather

@@ -290,6 +290,16 @@ func TestPRFeedbackSourceLabelCollapsesWhitespaceAndBounds(t *testing.T) {
 			want:     "changes-requested review",
 		},
 		{
+			name:     "merge conflict",
+			feedback: PRFeedback{Source: FeedbackSourceMergeConflict},
+			want:     "pull request merge conflict",
+		},
+		{
+			name:     "base stale",
+			feedback: PRFeedback{Source: FeedbackSourceBaseStale},
+			want:     "pull request behind base",
+		},
+		{
 			name:     "unknown fallback",
 			feedback: PRFeedback{},
 			want:     "pull-request feedback",

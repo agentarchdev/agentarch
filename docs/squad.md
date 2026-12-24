@@ -334,8 +334,10 @@ board's column after a refusal, not the column the refused delivery named.
 
 ## Pull-request feedback
 
-A verified failing `check_run` or a human changes-requested review on the
-unified App route signals the card as a non-column `pr_feedback` event. It is
+A verified failing `check_run`, a human changes-requested review on the
+unified App route, or the periodic conflict detector reporting a conflicted or
+behind-base linked pull request signals the card as a non-column `pr_feedback`
+event. It is
 handled before the column and gate logic, never changes the card's stage, gate,
 approvals, or human rework attempt, and never adds a run to the stage-run map.
 The card validates the linked open pull request, its same-repository head/base

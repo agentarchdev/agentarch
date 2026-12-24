@@ -267,6 +267,15 @@ func cloneRepo(ctx context.Context, cfg Config) (string, error) {
 	if out, err := runGit(ctx, cfg, cfg.WorkDir, args...); err != nil {
 		return "", fmt.Errorf("clone %s: %w: %s", cfg.Repository, err, tail(out))
 	}
+	if cfg.FollowUp() {
+		// A follow-up starts from the branch head, not the base branch. Fetch
+		// the base as a remote-tracking ref so the agent can merge it and
+		// resolve conflicts locally without credentials.
+		refspec := "+refs/heads/" + cfg.BaseBranch + ":refs/remotes/origin/" + cfg.BaseBranch
+		if out, err := runGit(ctx, cfg, cfg.RepoDir, "fetch", "--depth=50", "origin", refspec); err != nil {
+			return "", fmt.Errorf("fetch base branch %s: %w: %s", cfg.BaseBranch, err, tail(out))
+		}
+	}
 	out, err := runGit(ctx, cfg, cfg.RepoDir, "rev-parse", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("read base commit: %w", err)
@@ -340,7 +349,8 @@ func writeTaskFile(cfg Config) (string, error) {
 	}
 	b.WriteString("- Do not commit anything under `ledger/`, `.agents/`, or `.factory/`.\n")
 	if cfg.FollowUp() {
-		b.WriteString("- This is a follow-up on the existing pull request branch. Commit on top of its head; never rewrite history.\n")
+		fmt.Fprintf(&b, "- This is a follow-up on the existing pull request branch. Commit on top of its head; never rewrite history. The base branch `%s` is fetched as `origin/%s`; merge it into the branch when resolving conflicts or catching up.\n",
+			cfg.BaseBranch, cfg.BaseBranch)
 	}
 	if len(cfg.Lessons) > 0 {
 		b.WriteString("\n")

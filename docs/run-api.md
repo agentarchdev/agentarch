@@ -871,6 +871,20 @@ follow-up run, scoped by the card claim fence and the idempotency key
 separate durable per-card cap is three automatic follow-ups (`PRFixCount`, with
 the last 16 records kept as `pr_fixes`).
 
+A periodic conflict detector runs on the workflow worker every two minutes for
+pull requests linked in the last seven days. It reads each open linked pull
+request's bounded GitHub state (read-only `pull_requests: read` token) and
+signals the same `pr_feedback` path when GitHub reports `mergeable_state:
+dirty` (source `pull_request_conflict`) or `behind` (source
+`pull_request_base_stale`). A successful signal is remembered per pull request
+head and source for ten minutes to avoid duplicate sweeps while a follow-up
+runs; unknown mergeable state is skipped until GitHub resolves it. A conflicted
+or stale PR follows the same head dedupe, three-follow-up card cap, linked-PR
+proof, same-branch fast-forward update and reuse rules as check/review feedback
+and never opens a new pull request. The follow-up wrapper fetches the base
+branch as `origin/<base>` and tells the agent to merge it into the branch before
+rerunning the gate.
+
 A started follow-up and the terminal skips (`closed`, `stale_head`, `cap`)
 durably consume the head key. A merged pull request fails the card with
 `card_failed` and the exact reason `PR was merged` instead of posting a skip;

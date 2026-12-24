@@ -54,6 +54,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/postgres"
 	"github.com/agentarchdev/agentarch/internal/prcomment"
+	"github.com/agentarchdev/agentarch/internal/prconflict"
 	"github.com/agentarchdev/agentarch/internal/prread"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
@@ -336,6 +337,33 @@ func (r prFeedbackReader) PullRequestState(
 		HeadRepo: pr.Head.Repo.FullName,
 		BaseRepo: pr.Base.Repo.FullName,
 		URL:      pr.HTMLURL,
+	}, nil
+}
+
+// prConflictReader adapts the read-only PR client to the conflict detector.
+type prConflictReader struct{ client *prread.Client }
+
+func (r prConflictReader) PullRequestState(
+	ctx context.Context, workspace, repository string, number int,
+) (prconflict.PRState, error) {
+	pr, err := r.client.PullRequest(ctx, workspace, repository, number)
+	if err != nil {
+		var apiErr *prread.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return prconflict.PRState{}, fmt.Errorf("%w: %v", cardworkflow.ErrPRNotFound, err)
+		}
+		return prconflict.PRState{}, err
+	}
+	return prconflict.PRState{
+		State:          pr.State,
+		Merged:         pr.Merged || pr.MergedAt != nil,
+		HeadSHA:        pr.Head.SHA,
+		HeadRef:        pr.Head.Ref,
+		HeadRepo:       pr.Head.Repo.FullName,
+		BaseRepo:       pr.Base.Repo.FullName,
+		URL:            pr.HTMLURL,
+		Mergeable:      pr.Mergeable,
+		MergeableState: pr.MergeableState,
 	}, nil
 }
 
@@ -1073,13 +1101,23 @@ func run(logger *slog.Logger) error {
 	}
 
 	if runWorker {
+		cardGateway := &cardreconciler.TemporalGateway{Client: temporalClient}
 		reconciler := cardreconciler.New(cardreconciler.Config{
 			Source: store,
-			Cards:  &cardreconciler.TemporalGateway{Client: temporalClient},
+			Cards:  cardGateway,
 			Logger: logger,
 		})
 		go reconciler.Run(ctx)
 		logger.Info("card reconciler started", "interval", reconciler.Interval().String())
+
+		conflicts := prconflict.New(prconflict.Config{
+			Source:   prconflict.NewPostgresSource(dbPool),
+			Reader:   prConflictReader{client: lessonPRRead},
+			Signaler: cardGateway,
+			Logger:   logger,
+		})
+		go conflicts.Run(ctx)
+		logger.Info("pr conflict detector started", "interval", conflicts.Interval().String())
 	}
 
 	if outboxEnabled && runWorker && outboxStore != nil && rawCardBoards != nil {
