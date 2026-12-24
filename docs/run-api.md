@@ -634,7 +634,9 @@ check on submitted reviews, dismissals and closed pull requests:
 `GITHUB_BOARD_LOGINS` is a comma-separated list (chart value
 `githubBoardLogins`, local umbrella default `agentarch-board`). When the list
 is empty no login is excluded and only actor type and the `[bot]`/`-bot` suffix
-are refused. It does no GitHub network call, model call, or pod work.
+are refused. A normal pull delivery makes no GitHub network call, model call,
+or pod work; the one exception is merged-revert intake, which reads the named
+target pull request once through the configured read-only client.
 
 A merged `pull_request/closed` is joined to its card from run metadata and
 signals the card's `pr_merged` event, which fails the card with the reason
@@ -643,7 +645,42 @@ signals the card's `pr_merged` event, which fails the card with the reason
 sets `lessons.on_merge: true`; with that opt-in the handler also records a
 `pull_request_merged` signal with disposition `pr_merged`, action `merged` and
 the stored outcome reason, then starts the same lesson workflow as a rejection
-to propose at most one reusable lesson as a draft PR. An unmerged close does not
+to propose at most one reusable lesson as a draft PR.
+
+A merged revert pull request is detected before the normal run join when its
+body has a `Reverts owner/repo#<number>` line (bare `Reverts #<number>` means
+the same repository). The repository must map to exactly one workspace in the
+coding repository allow-list; the handler reads that target pull request once
+with the read-only PR client, extracts the linked run id from its head branch
+or body markers, and verifies run metadata and the workspace snapshot. It then
+records a `revert` signal (disposition `pr_reverted`, action `reverted`, stored
+reason carrying the revert PR URL/title/body) against the original run and
+target pull request, starts the usual lesson workflow, and leaves the card and
+run state untouched. A target outside the repository, a missing target, an
+ambiguous workspace mapping, an unlinked target, or a missing run is accepted
+and logged as `pr_not_linked` without writing a signal; a target read failure
+answers 5xx so GitHub can retry. The lesson evidence reads the original pull
+request's diff and card, not the inverse revert diff.
+
+A human can report a production failure against a run with
+`POST /v1/runs/{run_id}/production-failure`. The user-authenticated request
+requires an `Idempotency-Key` header and a JSON body `{"reason": "...",
+"pull_request": "https://github.com/owner/repo/pull/<number>"}`: `reason` is
+required, flattened to one line, credential-redacted, and capped at 4,000
+characters; `pull_request` must be a pull request URL in the run's repository.
+The handler records a `production` signal (disposition `production_failed`,
+action `reported`, trigger `production_failed`) carrying the verified caller
+identity (or `api-user` under the dev bearer), starts the lesson workflow, and
+answers `202` with the rejection id and run id. It creates no run, card move,
+or new evidence store. Replaying the same idempotency key with the same report
+returns `202` without a duplicate signal or workflow; reusing it with a
+different reason or pull request answers `409`. A missing run answers `404`,
+a service (non-user) principal answers `403`, a repository mismatch or invalid
+body answers `422`, and an unresolved role records `role_unresolved` and
+starts no lesson. The lesson turn uses the original run's pinned card and pull
+request evidence.
+
+An unmerged close does not
 signal the card. `pull_request_review/submitted` with `CHANGES_REQUESTED` and a
 human author, a human `pull_request_review/dismissed`, and a human
 `pull_request/closed` with `merged:false` and an empty `merged_at` are joined
@@ -666,7 +703,7 @@ separator: `repository#review-<review id>` for review events and
 `R-<uppercase hash>` hashes `source:provider event key` without the action, so
 submitted and dismissed events of one repository review share a rejection id
 while their signal ConfigMap names differ by action (`submitted`, `dismissed`,
-`closed`, `merged`). The same review id or PR number in two repositories therefore gets
+`closed`, `merged`, `reverted`, `reported`). The same review id or PR number in two repositories therefore gets
 distinct rejection ids and signal names. A duplicate create compares the stored
 signal's event identity and answers a retryable error if it conflicts rather
 than silently keeping mismatched data. The signal carries the delivery id,
@@ -681,8 +718,11 @@ card back to an already-run stage writes a `board_review` signal (trigger
 the linked PR review/comments (or no reason, which yields the reasonless opt-in
 comment), and a failed verify run writes a `verify` signal (trigger
 `verify_failed`) for the implementing run carrying the bounded verification
-findings. Both resolve the reason from the signal itself, require the linked
-PR/card evidence for the lesson turn, and open only a draft lesson PR.
+findings. A merged revert and a production-failure report use the same path
+with sources `revert` and `production` and triggers `pr_reverted` and
+`production_failed`. All of these sources resolve the reason from the signal
+itself, require the linked PR/card evidence for the lesson turn, and open only
+a draft lesson PR.
 
 The handler then starts `LessonWorkflow` (id `lesson-<rejection id>`) or, for a
 dismissal, `LessonRetireWorkflow` (id `lesson-retire-<rejection id>`). A

@@ -28,6 +28,8 @@ tags:
     description: Read-only append-only decision history.
   - name: reports
     description: Read-only factory outcome reports.
+  - name: lessons
+    description: Human production-failure intake for the lesson loop.
 paths:
   /v1/runs:
     post:
@@ -176,6 +178,76 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '422':
           description: The request body failed validation.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/runs/{run_id}/production-failure:
+    post:
+      operationId: reportProductionFailure
+      summary: Report a production failure against a run
+      description: |
+        Records a bounded human production-failure report as a `production`
+        lesson signal and starts the existing lesson workflow. It never creates
+        a run or changes a card. Replaying the same Idempotency-Key and report
+        is safe; reusing the key with a different report is a conflict.
+      tags:
+        - lessons
+      parameters:
+        - $ref: '#/components/parameters/RunID'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Client-generated key that makes report retries safe.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductionFailureReport'
+      responses:
+        '202':
+          description: Production failure accepted for lesson processing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductionFailureAccepted'
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The caller is not a user principal.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The run or its metadata does not exist.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Idempotency-Key was reused with a different report.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: The request body or pull request reference is invalid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Production failure intake is not configured.
           content:
             application/problem+json:
               schema:
@@ -1195,6 +1267,33 @@ components:
             The approver's own words. A rejection records
             `rejected by an approver: <reason>`; an approval is not part of the
             run record today.
+    ProductionFailureReport:
+      type: object
+      additionalProperties: false
+      required:
+        - reason
+        - pull_request
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          description: Bounded single-line description of the production failure.
+        pull_request:
+          type: string
+          format: uri
+          description: Pull request URL for the run's repository.
+    ProductionFailureAccepted:
+      type: object
+      additionalProperties: false
+      required:
+        - rejection_id
+        - run_id
+      properties:
+        rejection_id:
+          type: string
+        run_id:
+          type: string
     RuntimeBuildCreate:
       type: object
       additionalProperties: false

@@ -416,9 +416,10 @@ func minimalReview(overrides map[string]string) string {
 const minimalClosedTemplate = `{
   "action": "closed",
   "pull_request": {
-    "number": 123,
-    "html_url": "https://github.com/agentarchdev/agentarch/pull/123",
-    "body": "",
+    "number": {{NUMBER}},
+    "title": "{{TITLE}}",
+    "html_url": "{{URL}}",
+    "body": "{{BODY}}",
     "merged": {{MERGED}},
     "merged_at": {{MERGED_AT}},
     "head": {"ref": "agentarch/run-11111111-1111-4111-8111-111111111111", "sha": "{{HEAD}}", "repo": {"full_name": "{{REPO}}"}},
@@ -430,6 +431,8 @@ const minimalClosedTemplate = `{
 
 func minimalClosed(overrides map[string]string) string {
 	values := map[string]string{
+		"NUMBER": "123", "TITLE": "Test pull request",
+		"URL": "https://github.com/agentarchdev/agentarch/pull/123", "BODY": "",
 		"MERGED": "false", "MERGED_AT": "null", "HEAD": pullHeadSHA, "REPO": pullRepo,
 		"SENDER_LOGIN": "alice", "SENDER_TYPE": "User",
 	}
@@ -437,6 +440,10 @@ func minimalClosed(overrides map[string]string) string {
 		values[key] = value
 	}
 	return strings.NewReplacer(
+		"{{NUMBER}}", values["NUMBER"],
+		"{{TITLE}}", values["TITLE"],
+		"{{URL}}", values["URL"],
+		"{{BODY}}", values["BODY"],
 		"{{MERGED}}", values["MERGED"],
 		"{{MERGED_AT}}", values["MERGED_AT"],
 		"{{HEAD}}", values["HEAD"],

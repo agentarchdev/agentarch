@@ -702,6 +702,48 @@ func TestMergedOutcomeSignalUsesItsOwnSourceActionAndDisposition(t *testing.T) {
 	}
 }
 
+func TestRevertAndProductionSignalsUseOwnSourcesActionsAndDispositions(t *testing.T) {
+	cases := []struct {
+		source      string
+		trigger     string
+		disposition string
+		action      string
+		key         string
+	}{
+		{SourceRevert, TriggerPRReverted, DispositionPRReverted, SignalActionReverted, "agentarchdev/agentarch#revert-pr-9"},
+		{SourceProduction, TriggerProductionFailed, DispositionProductionFailed, SignalActionReported, "agentarchdev/agentarch#run-1#incident-a"},
+	}
+	for _, tc := range cases {
+		signal := testSignal()
+		signal.Source = tc.source
+		signal.ProviderEventKey = tc.key
+		signal.RejectionID = ID(tc.source, tc.key)
+		signal.Disposition = tc.disposition
+		signal.Reason = "Production checkout failed after the merged change."
+		if err := signal.Validate(); err != nil {
+			t.Fatalf("%s signal Validate() = %v", tc.source, err)
+		}
+		if signal.Action() != tc.action || ActionForDisposition(tc.disposition) != tc.action {
+			t.Fatalf("%s action = %q, want %q", tc.source, signal.Action(), tc.action)
+		}
+		record := testRecord()
+		record.Source = tc.source
+		record.Trigger = tc.trigger
+		if err := record.Validate(); err != nil {
+			t.Fatalf("%s record Validate() = %v", tc.source, err)
+		}
+		recorder := K8s{Client: fake.NewSimpleClientset(), Namespace: testNamespace}
+		ctx := context.Background()
+		if _, err := recorder.RecordSignal(ctx, signal); err != nil {
+			t.Fatalf("%s RecordSignal() = %v", tc.source, err)
+		}
+		got, err := recorder.GetSignalForAction(ctx, signal.EventKey(), tc.action)
+		if err != nil || got.RejectionID != signal.RejectionID || got.Disposition != tc.disposition {
+			t.Fatalf("%s GetSignalForAction() = %+v, %v", tc.source, got, err)
+		}
+	}
+}
+
 func TestStaleAndSubmittedSignalsUseSeparateActionKeys(t *testing.T) {
 	submitted := testSignal()
 	stale := submitted

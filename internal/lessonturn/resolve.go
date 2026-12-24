@@ -290,7 +290,8 @@ func (a *Activities) ResolveRejection(ctx context.Context, req ResolveRequest) (
 	record.Role = role
 
 	if signal.Source == rejection.SourceBoardReview || signal.Source == rejection.SourceVerify ||
-		signal.Source == rejection.SourcePullRequestMerged {
+		signal.Source == rejection.SourcePullRequestMerged || signal.Source == rejection.SourceRevert ||
+		signal.Source == rejection.SourceProduction {
 		return a.finishResolve(result, resolveStoredReason(signal, record)), nil
 	}
 	if a.PRRead == nil {
@@ -398,6 +399,10 @@ func consistentSourceDisposition(signal rejection.Signal) bool {
 		return signal.Disposition == rejection.DispositionBoardReview
 	case rejection.SourceVerify:
 		return signal.Disposition == rejection.DispositionVerifyFailed
+	case rejection.SourceRevert:
+		return signal.Disposition == rejection.DispositionPRReverted
+	case rejection.SourceProduction:
+		return signal.Disposition == rejection.DispositionProductionFailed
 	}
 	return false
 }
@@ -413,6 +418,10 @@ func baseRecord(signal rejection.Signal, meta runmeta.Record, now time.Time) rej
 		trigger = rejection.TriggerBoardRework
 	case rejection.SourceVerify:
 		trigger = rejection.TriggerVerifyFailed
+	case rejection.SourceRevert:
+		trigger = rejection.TriggerPRReverted
+	case rejection.SourceProduction:
+		trigger = rejection.TriggerProductionFailed
 	}
 	workspace := strings.TrimSpace(meta.Workspace)
 	if workspace == "" {

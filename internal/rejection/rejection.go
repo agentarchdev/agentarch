@@ -81,6 +81,8 @@ const (
 	SourcePullRequestMerged = "pull_request_merged"
 	SourceBoardReview       = "board_review"
 	SourceVerify            = "verify"
+	SourceRevert            = "revert"
+	SourceProduction        = "production"
 
 	TriggerPRChangesRequested = "pr_changes_requested"
 	TriggerPRClosedUnmerged   = "pr_closed_unmerged"
@@ -88,6 +90,8 @@ const (
 	TriggerApprovalRejected   = "approval_rejected"
 	TriggerBoardRework        = "board_rework"
 	TriggerVerifyFailed       = "verify_failed"
+	TriggerPRReverted         = "pr_reverted"
+	TriggerProductionFailed   = "production_failed"
 )
 
 // Signal dispositions.
@@ -98,6 +102,8 @@ const (
 	DispositionReviewDismissed        = "review_dismissed"
 	DispositionBoardReview            = "board_review"
 	DispositionVerifyFailed           = "verify_failed"
+	DispositionPRReverted             = "pr_reverted"
+	DispositionProductionFailed       = "production_failed"
 	DispositionStale                  = "stale"
 )
 
@@ -109,6 +115,8 @@ const (
 	SignalActionDismissed = "dismissed"
 	SignalActionClosed    = "closed"
 	SignalActionMerged    = "merged"
+	SignalActionReverted  = "reverted"
+	SignalActionReported  = "reported"
 	SignalActionStale     = "stale"
 )
 
@@ -210,6 +218,10 @@ func ActionForDisposition(disposition string) string {
 		return SignalActionClosed
 	case DispositionPRMerged:
 		return SignalActionMerged
+	case DispositionPRReverted:
+		return SignalActionReverted
+	case DispositionProductionFailed:
+		return SignalActionReported
 	case DispositionStale:
 		return SignalActionStale
 	default:
@@ -759,7 +771,8 @@ func validateCandidate(candidate any) error {
 
 func validSource(source string) bool {
 	switch source {
-	case SourcePullRequestReview, SourcePullRequest, SourcePullRequestMerged, SourceBoardReview, SourceVerify:
+	case SourcePullRequestReview, SourcePullRequest, SourcePullRequestMerged,
+		SourceBoardReview, SourceVerify, SourceRevert, SourceProduction:
 		return true
 	}
 	return false
@@ -768,7 +781,8 @@ func validSource(source string) bool {
 func validTrigger(trigger string) bool {
 	switch trigger {
 	case TriggerPRChangesRequested, TriggerPRClosedUnmerged, TriggerPRMerged,
-		TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed:
+		TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed,
+		TriggerPRReverted, TriggerProductionFailed:
 		return true
 	}
 	return false
@@ -778,7 +792,8 @@ func validDisposition(disposition string) bool {
 	switch disposition {
 	case DispositionReviewChangesRequested, DispositionPRClosedUnmerged,
 		DispositionPRMerged, DispositionReviewDismissed, DispositionBoardReview,
-		DispositionVerifyFailed, DispositionStale:
+		DispositionVerifyFailed, DispositionPRReverted, DispositionProductionFailed,
+		DispositionStale:
 		return true
 	}
 	return false
@@ -975,7 +990,8 @@ func (k K8s) GetSignal(ctx context.Context, identifier string) (Signal, error) {
 func hasActionScope(identifier string) bool {
 	for _, action := range []string{
 		SignalActionSubmitted, SignalActionDismissed,
-		SignalActionClosed, SignalActionMerged, SignalActionStale,
+		SignalActionClosed, SignalActionMerged, SignalActionReverted,
+		SignalActionReported, SignalActionStale,
 	} {
 		if strings.HasSuffix(identifier, ":"+action) {
 			return true

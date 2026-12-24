@@ -282,8 +282,8 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 		Truncated: diffTruncated,
 	}
 
-	// Active workspace lessons come only from the pinned snapshot and are
-	// bounded to 8,000 characters across ids and texts.
+	// Active workspace and shared lessons come only from the pinned snapshot
+	// and are bounded to 8,000 characters across ids and texts.
 	lessons, lessonsOmitted := activeLessons(snapshot.Lessons, a.now(), MaxExistingLessonChars)
 
 	// Squad roles and stages are sorted and unique; nil stays nil for
@@ -364,9 +364,10 @@ func (a *Activities) AssembleEvidence(ctx context.Context, req EvidenceRequest) 
 	}, nil
 }
 
-// lessonLinks lists every non-expired lesson in the pinned workspace with its
-// supersedes edge. The candidate validator resolves active ids and cycles from
-// these links; expired lessons are not active and cannot be superseded.
+// lessonLinks lists every non-expired lesson in the pinned snapshot (workspace
+// and shared) with its supersedes edge. The candidate validator resolves active
+// ids and cycles from these links; expired lessons are not active and cannot
+// be superseded.
 func lessonLinks(lessons []lesson.Lesson, now time.Time) []LessonLink {
 	active := make([]lesson.Lesson, 0, len(lessons))
 	for _, item := range lessons {

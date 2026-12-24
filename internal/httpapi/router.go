@@ -136,6 +136,9 @@ type Deps struct {
 	// Checks records observed check_run statuses for required-check
 	// readiness. Nil records no check status.
 	Checks checkstatus.Recorder
+	// PRRead reads one pull request by number for merged-revert intake.
+	// Nil leaves merged reverts acknowledged without a lesson signal.
+	PRRead PullRequestReader
 }
 
 // New builds the run API router. Register /healthz and /version on the
@@ -179,6 +182,9 @@ func New(d Deps) *http.ServeMux {
 	))
 	mux.Handle("POST /v1/runs/{run_id}/approval", instrument(
 		d.Metrics, "approveRun", requireAuth(d.UserAuth, http.HandlerFunc(h.approveRun)),
+	))
+	mux.Handle("POST /v1/runs/{run_id}/production-failure", instrument(
+		d.Metrics, "reportProductionFailure", requireAuth(d.UserAuth, http.HandlerFunc(h.reportProductionFailure)),
 	))
 	mux.Handle("POST /v1/internal/runs/{run_id}/revoke", instrument(
 		d.Metrics, "revokeRun", requireAuth(d.InternalAuth, http.HandlerFunc(h.revokeRun)),

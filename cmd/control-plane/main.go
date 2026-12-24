@@ -1232,6 +1232,7 @@ func run(logger *slog.Logger) error {
 		RuntimeBuilds:           runtimeBuilderSvc,
 		FactoryReports:          factoryReports,
 		Checks:                  checkStatuses,
+		PRRead:                  lessonPRRead,
 	})
 
 	// The public half of the claims key, for any workload that verifies a

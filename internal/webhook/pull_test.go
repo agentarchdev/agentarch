@@ -313,6 +313,28 @@ func TestRunIDFromPullPrefersBranchAndFallsBackToBody(t *testing.T) {
 	}
 }
 
+func TestRevertTargetFromPullParsesGitHubGeneratedBody(t *testing.T) {
+	target, ok := RevertTargetFromPull(PullRequest{
+		Body: "Reverts agentarchdev/agentarch#123\n\nProduction checkout failed after deploy.",
+	})
+	if !ok || target.Repository != "agentarchdev/agentarch" || target.PullRequest != 123 {
+		t.Fatalf("RevertTargetFromPull(full) = %+v, %v", target, ok)
+	}
+	target, ok = RevertTargetFromPull(PullRequest{Body: "  * REVERTS #42"})
+	if !ok || target.Repository != "" || target.PullRequest != 42 {
+		t.Fatalf("RevertTargetFromPull(no repo) = %+v, %v", target, ok)
+	}
+	for _, body := range []string{"", "Revert \"something\" without a target", "Reverts owner/repo#0", "mentions Reverts owner/repo#1 inline"} {
+		if target, ok := RevertTargetFromPull(PullRequest{Body: body}); ok {
+			t.Fatalf("RevertTargetFromPull(%q) = %+v, want not detected", body, target)
+		}
+	}
+	if got := RunIDFromBranchAndBody("feature/renamed",
+		"Implements the task for AgentArch run `run-1234567890`."); got != "1234567890" {
+		t.Fatalf("RunIDFromBranchAndBody = %q, want body marker", got)
+	}
+}
+
 func TestClassifyPullMergedCloseTargetsTheCardFailurePath(t *testing.T) {
 	body := strings.NewReplacer(
 		`"merged": false`, `"merged": true`,

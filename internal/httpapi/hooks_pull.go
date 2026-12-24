@@ -143,6 +143,13 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 		return
 	}
 
+	if class.Kind == webhook.PullMerged {
+		if target, ok := webhook.RevertTargetFromPull(result.PullRequest); ok {
+			h.handleMergedRevert(w, r, result, class, target, deliveryID)
+			return
+		}
+	}
+
 	runID := webhook.RunIDFromPull(result.PullRequest)
 	if runID == "" {
 		h.logPRNotLinked(result, deliveryID, "no run id in branch or body")
@@ -581,13 +588,20 @@ func buildRoleUnresolvedRecord(
 	cardURL string,
 ) rejection.Record {
 	trigger := rejection.TriggerPRChangesRequested
-	switch class.Kind {
-	case webhook.PullClosedUnmerged:
-		trigger = rejection.TriggerPRClosedUnmerged
-	case webhook.PullMerged:
-		trigger = rejection.TriggerPRMerged
-	case webhook.PullReviewDismissed:
-		trigger = rejection.TriggerPRChangesRequested
+	switch signal.Source {
+	case rejection.SourceRevert:
+		trigger = rejection.TriggerPRReverted
+	case rejection.SourceProduction:
+		trigger = rejection.TriggerProductionFailed
+	default:
+		switch class.Kind {
+		case webhook.PullClosedUnmerged:
+			trigger = rejection.TriggerPRClosedUnmerged
+		case webhook.PullMerged:
+			trigger = rejection.TriggerPRMerged
+		case webhook.PullReviewDismissed:
+			trigger = rejection.TriggerPRChangesRequested
+		}
 	}
 	record := rejection.Record{
 		ID:            signal.RejectionID,

@@ -124,6 +124,7 @@ type PullRef struct {
 // object regularly and a webhook must not fail on an unrelated addition.
 type PullRequest struct {
 	Number    int     `json:"number"`
+	Title     string  `json:"title,omitempty"`
 	HTMLURL   string  `json:"html_url"`
 	URL       string  `json:"url,omitempty"`
 	Body      string  `json:"body"`
@@ -398,20 +399,44 @@ var (
 	runIDBranchPrefix = "agentarch/run-"
 	runIDBodyDash     = regexp.MustCompile("-\\s*Run:\\s*`run-([A-Za-z0-9._-]+)`")
 	runIDBodySentence = regexp.MustCompile("for AgentArch run `run-([A-Za-z0-9._-]+)`")
+	revertTargetLine  = regexp.MustCompile(`(?im)^[ \t>*-]*reverts[ \t]+(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]{0,9})\b`)
 )
 
-// RunIDFromPull extracts the run id a pull request names. The server-generated
-// branch agentarch/run-<id> is primary; the body markers the coding wrapper
-// writes are the fallback for a human who renamed the branch or a hand-made
-// pull request.
-func RunIDFromPull(pull PullRequest) string {
-	if ref := strings.TrimSpace(pull.Head.Ref); strings.HasPrefix(ref, runIDBranchPrefix) {
+// RevertTarget is the pull request a merged revert PR names in its body.
+type RevertTarget struct {
+	Repository  string
+	PullRequest int
+}
+
+// RevertTargetFromPull reads GitHub's generated "Reverts owner/repo#123"
+// line. A missing repository means the revert PR's own repository.
+func RevertTargetFromPull(pull PullRequest) (RevertTarget, bool) {
+	match := revertTargetLine.FindStringSubmatch(pull.Body)
+	if len(match) != 3 {
+		return RevertTarget{}, false
+	}
+	number := 0
+	for _, r := range match[2] {
+		number = number*10 + int(r-'0')
+		if number > 1_000_000_000 {
+			return RevertTarget{}, false
+		}
+	}
+	if number <= 0 {
+		return RevertTarget{}, false
+	}
+	return RevertTarget{Repository: strings.TrimSpace(match[1]), PullRequest: number}, true
+}
+
+// RunIDFromBranchAndBody extracts the run id from a pull request's head ref
+// and body markers. RunIDFromPull is the webhook-payload wrapper.
+func RunIDFromBranchAndBody(ref, body string) string {
+	if ref = strings.TrimSpace(ref); strings.HasPrefix(ref, runIDBranchPrefix) {
 		id := strings.TrimSpace(strings.TrimPrefix(ref, runIDBranchPrefix))
 		if validRunID(id) {
 			return id
 		}
 	}
-	body := pull.Body
 	if match := runIDBodyDash.FindStringSubmatch(body); len(match) == 2 && validRunID(match[1]) {
 		return match[1]
 	}
@@ -419,6 +444,14 @@ func RunIDFromPull(pull PullRequest) string {
 		return match[1]
 	}
 	return ""
+}
+
+// RunIDFromPull extracts the run id a pull request names. The server-generated
+// branch agentarch/run-<id> is primary; the body markers the coding wrapper
+// writes are the fallback for a human who renamed the branch or a hand-made
+// pull request.
+func RunIDFromPull(pull PullRequest) string {
+	return RunIDFromBranchAndBody(pull.Head.Ref, pull.Body)
 }
 
 func validRunID(id string) bool {
