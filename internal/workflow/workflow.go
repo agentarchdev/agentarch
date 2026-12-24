@@ -379,6 +379,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	// printed. artifactRead records a successful read so the deferred cleanup
 	// does not repeat it.
 	artifactRead := false
+	verificationRejectedReason := ""
 	var runArtifact handoff.Artifact
 	readArtifact := func(readCtx sdkworkflow.Context) error {
 		artifactCtx := sdkworkflow.WithActivityOptions(readCtx, sdkworkflow.ActivityOptions{
@@ -416,6 +417,13 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 					MaximumAttempts:    3,
 				},
 			})
+			verificationResult := strings.TrimSpace(artifact.Verification.Result)
+			if issue := verificationEvidenceIssue(in.TargetCommit, artifact, verificationResult); issue != "" {
+				verificationRejectedReason = issue
+				verificationResult = "fail"
+				view.Run.Verification.Result = "fail"
+				view.Run.Verification.Findings = appendVerificationIssue(view.Run.Verification.Findings, issue)
+			}
 			// Target commit is the exact requested commit; if the runner
 			// reported a checked commit, use that as the head_commit fact.
 			checkedCommit := in.TargetCommit
@@ -439,8 +447,8 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 				VerifierAgent: in.Agent,
 				VerifierModel: in.Model,
 				VerifierImage: in.Definition.Image,
-				Result:        artifact.Verification.Result,
-				Findings:      artifact.Verification.Findings,
+				Result:        verificationResult,
+				Findings:      view.Run.Verification.Findings,
 				Reason:        outcomeReason,
 				CardProject:   "",
 				CardItem:      "",
@@ -939,6 +947,10 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 
 	if in.Definition.Verify() {
 		switch {
+		case verificationRejectedReason != "":
+			final = sandbox.RunFailed
+			view.Run.Error = appendError(view.Run.Error, "verification failed")
+			view.Run.Error = appendError(view.Run.Error, verificationRejectedReason)
 		case view.Run.Verification != nil && view.Run.Verification.Result != "pass":
 			// The verifier exits non-zero when verification fails, so the pod
 			// status alone would only say "exited unsuccessfully". The

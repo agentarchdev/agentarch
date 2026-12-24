@@ -53,16 +53,22 @@ func seedTargetRun(t *testing.T, env *testEnv) {
 	}
 }
 
+func framedVerifyLog(lines ...string) string {
+	framed := append([]string{"agentarch-run: markers-begin test-nonce"}, lines...)
+	framed = append(framed, "agentarch-run: markers-end test-nonce")
+	return strings.Join(framed, "\n")
+}
+
 func TestVerifyRunPassRecordsVerificationAndHandsOffSuccess(t *testing.T) {
 	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
 	seedTargetRun(t, env)
 	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
-	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: framedVerifyLog(
 		"agentarch-run: verification-pass",
 		`agentarch-run: verification-findings {"issues":[],"review":"looks correct"}`,
 		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
 		"agentarch-run: result verification passed at abcdef0123456789abcdef0123456789abcdef01",
-	}, "\n")}}
+	)}}
 	decisions := &workflowDecisions{}
 	env.activities.Decisions = decisions
 	fake := withHandoff(env, nil)
@@ -146,16 +152,97 @@ func TestVerifyRunPassRecordsVerificationAndHandsOffSuccess(t *testing.T) {
 	}
 }
 
-func TestVerifyRunFailureHandsOffFailure(t *testing.T) {
+func TestVerifyRunRejectsMismatchedHeadCommit(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+	seedTargetRun(t, env)
+	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: framedVerifyLog(
+		"agentarch-run: verification-pass",
+		`agentarch-run: verification-findings {"issues":[],"review":"looks correct"}`,
+		"agentarch-run: head-commit 1111111111111111111111111111111111111111",
+		"agentarch-run: result verification passed at 1111111111111111111111111111111111111111",
+	)}}
+	env.activities.Decisions = &workflowDecisions{}
+	fake := withHandoff(env, nil)
+
+	view, err := env.executeInput(t, verifyInput(), nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed || view.Run.Error == nil ||
+		!strings.Contains(*view.Run.Error, "does not match target commit") ||
+		!strings.Contains(*view.Run.Error, "verification failed") {
+		t.Fatalf("status = %q error = %v, want mismatched commit verification failure", view.Run.Status, view.Run.Error)
+	}
+	if view.Run.Verification == nil || view.Run.Verification.Result != "fail" ||
+		!strings.Contains(string(view.Run.Verification.Findings), "does not match target commit") {
+		t.Fatalf("verification = %+v, want fail with the mismatch issue", view.Run.Verification)
+	}
+	if calls := fake.requests(); len(calls) != 1 || calls[0].Status != "failed" {
+		t.Fatalf("handoff calls = %+v, want one failed handoff", calls)
+	}
+}
+
+func TestVerifyRunRejectsUnframedMarkers(t *testing.T) {
 	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
 	seedTargetRun(t, env)
 	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
 	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+		"agentarch-run: verification-pass",
+		`agentarch-run: verification-findings {"issues":[],"review":"looks correct"}`,
+		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
+	}, "\n")}}
+	env.activities.Decisions = &workflowDecisions{}
+	withHandoff(env, nil)
+
+	view, err := env.executeInput(t, verifyInput(), nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed || view.Run.Error == nil ||
+		!strings.Contains(*view.Run.Error, "verification markers are not framed") {
+		t.Fatalf("status = %q error = %v, want unframed marker rejection", view.Run.Status, view.Run.Error)
+	}
+	if view.Run.Verification == nil || view.Run.Verification.Result != "fail" {
+		t.Fatalf("verification = %+v, want fail", view.Run.Verification)
+	}
+}
+
+func TestVerifyRunRejectsPassWithoutModelReview(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+	seedTargetRun(t, env)
+	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: framedVerifyLog(
+		"agentarch-run: verification-pass",
+		`agentarch-run: verification-findings {"issues":[]}`,
+		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
+	)}}
+	env.activities.Decisions = &workflowDecisions{}
+	withHandoff(env, nil)
+
+	view, err := env.executeInput(t, verifyInput(), nil)
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	if view.Run.Status != runs.StatusFailed || view.Run.Error == nil ||
+		!strings.Contains(*view.Run.Error, "verification model review is missing from findings") {
+		t.Fatalf("status = %q error = %v, want missing model review rejection", view.Run.Status, view.Run.Error)
+	}
+	if view.Run.Verification == nil || view.Run.Verification.Result != "fail" {
+		t.Fatalf("verification = %+v, want fail", view.Run.Verification)
+	}
+}
+
+func TestVerifyRunFailureHandsOffFailure(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+	seedTargetRun(t, env)
+	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: framedVerifyLog(
 		"agentarch-run: verification-fail",
 		`agentarch-run: verification-findings {"issues":["test failed"]}`,
 		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
 		"agentarch-run: result verification failed at abcdef0123456789abcdef0123456789abcdef01",
-	}, "\n")}}
+	)}}
 	decisions := &workflowDecisions{}
 	env.activities.Decisions = decisions
 	fake := withHandoff(env, nil)
@@ -186,12 +273,12 @@ func TestVerifyRunFailureOnFailedPodStillNamesVerificationFailure(t *testing.T) 
 	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunFailed)
 	seedTargetRun(t, env)
 	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
-	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: framedVerifyLog(
 		"agentarch-run: verification-fail",
 		`agentarch-run: verification-findings {"issues":["test failed"]}`,
 		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
 		"agentarch-run: result verification failed at abcdef0123456789abcdef0123456789abcdef01",
-	}, "\n")}}
+	)}}
 	fake := withHandoff(env, nil)
 
 	view, err := env.executeInput(t, verifyInput(), nil)
@@ -284,12 +371,12 @@ func TestVerifyRunFailsWhenVerificationDecisionCannotBeRecorded(t *testing.T) {
 	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
 	seedTargetRun(t, env)
 	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
-	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: framedVerifyLog(
 		"agentarch-run: verification-pass",
 		`agentarch-run: verification-findings {"issues":[],"review":"looks correct"}`,
 		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
 		"agentarch-run: result verification passed at abcdef0123456789abcdef0123456789abcdef01",
-	}, "\n")}}
+	)}}
 	decisions := &workflowDecisions{err: errors.New("ledger unavailable")}
 	env.activities.Decisions = decisions
 	withHandoff(env, nil)
@@ -315,12 +402,12 @@ func TestVerifyRunFailureKeepsVerificationDecisionError(t *testing.T) {
 	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
 	seedTargetRun(t, env)
 	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
-	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: framedVerifyLog(
 		"agentarch-run: verification-fail",
 		`agentarch-run: verification-findings {"issues":["test failed"]}`,
 		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
 		"agentarch-run: result verification failed at abcdef0123456789abcdef0123456789abcdef01",
-	}, "\n")}}
+	)}}
 	decisions := &workflowDecisions{err: errors.New("ledger unavailable")}
 	env.activities.Decisions = decisions
 	withHandoff(env, nil)
@@ -364,12 +451,12 @@ func TestVerifyFailureRecordsRejectionSignalAndStartsLesson(t *testing.T) {
 	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
 	seedTargetRun(t, env)
 	env.activities.GitTokens = &fakeGitTokens{readToken: "ghs_verify_read"}
-	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: framedVerifyLog(
 		"agentarch-run: verification-fail",
 		`agentarch-run: verification-findings {"issues":["test failed"],"review":"handle the nil case"}`,
 		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
 		"agentarch-run: result verification failed at abcdef0123456789abcdef0123456789abcdef01",
-	}, "\n")}}
+	)}}
 	env.activities.Decisions = &workflowDecisions{}
 	rejections := &captureVerifyRejections{}
 	lessons := &captureVerifyLessons{}

@@ -263,6 +263,57 @@ func TestRunModelReviewFailureFailsVerification(t *testing.T) {
 	}
 }
 
+func TestRunEmptyModelReviewFailsVerification(t *testing.T) {
+	bare, first, _ := testRepo(t)
+	server, _ := reviewServer(t, http.StatusOK, "   \n")
+	cfg := verifyConfig(t, bare, first, server.URL, []string{"true"})
+	cfg.HTTP = server.Client()
+	cfg.Log = io.Discard
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if result.Passed {
+		t.Fatal("Run() passed with an empty model review")
+	}
+	var out bytes.Buffer
+	WriteMarkers(&out, result)
+	if !strings.Contains(out.String(), "gateway returned an empty review") ||
+		!strings.Contains(out.String(), VerificationFailPrefix) {
+		t.Fatalf("markers = %q, want empty-review failure", out.String())
+	}
+}
+
+func TestRunChecksStopsAfterContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	cfg := Config{
+		Home: t.TempDir(),
+		Exec: func(ctx context.Context, _ string, _ []string, name string, args ...string) (string, error) {
+			calls++
+			if calls == 1 {
+				cancel()
+				return "", ctx.Err()
+			}
+			return "", nil
+		},
+		Checks: []string{"first", "second"},
+		Log:    io.Discard,
+	}
+	result := Result{Passed: true}
+	if err := runChecks(ctx, cfg, &result); err != nil {
+		t.Fatalf("runChecks() error: %v", err)
+	}
+	if calls != 1 || len(result.Findings.Checks) != 1 || result.Passed {
+		t.Fatalf("calls=%d checks=%d passed=%v, want one stopped failed check", calls, len(result.Findings.Checks), result.Passed)
+	}
+	joined := strings.Join(result.Findings.Issues, " | ")
+	if !strings.Contains(joined, "verification stopped: canceled") {
+		t.Fatalf("issues = %v, want cancellation issue", result.Findings.Issues)
+	}
+}
+
 func TestConfigFromEnvRequiresTargetAndParsesChecks(t *testing.T) {
 	values := map[string]string{
 		envRunID:            "run-1",
@@ -317,6 +368,8 @@ var _ = io.Discard
 func TestChecksDoNotReceiveGitToken(t *testing.T) {
 	t.Setenv("GIT_TOKEN", "ghs_inherited_secret")
 	t.Setenv("AGENTARCH_GIT_TOKEN_FILE", "/run/git-token/token")
+	t.Setenv("OPENAI_API_KEY", "sk-inherited-model-secret")
+	t.Setenv("AGENTARCH_CLAIMS_JWT", "claims-secret")
 	bare, first, _ := testRepo(t)
 	server, _ := reviewServer(t, http.StatusOK, "no issues found")
 	cfg := Config{
@@ -333,9 +386,10 @@ func TestChecksDoNotReceiveGitToken(t *testing.T) {
 		Home:          filepath.Join(t.TempDir(), "home"),
 		WorkDir:       t.TempDir(),
 		CloneURL:      bare,
-		Checks:        []string{`test -z "${GIT_TOKEN+x}" && test -z "${AGENTARCH_GIT_TOKEN_FILE+x}"`},
-		HTTP:          server.Client(),
-		Log:           io.Discard,
+		Checks: []string{`test -z "${GIT_TOKEN+x}" && test -z "${AGENTARCH_GIT_TOKEN_FILE+x}" && ` +
+			`test -z "${OPENAI_API_KEY+x}" && test -z "${AGENTARCH_CLAIMS_JWT+x}"`},
+		HTTP: server.Client(),
+		Log:  io.Discard,
 	}
 	cfg.Exec = (&recordingExec{t: t}).exec
 	result, err := Run(context.Background(), cfg)

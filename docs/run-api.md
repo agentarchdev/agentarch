@@ -242,9 +242,16 @@ covers every commit in a multi-commit pull request without including base-only
 changes. Without a usable PR base it falls back to the target commit's direct
 parent (its first parent for a merge, or the empty tree for a root commit).
 Task, summary and diff are bounded, and any truncated section carries an
-explicit omitted-byte marker. A coding-run `head-commit` marker still parses
-with no verification marker, and non-verify stages keep the workspace success
-column.
+explicit omitted-byte marker. Checks run without `GIT_TOKEN`,
+`AGENTARCH_GIT_TOKEN_FILE`, `OPENAI_API_KEY`, or `AGENTARCH_CLAIMS_JWT` in
+their environment; a context timeout or cancellation stops further checks and
+records a bounded issue. An empty model review response is a verification
+failure. The platform accepts verification evidence only from a complete
+nonce-framed marker block, requires the framed head commit to equal the pinned
+target commit, and requires a non-empty model review for a pass; otherwise it
+records `verification.fail`, fails the run with the specific integrity issue,
+and hands off failure. A coding-run `head-commit` marker still parses with no
+verification marker, and non-verify stages keep the workspace success column.
 
 ## Workflow
 

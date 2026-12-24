@@ -124,6 +124,9 @@ type Artifact struct {
 	Stopped string
 	// Verification is the verifier runner's pass/fail result and findings.
 	Verification *Verification
+	// VerificationFramed reports that the verification markers came from a
+	// complete framed marker block rather than legacy unframed output.
+	VerificationFramed bool
 	// Outcome is the wrapper's structured success/failure outcome. Nil for
 	// shell runs and older wrapper images that predate outcome markers.
 	Outcome *RunOutcome
@@ -219,6 +222,7 @@ func buildArtifact(head, tail string, tailTruncated bool, grafanaURL string) Art
 	artifact.HeadCommit = lastMarker(markerLog, headCommitPrefix)
 	artifact.BaseCommit = lastMarker(markerLog, baseCommitPrefix)
 	artifact.Verification = verificationFromLog(markerLog)
+	artifact.VerificationFramed = artifact.Verification != nil && (headFramed || tailFramed)
 	artifact.Outcome = outcomeFromLog(markerLog)
 	artifact.Report = reportFromLog(markerLog)
 	if checks := checksFromLog(tail); checks != "" {

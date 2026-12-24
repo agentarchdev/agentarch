@@ -91,8 +91,10 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if err := runChecks(ctx, cfg, &result); err != nil {
 		return Result{}, err
 	}
-	review, err := reviewWithModel(ctx, cfg, head, result.Findings)
-	if err != nil {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		result.Passed = false
+		result.Findings.Issues = append(result.Findings.Issues, "model review skipped: "+contextIssue(ctxErr))
+	} else if review, err := reviewWithModel(ctx, cfg, head, result.Findings); err != nil {
 		result.Passed = false
 		result.Findings.Issues = append(result.Findings.Issues, "model review failed: "+err.Error())
 	} else {
@@ -358,10 +360,17 @@ func mergeEnv(base, extra, unset []string) []string {
 // not a command exit fails the runner.
 func runChecks(ctx context.Context, cfg Config, result *Result) error {
 	// The runner keeps GIT_TOKEN for its own read-only fetch, but a check is
-	// repository code: it gets no repository credential in its environment.
+	// repository code: it gets no repository or model credential in its
+	// environment.
 	checkEnv := []string{"HOME=" + cfg.Home, "CI=true"}
-	unsetEnv := []string{"GIT_TOKEN", "AGENTARCH_GIT_TOKEN_FILE"}
+	unsetEnv := []string{"GIT_TOKEN", "AGENTARCH_GIT_TOKEN_FILE", "OPENAI_API_KEY", "AGENTARCH_CLAIMS_JWT"}
 	for _, command := range cfg.Checks {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			result.Passed = false
+			result.Findings.Issues = append(result.Findings.Issues,
+				"verification stopped: "+contextIssue(ctxErr))
+			return nil
+		}
 		output, err := execCommand(ctx, cfg, cfg.RepoDir, checkEnv, unsetEnv, "sh", "-c", command)
 		passed := err == nil
 		check := CheckResult{Command: command, Passed: passed, Output: excerpt(output)}
@@ -370,9 +379,21 @@ func runChecks(ctx context.Context, cfg Config, result *Result) error {
 			result.Passed = false
 			result.Findings.Issues = append(result.Findings.Issues,
 				fmt.Sprintf("check %q failed", command))
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				result.Findings.Issues = append(result.Findings.Issues,
+					"verification stopped: "+contextIssue(ctxErr))
+				return nil
+			}
 		}
 	}
 	return nil
+}
+
+func contextIssue(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timed out"
+	}
+	return "canceled"
 }
 
 func excerpt(text string) string {
@@ -449,7 +470,11 @@ func reviewWithModel(ctx context.Context, cfg Config, head string, findings Find
 	if len(completion.Choices) == 0 {
 		return "", errors.New("gateway returned no choices")
 	}
-	return strings.TrimSpace(completion.Choices[0].Message.Content), nil
+	content := strings.TrimSpace(completion.Choices[0].Message.Content)
+	if content == "" {
+		return "", errors.New("gateway returned an empty review")
+	}
+	return content, nil
 }
 
 func summarizeChecks(checks []CheckResult) string {

@@ -13,8 +13,16 @@ func TestBuildArtifactReadsVerificationMarkersAndBoundsFindings(t *testing.T) {
 		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
 	}, "\n")
 	artifact := BuildArtifact(log, "")
-	if artifact.Verification == nil || artifact.Verification.Result != "pass" {
-		t.Fatalf("verification = %+v, want pass", artifact.Verification)
+	if artifact.Verification == nil || artifact.Verification.Result != "pass" || artifact.VerificationFramed {
+		t.Fatalf("verification = %+v framed=%v, want legacy unframed pass", artifact.Verification, artifact.VerificationFramed)
+	}
+	framed := BuildArtifact(framedMarkers("verify-nonce",
+		verificationPassPrefix,
+		`agentarch-run: verification-findings {"issues":[],"review":"ok"}`,
+		"agentarch-run: head-commit abcdef0123456789abcdef0123456789abcdef01",
+	), "")
+	if framed.Verification == nil || framed.Verification.Result != "pass" || !framed.VerificationFramed {
+		t.Fatalf("framed verification = %+v framed=%v, want framed pass", framed.Verification, framed.VerificationFramed)
 	}
 	if string(artifact.Verification.Findings) != `{"issues":[],"review":"ok"}` {
 		t.Fatalf("findings = %s", artifact.Verification.Findings)
