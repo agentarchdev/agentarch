@@ -30,7 +30,7 @@ func (b *lockedBoard) Move(context.Context, board.ItemRef, string) error { retur
 func (b *lockedBoard) Comment(context.Context, board.ItemRef, string, string) error {
 	return nil
 }
-func (b *lockedBoard) ListItems(context.Context, string, []string) ([]board.WorkItem, error) {
+func (b *lockedBoard) ListItems(context.Context, string, string, []string) ([]board.WorkItem, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]board.WorkItem(nil), b.items...), nil

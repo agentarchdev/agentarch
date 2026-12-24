@@ -199,13 +199,20 @@ func (p *Puller) sweepEntry(ctx context.Context, entry boardroute.Entry) error {
 	if !ok {
 		return errors.New("board adapter does not support item listing")
 	}
-	items, err := lister.ListItems(ctx, entry.ProjectNumber, entry.PullColumns)
-	if err != nil {
-		return err
-	}
 	allowedRepos := repositoryAllowList(p.repositories[entry.Workspace])
 	if len(allowedRepos) == 0 {
 		return nil
+	}
+	anchor := ""
+	for _, repo := range p.repositories[entry.Workspace] {
+		if trimmed := strings.TrimSpace(repo); trimmed != "" {
+			anchor = trimmed
+			break
+		}
+	}
+	items, err := lister.ListItems(ctx, anchor, entry.ProjectNumber, entry.PullColumns)
+	if err != nil {
+		return err
 	}
 	pullColumns := make(map[string]bool, len(entry.PullColumns))
 	for _, column := range entry.PullColumns {

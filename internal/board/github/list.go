@@ -16,19 +16,23 @@ const maxItemPages = 20
 
 var _ board.ItemLister = (*Adapter)(nil)
 
-// ListItems implements board.ItemLister. It walks the project's items up to
-// maxItemPages and returns those whose Status is one of columns. Priority is
-// the Priority field value when present, otherwise the first priority:<value>
-// label.
-func (a *Adapter) ListItems(ctx context.Context, boardID string, columns []string) ([]board.WorkItem, error) {
+// ListItems implements board.ItemLister. It resolves the project through the
+// owner of the anchor repository because an installation token's viewer has no
+// organization project access. Priority is the Priority field value when
+// present, otherwise the first priority:<value> label.
+func (a *Adapter) ListItems(ctx context.Context, repositoryName, boardID string, columns []string) ([]board.WorkItem, error) {
 	number, err := strconv.Atoi(strings.TrimSpace(boardID))
 	if err != nil || number <= 0 {
 		return nil, fmt.Errorf("%w: board %q is not a project number", board.ErrItemAbsent, boardID)
 	}
+	owner, name, ok := strings.Cut(strings.TrimSpace(repositoryName), "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+		return nil, fmt.Errorf("github: repository must be owner/name, got %q", repositoryName)
+	}
 	wanted := make(map[string]bool, len(columns))
 	for _, column := range columns {
-		if name := strings.TrimSpace(column); name != "" {
-			wanted[name] = true
+		if columnName := strings.TrimSpace(column); columnName != "" {
+			wanted[columnName] = true
 		}
 	}
 	var (
@@ -37,12 +41,16 @@ func (a *Adapter) ListItems(ctx context.Context, boardID string, columns []strin
 	)
 	for page := 0; page < maxItemPages; page++ {
 		var data projectItemsData
-		if err := a.execute(ctx, projectItemsQuery, projectItemsVariables{Number: number, Cursor: cursor}, &data, readRequest); err != nil {
+		vars := projectItemsVariables{Number: number, Owner: owner, Name: name, Cursor: cursor}
+		if err := a.execute(ctx, projectItemsQuery, vars, &data, readRequest); err != nil {
 			return nil, err
 		}
-		project := data.Viewer.ProjectV2
+		if data.Repository == nil {
+			return nil, fmt.Errorf("%w: repository %s was not found", board.ErrItemAbsent, repositoryName)
+		}
+		project := data.Repository.Owner.ProjectV2
 		if project == nil {
-			return nil, fmt.Errorf("%w: project #%d was not found for the token's user", board.ErrItemAbsent, number)
+			return nil, fmt.Errorf("%w: project #%d was not found for the owner of %s", board.ErrItemAbsent, number, repositoryName)
 		}
 		for _, node := range project.Items.Nodes {
 			if node == nil || strings.TrimSpace(node.ID) == "" {
@@ -113,13 +121,17 @@ func priorityLabel(raw string) string {
 
 type projectItemsVariables struct {
 	Number int     `json:"number"`
+	Owner  string  `json:"owner"`
+	Name   string  `json:"name"`
 	Cursor *string `json:"cursor,omitempty"`
 }
 
 type projectItemsData struct {
-	Viewer struct {
-		ProjectV2 *projectItemsNode `json:"projectV2"`
-	} `json:"viewer"`
+	Repository *struct {
+		Owner struct {
+			ProjectV2 *projectItemsNode `json:"projectV2"`
+		} `json:"owner"`
+	} `json:"repository"`
 }
 
 type projectItemsNode struct {
@@ -163,67 +175,80 @@ type listedLabels struct {
 	} `json:"nodes"`
 }
 
-const projectItemsQuery = `query ProjectItems($number: Int!, $cursor: String) {
-  viewer {
-    projectV2(number: $number) {
-      id
-      items(first: 100, after: $cursor) {
-        nodes {
-          id
-          updatedAt
-          status: fieldValueByName(name: "Status") {
-            ... on ProjectV2ItemFieldSingleSelectValue {
-              name
-            }
-          }
-          priority: fieldValueByName(name: "Priority") {
-            ... on ProjectV2ItemFieldSingleSelectValue {
-              name
-            }
-            ... on ProjectV2ItemFieldNumberValue {
-              number
-            }
-            ... on ProjectV2ItemFieldTextValue {
-              text
-            }
-          }
-          content {
-            __typename
-            ... on Issue {
-              id
-              title
-              url
-              createdAt
-              repository {
-                nameWithOwner
-              }
-              labels(first: 20) {
-                nodes {
-                  name
-                }
-              }
-            }
-            ... on PullRequest {
-              id
-              title
-              url
-              createdAt
-              repository {
-                nameWithOwner
-              }
-              labels(first: 20) {
-                nodes {
-                  name
-                }
-              }
-            }
-          }
-        }
-        pageInfo {
-          hasNextPage
-          endCursor
+const projectItemsQuery = `query ProjectItems($number: Int!, $owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    owner {
+      ... on Organization {
+        projectV2(number: $number) {
+          ...ProjectItemsPage
         }
       }
+      ... on User {
+        projectV2(number: $number) {
+          ...ProjectItemsPage
+        }
+      }
+    }
+  }
+}
+
+fragment ProjectItemsPage on ProjectV2 {
+  id
+  items(first: 100, after: $cursor) {
+    nodes {
+      id
+      updatedAt
+      status: fieldValueByName(name: "Status") {
+        ... on ProjectV2ItemFieldSingleSelectValue {
+          name
+        }
+      }
+      priority: fieldValueByName(name: "Priority") {
+        ... on ProjectV2ItemFieldSingleSelectValue {
+          name
+        }
+        ... on ProjectV2ItemFieldNumberValue {
+          number
+        }
+        ... on ProjectV2ItemFieldTextValue {
+          text
+        }
+      }
+      content {
+        __typename
+        ... on Issue {
+          id
+          title
+          url
+          createdAt
+          repository {
+            nameWithOwner
+          }
+          labels(first: 20) {
+            nodes {
+              name
+            }
+          }
+        }
+        ... on PullRequest {
+          id
+          title
+          url
+          createdAt
+          repository {
+            nameWithOwner
+          }
+          labels(first: 20) {
+            nodes {
+              name
+            }
+          }
+        }
+      }
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
     }
   }
 }`

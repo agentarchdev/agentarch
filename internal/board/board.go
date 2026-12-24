@@ -57,10 +57,12 @@ type WorkItem struct {
 	UpdatedAt  time.Time
 }
 
-// ItemLister lists project items in the named columns. It is an optional
-// extension of Board used by the backlog puller.
+// ItemLister lists project items in the named columns. An anchor repository
+// names the owner whose project the listing reads; installation tokens cannot
+// use viewer.projectV2 for an organization project. It is an optional extension
+// of Board used by the backlog puller.
 type ItemLister interface {
-	ListItems(ctx context.Context, boardID string, columns []string) ([]WorkItem, error)
+	ListItems(ctx context.Context, repository, boardID string, columns []string) ([]WorkItem, error)
 }
 
 // Board is the narrow seam to one tracker. The run workflow is its only

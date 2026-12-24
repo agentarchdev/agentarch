@@ -34,7 +34,7 @@ func (f *fakeBoard) Move(context.Context, board.ItemRef, string) error {
 func (f *fakeBoard) Comment(context.Context, board.ItemRef, string, string) error {
 	return errors.New("not used")
 }
-func (f *fakeBoard) ListItems(_ context.Context, _ string, columns []string) ([]board.WorkItem, error) {
+func (f *fakeBoard) ListItems(_ context.Context, _ string, _ string, columns []string) ([]board.WorkItem, error) {
 	f.got = append([]string(nil), columns...)
 	return f.items, f.err
 }
