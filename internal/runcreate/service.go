@@ -730,16 +730,67 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 				s.logErrorArgs("revoke key after concurrency refusal failed", deleteErr, "run_id", run.ID)
 			}
 		}
-		releaseDirectClaim(context.WithoutCancel(ctx))
-		return Result{}, &Failure{
-			Status:   409,
-			Problem:  limitErr.Error(),
-			Outcome:  limitErr.Outcome(),
-			Err:      err,
-			Refused:  true,
-			Recorded: false,
-			Kept:     false,
+		mintedKey = ""
+		queueStore, queueOK := s.deps.Store.(runs.QueueStore)
+		if !queueOK {
+			releaseDirectClaim(context.WithoutCancel(ctx))
+			return Result{}, &Failure{
+				Status:   409,
+				Problem:  limitErr.Error(),
+				Outcome:  limitErr.Outcome(),
+				Err:      err,
+				Refused:  true,
+				Recorded: false,
+				Kept:     false,
+			}
 		}
+		namespace := s.deps.SandboxNamespace
+		if namespace == "" {
+			namespace = defaultSandboxNamespace
+		}
+		queuedRun := run
+		queuedRun.Status = runs.StatusQueued
+		queuedRun.UpdatedAt = time.Now().UTC()
+		queuedRun.Queued = &runs.QueuedDispatch{
+			Namespace:       namespace,
+			Timeout:         plan.Timeout,
+			Board:           resolved.boardConfigPinned(req.Stage, req.FailureColumn, req.SuccessColumn),
+			HumanColumns:    resolved.humanColumns(),
+			RequiredChecks:  append([]string(nil), resolved.requiredChecks...),
+			ApprovalTimeout: plan.ApprovalTimeout,
+			SkillsConfigMap: resolved.skillsConfigMap,
+			MCPServers:      resolved.mcpServers,
+			Lessons:         append([]lesson.Selected(nil), resolved.lessons...),
+			CardKey:         cardKey,
+			FencingToken:    claimToken,
+			KeyDuration:     keyDuration,
+			Concurrency: runs.ConcurrencyLimits{
+				MaxRuns: maxRuns, MaxRunsPerRepository: maxPerRepository, ReservedVerifyRuns: reservedVerify,
+			},
+		}
+		creation, err = queueStore.Queue(ctx, queuedRun, idempotencyKey, requestHash)
+		if err != nil {
+			releaseDirectClaim(context.WithoutCancel(ctx))
+			if errors.Is(err, runs.ErrIdempotencyConflict) {
+				return Result{}, &Failure{
+					Status:  409,
+					Problem: "Idempotency-Key was already used with a different request body",
+					Outcome: "conflict",
+					Err:     err,
+					Refused: true,
+				}
+			}
+			s.logErrorArgs("queue run after concurrency limit failed", err, "run_id", run.ID)
+			return Result{}, &Failure{
+				Status:   500,
+				Problem:  "could not queue the run",
+				Outcome:  "error",
+				Err:      err,
+				Recorded: false,
+				Kept:     false,
+			}
+		}
+		run = creation.Run
 	}
 	if err != nil {
 		if mintedKey != "" && !creation.Stored {
@@ -896,41 +947,43 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		if namespace == "" {
 			namespace = defaultSandboxNamespace
 		}
-		if err := s.deps.Workflow.Start(ctx, runs.StartRequest{
-			Run:             creation.Run,
-			Namespace:       namespace,
-			Timeout:         plan.Timeout,
-			ApprovalTimeout: plan.ApprovalTimeout,
-			Board:           resolved.boardConfigPinned(req.Stage, req.FailureColumn, req.SuccessColumn),
-			HumanColumns:    resolved.humanColumns(),
-			RequiredChecks:  append([]string(nil), resolved.requiredChecks...),
-			SkillsConfigMap: resolved.skillsConfigMap,
-			MCPServers:      resolved.mcpServers,
-			Repository:      resolved.repository,
-			Lessons:         append([]lesson.Selected(nil), resolved.lessons...),
-			CardKey:         cardKey,
-			FencingToken:    claimToken,
-			Branch:          req.Branch,
-			PRUpdate:        req.PRUpdate,
-			PRFeedback:      clonePRFeedback(req.PRFeedback),
-			Feedback:        req.Feedback,
-		}); err != nil {
-			kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
-			s.endFailedClaimRun(ctx, creation.Run.ID)
-			releaseDirectClaim(context.WithoutCancel(ctx))
-			s.logErrorArgs("start run workflow failed", err, "run_id", creation.Run.ID)
-			return Result{}, &Failure{
-				Status:   500,
-				Problem:  "could not start the run workflow",
-				Outcome:  "start_failed",
-				Err:      err,
-				RunID:    creation.Run.ID,
-				Recorded: true,
-				Kept:     kept,
-				// A rejection the server answered before accepting the
-				// execution proves nothing is running; a timeout or a lost
-				// response does not, and the workflow may own the key.
-				MayHaveStarted: !startRejected(err),
+		if creation.Run.Status != runs.StatusQueued {
+			if err := s.deps.Workflow.Start(ctx, runs.StartRequest{
+				Run:             creation.Run,
+				Namespace:       namespace,
+				Timeout:         plan.Timeout,
+				ApprovalTimeout: plan.ApprovalTimeout,
+				Board:           resolved.boardConfigPinned(req.Stage, req.FailureColumn, req.SuccessColumn),
+				HumanColumns:    resolved.humanColumns(),
+				RequiredChecks:  append([]string(nil), resolved.requiredChecks...),
+				SkillsConfigMap: resolved.skillsConfigMap,
+				MCPServers:      resolved.mcpServers,
+				Repository:      resolved.repository,
+				Lessons:         append([]lesson.Selected(nil), resolved.lessons...),
+				CardKey:         cardKey,
+				FencingToken:    claimToken,
+				Branch:          req.Branch,
+				PRUpdate:        req.PRUpdate,
+				PRFeedback:      clonePRFeedback(req.PRFeedback),
+				Feedback:        req.Feedback,
+			}); err != nil {
+				kept := s.cleanupFailedStart(context.WithoutCancel(ctx), creation, idempotencyKey)
+				s.endFailedClaimRun(ctx, creation.Run.ID)
+				releaseDirectClaim(context.WithoutCancel(ctx))
+				s.logErrorArgs("start run workflow failed", err, "run_id", creation.Run.ID)
+				return Result{}, &Failure{
+					Status:   500,
+					Problem:  "could not start the run workflow",
+					Outcome:  "start_failed",
+					Err:      err,
+					RunID:    creation.Run.ID,
+					Recorded: true,
+					Kept:     kept,
+					// A rejection the server answered before accepting the
+					// execution proves nothing is running; a timeout or a lost
+					// response does not, and the workflow may own the key.
+					MayHaveStarted: !startRejected(err),
+				}
 			}
 		}
 	}
@@ -938,6 +991,8 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 	outcome := "created"
 	if creation.Replayed {
 		outcome = "replayed"
+	} else if creation.Run.Status == runs.StatusQueued {
+		outcome = "queued"
 	}
 	return Result{Creation: creation, Outcome: outcome}, nil
 }
@@ -1028,6 +1083,30 @@ func (s *Service) cleanupFailedStart(ctx context.Context, creation runs.Creation
 	// top of it, so the key's audit trail and the logs are the record.
 	cleanupCtx := context.WithoutCancel(ctx)
 	kept := true
+	if creation.Key == "" {
+		// A queued run was stored without a key, so there is nothing to
+		// revoke before discarding its record.
+		if discardErr := s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey); discardErr != nil {
+			s.logErrorArgs("discard queued run record after a failed create failed",
+				discardErr, "run_id", creation.Run.ID)
+			return true
+		}
+		kept = false
+		if runNeedsMeta(creation.Run) {
+			if deleter, ok := s.deps.RunMeta.(runMetaDeleter); ok {
+				if deleteErr := deleter.Delete(cleanupCtx, creation.Run.ID); deleteErr != nil {
+					kept = true
+					s.logErrorArgs("delete run metadata after a failed create failed",
+						deleteErr, "run_id", creation.Run.ID)
+				}
+			} else if s.deps.RunMeta != nil {
+				kept = true
+				s.logErrorArgs("delete run metadata after a failed create failed",
+					errors.New("run metadata recorder does not support Delete"), "run_id", creation.Run.ID)
+			}
+		}
+		return kept
+	}
 	if revokeErr := s.deps.Keys.Delete(cleanupCtx, creation.Key); revokeErr == nil {
 		if discardErr := s.deps.Store.Discard(cleanupCtx, creation.Run.ID, idempotencyKey); discardErr == nil {
 			kept = false

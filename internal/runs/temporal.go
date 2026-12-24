@@ -129,6 +129,15 @@ func (p *TemporalProjection) Get(ctx context.Context, id string) (Run, error) {
 		}
 	}
 
+	if errors.Is(lastErr, ErrNotFound) && p.Fallback != nil {
+		// A queued run, or one canceled/failed before dispatch, never started
+		// a workflow, so not-found in Temporal is its real state.
+		if _, queued := p.Fallback.(QueueStore); queued {
+			if run, err := p.Fallback.Get(ctx, id); err == nil && (run.Status == StatusQueued || run.Queued != nil) {
+				return run, nil
+			}
+		}
+	}
 	if unreadable && p.Fallback != nil {
 		if run, err := p.Fallback.Get(ctx, id); err == nil && p.fallbackApplies(run, askedAt) {
 			return run, nil

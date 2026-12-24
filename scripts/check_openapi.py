@@ -18,6 +18,7 @@ from pathlib import Path
 CONTRACT = Path(__file__).resolve().parent.parent / "api" / "openapi" / "control-plane.yaml"
 
 RUN_STATES = [
+    "queued",
     "pending",
     "running",
     "waiting_for_approval",
@@ -300,7 +301,7 @@ def check(doc) -> list[str]:
     # 3. Nothing is request-only in a response.
     _find_write_only(doc, "#", errors)
 
-    # 4. Run.status carries exactly the seven public states.
+    # 4. Run.status carries exactly the eight public states.
     status = run_properties.get("status", {}).get("enum")
     if status != RUN_STATES:
         errors.append(f"Run.status enum must be {RUN_STATES}, got {status!r}")

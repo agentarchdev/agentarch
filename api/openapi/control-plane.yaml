@@ -69,8 +69,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RunCreated'
+        '202':
+          description: |
+            The workspace or repository concurrency cap is full, so the run is
+            queued with status `queued` and no key yet. The dispatcher starts
+            it when a slot frees.
+          headers:
+            Location:
+              description: Canonical URI of the queued run.
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
         '409':
-          description: Idempotency-Key reused with a different request body.
+          description: |
+            Idempotency-Key reused with a different request body, a card claim
+            refusal, or a card concurrency cap refusal.
           content:
             application/problem+json:
               schema:
@@ -108,7 +125,10 @@ paths:
     post:
       operationId: cancelRun
       summary: Cancel a run
-      description: Requests cancellation and returns the run in its current state.
+      description: |
+        Requests cancellation and returns the run in its current state. A
+        queued run with no workflow is marked `canceled` directly and answers
+        202 without signalling Temporal.
       tags:
         - runs
       parameters:
@@ -398,6 +418,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: No run with that id.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The run is queued and has no virtual key yet.
           content:
             application/problem+json:
               schema:
@@ -837,6 +863,7 @@ components:
         status:
           type: string
           enum:
+            - queued
             - pending
             - running
             - waiting_for_approval

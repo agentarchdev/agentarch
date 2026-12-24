@@ -121,21 +121,22 @@ func NewPostgresStoreWithOptions(db postgres.DB, opts PostgresStoreOptions) *Pos
 // json:"-" so the durable record preserves them across a restart.
 type storedRun struct {
 	Run
-	WorkspaceID string      `json:"workspace_id,omitempty"`
-	Repository  string      `json:"repository,omitempty"`
-	ProjectID   string      `json:"project_id,omitempty"`
-	SpecID      string      `json:"spec_id,omitempty"`
-	Agent       string      `json:"agent,omitempty"`
-	Model       string      `json:"model,omitempty"`
-	Definition  AgentConfig `json:"definition"`
-	PlanSummary string      `json:"plan_summary,omitempty"`
-	TaskTitles  []string    `json:"task_titles,omitempty"`
-	BriefDigest string      `json:"brief_digest,omitempty"`
-	TurnReason  string      `json:"turn_reason,omitempty"`
-	Branch      string      `json:"branch,omitempty"`
-	PRUpdate    bool        `json:"pr_update,omitempty"`
-	PRFeedback  *PRFeedback `json:"pr_feedback,omitempty"`
-	Feedback    string      `json:"feedback,omitempty"`
+	WorkspaceID string          `json:"workspace_id,omitempty"`
+	Repository  string          `json:"repository,omitempty"`
+	ProjectID   string          `json:"project_id,omitempty"`
+	SpecID      string          `json:"spec_id,omitempty"`
+	Agent       string          `json:"agent,omitempty"`
+	Model       string          `json:"model,omitempty"`
+	Definition  AgentConfig     `json:"definition"`
+	PlanSummary string          `json:"plan_summary,omitempty"`
+	TaskTitles  []string        `json:"task_titles,omitempty"`
+	BriefDigest string          `json:"brief_digest,omitempty"`
+	TurnReason  string          `json:"turn_reason,omitempty"`
+	Branch      string          `json:"branch,omitempty"`
+	PRUpdate    bool            `json:"pr_update,omitempty"`
+	PRFeedback  *PRFeedback     `json:"pr_feedback,omitempty"`
+	Feedback    string          `json:"feedback,omitempty"`
+	Queued      *QueuedDispatch `json:"queued,omitempty"`
 }
 
 func encodeRun(r Run) ([]byte, error) {
@@ -156,6 +157,7 @@ func encodeRun(r Run) ([]byte, error) {
 		PRUpdate:    r.PRUpdate,
 		PRFeedback:  r.PRFeedback,
 		Feedback:    r.Feedback,
+		Queued:      r.Queued,
 	})
 }
 
@@ -180,6 +182,7 @@ func decodeRun(payload []byte) (Run, error) {
 	r.PRUpdate = stored.PRUpdate
 	r.PRFeedback = stored.PRFeedback
 	r.Feedback = stored.Feedback
+	r.Queued = stored.Queued
 	return r, nil
 }
 
@@ -451,7 +454,7 @@ func checkRunConcurrencyTx(ctx context.Context, tx pgx.Tx, r Run) error {
 		       count(*) FILTER (WHERE lower(COALESCE(payload->>'repository', '')) = $2)
 		FROM runs
 		WHERE workspace_id = $1
-		  AND status NOT IN ('succeeded', 'failed', 'canceled', 'budget_exhausted')`,
+		  AND status IN ('pending', 'running', 'waiting_for_approval')`,
 		r.WorkspaceID, repository,
 	).Scan(&total, &nonVerify, &repo); err != nil {
 		return fmt.Errorf("runs: count live runs: %w", err)
@@ -661,6 +664,9 @@ func loadCreationTx(ctx context.Context, q postgres.Querier, runID string) (Run,
 	var key string
 	err = q.QueryRow(ctx, `SELECT key FROM run_keys WHERE run_id = $1`, runID).Scan(&key)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if run.Status == StatusQueued {
+			return run, "", true, nil
+		}
 		return Run{}, "", false, fmt.Errorf("runs: run %s has no key record", runID)
 	}
 	if err != nil {

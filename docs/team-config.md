@@ -457,10 +457,11 @@ Rules the loader enforces:
   one repository. Zero or an omitted field means unlimited. `reserved_verify_runs`
   requires `max_runs` and must be less than it; coding/shell runs may occupy at
   most `max_runs - reserved_verify_runs` live slots, while verify runs may use
-  the full `max_runs`. A create over a cap is refused with `409` and outcome
-  `workspace_concurrency_limit` or `repository_concurrency_limit`; admission is
-  checked in the run-persistence transaction under a workspace advisory lock so
-  concurrent API replicas cannot both take the last slot.
+  the full `max_runs`. A create over a cap is stored `queued` (HTTP `202`, no
+  key yet) and started in creation order by the workflow worker's queue
+  dispatcher when a slot frees; admission is checked in the run-persistence
+  transaction under a workspace advisory lock so concurrent API replicas cannot
+  both take the last slot.
 - Create applies the request's value, then the workspace default, then the
   platform fallback. A supplied value above the workspace max is refused with
   `422`, never clamped, and the effective value is checked against the platform

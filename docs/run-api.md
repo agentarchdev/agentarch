@@ -9,21 +9,28 @@ implementation behaves where the contract leaves a choice to the platform.
 
 ## Lifecycle
 
-The run workflow is the only writer of `Run.status`. The HTTP handler creates
-the record and starts the workflow; it never writes a transition. A read
-normally projects the workflow's `run` query, and uses the durable Postgres
-store as the bounded pre-query fallback before the workflow's query handler is
-ready. Revoke also reads the store, so reads can require the database.
+Once a run's workflow starts, the run workflow is the only writer of
+`Run.status`. The HTTP handler creates the record and starts the workflow, and
+never writes a transition for a started run. A run that arrives over a
+concurrency cap is stored `queued` without a key or workflow; the queue
+dispatcher moves it to `pending` when a slot frees, and a queued run can be
+canceled directly by the HTTP handler before dispatch. A read normally
+projects the workflow's `run` query, and uses the durable Postgres store as the
+bounded pre-query fallback before the workflow's query handler is ready. A run
+that never started a workflow (`queued`, or canceled/failed before dispatch)
+is read from the store even when Temporal reports not found. Revoke also reads
+the store, so reads can require the database.
 
 | Status | Meaning |
 | --- | --- |
-| `pending` | The run record exists; the workflow is creating the Sandbox and waiting for it to be scheduled and become Ready. Startup time is not charged to `timeout_seconds`. |
+| `queued` | The workspace or repository concurrency cap was full. The run record is stored with its pinned dispatch data and no virtual key; a periodic dispatcher starts it in creation order when a slot frees. |
+| `pending` | The run has a key and a workflow; the workflow is creating the Sandbox and waiting for it to be scheduled and become Ready. Startup time is not charged to `timeout_seconds`. |
 | `waiting_for_approval` | The workspace policy requires approval. The workflow waits for a decision or the approval window; no Sandbox exists yet. |
 | `running` | The Sandbox reported `Ready=True`; the execution timeout starts here. |
 | `succeeded` | The pod exited successfully (`Finished=True`, reason `PodSucceeded`). |
 | `failed` | The pod failed, the Sandbox did not become ready within `RUN_STARTUP_TIMEOUT`, the Sandbox disappeared before a terminal condition, or the Sandbox could not be created or watched. |
 | `budget_exhausted` | The pod failed and LiteLLM reports spend at or above `max_budget`. |
-| `canceled` | Cancellation was requested, or the Sandbox was suspended. |
+| `canceled` | Cancellation was requested, the run was canceled while still queued, or the Sandbox was suspended. |
 
 `timeout_seconds` bounds execution from the moment the Sandbox reports
 `running`, not from the create request. The platform grants the pod the
@@ -97,14 +104,26 @@ value.
 workspace, `max_runs_per_repository` bounds live runs for one repository, and
 `reserved_verify_runs` reserves workspace slots for verify runs
 (`max_runs - reserved_verify_runs` is the live coding/shell cap). Live means
-any run whose status is not `succeeded`, `failed`, `canceled`, or
-`budget_exhausted`. A create over a cap is refused with `409`, outcome
-`workspace_concurrency_limit` or `repository_concurrency_limit`, before any
-workflow starts and without storing a run; the minted key is revoked. The
-Postgres store performs the count and insert under a workspace transaction
-advisory lock, so replicas cannot race the last slot. A replay of an existing
-idempotency key returns the stored run and is not re-admitted. Zero or absent
-limits preserve unlimited behavior.
+`pending`, `running`, or `waiting_for_approval`; `queued`, terminal, and
+budget-exhausted runs do not take a slot. A create over a cap answers `202`
+with the stored run in status `queued` and no key; the minted key is revoked
+and no workflow starts. The run keeps the snapshot, policy, board mapping,
+lessons, card claim fence and limits it resolved at create. The Postgres store
+performs the count and insert under a workspace transaction advisory lock, so
+replicas cannot race the last slot. A replay of an existing idempotency key
+returns the stored run and is not re-admitted.
+
+A periodic queue dispatcher runs on `WORKFLOW_WORKER` processes (every 15s).
+It lists queued runs oldest first, checks the pinned workspace/repository caps
+with a pre-check, verifies a still-live card claim fence when one applies, then
+mints the run key and atomically moves the run to `pending` in the same
+transaction that re-enforces the caps and stores the key. A run that loses that
+race, or a dispatcher whose key mint outlives the slot, revokes its minted key.
+A run whose pinned claim went stale or whose workflow cannot start ends `failed`
+with a bounded error and releases its claim-run link. Other create refusals
+(card claim stale/held, card concurrency, idempotency conflict, invalid or
+policy-rejected requests) still answer `409`/`422` and do not queue. Zero or
+absent limits preserve unlimited behavior.
 
 When `policy.approval.required` is true, the workflow sets
 `waiting_for_approval` before `CreateRun` and waits on the approval signal or
@@ -304,6 +323,13 @@ answers 500. Once the key is gone it discards the run and its idempotency
 record, so a retry with the same `Idempotency-Key` starts a fresh run instead of
 replaying one that no workflow will finish. If the inline revoke fails, the
 record stays for a later reconciler rather than disappearing with the key.
+
+When a create is over a concurrency cap, the key minted by the admission
+attempt is revoked immediately and the response is `202` with the queued run
+and no key; the dispatcher mints the key when the run actually starts, so the
+key's lifetime begins at dispatch. Canceling a queued run writes `canceled`
+directly (no Temporal workflow exists), ends its claim-run link, and answers
+`202`. Revoking a queued run's key answers `409` because no key exists yet.
 
 The key is never put in workflow input, activity arguments, or history. The
 activities read it from the durable Postgres run store by run id, so API
@@ -1283,9 +1309,9 @@ These are the slice's real limits, not placeholders:
   database, added by migration `0004_runs_store.sql`. A control-plane restart
   keeps the key record and idempotency outcome, and API replicas and a separate
   worker (`WORKFLOW_WORKER`) share them. `GET /v1/runs/{id}` still projects
-  Temporal, so the workflow remains the status source; the store answers the
-  short pre-query fallback and supplies keys to `RevokeKey` and the internal
-  revoke route.
+  Temporal, so the workflow remains the status source once started; the store
+  answers the short pre-query fallback, the queued/canceled-before-dispatch
+  reads, and supplies keys to `RevokeKey` and the internal revoke route.
 - **Creates serialize across replicas.** A create holds a database lease for
   its `Idempotency-Key` from the replay check through workflow start and any
   failed-start cleanup. An identical request waits and replays the same run and
@@ -1523,9 +1549,10 @@ pool. No custom CA environment variable is required.
 
 ### API and worker topology
 
-`WORKFLOW_WORKER` selects whether the process registers the Temporal worker.
-API replicas can run with `WORKFLOW_WORKER=false` and serve only HTTP; worker
-replicas run with `WORKFLOW_WORKER=true` and need not be exposed by the API
+`WORKFLOW_WORKER` selects whether the process registers the Temporal worker
+and the queued-run dispatcher. API replicas can run with `WORKFLOW_WORKER=false`
+and serve only HTTP; worker replicas run with `WORKFLOW_WORKER=true` and need
+not be exposed by the API
 Service (they still serve HTTP locally for probes, and `/readyz` reports their
 own Postgres and Temporal reachability). On SIGINT/SIGTERM the process stops
 listening, drains HTTP for up to 10s, and stops the Temporal worker gracefully

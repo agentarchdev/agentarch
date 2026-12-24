@@ -162,6 +162,10 @@ func (h *handlers) createRun(w http.ResponseWriter, r *http.Request) {
 
 	outcome = result.Outcome
 	w.Header().Set("Location", "/v1/runs/"+result.Creation.Run.ID)
+	if result.Creation.Run.Status == runs.StatusQueued {
+		writeJSON(w, http.StatusAccepted, result.Creation.Run)
+		return
+	}
 	writeJSON(w, http.StatusCreated, runCreated{Run: result.Creation.Run, Key: result.Creation.Key})
 }
 
@@ -201,6 +205,26 @@ func (h *handlers) cancelRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if run.Status.Terminal() {
 		writeProblem(w, r, http.StatusConflict, "run already reached a terminal state")
+		return
+	}
+	if run.Status == runs.StatusQueued {
+		if run.Queued == nil {
+			run.Queued = &runs.QueuedDispatch{}
+		}
+		run.Status = runs.StatusCanceled
+		run.UpdatedAt = time.Now().UTC()
+		message := "canceled before queue dispatch"
+		run.Error = &message
+		if err := h.deps.Store.Update(r.Context(), run); err != nil {
+			writeProblem(w, r, http.StatusInternalServerError, "could not cancel the queued run")
+			return
+		}
+		if h.deps.Claims != nil {
+			if err := h.deps.Claims.EndRun(r.Context(), run.ID); err != nil && h.deps.Logger != nil {
+				h.deps.Logger.Warn("end claim run for cancelled queued run failed", "run_id", run.ID, "error", err)
+			}
+		}
+		writeJSON(w, http.StatusAccepted, run)
 		return
 	}
 	// The workflow is the only status writer. Cancellation reaches it as a
@@ -324,6 +348,10 @@ func (h *handlers) approveRun(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) revokeRun(w http.ResponseWriter, r *http.Request) {
 	key, err := h.deps.Store.Key(r.Context(), r.PathValue("run_id"))
 	if errors.Is(err, runs.ErrNotFound) {
+		if stored, getErr := h.deps.Store.Get(r.Context(), r.PathValue("run_id")); getErr == nil && stored.Status == runs.StatusQueued {
+			writeProblem(w, r, http.StatusConflict, "run is queued and has no key yet")
+			return
+		}
 		writeProblem(w, r, http.StatusNotFound, "run not found")
 		return
 	}

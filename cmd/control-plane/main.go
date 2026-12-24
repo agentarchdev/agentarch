@@ -1103,6 +1103,8 @@ func run(logger *slog.Logger) error {
 	}
 
 	if runWorker {
+		go creation.RunQueueDispatcher(ctx, runcreate.DefaultQueueDispatchInterval)
+		logger.Info("run queue dispatcher started", "interval", runcreate.DefaultQueueDispatchInterval.String())
 		cardGateway := &cardreconciler.TemporalGateway{Client: temporalClient}
 		reconciler := cardreconciler.New(cardreconciler.Config{
 			Source: store,

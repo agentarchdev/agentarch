@@ -458,3 +458,34 @@ func (f *flakyQueryClient) QueryWorkflow(
 	}
 	return f.value, nil
 }
+
+func TestTemporalProjectionReturnsRunsThatNeverStartedAWorkflow(t *testing.T) {
+	run := testRun("run-queued")
+	run.Status = StatusQueued
+	run.Queued = &QueuedDispatch{Namespace: "control-plane", Timeout: time.Minute}
+	store := NewMemoryStore()
+	if _, err := store.Queue(context.Background(), run, "idem-queued", "hash-queued"); err != nil {
+		t.Fatalf("Queue() unexpected error: %v", err)
+	}
+	client := &fakeQueryClient{err: serviceerror.NewNotFound("workflow not found")}
+	projection := &TemporalProjection{
+		Client: client, Attempts: 1, RetryDelay: 0,
+		Fallback: store, FallbackWindow: DefaultFallbackWindow,
+	}
+
+	got, err := projection.Get(context.Background(), run.ID)
+	if err != nil || got.Status != StatusQueued {
+		t.Fatalf("Get(queued) = %+v, %v; want the queued run", got, err)
+	}
+
+	// Cancelling before dispatch still leaves no workflow, so the record must
+	// stay readable as canceled.
+	run.Status = StatusCanceled
+	if err := store.Update(context.Background(), run); err != nil {
+		t.Fatalf("Update(canceled): %v", err)
+	}
+	got, err = projection.Get(context.Background(), run.ID)
+	if err != nil || got.Status != StatusCanceled {
+		t.Fatalf("Get(canceled queued) = %+v, %v; want the canceled run", got, err)
+	}
+}

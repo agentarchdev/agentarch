@@ -36,6 +36,7 @@ const ApprovalSignalName = "approval"
 type Status string
 
 const (
+	StatusQueued             Status = "queued"
 	StatusPending            Status = "pending"
 	StatusRunning            Status = "running"
 	StatusWaitingForApproval Status = "waiting_for_approval"
@@ -438,6 +439,9 @@ type Run struct {
 	PRUpdate   bool        `json:"-"`
 	PRFeedback *PRFeedback `json:"-"`
 	Feedback   string      `json:"-"`
+	// Queued is the pinned dispatch payload for a queued run. Nil for a run
+	// that was started immediately.
+	Queued *QueuedDispatch `json:"-"`
 }
 
 // Creation is the outcome of a create attempt.
@@ -815,7 +819,7 @@ func (s *MemoryStore) Key(_ context.Context, id string) (string, error) {
 	defer s.mu.Unlock()
 
 	stored, ok := s.runs[id]
-	if !ok {
+	if !ok || stored.key == "" {
 		return "", ErrNotFound
 	}
 	return stored.key, nil

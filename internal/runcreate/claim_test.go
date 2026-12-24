@@ -298,3 +298,36 @@ func TestCreatePropagatesLedgerFailureAndCleansUp(t *testing.T) {
 		t.Fatalf("stored runs = %+v, want the failed run cleaned up", all)
 	}
 }
+
+// A card concurrency refusal after the run was queued must discard the queued
+// record and its idempotency outcome; there is no key to revoke.
+func TestQueuedRunCardConcurrencyRefusalCleansUpQueuedRecord(t *testing.T) {
+	store := newFaultStore()
+	store.createErr = &runs.ConcurrencyLimitError{
+		Scope: runs.ConcurrencyScopeWorkspace, Live: 1, Limit: 1, Kind: "shell",
+	}
+	keys := &fakeKeys{}
+	starter := &fakeStarter{}
+	claims := &fakeClaims{linkRunErr: cardclaim.ErrConcurrency}
+	svc := newService(store, keys, starter, externalSnapshot())
+	svc.deps.Claims = claims
+	cardKey := cardref.Ref{Workspace: "ws", Project: "7", Item: "PVTI_1"}.Key()
+
+	_, err := svc.Create(context.Background(), Request{
+		WorkspaceID: "ws", Agent: "coder", Stage: "development", Role: "writer",
+		CardKey: cardKey, ClaimID: cardKey, FencingToken: 4, ExternalRef: externalRef(),
+	}, "k-queue-card-limit", "h-queue-card-limit")
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Status != 409 || failure.Outcome != "card_concurrency_limit" {
+		t.Fatalf("Create() error = %v, want 409 card_concurrency_limit", err)
+	}
+	if store.discarded != 1 {
+		t.Fatalf("discarded = %d, want the queued run cleaned up", store.discarded)
+	}
+	if len(starter.starts) != 0 {
+		t.Fatalf("workflow starts = %d, want none", len(starter.starts))
+	}
+	if _, found, err := store.Replay(context.Background(), "k-queue-card-limit", "h-queue-card-limit"); err != nil || found {
+		t.Fatalf("Replay after queued cleanup found=%v err=%v, want no stored outcome", found, err)
+	}
+}

@@ -802,13 +802,62 @@ func TestCreatePinsRequiredChecksInStartRequest(t *testing.T) {
 	}
 }
 
-func TestCreateMapsConcurrencyLimitTo409(t *testing.T) {
+type noQueueStore struct{ inner *faultStore }
+
+func (s *noQueueStore) Replay(ctx context.Context, key, hash string) (runs.Creation, bool, error) {
+	return s.inner.Replay(ctx, key, hash)
+}
+func (s *noQueueStore) Create(
+	ctx context.Context, r runs.Run, key, hash string, mint func(context.Context) (string, error),
+) (runs.Creation, error) {
+	return s.inner.Create(ctx, r, key, hash, mint)
+}
+func (s *noQueueStore) Get(ctx context.Context, id string) (runs.Run, error) {
+	return s.inner.Get(ctx, id)
+}
+func (s *noQueueStore) All(ctx context.Context) ([]runs.Run, error) { return s.inner.All(ctx) }
+func (s *noQueueStore) Update(ctx context.Context, r runs.Run) error {
+	return s.inner.Update(ctx, r)
+}
+func (s *noQueueStore) Key(ctx context.Context, id string) (string, error) {
+	return s.inner.Key(ctx, id)
+}
+func (s *noQueueStore) Discard(ctx context.Context, id, key string) error {
+	return s.inner.Discard(ctx, id, key)
+}
+func (s *noQueueStore) ReleaseIdempotency(ctx context.Context, id, key string) error {
+	return s.inner.ReleaseIdempotency(ctx, id, key)
+}
+
+func TestCreateQueuesWhenConcurrencyCapIsFull(t *testing.T) {
 	store := newFaultStore()
 	store.createErr = &runs.ConcurrencyLimitError{
 		Scope: runs.ConcurrencyScopeWorkspace, Live: 2, Limit: 2, Kind: "coding",
 	}
+	keys := &fakeKeys{}
+	starter := &fakeStarter{}
+	svc := newService(store, keys, starter, testSnapshot(factory.KindShell))
+	result, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-limit", "h")
+	if err != nil {
+		t.Fatalf("Create error = %v, want queued run", err)
+	}
+	if result.Outcome != "queued" || result.Creation.Run.Status != runs.StatusQueued ||
+		result.Creation.Key != "" || result.Creation.Run.Queued == nil {
+		t.Fatalf("result = %+v, want queued run with dispatch payload", result)
+	}
+	if len(starter.starts) != 0 {
+		t.Fatalf("workflow starts = %d, want none for queued run", len(starter.starts))
+	}
+
+}
+
+func TestCreateConcurrencyRefusalWhenStoreCannotQueue(t *testing.T) {
+	store := &noQueueStore{inner: newFaultStore()}
+	store.inner.createErr = &runs.ConcurrencyLimitError{
+		Scope: runs.ConcurrencyScopeWorkspace, Live: 2, Limit: 2, Kind: "coding",
+	}
 	svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindShell))
-	_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-limit", "h")
+	_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-limit-nq", "h")
 	var failure *Failure
 	if !errors.As(err, &failure) {
 		t.Fatalf("Create error = %v, want *Failure", err)
