@@ -58,3 +58,130 @@ Environment:
 ## Cleanup / evidence
 - Restore `repocompanion/agentarch-config` to original commit, ensure cluster snapshot returns to original config; delete temporary issues/PRs/cards, close test runs, cancel any queued/running runs; remove temporary pod/env/secret/dashboard ConfigMap changes; verify no leftover test `command`/generated resources.
 - Record each case as PASS, PARTIAL, BLOCKED, or FAIL with the exact observed endpoint/log/ledger/config evidence in this file.
+
+## Live execution results (2026-12-24 UTC)
+
+Tested binary: local `main` build including `455a899` deployed to
+`/var/tmp/agentarch-bin/control-plane` and restarted on both control-plane
+Deployments. Cluster config was temporarily changed in
+`repocompanion/agentarch-config` and restored to the original tree
+(`28df45f` matches `31c2fd1`); cluster snapshot is back to
+`agentarch-factory-companion-c2558c33b4e6`.
+
+Live bugs found and fixed in this checkout:
+
+| Issue observed against k3s | Fix |
+| --- | --- |
+| Puller sweep failed with `Could not resolve to a ProjectV2` because an installation token has no organization project via `viewer.projectV2`. | `aa11783`: resolve project items through `repository.owner.projectV2` using the first allow-listed repo anchor. |
+| Issue and signal intake card creation failed with `Could not resolve to a ProjectV2 with the number 1` (`intakeProjectQuery` used `viewer.projectV2`). | `87efafc`: resolve the intake project through `repository.owner.projectV2`. |
+| Intake confirmation failed after adding an item because `itemContentQuery` selected `id` directly on the `ProjectV2ItemContent` union. | `b51b1cb`: select content ids through `... on Issue/PullRequest/DraftIssue` fragments. |
+| Replaying a merged revert webhook immediately created a second revert fix card because GitHub issue search index lagged the first card creation. | `cef297c`: record a `revert:<delivery-id>` delivery record and return 202 on replay. |
+| Gate reminder/escalation comments failed with `ClaimStale` token `-1` after the parked card released its lease at rest. | `455a899`: reacquire the card lease for timer comments/decisions behind `GateTimerClaimPatch`, then release at rest. |
+
+### Status by phase
+
+- **P1 — reporting/operations: PARTIAL (metrics/report/dashboard PASS, non-zero queue dispatch not exercised).**
+  Live `/metrics` exposed `agentarch_run_queue_depth`,
+  `agentarch_run_queue_oldest_age_seconds`, `agentarch_run_queue_wait_seconds`,
+  `agentarch_card_reconcile_age_seconds`, and
+  `agentarch_factory_report_value{metric="cost_*|queue_*|human_gate_*|lessons_*"}`.
+  `/v1/reports/factory` returned `cards`, `cost`, `human_gates`, `lessons`,
+  `pull_requests`, `queue`, `runs`, `since`, `until`, `verification`.
+  Updated dashboard ConfigMaps were applied with only
+  `templates/dashboards.yaml`; `observability/agentarch-dashboard-agentarch-factory`
+  exists with `grafana_dashboard=1`. A queued run was created during the P2 cap
+  test but was canceled before a non-zero `queue_dispatched` was observed.
+- **P2 — priority puller: PASS.**
+  With `board.pull.columns: [Todo]` and `policy.concurrency.max_runs: 1`, three
+  temporary issues labelled `priority:P1/P2/P3` were added to project #1 Todo
+  (items `PVTI_lADOFL1es84BwIiVzhUz1Ew`, `...Uz1H4`, `...Uz1L8`, issues
+  #67–#69). The puller listed all three, claimed the P1 item first, created run
+  `fa94edf9-23c2-46fe-a664-2d65b43bf035` through the card workflow, and did not
+  start P2/P3 while the single slot was occupied. P2/P3 stayed in Todo and no
+  duplicate run appeared across sweeps. Evidence saved in
+  `/tmp/.../p2-cards.env` during the run.
+- **P3 — issue, signal, and revert intake: PASS (signed deliveries; real
+  GitHub App webhook delivered board events).**
+  - Signed `POST /v1/intake/signal` returned 202 with
+    `workspace=companion, project=1, item=PVTI_lADOFL1es84BwIiVzhUz96A,
+    issue=#73, created=true`; replay with the same key/body returned 202
+    `duplicate`; same key with a different body returned 409; bad signature 401;
+    disallowed repo 422.
+  - Signed `issues` webhook for human-created issue #74 with label
+    `agentarch-intake` returned 202 with `created=true`, item
+    `PVTI_lADOFL1es84BwIiVzhUz9_w` in Todo; same-delivery replay returned 202
+    `duplicate`; bot sender returned 403.
+  - Signed merged revert webhook for temporary target PR #75 (branch
+    `agentarch/run-fa94...`) returned 202, recorded one `rejection_recorded`
+    decision and created one revert fix card in Todo; immediate replay returned
+    202 and did not create another card after the dedupe fix.
+  - New issue/signal cards were verified in project Todo; worker was disabled
+    during intake-only tests to avoid starting coding runs.
+- **P4 — reviewer routing, escalation, pending wait: PASS.**
+  Temporary temp-card issue #79 was added to Review with `reviewers: members`.
+  Real GitHub App `projects_v2_item` delivery started the card workflow.
+  Park comment assigned `@bolacha (members)` and posted `gate-park:Review/1`;
+  ledger recorded `gate_parked` with `assignee=bolacha,
+  assignee_source=members`. After 20s the reminder comment
+  `gate-remind:Review/1` posted (lease reacquired/released); after 40s the
+  escalation comment `gate-escalate:Review/1` posted and `gate_escalated` was
+  recorded. A signed move by non-approver `mallory` posted `gate-refuse:...`,
+  recorded `gate_refused`, and left the item in Review. Moving the item to Done
+  as `bolacha` recorded `approval_recorded` with `route=advance,
+  approver=bolacha` and created zero runs for the card.
+  `/v1/reports/factory` returned pending/escalation/refusal/median-wait fields;
+  live metrics refreshed to `human_gate_pending=1`,
+  `human_gate_escalations=1`, `human_gate_refusals=1`,
+  `human_gate_approvals=3`.
+- **P5 — verifier rubric, model separation, negative refusals: BLOCKED (live
+  image-dependent checks).**
+  Published runtime images are `0.7.0` and predate P5 (no structured rubric
+  validation, `verifier_model`, mounted-secret scan). A temporary snapshot with
+  `verifier_model: deepseek-flash` was accepted and pinned by the control plane,
+  confirming config parsing, but no new `verify-runner` image was built or
+  published in this session to run the live rubric/secret-scan checks. Local
+  `make negative-acceptance` and unit/Postgres coverage pass; live P5 requires
+  a rebuilt verify image.
+- **P6 — configurable gate-fix loop: BLOCKED (live image-dependent checks).**
+  A temporary snapshot with `checks.coding.gate_fix_attempts: 1` was accepted
+  and pinned by the control plane. The published `0.7.0` `coding-harness` image
+  does not implement the wrapper gate-fix loop or read
+  `AGENTARCH_GATE_FIX_ATTEMPTS`; no new coding harness image was built or
+  published. Live retry/env/pod checks require a rebuilt coding image.
+- **P7 — lesson recurrence and curation warnings: PASS.**
+  Temporary lesson `L-LIVEP70001` (near-future expiry, 2026-11-01 created)
+  produced a report `lessons.warnings` `near_expiry` entry and aggregate metric
+  `lessons_near_expiry=1`. A signed merged `agentarch/lesson-*` pull request
+  delivery for `L-LIVEP70002` was replayed twice and produced one idempotent
+  `lesson_merged` decision (`workspace=companion, role=developer,
+  trigger=pr_changes_requested`). A signed `pull_request_review`
+  `CHANGES_REQUESTED` delivery for temporary target PR #75 recorded a matching
+  `rejection_recorded` with workspace/role/agent/trigger after the merge.
+  Report showed `lessons.recurrence_events=1` and one recurrence detail
+  (`L-LIVEP70002`, `recurrences=1`), and metrics refreshed to
+  `lessons_recurrence_events=1`; no per-lesson Prometheus label was present.
+- **P8 — steering design spike: PASS.**
+  Re-ran `TEST_DATABASE_URL=... make steering-probe`: busybox control-file
+  probe passed (`ack:bounded probe instruction`, `log=STEERED`), and the
+  steering transport/authorization/version-gate/Postgres audit tests passed
+  (`steering probe: audit=ok`).
+
+### Cleanup performed
+
+- `repocompanion/agentarch-config` `main` restored via commit `28df45f`; tree
+  diff against original `31c2fd1` is empty, temporary lesson removed, cluster
+  snapshot returned to `agentarch-factory-companion-c2558c33b4e6`.
+- `agentarch-control-plane` Deployment env matches the pre-test backup
+  (`WORKFLOW_WORKER=true`; temporary `BOARD_PULLER_*` and
+  `INTAKE_SIGNAL_SECRET` removed); binary remains at the tested `455a899`
+  build.
+- Deleted test issues #67–#79, temporary PR #75, branch
+  `agentarch/run-fa94...`, test labels (`priority:P1/P2/P3`,
+  `agentarch-intake`), and project items; removed temporary test delivery,
+  rejection, run metadata, and intermediate snapshot ConfigMaps.
+- Terminated the open test card/lesson Temporal workflows; test runs
+  `fa94...`/`5a75...` are canceled. The decision ledger keeps append-only test
+  evidence; 26 stale pre-existing pending runs were marked canceled to free the
+  single-slot capacity check.
+- Observability dashboard ConfigMaps were applied from the repository;
+  `agentarch-dashboard-agentarch-factory` is live in `observability`.
