@@ -496,6 +496,7 @@ func reviewWithModel(ctx context.Context, cfg Config, head string, findings Find
 		"messages": []map[string]string{
 			{"role": "user", "content": prompt},
 		},
+		"response_format": map[string]any{"type": "json_object"},
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -544,12 +545,14 @@ func reviewWithModel(ctx context.Context, cfg Config, head string, findings Find
 // string when the model did not return JSON. A JSON object that fails to parse
 // or violates the bounds fails closed.
 func parseModelRubric(content string) (modelRubric, error) {
-	trimmed := strings.TrimSpace(content)
-	if strings.HasPrefix(trimmed, "```") {
-		trimmed = strings.TrimPrefix(trimmed, "```json")
-		trimmed = strings.TrimPrefix(trimmed, "```")
-		trimmed = strings.TrimSuffix(strings.TrimSpace(trimmed), "```")
-		trimmed = strings.TrimSpace(trimmed)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(content, "\ufeff"))
+	if fenced := fencedJSON(trimmed); fenced != "" {
+		trimmed = fenced
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		if candidate, ok := embeddedJSONObject(trimmed); ok {
+			trimmed = candidate
+		}
 	}
 	if !strings.HasPrefix(trimmed, "{") {
 		if utf8.RuneCountInString(content) > maxReviewBytes {
@@ -571,6 +574,57 @@ func parseModelRubric(content string) (modelRubric, error) {
 	}
 	rubric.Structured = true
 	return rubric, nil
+}
+
+// fencedJSON returns the body of the first fenced code block that looks like
+// a JSON object. Models sometimes wrap an otherwise strict object in a fence
+// with a language tag or around a short preamble; the object is still decoded
+// with unknown fields rejected and the same field bounds.
+func fencedJSON(content string) string {
+	for rest := content; ; {
+		start := strings.Index(rest, "```")
+		if start < 0 {
+			return ""
+		}
+		block := rest[start+3:]
+		end := strings.Index(block, "```")
+		if end < 0 {
+			return ""
+		}
+		body := strings.TrimSpace(block[:end])
+		firstLine, after, hasNewline := strings.Cut(body, "\n")
+		if hasNewline {
+			lang := strings.ToLower(strings.TrimSpace(firstLine))
+			if lang == "" || lang == "json" || lang == "jsonc" {
+				if candidate := strings.TrimSpace(after); strings.HasPrefix(candidate, "{") {
+					return candidate
+				}
+			}
+		}
+		if strings.HasPrefix(body, "{") {
+			return body
+		}
+		rest = block[end+3:]
+	}
+}
+
+// embeddedJSONObject returns the first balanced JSON object candidate in a
+// non-JSON response, so a short preamble before the object does not fail a
+// valid rubric. The caller still applies strict decoding and validation.
+func embeddedJSONObject(content string) (string, bool) {
+	for offset := 0; ; {
+		start := strings.Index(content[offset:], "{")
+		if start < 0 {
+			return "", false
+		}
+		start += offset
+		var probe any
+		decoder := json.NewDecoder(strings.NewReader(content[start:]))
+		if err := decoder.Decode(&probe); err == nil {
+			return content[start : start+int(decoder.InputOffset())], true
+		}
+		offset = start + 1
+	}
 }
 
 func validateModelRubric(rubric modelRubric) error {

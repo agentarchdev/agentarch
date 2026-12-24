@@ -25,6 +25,15 @@ func TestParseModelRubricStructuredAndLegacy(t *testing.T) {
 	if err != nil || !fenced.Structured || fenced.Review != "ok" {
 		t.Fatalf("fenced = %+v err=%v", fenced, err)
 	}
+	for _, raw := range []string{
+		"Here is the rubric:\n```JSON\n{\"review\":\"ok\",\"checked_and_fine\":[\"a\"]}\n```",
+		"Here is the rubric: {\"review\":\"ok\",\"checked_and_fine\":[\"a\"]}",
+	} {
+		parsed, err := parseModelRubric(raw)
+		if err != nil || !parsed.Structured || parsed.Review != "ok" || len(parsed.CheckedAndFine) != 1 {
+			t.Fatalf("parseModelRubric(%q) = %+v err=%v, want parsed rubric", raw, parsed, err)
+		}
+	}
 }
 
 func TestParseModelRubricRejectsInvalidAndOversized(t *testing.T) {

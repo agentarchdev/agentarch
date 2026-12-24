@@ -152,6 +152,9 @@ func TestRunChecksOutExactCommitReadOnlyAndEmitsMarkers(t *testing.T) {
 	if len(*requests) != 1 || (*requests)[0]["model"] != "review-model" {
 		t.Fatalf("review requests = %+v, want one verifier model call", *requests)
 	}
+	if format, ok := (*requests)[0]["response_format"].(map[string]any); !ok || format["type"] != "json_object" {
+		t.Fatalf("review response_format = %#v, want json_object", (*requests)[0]["response_format"])
+	}
 	var out bytes.Buffer
 	WriteMarkers(&out, result)
 	text := out.String()
