@@ -565,8 +565,8 @@ seven days). The response is a `FactoryReport`:
   PR is counted here, not as a coding failure.
 - `human_gates`: recorded approvals, refused gate moves, and the median seconds
   from the latest handoff into the gate column to the recorded approval.
-- `lessons`: runs citing at least one lesson, total lesson citations, and
-  distinct lesson ids.
+- `lessons`: runs citing at least one lesson, total lesson citations,
+  distinct lesson ids, and `by_lesson` citation counts per lesson id.
 
 Rates are `0` when the denominator is zero, and a median is omitted when there
 is no pair to measure. `factoryctl stats` calls the same route and never
@@ -639,7 +639,11 @@ are refused. It does no GitHub network call, model call, or pod work.
 A merged `pull_request/closed` is joined to its card from run metadata and
 signals the card's `pr_merged` event, which fails the card with the reason
 `PR was merged`, moves it to the failure column when configured, records
-`card_failed`, and starts no lesson or new run. An unmerged close does not
+`card_failed`, and starts no new run. It starts no lesson unless the workspace
+sets `lessons.on_merge: true`; with that opt-in the handler also records a
+`pull_request_merged` signal with disposition `pr_merged`, action `merged` and
+the stored outcome reason, then starts the same lesson workflow as a rejection
+to propose at most one reusable lesson as a draft PR. An unmerged close does not
 signal the card. `pull_request_review/submitted` with `CHANGES_REQUESTED` and a
 human author, a human `pull_request_review/dismissed`, and a human
 `pull_request/closed` with `merged:false` and an empty `merged_at` are joined
@@ -658,11 +662,11 @@ An eligible delivery writes one create-only signal ConfigMap named from
 `sha256(source + ":" + provider event key + ":" + action)`. The provider event
 key includes the canonical lower-cased repository full name and an unambiguous
 separator: `repository#review-<review id>` for review events and
-`repository#pr-<number>` for a closed pull request. The rejection id
+`repository#pr-<number>` for a closed or merged pull request. The rejection id
 `R-<uppercase hash>` hashes `source:provider event key` without the action, so
 submitted and dismissed events of one repository review share a rejection id
 while their signal ConfigMap names differ by action (`submitted`, `dismissed`,
-`closed`). The same review id or PR number in two repositories therefore gets
+`closed`, `merged`). The same review id or PR number in two repositories therefore gets
 distinct rejection ids and signal names. A duplicate create compares the stored
 signal's event identity and answers a retryable error if it conflicts rather
 than silently keeping mismatched data. The signal carries the delivery id,
@@ -717,7 +721,8 @@ the `agentarch-lessons` Secret (`app_id`, `installation_id`, `private_key`; see
 to mint a GitHub App installation token scoped only to
 `agentarchdev/agentarch-config` with `contents: write`, `pull_requests: write`
 and `metadata: read`. The activity validates the candidate against the current
-default-branch tree (squad roles and stages, active lessons and caps), derives
+default-branch tree (squad roles and stages, active workspace lessons, shared
+root `lessons/` lessons and caps), derives
 the deterministic uppercase lesson id from the rejection id, and writes at most
 one file `<workspace>/lessons/<id>.yaml` on branch
 `agentarch/lesson-<rejection id>` before opening one **draft** pull request in
@@ -746,7 +751,11 @@ file with `supersedes: <old id>` and leaves the old file untouched; an
 ambiguous scope without explicit supersedes is rejected with `supersedes
 ambiguous`. An open PR for the same rejection returns `already_open` with
 `lesson candidate for R-... is already open at #N; no duplicate` and writes
-nothing. A workspace at 64 files or 128 KiB rejects without writes.
+nothing. A workspace at 64 files or 128 KiB rejects without writes. Shared
+lessons under the configuration root `lessons/` are read-only to this path:
+a candidate whose text matches a shared lesson, shares its role and trigger,
+names it in `supersedes`, or reuses its id is rejected without writes; a shared
+lesson is edited by a reviewed human change to `lessons/`.
 
 The workflow records one create-only publish outcome (`published` with mode
 `created`/`reaffirmed`/`superseded`, `already_open`, `rejected` or `failed`)

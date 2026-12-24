@@ -82,6 +82,112 @@ func findFieldError(t *testing.T, err error, fileSuffix, field string) *FieldErr
 	return nil
 }
 
+func TestLoadSharedLessonsCopiedIntoEveryWorkspace(t *testing.T) {
+	const sharedID = "L-SHARED1234"
+	root := writeTree(t, lessonFiles(map[string]string{
+		"lessons/" + sharedID + ".yaml": lessonYAML(sharedID, `"*"`, "writer", "development", defaultLessonText),
+	}))
+	tree, err := Load(root, lessonOptions())
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if len(tree.Workspaces) != 1 || len(tree.Workspaces[0].Lessons) != 1 {
+		t.Fatalf("workspaces = %+v, want one workspace with the shared lesson", tree.Workspaces)
+	}
+	got := tree.Workspaces[0].Lessons[0]
+	if got.ID != sharedID || got.Workspace != "*" || got.Digest == "" {
+		t.Fatalf("shared lesson = %+v", got)
+	}
+	selection := lesson.Select(lesson.Input{
+		Lessons: tree.Workspaces[0].Lessons,
+		Role:    "writer", Stage: "development", Now: lessonNow,
+	})
+	if len(selection.Lessons) != 1 || selection.Lessons[0].Lesson.ID != sharedID {
+		t.Fatalf("selection = %+v, want the shared lesson selected", selection)
+	}
+}
+
+func TestLoadSharedLessonsRejectWrongWorkspaceAndIDCollision(t *testing.T) {
+	const sharedID = "L-SHARED1234"
+	wrong := lessonFiles(map[string]string{
+		"lessons/" + sharedID + ".yaml": lessonYAML(sharedID, "ws", "writer", "development", defaultLessonText),
+	})
+	if _, err := Load(writeTree(t, wrong), lessonOptions()); err == nil ||
+		!strings.Contains(err.Error(), `shared lesson workspace must be "*"`) {
+		t.Fatalf("Load() wrong shared workspace error = %v", err)
+	}
+	collision := lessonFiles(map[string]string{
+		"lessons/" + sharedID + ".yaml":    lessonYAML(sharedID, `"*"`, "writer", "development", defaultLessonText),
+		"ws/lessons/" + sharedID + ".yaml": lessonYAML(sharedID, "ws", "writer", "development", defaultLessonText),
+	})
+	if _, err := Load(writeTree(t, collision), lessonOptions()); err == nil ||
+		!strings.Contains(err.Error(), "collides") {
+		t.Fatalf("Load() id collision error = %v", err)
+	}
+}
+
+func TestLoadSharedLessonsSkippedWhenAllowListPublishesNoWorkspace(t *testing.T) {
+	const sharedID = "L-SHARED1234"
+	root := writeTree(t, lessonFiles(map[string]string{
+		"lessons/" + sharedID + ".yaml": lessonYAML(sharedID, `"*"`, "writer", "development", defaultLessonText),
+	}))
+	opts := lessonOptions()
+	opts.Workspaces = []string{}
+	tree, err := Load(root, opts)
+	if err != nil {
+		t.Fatalf("Load() with empty allow-list failed on shared lessons: %v", err)
+	}
+	if len(tree.Workspaces) != 0 {
+		t.Fatalf("workspaces = %+v, want none", tree.Workspaces)
+	}
+}
+
+func TestLoadSharedLessonsValidateAgainstWorkspaceRolesAndStages(t *testing.T) {
+	const sharedID = "L-SHARED1234"
+	bad := lessonFiles(map[string]string{
+		"lessons/" + sharedID + ".yaml": lessonYAML(sharedID, `"*"`, "writer", "missing-stage", defaultLessonText),
+	})
+	if _, err := Load(writeTree(t, bad), lessonOptions()); err == nil ||
+		!strings.Contains(err.Error(), "missing-stage") {
+		t.Fatalf("Load() shared stage error = %v, want unknown stage", err)
+	}
+}
+
+func TestWorkspaceLessonsOnMergeOptInPinsInSnapshot(t *testing.T) {
+	settings := `runtime: stub-shell
+model: deepseek-chat
+lessons:
+  on_merge: true
+`
+	root := writeTree(t, lessonFiles(map[string]string{"ws/factory.yaml": settings}))
+	tree, err := Load(root, lessonOptions())
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !tree.Workspaces[0].Settings.LessonsOnMerge() {
+		t.Fatal("workspace lessons.on_merge was not loaded")
+	}
+	snapshot, err := BuildSnapshot(tree.Workspaces[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapshot.Settings.LessonsOnMerge() {
+		t.Fatal("snapshot lost lessons.on_merge")
+	}
+	data, err := snapshot.data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(data[DataFactory], `"lessons":{"on_merge":true}`) {
+		t.Fatalf("snapshot settings = %s, want lessons.on_merge", data[DataFactory])
+	}
+	unknown := "runtime: stub-shell\nmodel: deepseek-chat\nlessons:\n  on_mrege: true\n"
+	if _, err := Load(writeTree(t, lessonFiles(map[string]string{"ws/factory.yaml": unknown})), lessonOptions()); err == nil ||
+		!strings.Contains(err.Error(), "on_mrege") {
+		t.Fatalf("unknown lessons key error = %v", err)
+	}
+}
+
 func TestLoadLessonResolvesAndCarriesDigest(t *testing.T) {
 	content := lessonYAML(lessonID, "ws", "writer", "development", defaultLessonText)
 	root := writeTree(t, lessonFiles(map[string]string{

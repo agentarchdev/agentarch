@@ -101,6 +101,9 @@ func TestComputeBuildsScoreboardFromStoredFacts(t *testing.T) {
 	if report.Lessons.CitedRuns != 2 || report.Lessons.Citations != 3 || report.Lessons.Unique != 2 {
 		t.Fatalf("lessons = %+v", report.Lessons)
 	}
+	if report.Lessons.ByLesson["L-1"] != 1 || report.Lessons.ByLesson["L-2"] != 2 {
+		t.Fatalf("lesson by_lesson = %+v, want L-1:1 L-2:2", report.Lessons.ByLesson)
+	}
 }
 
 func TestComputeEmptySnapshotOmitsMediansAndReportsZeroRates(t *testing.T) {

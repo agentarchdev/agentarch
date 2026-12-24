@@ -51,6 +51,7 @@ func TestCheckID(t *testing.T) {
 func TestCheckTrigger(t *testing.T) {
 	for _, trigger := range []string{
 		TriggerPRChangesRequested, TriggerPRClosedUnmerged, TriggerApprovalRejected, TriggerBoardRework,
+		TriggerVerifyFailed, TriggerPRMerged,
 	} {
 		if err := CheckTrigger(trigger); err != nil {
 			t.Fatalf("CheckTrigger(%q) = %v, want valid", trigger, err)

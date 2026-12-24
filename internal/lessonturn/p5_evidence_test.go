@@ -47,6 +47,29 @@ func TestAssembleEvidenceContextCarriesPinnedLessonLinks(t *testing.T) {
 	}
 }
 
+func TestAssembleEvidenceCarriesSharedLessonsFromPinnedSnapshot(t *testing.T) {
+	f := newEvidenceFixture(t)
+	snap := testSnapshot(testConfigVer)
+	shared := activeLessonForTest("L-SHARED00001", "Shared company lesson.", testNow.Add(48*time.Hour))
+	shared.Workspace = lesson.SharedWorkspace
+	snap.Lessons = []lesson.Lesson{shared}
+	f.fac.snapshots[testWorkspace+"@"+testConfigVer] = snap
+
+	result, err := f.acts.AssembleEvidence(context.Background(), EvidenceRequest{
+		RejectionID: f.record.ID,
+		Record:      f.record,
+	})
+	if err != nil {
+		t.Fatalf("AssembleEvidence() error: %v", err)
+	}
+	if len(result.Bundle.ExistingLessons) != 1 || result.Bundle.ExistingLessons[0].ID != shared.ID {
+		t.Fatalf("existing lessons = %+v, want shared lesson %s", result.Bundle.ExistingLessons, shared.ID)
+	}
+	if len(result.Context.Lessons) != 1 || result.Context.Lessons[0].ID != shared.ID {
+		t.Fatalf("lesson links = %+v, want shared lesson %s", result.Context.Lessons, shared.ID)
+	}
+}
+
 func TestAssembleEvidenceDigestChangesWhenSquadStagesChange(t *testing.T) {
 	build := func(t *testing.T, stages []factory.SquadStage) string {
 		t.Helper()

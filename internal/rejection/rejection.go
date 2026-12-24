@@ -78,11 +78,13 @@ var ErrNotFound = errors.New("rejection: record not found")
 const (
 	SourcePullRequestReview = "pull_request_review"
 	SourcePullRequest       = "pull_request"
+	SourcePullRequestMerged = "pull_request_merged"
 	SourceBoardReview       = "board_review"
 	SourceVerify            = "verify"
 
 	TriggerPRChangesRequested = "pr_changes_requested"
 	TriggerPRClosedUnmerged   = "pr_closed_unmerged"
+	TriggerPRMerged           = "pr_merged"
 	TriggerApprovalRejected   = "approval_rejected"
 	TriggerBoardRework        = "board_rework"
 	TriggerVerifyFailed       = "verify_failed"
@@ -92,6 +94,7 @@ const (
 const (
 	DispositionReviewChangesRequested = "review_changes_requested"
 	DispositionPRClosedUnmerged       = "pr_closed_unmerged"
+	DispositionPRMerged               = "pr_merged"
 	DispositionReviewDismissed        = "review_dismissed"
 	DispositionBoardReview            = "board_review"
 	DispositionVerifyFailed           = "verify_failed"
@@ -105,6 +108,7 @@ const (
 	SignalActionSubmitted = "submitted"
 	SignalActionDismissed = "dismissed"
 	SignalActionClosed    = "closed"
+	SignalActionMerged    = "merged"
 	SignalActionStale     = "stale"
 )
 
@@ -204,6 +208,8 @@ func ActionForDisposition(disposition string) string {
 		return SignalActionDismissed
 	case DispositionPRClosedUnmerged:
 		return SignalActionClosed
+	case DispositionPRMerged:
+		return SignalActionMerged
 	case DispositionStale:
 		return SignalActionStale
 	default:
@@ -753,7 +759,7 @@ func validateCandidate(candidate any) error {
 
 func validSource(source string) bool {
 	switch source {
-	case SourcePullRequestReview, SourcePullRequest, SourceBoardReview, SourceVerify:
+	case SourcePullRequestReview, SourcePullRequest, SourcePullRequestMerged, SourceBoardReview, SourceVerify:
 		return true
 	}
 	return false
@@ -761,7 +767,7 @@ func validSource(source string) bool {
 
 func validTrigger(trigger string) bool {
 	switch trigger {
-	case TriggerPRChangesRequested, TriggerPRClosedUnmerged,
+	case TriggerPRChangesRequested, TriggerPRClosedUnmerged, TriggerPRMerged,
 		TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed:
 		return true
 	}
@@ -771,7 +777,7 @@ func validTrigger(trigger string) bool {
 func validDisposition(disposition string) bool {
 	switch disposition {
 	case DispositionReviewChangesRequested, DispositionPRClosedUnmerged,
-		DispositionReviewDismissed, DispositionBoardReview,
+		DispositionPRMerged, DispositionReviewDismissed, DispositionBoardReview,
 		DispositionVerifyFailed, DispositionStale:
 		return true
 	}
@@ -969,7 +975,7 @@ func (k K8s) GetSignal(ctx context.Context, identifier string) (Signal, error) {
 func hasActionScope(identifier string) bool {
 	for _, action := range []string{
 		SignalActionSubmitted, SignalActionDismissed,
-		SignalActionClosed, SignalActionStale,
+		SignalActionClosed, SignalActionMerged, SignalActionStale,
 	} {
 		if strings.HasSuffix(identifier, ":"+action) {
 			return true

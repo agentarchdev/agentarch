@@ -891,6 +891,8 @@ func TestResolveBoardReviewAndVerifyReasonsFromSignal(t *testing.T) {
 			disposition: rejection.DispositionBoardReview, trigger: rejection.TriggerBoardRework, reviewer: "alice"},
 		{name: "verify failure", source: rejection.SourceVerify,
 			disposition: rejection.DispositionVerifyFailed, trigger: rejection.TriggerVerifyFailed, reviewer: "verifier"},
+		{name: "merged success", source: rejection.SourcePullRequestMerged,
+			disposition: rejection.DispositionPRMerged, trigger: rejection.TriggerPRMerged, reviewer: "alice"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

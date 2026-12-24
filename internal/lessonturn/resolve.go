@@ -289,7 +289,8 @@ func (a *Activities) ResolveRejection(ctx context.Context, req ResolveRequest) (
 	}
 	record.Role = role
 
-	if signal.Source == rejection.SourceBoardReview || signal.Source == rejection.SourceVerify {
+	if signal.Source == rejection.SourceBoardReview || signal.Source == rejection.SourceVerify ||
+		signal.Source == rejection.SourcePullRequestMerged {
 		return a.finishResolve(result, resolveStoredReason(signal, record)), nil
 	}
 	if a.PRRead == nil {
@@ -391,6 +392,8 @@ func consistentSourceDisposition(signal rejection.Signal) bool {
 		return signal.Disposition == rejection.DispositionReviewChangesRequested
 	case rejection.SourcePullRequest:
 		return signal.Disposition == rejection.DispositionPRClosedUnmerged
+	case rejection.SourcePullRequestMerged:
+		return signal.Disposition == rejection.DispositionPRMerged
 	case rejection.SourceBoardReview:
 		return signal.Disposition == rejection.DispositionBoardReview
 	case rejection.SourceVerify:
@@ -404,6 +407,8 @@ func baseRecord(signal rejection.Signal, meta runmeta.Record, now time.Time) rej
 	switch signal.Source {
 	case rejection.SourcePullRequest:
 		trigger = rejection.TriggerPRClosedUnmerged
+	case rejection.SourcePullRequestMerged:
+		trigger = rejection.TriggerPRMerged
 	case rejection.SourceBoardReview:
 		trigger = rejection.TriggerBoardRework
 	case rejection.SourceVerify:

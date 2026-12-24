@@ -20,7 +20,44 @@ import (
 // field; the file cap uses the specification's publish message so pruning is
 // the instructed fix.
 func loadLessons(dir, workspace string, squad *Squad, now time.Time) ([]lesson.Lesson, []error) {
-	lessonsDir := filepath.Join(dir, "lessons")
+	roles := make(map[string]bool)
+	stages := make(map[string]bool)
+	if squad != nil {
+		for _, member := range squad.Members {
+			roles[member.Role] = true
+		}
+		for _, stage := range squad.Stages {
+			stages[stage.Column] = true
+		}
+	}
+	return loadLessonDir(filepath.Join(dir, "lessons"), workspace, roles, stages, now)
+}
+
+// loadSharedLessons reads the company-wide lessons/ directory at the
+// configuration repository root. Shared lessons require workspace: "*" and are
+// validated against every configured workspace's roles and stages.
+func loadSharedLessons(source string, workspaces []Workspace, now time.Time) ([]lesson.Lesson, []error) {
+	roles := make(map[string]bool)
+	stages := make(map[string]bool)
+	for _, workspace := range workspaces {
+		if workspace.Squad == nil {
+			continue
+		}
+		for _, member := range workspace.Squad.Members {
+			roles[member.Role] = true
+		}
+		for _, stage := range workspace.Squad.Stages {
+			stages[stage.Column] = true
+		}
+	}
+	return loadLessonDir(filepath.Join(source, "lessons"), lesson.SharedWorkspace, roles, stages, now)
+}
+
+func loadLessonDir(lessonsDir, expectedWorkspace string, roles, stages map[string]bool, now time.Time) ([]lesson.Lesson, []error) {
+	scope := "workspace"
+	if expectedWorkspace == lesson.SharedWorkspace {
+		scope = "shared"
+	}
 	entries, err := os.ReadDir(lessonsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -52,17 +89,6 @@ func loadLessons(dir, workspace string, squad *Squad, now time.Time) ([]lesson.L
 		return nil, errs
 	}
 
-	roles := make(map[string]bool)
-	stages := make(map[string]bool)
-	if squad != nil {
-		for _, member := range squad.Members {
-			roles[member.Role] = true
-		}
-		for _, stage := range squad.Stages {
-			stages[stage.Column] = true
-		}
-	}
-
 	type loadedLesson struct {
 		path   string
 		lesson lesson.Lesson
@@ -91,7 +117,7 @@ func loadLessons(dir, workspace string, squad *Squad, now time.Time) ([]lesson.L
 		}
 		fileID := strings.TrimSuffix(filepath.Base(path), ".yaml")
 		errs = append(errs, validateLessonTimestampSyntax(path, raw)...)
-		errs = append(errs, validateLessonFile(path, fileID, workspace, roles, stages, &decoded, now)...)
+		errs = append(errs, validateLessonFile(path, fileID, expectedWorkspace, roles, stages, &decoded, now)...)
 		if decoded.ID != "" {
 			if first, ok := origin[decoded.ID]; ok {
 				errs = append(errs, fieldError(path, "id",
@@ -105,7 +131,7 @@ func loadLessons(dir, workspace string, squad *Squad, now time.Time) ([]lesson.L
 	}
 	if total > lesson.MaxWorkspaceBytes {
 		errs = append(errs, fieldError(lessonsDir, "",
-			"workspace lessons total %d bytes, at most %d bytes", total, lesson.MaxWorkspaceBytes))
+			"%s lessons total %d bytes, at most %d bytes", scope, total, lesson.MaxWorkspaceBytes))
 		return nil, errs
 	}
 
@@ -116,8 +142,8 @@ func loadLessons(dir, workspace string, squad *Squad, now time.Time) ([]lesson.L
 		}
 		if _, ok := origin[item.lesson.Supersedes]; !ok {
 			errs = append(errs, fieldError(item.path, "supersedes",
-				"unknown lesson %q; supersedes must name a lesson in this workspace",
-				item.lesson.Supersedes))
+				"unknown lesson %q; supersedes must name a lesson in the same %s lessons directory",
+				item.lesson.Supersedes, scope))
 			continue
 		}
 		edges[item.lesson.ID] = item.lesson.Supersedes
@@ -142,9 +168,34 @@ func loadLessons(dir, workspace string, squad *Squad, now time.Time) ([]lesson.L
 	return lessons, errs
 }
 
+// mergeSharedLessons combines one workspace's own lessons with the company-wide
+// lessons, refusing an id that appears in both scopes.
+func mergeSharedLessons(workspace string, own, shared []lesson.Lesson) ([]lesson.Lesson, []error) {
+	if len(shared) == 0 {
+		return own, nil
+	}
+	seen := make(map[string]string, len(own))
+	for _, item := range own {
+		seen[item.ID] = "workspace"
+	}
+	var errs []error
+	for _, item := range shared {
+		if origin, ok := seen[item.ID]; ok {
+			errs = append(errs, fieldError("lessons/"+item.ID+".yaml", "id",
+				"lesson id %q collides with a %s lesson in workspace %q", item.ID, origin, workspace))
+		}
+	}
+	if len(errs) > 0 {
+		return nil, errs
+	}
+	combined := append(append([]lesson.Lesson(nil), own...), shared...)
+	sort.Slice(combined, func(i, j int) bool { return combined[i].ID < combined[j].ID })
+	return combined, nil
+}
+
 // validateLessonFile applies every schema rule to one decoded lesson. now is
 // the loader's clock for future-timestamp checks.
-func validateLessonFile(path, fileID, workspace string, roles, stages map[string]bool, item *lesson.Lesson, now time.Time) []error {
+func validateLessonFile(path, fileID, expectedWorkspace string, roles, stages map[string]bool, item *lesson.Lesson, now time.Time) []error {
 	var errs []error
 	for _, field := range []struct {
 		name       string
@@ -177,9 +228,14 @@ func validateLessonFile(path, fileID, workspace string, roles, stages map[string
 	switch {
 	case item.Workspace == "":
 		errs = append(errs, fieldError(path, "workspace", "is required"))
-	case item.Workspace != workspace:
-		errs = append(errs, fieldError(path, "workspace",
-			"workspace %q must match the workspace folder %q", item.Workspace, workspace))
+	case item.Workspace != expectedWorkspace:
+		if expectedWorkspace == lesson.SharedWorkspace {
+			errs = append(errs, fieldError(path, "workspace",
+				"shared lesson workspace must be %q, got %q", lesson.SharedWorkspace, item.Workspace))
+		} else {
+			errs = append(errs, fieldError(path, "workspace",
+				"workspace %q must match the workspace folder %q", item.Workspace, expectedWorkspace))
+		}
 	}
 	if err := lesson.CheckRole(item.Role, roles); err != nil {
 		errs = append(errs, fieldError(path, "role", "%s", err))

@@ -130,9 +130,10 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		// runtimes/ holds config-repository runtime recipes and pins, not a
-		// workspace folder.
-		if entry.Name() == "runtimes" {
+		// runtimes/ holds config-repository runtime recipes and pins, and
+		// lessons/ holds company-wide lessons copied into every workspace;
+		// neither is a workspace folder.
+		if entry.Name() == "runtimes" || entry.Name() == "lessons" {
 			continue
 		}
 		if filtered && !allowed[entry.Name()] {
@@ -147,6 +148,19 @@ func Load(source string, opts LoadOptions) (Tree, error) {
 	if !filtered && len(workspaces) == 0 && len(errs) == 0 {
 		errs = append(errs, fieldError(source, "",
 			"contains no workspace folders; a workspace folder holds factory.yaml and agents/"))
+	}
+	if len(workspaces) > 0 {
+		sharedLessons, sharedErrs := loadSharedLessons(source, workspaces, opts.now())
+		errs = append(errs, sharedErrs...)
+		if len(sharedLessons) > 0 {
+			for i := range workspaces {
+				combined, mergeErrs := mergeSharedLessons(workspaces[i].Name, workspaces[i].Lessons, sharedLessons)
+				errs = append(errs, mergeErrs...)
+				if len(mergeErrs) == 0 {
+					workspaces[i].Lessons = combined
+				}
+			}
+		}
 	}
 	if err := joinErrors(errs); err != nil {
 		return Tree{}, err

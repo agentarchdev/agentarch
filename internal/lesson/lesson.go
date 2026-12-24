@@ -51,10 +51,14 @@ const (
 	TriggerApprovalRejected   = "approval_rejected"
 	TriggerBoardRework        = "board_rework"
 	TriggerVerifyFailed       = "verify_failed"
+	TriggerPRMerged           = "pr_merged"
 )
 
 // Built-in names in the schema.
 const (
+	// SharedWorkspace marks a company-wide lesson loaded from the configuration
+	// repository's root lessons/ directory and copied into every workspace.
+	SharedWorkspace = "*"
 	// RoleLeader is the leader role, valid even when no squad member declares it.
 	RoleLeader = "leader"
 	// AuthorLessonTurn is the author a lesson turn writes.
@@ -186,12 +190,12 @@ func CheckTrigger(trigger string) error {
 	switch trigger {
 	case "":
 		return errors.New("is required")
-	case TriggerPRChangesRequested, TriggerPRClosedUnmerged, TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed:
+	case TriggerPRChangesRequested, TriggerPRClosedUnmerged, TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed, TriggerPRMerged:
 		return nil
 	default:
-		return fmt.Errorf("unknown trigger %q: one of %s, %s, %s, %s or %s",
+		return fmt.Errorf("unknown trigger %q: one of %s, %s, %s, %s, %s or %s",
 			trigger, TriggerPRChangesRequested, TriggerPRClosedUnmerged,
-			TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed)
+			TriggerApprovalRejected, TriggerBoardRework, TriggerVerifyFailed, TriggerPRMerged)
 	}
 }
 

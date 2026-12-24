@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/agentarchdev/agentarch/internal/lesson"
 )
 
 const (
@@ -360,10 +362,13 @@ func (c *Client) GetDefaultBranchHead(ctx context.Context, repository string) (s
 func (c *Client) ListLessonFiles(
 	ctx context.Context, repository, ref, workspace string,
 ) ([]RemoteFile, error) {
-	if err := ValidateWorkspace(workspace); err != nil {
-		return nil, err
+	if workspace != lesson.SharedWorkspace {
+		if err := ValidateWorkspace(workspace); err != nil {
+			return nil, err
+		}
 	}
-	endpoint := "/contents/" + escapePath(workspace+"/lessons") + refQuery(ref)
+	dir := lessonDir(workspace)
+	endpoint := "/contents/" + escapePath(dir) + refQuery(ref)
 	raw, _, err := c.do(ctx, http.MethodGet, repository, endpoint, nil)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -388,7 +393,7 @@ func (c *Client) ListLessonFiles(
 		}
 		filePath := strings.TrimSpace(entry.Path)
 		if filePath == "" {
-			filePath = workspace + "/lessons/" + entry.Name
+			filePath = dir + "/" + entry.Name
 		}
 		files = append(files, RemoteFile{
 			Name: entry.Name, Path: filePath, SHA: entry.SHA, Size: entry.Size,

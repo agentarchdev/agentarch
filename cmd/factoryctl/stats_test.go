@@ -44,7 +44,7 @@ func TestStatsCommandRequestsReportAndPrintsSummary(t *testing.T) {
 			},
 			PullRequests: factoryreport.PullRequestSummary{Opened: 2, Merged: 1, MedianOpenToMergeSeconds: &median},
 			HumanGates:   factoryreport.HumanGateSummary{Approvals: 1, Refusals: 1, MedianWaitSeconds: &wait},
-			Lessons:      factoryreport.LessonSummary{CitedRuns: 1, Citations: 2, Unique: 1},
+			Lessons:      factoryreport.LessonSummary{CitedRuns: 1, Citations: 2, Unique: 1, ByLesson: map[string]int{"L-2": 2, "L-1": 1}},
 		})
 	}))
 	defer server.Close()
@@ -77,6 +77,7 @@ func TestStatsCommandRequestsReportAndPrintsSummary(t *testing.T) {
 		"pull_requests: opened=2 merged=1 median_open_to_merge=1m30s",
 		"human_gates: approvals=1 refusals=1 median_wait=1m0s",
 		"lessons: cited_runs=1 citations=2 unique=1",
+		"lessons_by_id: L-1=1 L-2=2",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)

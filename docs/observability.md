@@ -227,7 +227,7 @@ dashboard sidecar loads them; there is nothing to import by hand.
 | `agentarch-handoff` | Board handoff | moved, unchanged, unconfirmed, and not-configured handoffs, plus the unconfirmed share |
 | `agentarch-capacity` | Pod resources and capacity | requests and limits against allocatable, working set by namespace, top pods, PVC usage |
 | `agentarch-generations` | Generations | a run's prompt, completion, model, and tokens from its Tempo spans |
-| `agentarch-factory` | Factory outcomes | first-try verify pass rate, rework rate, PR open-to-merge median, human gate wait, rounds, pull requests, and lesson citations from the rolling factory report gauges |
+| `agentarch-factory` | Factory outcomes | first-try verify pass rate, rework rate, PR open-to-merge median, human gate wait, rounds, pull requests, and lesson citation totals from the rolling factory report gauges; per-lesson citation counts (`lessons.by_lesson`) are in the report API and `factoryctl stats`, kept off Prometheus labels to avoid unbounded series |
 
 The capacity dashboard is the reason the stack exists for sizing: memory limits
 sit above allocatable on the local profile (about 130% measured), which is the

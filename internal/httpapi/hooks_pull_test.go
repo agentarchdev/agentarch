@@ -603,6 +603,31 @@ func TestPullHookChangesRequestedRecordsSignalAndStartsLesson(t *testing.T) {
 	}
 }
 
+func TestPullHookMergedWithLessonsOnMergeRecordsOutcomeSignal(t *testing.T) {
+	h, rejections, starter := pullHarness(t, nil)
+	h.factory.mu.Lock()
+	h.factory.snapshot.Settings.Lessons = &factory.LessonSettings{OnMerge: true}
+	h.factory.mu.Unlock()
+	body := minimalClosed(map[string]string{"MERGED": "true", "MERGED_AT": `"2026-12-13T15:10:00Z"`})
+	response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequest, "delivery-merged-lesson", body)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", response.Code, response.Body.String())
+	}
+	signals := rejections.recordedSignals()
+	wantID := rejection.ID(rejection.SourcePullRequestMerged, pullPRKey)
+	if len(signals) != 1 || signals[0].RejectionID != wantID ||
+		signals[0].Source != rejection.SourcePullRequestMerged ||
+		signals[0].Disposition != rejection.DispositionPRMerged ||
+		signals[0].ProviderEventKey != pullPRKey || signals[0].Workspace != "ws-1" ||
+		signals[0].RunID != pullRunID || signals[0].PullRequest != pullPRNumber ||
+		signals[0].Reason == "" || signals[0].Reviewer != "alice" {
+		t.Fatalf("signals = %+v, want merged outcome signal %s", signals, wantID)
+	}
+	if got := starter.lesson(); len(got) != 1 || got[0] != "lesson-"+wantID {
+		t.Fatalf("lesson starts = %v, want [lesson-%s]", got, wantID)
+	}
+}
+
 func TestPullHookClosedUnmergedRecordsSignalAndStartsLesson(t *testing.T) {
 	h, rejections, starter := pullHarness(t, nil)
 	response := pullDo(t, h.handler, pullSecret, webhook.EventPullRequest, "delivery-close",

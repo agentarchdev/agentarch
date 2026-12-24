@@ -677,6 +677,31 @@ func listActionCount(actions []k8stesting.Action) int {
 	return lists
 }
 
+func TestMergedOutcomeSignalUsesItsOwnSourceActionAndDisposition(t *testing.T) {
+	signal := testSignal()
+	signal.Source = SourcePullRequestMerged
+	signal.ProviderEventKey = "agentarchdev/agentarch#pr-123"
+	signal.RejectionID = ID(signal.Source, signal.ProviderEventKey)
+	signal.Disposition = DispositionPRMerged
+	signal.Reason = "Capture one reusable lesson from the merged change."
+	if err := signal.Validate(); err != nil {
+		t.Fatalf("merged outcome signal Validate() = %v", err)
+	}
+	if signal.Action() != SignalActionMerged ||
+		ActionForDisposition(DispositionPRMerged) != SignalActionMerged {
+		t.Fatalf("merged action = %q, want %q", signal.Action(), SignalActionMerged)
+	}
+	recorder := K8s{Client: fake.NewSimpleClientset(), Namespace: testNamespace}
+	ctx := context.Background()
+	if _, err := recorder.RecordSignal(ctx, signal); err != nil {
+		t.Fatalf("RecordSignal(merged) = %v", err)
+	}
+	got, err := recorder.GetSignalForAction(ctx, signal.EventKey(), SignalActionMerged)
+	if err != nil || got.RejectionID != signal.RejectionID || got.Disposition != DispositionPRMerged {
+		t.Fatalf("GetSignalForAction(merged) = %+v, %v", got, err)
+	}
+}
+
 func TestStaleAndSubmittedSignalsUseSeparateActionKeys(t *testing.T) {
 	submitted := testSignal()
 	stale := submitted

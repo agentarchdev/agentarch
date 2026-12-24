@@ -196,11 +196,14 @@ type HumanGateSummary struct {
 	MedianWaitSeconds *float64 `json:"median_wait_seconds,omitempty"`
 }
 
-// LessonSummary reports lesson citations carried by runs in the window.
+// LessonSummary reports lesson citations carried by runs in the window,
+// including a per-lesson citation count so a reviewer can see which lessons
+// are actually being used.
 type LessonSummary struct {
-	CitedRuns int `json:"cited_runs"`
-	Citations int `json:"citations"`
-	Unique    int `json:"unique"`
+	CitedRuns int            `json:"cited_runs"`
+	Citations int            `json:"citations"`
+	Unique    int            `json:"unique"`
+	ByLesson  map[string]int `json:"by_lesson,omitempty"`
 }
 
 // Compute builds the report from an already-filtered snapshot.
@@ -219,6 +222,7 @@ func Compute(q Query, snapshot Snapshot) Report {
 	}
 
 	lessons := map[string]bool{}
+	lessonCounts := map[string]int{}
 	for _, run := range snapshot.Runs {
 		report.Runs.Total++
 		kind := strings.TrimSpace(run.Kind)
@@ -240,6 +244,7 @@ func Compute(q Query, snapshot Snapshot) Report {
 			for _, id := range run.LessonIDs {
 				if id = strings.TrimSpace(id); id != "" {
 					lessons[id] = true
+					lessonCounts[id]++
 				}
 			}
 		}
@@ -278,6 +283,9 @@ func Compute(q Query, snapshot Snapshot) Report {
 	report.Verification.FirstTryPassRate = ratio(
 		report.Verification.FirstTryPassed, report.Verification.FirstTryTotal)
 	report.Lessons.Unique = len(lessons)
+	if len(lessonCounts) > 0 {
+		report.Lessons.ByLesson = lessonCounts
+	}
 
 	// Card attempts and rework events.
 	cardAttempts := map[string]int{}

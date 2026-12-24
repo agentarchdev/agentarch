@@ -31,6 +31,16 @@ func ValidateWorkspace(workspace string) error {
 	return nil
 }
 
+// lessonDir is the repository folder holding one scope's lesson files. The
+// shared scope lives at the configuration root so the loader copies it into
+// every workspace; workspace scopes live under their workspace folder.
+func lessonDir(workspace string) string {
+	if workspace == lesson.SharedWorkspace {
+		return "lessons"
+	}
+	return workspace + "/lessons"
+}
+
 // ValidateRepoPath requires a clean repository-relative file path: no leading
 // slash, no backslash, no dot segments and no control characters.
 func ValidateRepoPath(filePath string) error {

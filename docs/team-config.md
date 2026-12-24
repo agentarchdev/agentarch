@@ -58,13 +58,13 @@ never enter the repository. The platform's own release is not a team artifact.
 | Execution compute slot | Yes; `runtime.yaml` `compute.mode`, strict and `ephemeral` only in this slice |
 | Squad and stage routing | Yes; `squad.yaml` maps board columns to leader, agent, verify, human or none stages, optional success/failure destinations, and child-card limits |
 | Workspace members | Yes; `members.yaml` maps GitHub logins to stable member ids for attribution |
-| Lessons | Yes; `lessons/*.yaml` selected by role/stage, expiry and supersession and omitted when conflicting |
+| Lessons | Yes; workspace `lessons/*.yaml` plus company-wide root `lessons/*.yaml`, selected by role/stage, expiry and supersession and omitted when conflicting |
 | Skill content | Yes; `skills/<name>/` published as an immutable ConfigMap and mounted at `/skills` |
 | MCP servers | Yes; `mcp.yaml`, rendered into `mcp.json` in the run Secret and mounted at `/run/secrets` |
 | Workflows | No; the run and card workflows are platform code |
 
 All the optional shapes ship: `board:`, `policy:`, `runtime.yaml`, `mcp.yaml`,
-`skills/`, `squad.yaml`, `members.yaml`, `lessons/`, and `runtimes/`. A tree
+`skills/`, `squad.yaml`, `members.yaml`, `lessons/` (workspace and shared), and `runtimes/`. A tree
 that uses none keeps the behaviour it had before they existed, and existing
 catalogue bundles keep working unchanged. Per-team policy is enforced:
 create computes the effective timeout and budget, refuses an over-cap request
@@ -90,6 +90,8 @@ The source tree is:
 ├── runtimes/                     optional config-repository runtimes
 │   ├── <name>.yaml               runtime recipe built from the harness base
 │   └── pins/<name>.yaml          platform-built pin that activates the recipe
+├── lessons/                      optional company-wide lessons (workspace: "*")
+│   └── <lesson>.yaml             copied into every published workspace snapshot
 └── <workspace>/                  workspace slug; the folder name is the workspace id
     ├── factory.yaml              team defaults, optional board: and policy:
     ├── runtime.yaml              optional: digest-pinned images and compute mode
@@ -387,9 +389,9 @@ Rules the loader enforces for an agent:
 ### Workspace settings (`factory.yaml`)
 
 `factory.yaml` sets the defaults an agent inherits when it names nothing, and
-carries the optional `board:`, `policy:` and `checks:` blocks. Every block is
-optional; a file that omits them keeps the behaviour the platform had before
-they existed.
+carries the optional `board:`, `policy:`, `checks:` and `lessons:` blocks. Every
+block is optional; a file that omits them keeps the behaviour the platform had
+before they existed.
 
 ```yaml
 # factory/<workspace>/factory.yaml
@@ -427,6 +429,9 @@ checks:
   required_checks:
     - test
     - lint
+
+lessons:
+  on_merge: true                 # default false; opt in to outcome lessons
 ```
 
 Rules the loader enforces:
@@ -460,6 +465,11 @@ Rules the loader enforces:
   platform fallback. A supplied value above the workspace max is refused with
   `422`, never clamped, and the effective value is checked against the platform
   ceilings too.
+- `lessons.on_merge: true` opts the workspace into outcome lessons: a merged
+  linked pull request records a `pull_request_merged` / `pr_merged` signal and
+  runs the same one-call lesson turn used for rejections. Omitting it keeps
+  merged pull requests on the existing card-only path. An unknown key under
+  `lessons` fails validation naming the key.
 
 ### Gate and verification commands (`checks`)
 
@@ -522,6 +532,28 @@ checks:
   meaning for both roles. The verify runner reads workspace overrides through
   the injected environment, so changing `checks.verify` does not require a new
   verify image.
+
+### Lessons (`lessons/`)
+
+A workspace may carry reviewed lessons under `<workspace>/lessons/<id>.yaml`
+with `workspace` equal to the workspace folder, and the configuration root may
+carry company-wide lessons under `lessons/<id>.yaml` with `workspace: "*"`.
+The loader copies shared lessons into every published workspace snapshot, so
+leader and coding selection see both scopes without extra configuration. Shared
+lessons are validated against the roles and stages declared by the loaded
+workspaces, and each directory enforces the same schema, lint, 64-file and
+128 KiB limits as a workspace. A shared lesson id that collides with a
+workspace lesson id is rejected, and `supersedes` must name a lesson in the same
+directory. Expired, superseded, wrong-role, wrong-stage and policy-conflicting
+lessons are omitted at selection time.
+
+The automated lesson publisher writes only `<workspace>/lessons/<id>.yaml`.
+It reads the root `lessons/` directory to avoid duplicating or superseding a
+shared lesson and rejects a workspace candidate that matches a shared lesson's
+text, shares its role and trigger, or names a shared lesson in `supersedes`.
+Shared lessons are curated by a reviewed change to `lessons/`; the model turn
+cannot edit them. `lessons.on_merge` controls whether a merged linked pull
+request may propose an outcome lesson as the usual draft PR.
 
 The board mapping is pinned into the workflow input at create, so a merge
 during a run cannot move its card to a different column. The platform reads the
@@ -1335,6 +1367,7 @@ the version it started with.
 | Coding agent has no gate from `checks.coding.gate` or its bundle's `gate_commands` | Validation and publish fail naming `checks.coding.gate`; the wrapper also refuses to run without its injected gate list. |
 | `on_success`/`on_failure` names a missing, self, non-work failure, or cyclic edge | Validation fails naming the stage field and the column or cycle; the tree publishes nothing. |
 | `members.yaml` repeats an id or login | Validation fails naming the file and field; no snapshot is published. |
+| Shared lesson uses a workspace other than `"*"`, an undeclared role/stage, or an id already used by a workspace lesson | Validation fails naming the shared lesson file and field; no snapshot is published. |
 | Pull-request follow-up names a branch outside `agentarch/run-*`, mismatched feedback, or a non-coding agent | The follow-up is refused with `422` (invalid); the card records a skip/stop and posts one marked comment, and no run is queued. |
 | A transient start refusal happens during a PR feedback update | The card records a skip and posts one marked comment; nothing queues or retries automatically, but the skip does not consume the head, so a later delivery for the same head can retry. |
 | Definition changes while a run is in flight | The run keeps its recorded `config_version`; the next create uses the new one. |
@@ -1346,6 +1379,7 @@ the version it started with.
 | Path | Owner |
 | --- | --- |
 | `factory/<workspace>/**` (including `runtime.yaml`, `mcp.yaml`, `skills/`, `squad.yaml`, `members.yaml`, `lessons/`) | the workspace's team |
+| `lessons/**` (company-wide shared lessons) | workspace owners and platform review |
 | `runtimes/<name>.yaml` (recipe) | the requesting team, with platform review and build |
 | `runtimes/pins/<name>.yaml` (pin) | platform review; opened by the runtime builder when `provider=github`, or by reviewed company CI/external build when `provider=none` |
 | `runtimes/harness-base.yaml` and `runtimes/harness-base/` (platform repository) | platform |

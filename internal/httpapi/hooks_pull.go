@@ -220,6 +220,13 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 			writeProblem(w, r, http.StatusInternalServerError, "could not deliver the merged pull request to the card")
 			return
 		}
+		if snapshot.Settings.LessonsOnMerge() {
+			if err := h.recordMergedLessonSignal(r.Context(), result, class, meta, runID, snapshot); err != nil {
+				h.hookError(r, "record merged lesson signal failed", err)
+				writeProblem(w, r, http.StatusInternalServerError, "could not start the merged lesson workflow")
+				return
+			}
+		}
 		writeAccepted(w)
 		return
 	}
@@ -472,6 +479,9 @@ func buildPullSignal(result webhook.PullResult, class webhook.PullClassification
 			providerKey = repository + "#review-" + strconv.FormatInt(result.Review.ID, 10)
 		}
 	}
+	if class.Kind == webhook.PullMerged {
+		source = rejection.SourcePullRequestMerged
+	}
 	disposition := class.Disposition
 	if disposition == "" {
 		switch class.Kind {
@@ -481,13 +491,18 @@ func buildPullSignal(result webhook.PullResult, class webhook.PullClassification
 			disposition = rejection.DispositionReviewDismissed
 		case webhook.PullClosedUnmerged:
 			disposition = rejection.DispositionPRClosedUnmerged
+		case webhook.PullMerged:
+			disposition = rejection.DispositionPRMerged
 		}
 	}
 	reviewer := strings.TrimSpace(result.Reviewer.Login)
 	if reviewer == "" {
 		reviewer = strings.TrimSpace(result.Sender.Login)
 	}
-	return rejection.Signal{
+	if reviewer == "" && class.Kind == webhook.PullMerged {
+		reviewer = "merge-event"
+	}
+	signal := rejection.Signal{
 		RejectionID:      rejection.ID(source, providerKey),
 		Source:           source,
 		ProviderEventKey: providerKey,
@@ -502,6 +517,50 @@ func buildPullSignal(result webhook.PullResult, class webhook.PullClassification
 		ReceivedAt:       result.ReceivedAt,
 		Disposition:      disposition,
 	}
+	if class.Kind == webhook.PullMerged {
+		signal.Reason = mergedLessonReason
+	}
+	return signal
+}
+
+const mergedLessonReason = "Pull request was merged after review. " +
+	"Capture one reusable lesson from what worked in the implementation, review, and checks."
+
+// recordMergedLessonSignal records the optional successful-outcome signal and
+// starts the same lesson workflow used for rejections. It runs only for a
+// workspace that opted in with lessons.on_merge: true.
+func (h *handlers) recordMergedLessonSignal(
+	ctx context.Context, result webhook.PullResult, class webhook.PullClassification,
+	meta runmeta.Record, runID string, snapshot factory.Snapshot,
+) error {
+	deps := h.deps
+	if deps.Rejections == nil {
+		return errors.New("rejection signal recorder is nil")
+	}
+	signal := buildPullSignal(result, class, meta, runID)
+	if _, err := deps.Rejections.RecordSignal(ctx, signal); err != nil {
+		return fmt.Errorf("record merged lesson signal: %w", err)
+	}
+	if err := h.recordRejectionDecision(ctx, result, class, signal, meta, snapshot.Members); err != nil {
+		return fmt.Errorf("record merged lesson decision: %w", err)
+	}
+	if resolveRole(meta, snapshot) == "" {
+		if writer, ok := deps.Rejections.(rejectionRecordWriter); ok {
+			cardURL := h.resolveUnresolvedCardURL(ctx, meta, signal.RejectionID)
+			record := buildRoleUnresolvedRecord(result, class, meta, signal, cardURL)
+			if _, err := writer.RecordRejection(ctx, record); err != nil {
+				return fmt.Errorf("record merged role-unresolved lesson record: %w", err)
+			}
+		}
+		return nil
+	}
+	if deps.LessonStarter == nil {
+		return errors.New("lesson starter is nil")
+	}
+	if err := deps.LessonStarter.StartLesson(ctx, signal.RejectionID); err != nil {
+		return fmt.Errorf("start merged lesson workflow: %w", err)
+	}
+	return nil
 }
 
 // resolveRole returns the run's role from metadata, falling back to the
@@ -525,6 +584,8 @@ func buildRoleUnresolvedRecord(
 	switch class.Kind {
 	case webhook.PullClosedUnmerged:
 		trigger = rejection.TriggerPRClosedUnmerged
+	case webhook.PullMerged:
+		trigger = rejection.TriggerPRMerged
 	case webhook.PullReviewDismissed:
 		trigger = rejection.TriggerPRChangesRequested
 	}

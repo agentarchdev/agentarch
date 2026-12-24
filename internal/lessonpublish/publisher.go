@@ -200,11 +200,15 @@ func (p *Publisher) Publish(ctx context.Context, in Input) (Result, error) {
 	if err != nil {
 		return p.failure(id, err), nil
 	}
+	shared, _, err := p.loadExisting(ctx, repository, defaultBranch, lesson.SharedWorkspace)
+	if err != nil {
+		return p.failure(id, err), nil
+	}
 	roles, stages, err := p.loadSquad(ctx, repository, defaultBranch, in.Workspace)
 	if err != nil {
 		return p.failure(id, err), nil
 	}
-	plan, rejectionMessage := planLesson(in, id, existing, totalBytes, roles, stages)
+	plan, rejectionMessage := planLesson(in, id, existing, shared, totalBytes, roles, stages)
 	if rejectionMessage != "" {
 		return Result{
 			Status: StatusRejected, LessonID: id, Path: plan.path, Message: rejectionMessage,
@@ -468,7 +472,7 @@ func (p *Publisher) loadExisting(
 	if len(files) > lesson.MaxFiles+1 {
 		return nil, 0, fmt.Errorf("lesson directory has %d files, more than the bounded read allows", len(files))
 	}
-	prefix := workspace + "/lessons/"
+	prefix := lessonDir(workspace) + "/"
 	existing := make([]existingLesson, 0, len(files))
 	seen := make(map[string]bool, len(files))
 	total := 0
@@ -601,10 +605,40 @@ type lessonPlan struct {
 	commitMessage string
 }
 
+func activeExisting(existing []existingLesson, now time.Time) map[string]existingLesson {
+	superseded := make(map[string]bool)
+	for _, item := range existing {
+		if item.lesson.ExpiresAt.IsZero() || !now.Before(item.lesson.ExpiresAt) {
+			continue
+		}
+		if item.lesson.Supersedes != "" && item.lesson.Supersedes != item.lesson.ID {
+			superseded[item.lesson.Supersedes] = true
+		}
+	}
+	active := make(map[string]existingLesson)
+	for _, item := range existing {
+		id := item.lesson.ID
+		if item.lesson.ExpiresAt.IsZero() || !now.Before(item.lesson.ExpiresAt) || superseded[id] {
+			continue
+		}
+		active[id] = item
+	}
+	return active
+}
+
+func sortedActive(active map[string]existingLesson) []existingLesson {
+	list := make([]existingLesson, 0, len(active))
+	for _, item := range active {
+		list = append(list, item)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].lesson.ID < list[j].lesson.ID })
+	return list
+}
+
 func planLesson(
 	in Input,
 	derivedID string,
-	existing []existingLesson,
+	existing, shared []existingLesson,
 	totalBytes int,
 	roles, stages map[string]bool,
 ) (lessonPlan, string) {
@@ -615,32 +649,32 @@ func planLesson(
 		return lessonPlan{}, "lesson candidate is invalid: " + strings.Join(findings, "; ")
 	}
 
-	active := make(map[string]existingLesson)
-	superseded := make(map[string]bool)
-	for _, item := range existing {
-		if item.lesson.ExpiresAt.IsZero() || !now.Before(item.lesson.ExpiresAt) {
-			continue
-		}
-		if item.lesson.Supersedes != "" && item.lesson.Supersedes != item.lesson.ID {
-			superseded[item.lesson.Supersedes] = true
-		}
-	}
-	for _, item := range existing {
-		id := item.lesson.ID
-		if item.lesson.ExpiresAt.IsZero() || !now.Before(item.lesson.ExpiresAt) || superseded[id] {
-			continue
-		}
-		active[id] = item
-	}
-	activeList := make([]existingLesson, 0, len(active))
-	for _, item := range active {
-		activeList = append(activeList, item)
-	}
-	sort.Slice(activeList, func(i, j int) bool {
-		return activeList[i].lesson.ID < activeList[j].lesson.ID
-	})
+	active := activeExisting(existing, now)
+	activeList := sortedActive(active)
+	activeShared := activeExisting(shared, now)
+	sharedList := sortedActive(activeShared)
 
+	for _, item := range shared {
+		if item.lesson.ID == derivedID {
+			return lessonPlan{}, fmt.Sprintf("lesson %s already exists at %s", derivedID, item.file.Path)
+		}
+	}
 	signature := lessonSignature(in.Role, in.Trigger, in.Text)
+	for _, item := range sharedList {
+		if lessonSignature(item.lesson.Role, item.lesson.Trigger, item.lesson.Text) == signature {
+			return lessonPlan{}, fmt.Sprintf(
+				"text matches shared lesson %s; edit shared lessons in a reviewed change to lessons/",
+				item.lesson.ID)
+		}
+	}
+	if in.Supersedes != "" {
+		if target, ok := activeShared[in.Supersedes]; ok {
+			return lessonPlan{}, fmt.Sprintf(
+				"shared lesson %s cannot be superseded by a workspace candidate; edit the shared lesson in a reviewed change",
+				target.lesson.ID)
+		}
+	}
+
 	var signatureMatches []existingLesson
 	for _, item := range activeList {
 		if lessonSignature(item.lesson.Role, item.lesson.Trigger, item.lesson.Text) == signature {
@@ -658,6 +692,22 @@ func planLesson(
 				target.lesson.ID, in.Supersedes)
 		}
 		return planReaffirmation(in, target, source, totalBytes, now)
+	}
+
+	var sharedRoleTrigger []existingLesson
+	for _, item := range sharedList {
+		if item.lesson.Role == in.Role && item.lesson.Trigger == in.Trigger {
+			sharedRoleTrigger = append(sharedRoleTrigger, item)
+		}
+	}
+	if len(sharedRoleTrigger) > 0 {
+		ids := make([]string, 0, len(sharedRoleTrigger))
+		for _, item := range sharedRoleTrigger {
+			ids = append(ids, item.lesson.ID)
+		}
+		return lessonPlan{}, fmt.Sprintf(
+			"role %q and trigger %q already have active shared lesson(s) %s; edit the shared lesson in a reviewed change",
+			in.Role, in.Trigger, strings.Join(ids, ", "))
 	}
 
 	if in.Supersedes != "" {

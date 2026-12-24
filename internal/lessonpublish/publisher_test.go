@@ -325,6 +325,75 @@ func TestPublishAmbiguousScopeRejectsWithoutWrites(t *testing.T) {
 	assertNoForbiddenRequests(t, f.snapshotRequests())
 }
 
+func TestPublishConsultsSharedLessonsReadOnly(t *testing.T) {
+	const sharedID = "L-SHARED000001"
+	shared := testExistingLesson(sharedID, "writer", lesson.TriggerPRChangesRequested,
+		"Add an unknown key case when extending strict YAML decoding for lesson files.",
+		[]string{"development"}, testNow.Add(30*24*time.Hour))
+	shared.Workspace = lesson.SharedWorkspace
+	sharedPath := "lessons/" + sharedID + ".yaml"
+	cases := []struct {
+		name   string
+		text   string
+		super  string
+		stage  string
+		want   string
+		shared string
+	}{
+		{name: "same signature points to shared lesson",
+			text: "Add an unknown key case when extending strict YAML decoding for lesson files", want: "matches shared lesson " + sharedID},
+		{name: "explicit shared supersedes refused",
+			text:  "Use a different carefully worded lesson that does not duplicate the shared one.",
+			super: sharedID, want: "shared lesson " + sharedID + " cannot be superseded"},
+		{name: "shared role and trigger block a new overlapping scope",
+			text:  "Use a different carefully worded lesson that does not duplicate the shared one.",
+			stage: "review", want: "already have active shared lesson(s) " + sharedID},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeGitHub(t)
+			seedSquad(t, f)
+			f.putBaseFile(sharedPath, lessonYAML(t, shared))
+			input := testInput()
+			input.Text = tc.text
+			input.Supersedes = tc.super
+			if tc.stage != "" {
+				input.AppliesTo.Stages = []string{tc.stage}
+			}
+			result, err := f.publisher().Publish(context.Background(), input)
+			if err != nil {
+				t.Fatalf("Publish() error: %v", err)
+			}
+			if result.Status != StatusRejected || !strings.Contains(result.Message, tc.want) {
+				t.Fatalf("result = %+v, want rejected containing %q", result, tc.want)
+			}
+			if writes := f.writes(); len(writes) != 0 {
+				t.Fatalf("shared conflict made writes: %+v", writes)
+			}
+			assertNoForbiddenRequests(t, f.snapshotRequests())
+		})
+	}
+}
+
+func TestPublishIgnoresUnrelatedSharedLesson(t *testing.T) {
+	const sharedID = "L-SHARED000002"
+	shared := testExistingLesson(sharedID, "reviewer", lesson.TriggerBoardRework,
+		"Keep shared reviewer rules on a distinct trigger unaffected by workspace publication.",
+		[]string{"review"}, testNow.Add(30*24*time.Hour))
+	shared.Workspace = lesson.SharedWorkspace
+	f := newFakeGitHub(t)
+	seedSquad(t, f)
+	f.putBaseFile("lessons/"+sharedID+".yaml", lessonYAML(t, shared))
+	result, err := f.publisher().Publish(context.Background(), testInput())
+	if err != nil {
+		t.Fatalf("Publish() error: %v", err)
+	}
+	if result.Status != StatusPublished || result.Mode != ModeCreated {
+		t.Fatalf("result = %+v, want published created", result)
+	}
+	assertNoForbiddenRequests(t, f.snapshotRequests())
+}
+
 func TestPublishInvalidCandidateRejectsWithoutWrites(t *testing.T) {
 	f := newFakeGitHub(t)
 	seedSquad(t, f)

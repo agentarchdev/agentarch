@@ -174,6 +174,19 @@ type Settings struct {
 	// overrides. Omitted lists inherit the runtime bundle's catalogue defaults.
 	// Nil keeps legacy snapshots and their digests unchanged.
 	Checks *WorkspaceChecks `yaml:"checks" json:"checks,omitempty"`
+	// Lessons configures optional learning behavior for this workspace.
+	Lessons *LessonSettings `yaml:"lessons" json:"lessons,omitempty"`
+}
+
+// LessonSettings toggles optional lesson sources. OnMerge is off by default so
+// a merged pull request does not spend a lesson turn unless the team opts in.
+type LessonSettings struct {
+	OnMerge bool `yaml:"on_merge" json:"on_merge,omitempty"`
+}
+
+// LessonsOnMerge reports whether successful merged PRs may propose a lesson.
+func (s Settings) LessonsOnMerge() bool {
+	return s.Lessons != nil && s.Lessons.OnMerge
 }
 
 // WorkspaceChecks is the workspace-level completion contract declared in
