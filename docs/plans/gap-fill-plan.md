@@ -35,7 +35,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] F-10 in-pod gate-fix loop (partial gap remains in P6)
 - [x] F-11 over-cap run queue/dispatcher (original cross-card puller remains in P2)
 - [x] F-12 cost accounting roll-up
-- [ ] **P0** Verification environment ready
+- [ ] **P0** Verification environment ready (in progress — local + live run done; image publication/config sync blocker)
 - [ ] **P1** Reporting/operations gaps (F-01/F-03/F-04/F-06)
 - [ ] **P2** Original F-11 cross-card priority puller (design first)
 - [ ] **P3** F-07 issue and alert intake
@@ -49,11 +49,51 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 
 Goal: unblock durable and live proof before feature work.
 
-- Bring up disposable Postgres and run `TEST_DATABASE_URL=... go test ./... -count=1`.
-- Inspect the k3s deployment at `ssh agentarch@192.168.0.108`; record current Deployments, image digests, Secrets/values paths, factory source, and whether the control-plane runs from a hostPath binary.
-- Rebuild/redeploy the control-plane and coding/verify harness images from the current commit; pin the resulting digests in the test deployment.
-- Confirm the coding GitHub App works against `repocompanion` and its nested repository/workspace configuration (including `agentarch-config`).
-- Exit: live coding + verify run succeeds against the updated artifacts; durable tests no longer skip.
+Status: in progress (2026-12-24).
+
+Done:
+- Disposable Postgres running locally at `127.0.0.1:55432` (`postgres:16` container
+  `agentarch-pg-test`, user `postgres`, db `agentarch_test`); full
+  `TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/agentarch_test?sslmode=disable go test ./... -count=1`
+  now passes. Fixed the Postgres cost fixture's workspace attribution in
+  `f9077dc` (the test was skipped before this phase).
+- k3s access uses local kubeconfig `~/.kube/agentarch.yaml` (context `agentarch`,
+  namespace `control-plane`). The control-plane Deployment executes
+  `/var/tmp/agentarch-bin/control-plane` from a hostPath volume; current `main`
+  binaries (`control-plane`, `migrate`) were built for linux/amd64 and deployed
+  there. Startup logs now show the queue dispatcher, card reconciler, and PR
+  conflict detector.
+- Current coding-harness and verify-runner images were built locally for
+  linux/amd64 and imported into k3s containerd:
+  - coding-harness index digest: `sha256:33747abcc69dd40c364eb52269b26ec1e4120d1781b83131170742759d394289`
+  - verify-runner index digest: `sha256:d8d36866000fc8722a1c32323c4ee8862acc9f334c4fd67ee9138df8ef2ac81b`
+- Manual test factory snapshot published as `agentarch-factory-companion-55def642c05e`
+  from a local copy of `repocompanion/agentarch-config` with:
+  - catalog image digests updated to the two local image digests,
+  - workspace `checks.coding.gate` and `checks.verify` added (required by the
+    current loader).
+  The factory-sync Deployment is scaled to `0/0` so it does not overwrite this
+  snapshot with the old config.
+- Live end-to-end coding + verify succeeded with the new images and framed F-09
+  markers: card/issue repocompanion/companion#63 → coding run
+  `5587ed1e-644d-4ed3-a6bd-bd7788e4fe2c` opened PR #64 → verify run
+  `b6370c2e-849a-4948-b2ae-0ab621fba945` passed with findings and moved the
+  card to `Review`. The test issue/PR were closed and the card moved to Done.
+- Observation: old card workflows recorded by the pre-upgrade binary can fail
+  replay (`Timer command expected at history event position 127`) under current
+  code; a fresh card worked. Card #52's old workflow was terminated during P0.
+
+Remaining P0 blocker:
+- Publishing the new multi-arch images to `ghcr.io/agentarchdev/agentarch`
+  failed with `permission_denied` (the local GitHub token has no
+  `write:packages` scope). Update `repocompanion/agentarch-config/catalog.yaml`
+  plus the workspace gate/verify checks in the public repo, restore factory-sync
+  (with current binary or rebuilt image), and re-run live smoke after images are
+  published. Until then the test cluster uses the manually imported local images
+  and the paused factory-sync Deployment.
+- The running control-plane logs a warning that `AGENTARCH_CLAIMS_PRIVATE_KEY`
+  is unset (ephemeral signing key); decide whether that Secret key should be
+  provisioned for stable claims verification in the test cluster.
 
 ## P1 — Reporting and operations gaps
 
