@@ -45,6 +45,13 @@ func TestStatsCommandRequestsReportAndPrintsSummary(t *testing.T) {
 			PullRequests: factoryreport.PullRequestSummary{Opened: 2, Merged: 1, MedianOpenToMergeSeconds: &median},
 			HumanGates:   factoryreport.HumanGateSummary{Approvals: 1, Refusals: 1, MedianWaitSeconds: &wait},
 			Lessons:      factoryreport.LessonSummary{CitedRuns: 1, Citations: 2, Unique: 1, ByLesson: map[string]int{"L-2": 2, "L-1": 1}},
+			Cost: factoryreport.CostSummary{
+				RecordedUSD: 0.65, BudgetedUSD: 5.5, KnownRuns: 2, NotReportedRuns: 1,
+				KnownLeaderTurns: 1, NotReportedLeaderTurns: 1, CostPerMergedPRUSD: &median,
+				SpendNotReported: []factoryreport.SpendNotReported{{
+					Kind: "run", RunID: "run-9", CardKey: "card-a", Note: "spend not yet reported",
+				}},
+			},
 		})
 	}))
 	defer server.Close()
@@ -78,6 +85,8 @@ func TestStatsCommandRequestsReportAndPrintsSummary(t *testing.T) {
 		"human_gates: approvals=1 refusals=1 median_wait=1m0s",
 		"lessons: cited_runs=1 citations=2 unique=1",
 		"lessons_by_id: L-1=1 L-2=2",
+		"cost: recorded_usd=0.6500 budgeted_usd=5.5000 known_runs=2 not_reported_runs=1 known_leader_turns=1 not_reported_leader_turns=1 cost_per_merged_pr=$90.0000",
+		"spend_not_reported: kind=run run=run-9 card=card-a stage=- turn=0 note=spend not yet reported",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)

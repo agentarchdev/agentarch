@@ -51,6 +51,11 @@ const (
 	// is the gap runs.LifetimeMargin absorbs; TestLifetimeMarginCoversCreateActivity
 	// keeps the two from drifting.
 	CreateRunTimeout = 2 * time.Minute
+
+	// patchRunSpend gates recording the run's observed spend. A history
+	// recorded before this patch replays without the extra activity and
+	// ledger entry.
+	patchRunSpend = "run-spend-accounting"
 )
 
 // Input is the workflow's serializable input.
@@ -329,6 +334,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 	view.Run.Status = runs.StatusPending
 	view.Run.UpdatedAt = sdkworkflow.Now(ctx)
 	view.Run.Error = nil
+	spendPatch := sdkworkflow.GetVersion(ctx, patchRunSpend, sdkworkflow.DefaultVersion, 1) >= 1
 
 	if err := sdkworkflow.SetQueryHandler(ctx, runs.QueryName, func() (runs.View, error) {
 		return view, nil
@@ -578,6 +584,28 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 			}
 		}
 
+		var spendObserved SpendObservation
+		if spendPatch && in.RunID != "" {
+			spendCtx, cancelSpend := sdkworkflow.NewDisconnectedContext(ctx)
+			spendCtx = sdkworkflow.WithActivityOptions(spendCtx, sdkworkflow.ActivityOptions{
+				StartToCloseTimeout: 15 * time.Second,
+				RetryPolicy: &temporal.RetryPolicy{
+					InitialInterval: time.Second,
+					MaximumAttempts: 2,
+				},
+			})
+			var observed SpendObservation
+			if observeErr := sdkworkflow.ExecuteActivity(
+				spendCtx, (*Activities).ObserveRunSpend, in.RunID,
+			).Get(spendCtx, &observed); observeErr != nil {
+				sdkworkflow.GetLogger(ctx).Warn("observe run spend", "error", observeErr)
+				spendObserved = SpendObservation{Source: "unavailable"}
+			} else {
+				spendObserved = observed
+			}
+			cancelSpend()
+		}
+
 		// No MaximumAttempts: a transient LiteLLM failure keeps retrying
 		// until the key is gone. A missing key is non-retryable and ends the
 		// workflow instead of burning attempts for the retention window.
@@ -705,10 +733,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 		// the terminal observation is recorded.
 		recordTerminal(ctx, in, view)
 
-		// The completion-only facts live in the append-only ledger and the run
-		// record, never in the create-only run metadata. The disconnected
-		// context means cancellation still records them.
-		if in.RunID != "" && in.CardKey != "" {
+		if in.RunID != "" {
 			decideCtx, cancelDecide := sdkworkflow.NewDisconnectedContext(ctx)
 			defer cancelDecide()
 			decideCtx = sdkworkflow.WithActivityOptions(decideCtx, sdkworkflow.ActivityOptions{
@@ -719,41 +744,80 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 					MaximumAttempts:    3,
 				},
 			})
-			req := RecordDecisionRequest{
-				ID:           "run:" + in.RunID + ":finished",
-				Kind:         "run_finished",
-				OccurredAt:   sdkworkflow.Now(ctx),
-				CardKey:      in.CardKey,
-				ClaimID:      in.ClaimID,
-				FencingToken: in.FencingToken,
-				RunID:        in.RunID,
-				Outcome:      map[string]any{"status": string(view.Run.Status)},
-				Why:          "",
-				SourceRunID:  in.RunID,
-			}
-			if in.ExternalRef != nil {
-				req.CardProject = in.ExternalRef.Board
-				req.CardItem = in.ExternalRef.Item
-			}
-			if view.Run.Error != nil {
-				req.Why = *view.Run.Error
-			}
-			if pr := view.Run.PullRequest; pr != nil {
-				req.PullRequestURL = pr.URL
-				req.PullRequestNumber = int64(pr.Number)
-				req.PullRequestRepo = repoFromPullURL(pr.URL)
-				req.HeadCommit = pr.HeadCommit
-				if req.PullRequestRepo == "" {
-					req.PullRequestRepo = in.Repository
+			if in.CardKey != "" {
+				req := RecordDecisionRequest{
+					ID:           "run:" + in.RunID + ":finished",
+					Kind:         "run_finished",
+					OccurredAt:   sdkworkflow.Now(ctx),
+					CardKey:      in.CardKey,
+					ClaimID:      in.ClaimID,
+					FencingToken: in.FencingToken,
+					RunID:        in.RunID,
+					Outcome:      map[string]any{"status": string(view.Run.Status)},
+					Why:          "",
+					SourceRunID:  in.RunID,
+				}
+				if in.ExternalRef != nil {
+					req.CardProject = in.ExternalRef.Board
+					req.CardItem = in.ExternalRef.Item
+				}
+				if view.Run.Error != nil {
+					req.Why = *view.Run.Error
+				}
+				if pr := view.Run.PullRequest; pr != nil {
+					req.PullRequestURL = pr.URL
+					req.PullRequestNumber = int64(pr.Number)
+					req.PullRequestRepo = repoFromPullURL(pr.URL)
+					req.HeadCommit = pr.HeadCommit
+					if req.PullRequestRepo == "" {
+						req.PullRequestRepo = in.Repository
+					}
+				}
+				var ignored any
+				if err := sdkworkflow.ExecuteActivity(decideCtx, (*Activities).RecordDecision, req).Get(decideCtx, &ignored); err != nil {
+					sdkworkflow.GetLogger(ctx).Warn("record run_finished decision", "error", err)
 				}
 			}
-			var ignored any
-			if err := sdkworkflow.ExecuteActivity(decideCtx, (*Activities).RecordDecision, req).Get(decideCtx, &ignored); err != nil {
-				sdkworkflow.GetLogger(ctx).Warn("record run_finished decision", "error", err)
+			if spendPatch {
+				req := RecordDecisionRequest{
+					ID:           "run:" + in.RunID + ":spend",
+					Kind:         "run_spend_recorded",
+					OccurredAt:   sdkworkflow.Now(ctx),
+					CardKey:      in.CardKey,
+					ClaimID:      in.ClaimID,
+					FencingToken: in.FencingToken,
+					RunID:        in.RunID,
+					Outcome: map[string]any{
+						"status":       string(view.Run.Status),
+						"spend_usd":    spendObserved.SpendUSD,
+						"spend_known":  spendObserved.Known,
+						"spend_source": spendObserved.Source,
+						"budget_usd":   in.BudgetUSD,
+					},
+					SourceRunID: in.RunID,
+				}
+				if in.ExternalRef != nil {
+					req.CardProject = in.ExternalRef.Board
+					req.CardItem = in.ExternalRef.Item
+				}
+				if pr := view.Run.PullRequest; pr != nil {
+					req.PullRequestURL = pr.URL
+					req.PullRequestNumber = int64(pr.Number)
+					req.PullRequestRepo = repoFromPullURL(pr.URL)
+					if req.PullRequestRepo == "" {
+						req.PullRequestRepo = in.Repository
+					}
+				}
+				var ignored any
+				if err := sdkworkflow.ExecuteActivity(decideCtx, (*Activities).RecordDecision, req).Get(decideCtx, &ignored); err != nil {
+					sdkworkflow.GetLogger(ctx).Warn("record run spend decision", "error", err)
+				}
 			}
-			var ended any
-			if err := sdkworkflow.ExecuteActivity(decideCtx, (*Activities).EndClaimRun, in.RunID).Get(decideCtx, &ended); err != nil {
-				sdkworkflow.GetLogger(ctx).Warn("end claim run", "error", err)
+			if in.CardKey != "" {
+				var ended any
+				if err := sdkworkflow.ExecuteActivity(decideCtx, (*Activities).EndClaimRun, in.RunID).Get(decideCtx, &ended); err != nil {
+					sdkworkflow.GetLogger(ctx).Warn("end claim run", "error", err)
+				}
 			}
 		}
 	}()

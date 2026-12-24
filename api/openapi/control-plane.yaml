@@ -1712,6 +1712,7 @@ components:
         - pull_requests
         - human_gates
         - lessons
+        - cost
       properties:
         workspace:
           type: string
@@ -1733,6 +1734,8 @@ components:
           $ref: '#/components/schemas/FactoryHumanGateSummary'
         lessons:
           $ref: '#/components/schemas/FactoryLessonSummary'
+        cost:
+          $ref: '#/components/schemas/FactoryCostSummary'
     FactoryRunSummary:
       type: object
       additionalProperties: false
@@ -1859,6 +1862,143 @@ components:
           type: object
           additionalProperties:
             type: integer
+    FactoryCostSummary:
+      type: object
+      additionalProperties: false
+      description: |
+        Recorded model spend from run and leader-turn ledger entries.
+        recorded_usd counts only priced rows; rows without a reading are
+        listed under spend_not_reported rather than being treated as zero.
+      required:
+        - recorded_usd
+        - budgeted_usd
+        - known_runs
+        - not_reported_runs
+        - known_leader_turns
+        - not_reported_leader_turns
+      properties:
+        recorded_usd:
+          type: number
+        budgeted_usd:
+          type: number
+        known_runs:
+          type: integer
+        not_reported_runs:
+          type: integer
+        known_leader_turns:
+          type: integer
+        not_reported_leader_turns:
+          type: integer
+        cost_per_merged_pr_usd:
+          type: number
+          description: Omitted while any merged PR has unreported spend.
+        by_run:
+          type: array
+          items:
+            $ref: '#/components/schemas/FactoryRunCost'
+        by_card:
+          type: array
+          items:
+            $ref: '#/components/schemas/FactoryCardCost'
+        by_merged_pr:
+          type: array
+          items:
+            $ref: '#/components/schemas/FactoryMergedPRCost'
+        spend_not_reported:
+          type: array
+          items:
+            $ref: '#/components/schemas/FactorySpendNotReported'
+    FactoryRunCost:
+      type: object
+      additionalProperties: false
+      required:
+        - run_id
+        - spend_usd
+        - spend_known
+      properties:
+        run_id:
+          type: string
+        card_key:
+          type: string
+        kind:
+          type: string
+        status:
+          type: string
+        budget_usd:
+          type: number
+        spend_usd:
+          type: number
+        spend_known:
+          type: boolean
+        spend_source:
+          type: string
+    FactoryCardCost:
+      type: object
+      additionalProperties: false
+      required:
+        - card_key
+        - run_spend_usd
+        - leader_spend_usd
+        - total_usd
+        - runs
+        - leader_turns
+        - spend_known
+      properties:
+        card_key:
+          type: string
+        run_spend_usd:
+          type: number
+        leader_spend_usd:
+          type: number
+        total_usd:
+          type: number
+        runs:
+          type: integer
+        leader_turns:
+          type: integer
+        spend_known:
+          type: boolean
+    FactoryMergedPRCost:
+      type: object
+      additionalProperties: false
+      required:
+        - repository
+        - number
+        - total_usd
+        - spend_known
+      properties:
+        repository:
+          type: string
+        number:
+          type: integer
+        card_key:
+          type: string
+        total_usd:
+          type: number
+        spend_known:
+          type: boolean
+    FactorySpendNotReported:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - note
+      properties:
+        kind:
+          type: string
+          enum:
+            - run
+            - leader_turn
+        run_id:
+          type: string
+        card_key:
+          type: string
+        stage:
+          type: string
+        turn:
+          type: integer
+        note:
+          type: string
     Problem:
       type: object
       description: RFC 9457 problem details.

@@ -87,6 +87,16 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 	appendEntry(ledger.Entry{ID: "merged-7", Kind: "card_failed", OccurredAt: base.Add(120 * time.Second),
 		CardKey: "card-a", RunID: "run-1", PullRequestRepo: "owner/repo", PullRequestNumber: 7,
 		Outcome: map[string]any{"reason": "PR was merged"}})
+	appendEntry(ledger.Entry{ID: "spend-1", Kind: "run_spend_recorded", OccurredAt: base.Add(90 * time.Second),
+		CardKey: "card-a", RunID: "run-1",
+		Outcome: map[string]any{"status": "succeeded", "spend_usd": 0.4, "spend_known": true, "spend_source": "key", "budget_usd": 1.0}})
+	appendEntry(ledger.Entry{ID: "spend-2", Kind: "run_spend_recorded", OccurredAt: base.Add(90 * time.Second),
+		CardKey: "card-b", RunID: "run-2",
+		Outcome: map[string]any{"status": "succeeded", "spend_usd": 0.2, "spend_known": true, "spend_source": "key", "budget_usd": 1.0}})
+	appendEntry(ledger.Entry{ID: "leader-spend-a", Kind: "leader_turn_recorded", OccurredAt: base.Add(95 * time.Second),
+		CardKey: "card-a", Outcome: map[string]any{"turn": 1, "stage": "intake", "spend_usd": 0.05, "spend_known": true, "spend_source": "spend_log"}})
+	appendEntry(ledger.Entry{ID: "leader-spend-b", Kind: "leader_turn_recorded", OccurredAt: base.Add(95 * time.Second),
+		CardKey: "card-b", Outcome: map[string]any{"turn": 1, "stage": "intake", "spend_usd": 0.0, "spend_known": true, "spend_source": "key"}})
 
 	source := NewPostgresSource(db.Pool)
 	query := Query{Since: base, Until: base.Add(24 * time.Hour)}
@@ -110,6 +120,12 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 		t.Fatalf("human gates = %+v", report.HumanGates)
 	}
 	assertNear(t, "gate wait", *report.HumanGates.MedianWaitSeconds, 60)
+	assertNear(t, "recorded spend", report.Cost.RecordedUSD, 0.65)
+	if len(report.Cost.ByCard) != 2 || report.Cost.ByCard[0].CardKey != "card-a" ||
+		report.Cost.ByCard[0].LeaderTurns != 1 || report.Cost.ByCard[0].Runs != 1 ||
+		len(report.Cost.ByMergedPR) != 1 || report.Cost.ByMergedPR[0].TotalUSD != 0.65 {
+		t.Fatalf("cost = %+v", report.Cost)
+	}
 
 	ws1Query := Query{Workspace: "ws-1", Since: base, Until: base.Add(24 * time.Hour)}
 	ws1Snap, err := source.Snapshot(ctx, ws1Query)
@@ -126,6 +142,10 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 	if ws1.HumanGates.Approvals != 1 || ws1.PullRequests.Merged != 1 {
 		t.Fatalf("ws-1 gates/pull requests = %+v %+v", ws1.HumanGates, ws1.PullRequests)
 	}
+	assertNear(t, "ws-1 recorded spend", ws1.Cost.RecordedUSD, 0.45)
+	if len(ws1.Cost.ByCard) != 1 || ws1.Cost.ByCard[0].CardKey != "card-a" {
+		t.Fatalf("ws-1 cost cards = %+v", ws1.Cost.ByCard)
+	}
 
 	ws2Query := Query{Workspace: "ws-2", Since: base, Until: base.Add(24 * time.Hour)}
 	ws2Snap, err := source.Snapshot(ctx, ws2Query)
@@ -138,6 +158,10 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 	}
 	if ws2.Verification.Total != 0 || ws2.PullRequests.Opened != 0 || ws2.HumanGates.Approvals != 0 {
 		t.Fatalf("ws-2 leaked other-workspace decisions: %+v", ws2)
+	}
+	assertNear(t, "ws-2 recorded spend", ws2.Cost.RecordedUSD, 0.2)
+	if len(ws2.Cost.ByCard) != 1 || ws2.Cost.ByCard[0].CardKey != "card-b" {
+		t.Fatalf("ws-2 cost cards = %+v", ws2.Cost.ByCard)
 	}
 }
 

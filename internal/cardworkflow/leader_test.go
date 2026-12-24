@@ -17,6 +17,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/leaderturn"
+	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 )
 
@@ -585,5 +586,35 @@ func TestLeaderStageKeepsTheTurnWhenPricingFails(t *testing.T) {
 	}
 	if state.Plan == nil || state.PlanVersion != 1 {
 		t.Fatalf("plan = %+v, want the applied plan", state.Plan)
+	}
+}
+
+func TestLeaderTurnSpendIsRecordedInLedger(t *testing.T) {
+	card := newCardBoard()
+	keys := &leaderKeys{spend: 0.0031}
+	acts := leaderActivities(t, card, keys, validPlanJSON())
+	decisions := &recordingDecisions{}
+	acts.Decisions = decisions
+
+	runQueryCard(t, leaderInput(), []CardEvent{event("d1", "intake")}, acts)
+
+	var recorded *ledger.Entry
+	for i := range decisions.entries {
+		if decisions.entries[i].Kind == "leader_turn_recorded" {
+			recorded = &decisions.entries[i]
+			break
+		}
+	}
+	if recorded == nil {
+		t.Fatalf("decisions = %v, want leader_turn_recorded", decisions.ids())
+	}
+	if recorded.CardKey != "card-ws-7-PVTI_1" || recorded.RunID != "" {
+		t.Fatalf("entry links = card %q run %q, want card only", recorded.CardKey, recorded.RunID)
+	}
+	outcome, ok := recorded.Outcome.(map[string]any)
+	if !ok || outcome["spend_usd"] != 0.0031 || outcome["spend_known"] != true ||
+		outcome["spend_source"] != leaderturn.SpendSourceKey || outcome["stage"] != "intake" ||
+		outcome["turn"] != float64(1) || outcome["outcome"] != TurnApplied {
+		t.Fatalf("leader spend outcome = %#v", recorded.Outcome)
 	}
 }

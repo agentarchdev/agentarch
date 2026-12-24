@@ -63,6 +63,8 @@ type RunSample struct {
 	PRUpdate           bool
 	VerificationResult string
 	LessonIDs          []string
+	CardKey            string
+	BudgetUSD          float64
 }
 
 // DecisionSample is one ledger entry the scoreboard reads. Only the outcome
@@ -138,6 +140,7 @@ type Report struct {
 	PullRequests PullRequestSummary  `json:"pull_requests"`
 	HumanGates   HumanGateSummary    `json:"human_gates"`
 	Lessons      LessonSummary       `json:"lessons"`
+	Cost         CostSummary         `json:"cost"`
 }
 
 // RunSummary counts runs by kind and status and reports the coding first-try
@@ -403,6 +406,7 @@ func Compute(q Query, snapshot Snapshot) Report {
 		mergeDurations = append(mergeDurations, mergedAt.Sub(openedAt).Seconds())
 	}
 	report.PullRequests.MedianOpenToMergeSeconds = medianPointer(mergeDurations)
+	report.Cost = computeCost(q, snapshot)
 
 	return report
 }
@@ -418,6 +422,10 @@ func (r Report) MetricValues() map[string]float64 {
 	gateWait := 0.0
 	if r.HumanGates.MedianWaitSeconds != nil {
 		gateWait = *r.HumanGates.MedianWaitSeconds
+	}
+	costPerMergedPR := 0.0
+	if r.Cost.CostPerMergedPRUSD != nil {
+		costPerMergedPR = *r.Cost.CostPerMergedPRUSD
 	}
 	return map[string]float64{
 		"runs_total":                                 float64(r.Runs.Total),
@@ -441,6 +449,11 @@ func (r Report) MetricValues() map[string]float64 {
 		"lessons_cited_runs":                         float64(r.Lessons.CitedRuns),
 		"lessons_citations":                          float64(r.Lessons.Citations),
 		"lessons_unique":                             float64(r.Lessons.Unique),
+		"cost_recorded_usd":                          r.Cost.RecordedUSD,
+		"cost_budgeted_usd":                          r.Cost.BudgetedUSD,
+		"cost_known_runs":                            float64(r.Cost.KnownRuns),
+		"cost_not_reported_rows":                     float64(r.Cost.NotReportedRuns + r.Cost.NotReportedLeaderTurns),
+		"cost_per_merged_pr_usd":                     costPerMergedPR,
 	}
 }
 

@@ -1153,6 +1153,42 @@ func (a *Activities) ReadArtifact(ctx context.Context, runID string) (handoff.Ar
 	return handoff.ArtifactFromLogs(ctx, a.Logs, runID), nil
 }
 
+// SpendObservation is what one run key reports about spend. Known is false
+// when the key is missing or the proxy has no priced reading yet; callers
+// record the unknown rather than treating it as zero.
+type SpendObservation struct {
+	SpendUSD float64
+	Known    bool
+	Source   string
+}
+
+// ObserveRunSpend reads the run key's total spend before revocation deletes it.
+// A missing or already deleted key is an unknown reading, not an error: the
+// report surfaces that row as spend not yet reported.
+func (a *Activities) ObserveRunSpend(ctx context.Context, runID string) (SpendObservation, error) {
+	if a == nil || a.Store == nil || a.Keys == nil {
+		return SpendObservation{Source: "unavailable"}, nil
+	}
+	key, err := a.Store.Key(ctx, runID)
+	if errors.Is(err, runs.ErrNotFound) {
+		return SpendObservation{Source: "missing_key"}, nil
+	}
+	if err != nil {
+		return SpendObservation{}, err
+	}
+	if strings.TrimSpace(key) == "" {
+		return SpendObservation{Source: "missing_key"}, nil
+	}
+	info, err := a.Keys.Info(ctx, key)
+	if errors.Is(err, litellm.ErrKeyNotFound) {
+		return SpendObservation{Source: "key_deleted"}, nil
+	}
+	if err != nil {
+		return SpendObservation{}, err
+	}
+	return SpendObservation{SpendUSD: info.Spend, Known: true, Source: "key"}, nil
+}
+
 func (a *Activities) key(ctx context.Context, runID string) (string, error) {
 	if a.Store == nil {
 		return "", temporal.NewNonRetryableApplicationError(

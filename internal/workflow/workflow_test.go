@@ -16,6 +16,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/claims"
 	"github.com/agentarchdev/agentarch/internal/handoff"
+	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -816,5 +817,39 @@ func TestActivityClassifyBudgetUsesSpendAndLimit(t *testing.T) {
 				t.Fatalf("ClassifyBudget() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRunWorkflowRecordsObservedSpendEvenWithoutCardKey(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+	decisions := &workflowDecisions{}
+	env.activities.Decisions = decisions
+	env.keys.info = litellm.KeyInfo{Spend: 0.42}
+
+	if _, err := env.execute(t, nil); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var spend *ledger.Entry
+	for i := range decisions.entries {
+		if decisions.entries[i].Kind == "run_spend_recorded" {
+			spend = &decisions.entries[i]
+			break
+		}
+	}
+	if spend == nil {
+		t.Fatalf("decisions = %+v, want run_spend_recorded for a direct run", decisions.entries)
+	}
+	outcome, ok := spend.Outcome.(map[string]any)
+	if !ok || outcome["spend_known"] != true || outcome["spend_usd"] != 0.42 ||
+		outcome["spend_source"] != "key" || outcome["status"] != "succeeded" {
+		t.Fatalf("spend outcome = %#v, want known spend 0.42 from key", spend.Outcome)
+	}
+}
+
+func TestObserveRunSpendReportsUnknownWhenKeyIsGone(t *testing.T) {
+	env := newTestEnv(t)
+	observed, err := env.activities.ObserveRunSpend(context.Background(), "missing-run")
+	if err != nil || observed.Known || observed.Source != "missing_key" {
+		t.Fatalf("ObserveRunSpend(missing) = %+v, %v; want unknown missing_key", observed, err)
 	}
 }

@@ -179,3 +179,118 @@ func assertNear(t *testing.T, name string, got, want float64) {
 		t.Fatalf("%s = %v, want %v", name, got, want)
 	}
 }
+
+func TestComputeCostRollsUpRunsCardsLeaderTurnsAndMergedPRs(t *testing.T) {
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	q := Query{Since: base, Until: base.Add(24 * time.Hour)}
+	snapshot := Snapshot{
+		Runs: []RunSample{
+			{RunID: "run-1", Kind: "coding", Status: "succeeded", CardKey: "card-a", BudgetUSD: 2},
+			{RunID: "run-2", Kind: "coding", Status: "succeeded", CardKey: "card-a", BudgetUSD: 1},
+			{RunID: "run-3", Kind: "shell", Status: "succeeded", BudgetUSD: 1},
+			{RunID: "run-4", Kind: "verify", Status: "failed", CardKey: "card-b", BudgetUSD: 1.5},
+			{RunID: "run-pending", Kind: "coding", Status: "pending", CardKey: "card-a", BudgetUSD: 1},
+		},
+		Decisions: []DecisionSample{
+			{ID: "run:run-1:spend", Kind: "run_spend_recorded", OccurredAt: base.Add(time.Minute),
+				CardKey: "card-a", RunID: "run-1",
+				Outcome: map[string]any{"status": "succeeded", "spend_usd": 0.4, "spend_known": true, "spend_source": "key", "budget_usd": 2.0}},
+			{ID: "run:run-2:spend", Kind: "run_spend_recorded", OccurredAt: base.Add(time.Minute),
+				CardKey: "card-a", RunID: "run-2",
+				Outcome: map[string]any{"status": "succeeded", "spend_usd": 0.2, "spend_known": true, "spend_source": "key"}},
+			{ID: "run:run-3:spend", Kind: "run_spend_recorded", OccurredAt: base.Add(time.Minute),
+				RunID:   "run-3",
+				Outcome: map[string]any{"status": "succeeded", "spend_usd": 0.0, "spend_known": false, "spend_source": "missing_key"}},
+			{ID: "leader-turn:card-a:1", Kind: "leader_turn_recorded", OccurredAt: base.Add(2 * time.Minute),
+				CardKey: "card-a",
+				Outcome: map[string]any{"turn": 1.0, "stage": "intake", "spend_usd": 0.05, "spend_known": true, "spend_source": "key"}},
+			{ID: "leader-turn:card-b:1", Kind: "leader_turn_recorded", OccurredAt: base.Add(2 * time.Minute),
+				CardKey: "card-b",
+				Outcome: map[string]any{"turn": 2.0, "stage": "intake", "spend_usd": 0.02, "spend_known": false, "spend_source": "spend_log"}},
+			{ID: "open-1", Kind: "handoff_recorded", OccurredAt: base.Add(3 * time.Minute),
+				CardKey: "card-a", RunID: "run-1", PullRequestRepo: "owner/repo", PullRequestNumber: 7,
+				Outcome: map[string]any{"column": "Review"}},
+			{ID: "merge-7", Kind: "card_failed", OccurredAt: base.Add(10 * time.Minute),
+				CardKey: "card-a", RunID: "run-1", PullRequestRepo: "owner/repo", PullRequestNumber: 7,
+				Outcome: map[string]any{"reason": "PR was merged"}},
+		},
+	}
+
+	report := Compute(q, snapshot)
+	cost := report.Cost
+	assertNear(t, "recorded USD", cost.RecordedUSD, 0.65)
+	assertNear(t, "budgeted USD", cost.BudgetedUSD, 5.5)
+	if cost.KnownRuns != 2 || cost.NotReportedRuns != 2 ||
+		cost.KnownLeaderTurns != 1 || cost.NotReportedLeaderTurns != 1 {
+		t.Fatalf("cost counts = %+v", cost)
+	}
+	if len(cost.ByRun) != 4 {
+		t.Fatalf("by_run = %+v, want four terminal runs", cost.ByRun)
+	}
+	if cost.ByRun[0].RunID != "run-1" || !cost.ByRun[0].SpendKnown || cost.ByRun[0].SpendUSD != 0.4 ||
+		cost.ByRun[0].SpendSource != "key" || cost.ByRun[0].CardKey != "card-a" {
+		t.Fatalf("run-1 cost = %+v", cost.ByRun[0])
+	}
+	if cost.ByRun[2].RunID != "run-3" || cost.ByRun[2].SpendKnown {
+		t.Fatalf("run-3 cost = %+v, want unreported spend", cost.ByRun[2])
+	}
+	if len(cost.ByCard) != 2 {
+		t.Fatalf("by_card = %+v, want two cards", cost.ByCard)
+	}
+	cardA := cost.ByCard[0]
+	if cardA.CardKey != "card-a" || cardA.Runs != 2 || cardA.LeaderTurns != 1 || !cardA.SpendKnown {
+		t.Fatalf("card-a cost = %+v", cardA)
+	}
+	assertNear(t, "card-a run spend", cardA.RunSpendUSD, 0.6)
+	assertNear(t, "card-a leader spend", cardA.LeaderSpendUSD, 0.05)
+	assertNear(t, "card-a total", cardA.TotalUSD, 0.65)
+	cardB := cost.ByCard[1]
+	if cardB.CardKey != "card-b" || cardB.Runs != 1 || cardB.LeaderTurns != 1 ||
+		cardB.TotalUSD != 0 || cardB.SpendKnown {
+		t.Fatalf("card-b cost = %+v, want unknown spend surfaced", cardB)
+	}
+	if len(cost.ByMergedPR) != 1 {
+		t.Fatalf("by_merged_pr = %+v, want one merged PR", cost.ByMergedPR)
+	}
+	merged := cost.ByMergedPR[0]
+	if merged.Repository != "owner/repo" || merged.Number != 7 || merged.CardKey != "card-a" || !merged.SpendKnown {
+		t.Fatalf("merged PR cost = %+v", merged)
+	}
+	assertNear(t, "merged PR total", merged.TotalUSD, 0.65)
+	if cost.CostPerMergedPRUSD == nil {
+		t.Fatal("cost per merged PR is nil, want 0.65")
+	}
+	assertNear(t, "cost per merged PR", *cost.CostPerMergedPRUSD, 0.65)
+	if len(cost.SpendNotReported) != 3 {
+		t.Fatalf("spend_not_reported = %+v, want three rows", cost.SpendNotReported)
+	}
+	for _, row := range cost.SpendNotReported {
+		if row.Note != "spend not yet reported" {
+			t.Fatalf("unreported row note = %q", row.Note)
+		}
+	}
+	values := report.MetricValues()
+	assertNear(t, "recorded metric", values["cost_recorded_usd"], 0.65)
+	assertNear(t, "not reported metric", values["cost_not_reported_rows"], 3)
+	assertNear(t, "per merged PR metric", values["cost_per_merged_pr_usd"], 0.65)
+}
+
+func TestComputeCostPerMergedPROmitsAverageWhenAnySpendIsUnreported(t *testing.T) {
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	q := Query{Since: base, Until: base.Add(time.Hour)}
+	snapshot := Snapshot{
+		Runs: []RunSample{{RunID: "run-1", Kind: "coding", Status: "failed", CardKey: "card-a", BudgetUSD: 1}},
+		Decisions: []DecisionSample{
+			{ID: "merge", Kind: "card_failed", OccurredAt: base.Add(time.Minute),
+				CardKey: "card-a", RunID: "run-1", PullRequestRepo: "owner/repo", PullRequestNumber: 9,
+				Outcome: map[string]any{"reason": "PR was merged"}},
+		},
+	}
+	report := Compute(q, snapshot)
+	if len(report.Cost.ByMergedPR) != 1 || report.Cost.ByMergedPR[0].SpendKnown {
+		t.Fatalf("merged PR = %+v, want unknown spend surfaced", report.Cost.ByMergedPR)
+	}
+	if report.Cost.CostPerMergedPRUSD != nil {
+		t.Fatalf("cost per merged PR = %v, want omitted while spend is unreported", *report.Cost.CostPerMergedPRUSD)
+	}
+}

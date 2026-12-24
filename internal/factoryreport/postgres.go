@@ -43,15 +43,23 @@ func (s *PostgresSource) Snapshot(ctx context.Context, q Query) (Snapshot, error
 
 func (s *PostgresSource) runs(ctx context.Context, q Query) ([]RunSample, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT run_id, workspace_id, kind, status,
-		       COALESCE((payload->>'attempt')::int, 0),
-		       COALESCE((payload->>'pr_update')::boolean, false),
-		       COALESCE(payload->'verification'->>'result', ''),
-		       COALESCE(payload->'lessons', '[]'::jsonb)
-		FROM runs
-		WHERE updated_at >= $1 AND updated_at < $2
-		  AND ($3 = '' OR workspace_id = $3)
-		ORDER BY updated_at, run_id`,
+		SELECT r.run_id, r.workspace_id, r.kind, r.status,
+		       COALESCE((r.payload->>'attempt')::int, 0),
+		       COALESCE((r.payload->>'pr_update')::boolean, false),
+		       COALESCE(r.payload->'verification'->>'result', ''),
+		       COALESCE(r.payload->'lessons', '[]'::jsonb),
+		       COALESCE(cr.card_key,
+		           CASE WHEN r.payload->'external_ref' IS NOT NULL THEN
+		               'card-' || r.workspace_id || '-' ||
+		               COALESCE(r.payload->'external_ref'->>'board', '') || '-' ||
+		               COALESCE(r.payload->'external_ref'->>'item', '')
+		           ELSE '' END),
+		       COALESCE((r.payload->>'budget_usd')::double precision, 0)
+		FROM runs r
+		LEFT JOIN claim_runs cr ON cr.run_id = r.run_id
+		WHERE r.updated_at >= $1 AND r.updated_at < $2
+		  AND ($3 = '' OR r.workspace_id = $3)
+		ORDER BY r.updated_at, r.run_id`,
 		q.Since, q.Until, q.Workspace,
 	)
 	if err != nil {
@@ -66,6 +74,7 @@ func (s *PostgresSource) runs(ctx context.Context, q Query) ([]RunSample, error)
 		if err := rows.Scan(
 			&sample.RunID, &sample.WorkspaceID, &sample.Kind, &sample.Status,
 			&sample.Attempt, &sample.PRUpdate, &sample.VerificationResult, &lessonsJSON,
+			&sample.CardKey, &sample.BudgetUSD,
 		); err != nil {
 			return nil, fmt.Errorf("factoryreport: scan run: %w", err)
 		}
@@ -101,7 +110,8 @@ func (s *PostgresSource) decisions(ctx context.Context, q Query) ([]DecisionSamp
 		FROM decisions d
 		WHERE d.occurred_at < $2
 		  AND (
-		    (d.kind IN ('stage_started', 'rework_recorded', 'approval_recorded', 'gate_refused', 'card_failed')
+		    (d.kind IN ('stage_started', 'rework_recorded', 'approval_recorded', 'gate_refused', 'card_failed',
+		                'run_spend_recorded', 'leader_turn_recorded')
 		     AND d.occurred_at >= $1)
 		    OR (d.kind = 'handoff_recorded' AND d.occurred_at >= $3)
 		  )
@@ -110,7 +120,8 @@ func (s *PostgresSource) decisions(ctx context.Context, q Query) ([]DecisionSamp
 		               WHERE r.run_id = d.run_id AND r.workspace_id = $4)
 		       OR EXISTS (SELECT 1 FROM claim_runs cr
 		                  JOIN runs r ON r.run_id = cr.run_id
-		                  WHERE cr.card_key = d.card_key AND r.workspace_id = $4))
+		                  WHERE cr.card_key = d.card_key AND r.workspace_id = $4)
+		       OR ($4 <> '' AND d.card_key LIKE 'card-' || $4 || '-%'))
 		ORDER BY d.occurred_at, d.id`,
 		q.Since, q.Until, lookback, q.Workspace,
 	)

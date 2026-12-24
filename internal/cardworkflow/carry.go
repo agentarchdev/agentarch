@@ -32,6 +32,7 @@ func carryInput(in Input, state CardState) Input {
 	carried.GatePatch = 1
 	carried.ClaimPatch = 1
 	carried.PRFeedbackPatch = 1
+	carried.LeaderSpendPatch = 1
 	next := in
 	next.State = &carried
 	return next

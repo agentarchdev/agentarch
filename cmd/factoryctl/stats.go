@@ -184,6 +184,17 @@ func printFactoryReport(w io.Writer, report factoryreport.Report) {
 	if len(report.Lessons.ByLesson) > 0 {
 		fmt.Fprintf(w, "lessons_by_id: %s\n", formatCountMap(report.Lessons.ByLesson))
 	}
+	fmt.Fprintf(w, "cost: recorded_usd=%.4f budgeted_usd=%.4f known_runs=%d not_reported_runs=%d known_leader_turns=%d not_reported_leader_turns=%d cost_per_merged_pr=%s\n",
+		report.Cost.RecordedUSD, report.Cost.BudgetedUSD,
+		report.Cost.KnownRuns, report.Cost.NotReportedRuns,
+		report.Cost.KnownLeaderTurns, report.Cost.NotReportedLeaderTurns,
+		formatOptionalUSD(report.Cost.CostPerMergedPRUSD),
+	)
+	for _, row := range report.Cost.SpendNotReported {
+		fmt.Fprintf(w, "spend_not_reported: kind=%s run=%s card=%s stage=%s turn=%d note=%s\n",
+			row.Kind, blankDash(row.RunID), blankDash(row.CardKey), blankDash(row.Stage), row.Turn, row.Note,
+		)
+	}
 }
 
 func formatCountMap(values map[string]int) string {
@@ -207,4 +218,18 @@ func formatOptionalSeconds(seconds *float64) string {
 		return "-"
 	}
 	return (time.Duration(*seconds * float64(time.Second))).Round(time.Second).String()
+}
+
+func formatOptionalUSD(usd *float64) string {
+	if usd == nil {
+		return "-"
+	}
+	return fmt.Sprintf("$%.4f", *usd)
+}
+
+func blankDash(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "-"
+	}
+	return value
 }

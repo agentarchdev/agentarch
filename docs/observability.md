@@ -207,7 +207,10 @@ When `METRICS_ADDR` is set, the control plane recomputes the factory outcome
 scoreboard every minute for the trailing `24h`, `7d`, and `30d` windows and
 publishes each value as `agentarch_factory_report_value{metric="...",window="..."}`
 (`internal/factoryreport`). The same values are available on demand from
-`GET /v1/reports/factory` and `factoryctl stats`; see
+`GET /v1/reports/factory` and `factoryctl stats`. The same gauge set also
+publishes `cost_recorded_usd`, `cost_budgeted_usd`, `cost_known_runs`,
+`cost_not_reported_rows`, and `cost_per_merged_pr_usd` from the report's cost
+roll-up; see
 [Run API › Factory outcome report](run-api.md#factory-outcome-report). The
 gauge refresh is best effort: a failed query logs one warning and keeps the
 previous gauge value until the next minute.

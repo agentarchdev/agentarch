@@ -49,6 +49,9 @@ const (
 	// patchGateEvidence gates review-gate evidence collection and its park
 	// comment block, so older histories keep their recorded comment body.
 	patchGateEvidence = "review-gate-evidence"
+	// patchLeaderSpend gates recording each leader turn's priced spend in the
+	// decision ledger.
+	patchLeaderSpend = "leader-spend-accounting"
 )
 
 // The gate is gated like the others, and the reason is a recorded history: the
@@ -82,6 +85,7 @@ type cardPatches struct {
 	prFeedback      bool
 	startComment    bool
 	gateEvidence    bool
+	leaderSpend     bool
 }
 
 // askVersion takes one version answer and records it as a bit in the state.
@@ -103,6 +107,7 @@ func storedPatches(state *CardState) cardPatches {
 		prFeedback:      state.PRFeedbackPatch == 1,
 		startComment:    state.StartCommentPatch == 1,
 		gateEvidence:    state.GateEvidencePatch == 1,
+		leaderSpend:     state.LeaderSpendPatch == 1,
 	}
 }
 
@@ -195,6 +200,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		state.PRFeedbackPatch = askVersion(ctx, patchPRFeedback)
 		state.StartCommentPatch = askVersion(ctx, patchStartComment)
 		state.GateEvidencePatch = askVersion(ctx, patchGateEvidence)
+		state.LeaderSpendPatch = askVersion(ctx, patchLeaderSpend)
 	}
 	patches := storedPatches(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {

@@ -256,6 +256,9 @@ type CardState struct {
 	// GateEvidencePatch is the version answer for review-gate evidence on the
 	// park comment. Zero is a card recorded before that activity existed.
 	GateEvidencePatch int `json:"gate_evidence_patch,omitempty"`
+	// LeaderSpendPatch gates recording each leader turn's spend in the
+	// decision ledger. Zero is a card recorded before cost accounting existed.
+	LeaderSpendPatch int `json:"leader_spend_patch,omitempty"`
 	// Attempt is how many times the card has entered its current round of
 	// work: 1 for the first, one more for every accepted rework. An old record
 	// carries zero and reads as one. Runs, leader turns and child markers are

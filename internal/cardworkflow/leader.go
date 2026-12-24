@@ -124,7 +124,7 @@ func leaderStage(
 	if err != nil {
 		turn.Outcome = TurnFailed
 		turn.Reason = cutText(err.Error(), leaderturn.MaxReasonChars)
-		appendTurn(state, turn)
+		appendLeaderTurn(ctx, state, in, turn, event)
 		// A failed turn is retryable: the next event in this stage runs
 		// another one, which is why the column is not marked as turned.
 		return nil
@@ -135,7 +135,7 @@ func leaderStage(
 			turn.Outcome = TurnRefused
 		}
 		turn.Reason = cutText(result.Detail, leaderturn.MaxReasonChars)
-		appendTurn(state, turn)
+		appendLeaderTurn(ctx, state, in, turn, event)
 		return nil
 	}
 
@@ -159,7 +159,7 @@ func leaderStage(
 	if len(findings) > 0 {
 		turn.Outcome = TurnRefused
 		turn.Reason = cutText(strings.Join(findings, "; "), leaderturn.MaxReasonChars)
-		appendTurn(state, turn)
+		appendLeaderTurn(ctx, state, in, turn, event)
 		state.LeaderTurns[stageScope(column, attempt)] = 0
 		return nil
 	}
@@ -169,7 +169,7 @@ func leaderStage(
 	if result.Decision.Kind != leaderturn.KindPlan {
 		turn.Outcome = TurnNoop
 		turn.Reason = cutText(result.Decision.Reason, leaderturn.MaxReasonChars)
-		appendTurn(state, turn)
+		appendLeaderTurn(ctx, state, in, turn, event)
 		state.LeaderTurns[stageScope(column, attempt)] = 0
 		return nil
 	}
@@ -224,7 +224,7 @@ func leaderStage(
 		turn.Mirror = mirrored.Outcome
 		turn.MirrorNote = cutText(mirrored.Detail, leaderturn.MaxReasonChars)
 	}
-	appendTurn(state, turn)
+	appendLeaderTurn(ctx, state, in, turn, event)
 	return nil
 }
 
@@ -252,7 +252,7 @@ func askStage(
 	turn.Outcome = TurnAsked
 	turn.QuestionID = question.ID
 	turn.Reason = cutText(decision.Reason, leaderturn.MaxReasonChars)
-	appendTurn(state, *turn)
+	appendLeaderTurn(ctx, state, in, *turn, event)
 
 	body := renderQuestionComment(question)
 	if err := commentCard(ctx, state, in.Card, "question:"+state.ClaimID+"/"+question.ID, body); err != nil {
@@ -461,4 +461,33 @@ func cutText(s string, max int) string {
 		return s
 	}
 	return strings.TrimSpace(string(runes[:max])) + "…"
+}
+
+// appendLeaderTurn records the turn and, on cards with the spend patch, one
+// ledger entry carrying its priced spend. The turn itself stays in state; the
+// ledger entry is what the read-only cost report aggregates.
+func appendLeaderTurn(ctx workflow.Context, state *CardState, in Input, turn TurnRecord, event CardEvent) {
+	appendTurn(state, turn)
+	if state == nil || state.LeaderSpendPatch != 1 || state.ClaimPatch != 1 || turn.Outcome == "" {
+		return
+	}
+	recorded := RecordDecisionRequest{
+		ID:         fmt.Sprintf("leader-turn:%s:%d", state.ClaimID, turn.Version),
+		Kind:       "leader_turn_recorded",
+		OccurredAt: turn.At,
+		Outcome: map[string]any{
+			"turn":         turn.Version,
+			"stage":        turn.Stage,
+			"outcome":      turn.Outcome,
+			"spend_usd":    turn.SpendUSD,
+			"spend_known":  turn.SpendKnown,
+			"spend_source": turn.SpendSource,
+			"model":        turn.Model,
+		},
+		SourceDeliveryID: event.DeliveryID,
+		SourceTurnID:     fmt.Sprintf("%s/turn-%d", state.ClaimID, turn.Version),
+	}
+	if err := recordCardDecision(ctx, state, in, recorded); err != nil {
+		workflow.GetLogger(ctx).Warn("record leader turn spend", "error", err)
+	}
 }

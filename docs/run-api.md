@@ -600,6 +600,18 @@ seven days). The response is a `FactoryReport`:
   from the latest handoff into the gate column to the recorded approval.
 - `lessons`: runs citing at least one lesson, total lesson citations,
   distinct lesson ids, and `by_lesson` citation counts per lesson id.
+- `cost`: recorded model spend from terminal runs (`run_spend_recorded`
+  ledger entries written before key revocation) and card leader turns
+  (`leader_turn_recorded` entries). `recorded_usd` sums only priced rows;
+  `budgeted_usd` sums the runs' recorded budgets; `by_run` lists every run row
+  with its `spend_known`, `spend_source` (`key` or `spend_log`), and budget;
+  `by_card` rolls up the card's runs including children and follow-ups plus
+  its leader turns; `by_merged_pr` gives the cost of the card or linked runs
+  that produced each merged pull request and `cost_per_merged_pr_usd` is
+  omitted while any merged PR has unreported spend. Any run or leader turn
+  without a priced reading is listed in `spend_not_reported` with
+  `"spend not yet reported"` and counted in the corresponding
+  `not_reported_*` field instead of being treated as zero.
 
 Rates are `0` when the denominator is zero, and a median is omitted when there
 is no pair to measure. `factoryctl stats` calls the same route and never
@@ -616,9 +628,10 @@ factoryctl stats --since 2026-04-01T00:00:00Z --until 2026-04-02T00:00:00Z --jso
 section. The deployment also publishes the fixed metric set as
 `agentarch_factory_report_value{metric="...",window="24h|7d|30d"}` for the
 Grafana `agentarch-factory` dashboard; see [Observability](observability.md).
-The report starts with what existing runs and ledger records can prove. Cost
-per successful PR is not in this report yet because per-run spend is not
-persisted on the run record.
+The report starts with what existing runs and ledger records can prove. Spend
+is recorded at run terminal before the key is revoked and by each leader turn;
+a missing or unpriced reading remains visible as `spend not yet reported`
+rather than being folded into the total.
 
 ## Durable run metadata and pull-request ingress
 
