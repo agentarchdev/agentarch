@@ -76,10 +76,13 @@ type Input struct {
 	// HumanColumns are the squad's human stage columns pinned at create. The
 	// handoff reads them from history so a run never moves a card out of a
 	// human stage, whatever the run was created with.
-	HumanColumns []string      `json:"human_columns,omitempty"`
-	CreatedAt    time.Time     `json:"created_at"`
-	Namespace    string        `json:"namespace"`
-	Timeout      time.Duration `json:"timeout"`
+	HumanColumns []string `json:"human_columns,omitempty"`
+	// RequiredChecks are the workspace's declared GitHub check names pinned at
+	// create; the handoff reports readiness for them on the card.
+	RequiredChecks []string      `json:"required_checks,omitempty"`
+	CreatedAt      time.Time     `json:"created_at"`
+	Namespace      string        `json:"namespace"`
+	Timeout        time.Duration `json:"timeout"`
 	// TimeoutSeconds is the execution window as the run record reports it.
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 	// ApprovalTimeout is the approval window pinned at create. Zero means
@@ -176,6 +179,7 @@ func InputFromRequest(req runs.StartRequest) Input {
 		ExternalRef:       req.Run.ExternalRef,
 		Board:             req.Board,
 		HumanColumns:      req.HumanColumns,
+		RequiredChecks:    append([]string(nil), req.RequiredChecks...),
 		CreatedAt:         req.Run.CreatedAt,
 		Namespace:         req.Namespace,
 		Timeout:           req.Timeout,

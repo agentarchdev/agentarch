@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -263,6 +264,51 @@ func validateWorkspaceChecks(file string, checks *WorkspaceChecks) []error {
 	}
 	if checks.Verify != nil {
 		errs = append(errs, validateCommandList(file, "checks.verify", checks.Verify, true)...)
+	}
+	errs = append(errs, validateRequiredChecks(file, "checks.required_checks", checks.RequiredChecks)...)
+	return errs
+}
+
+// validateRequiredChecks checks the workspace's required GitHub check names.
+// Names are trimmed, bounded, non-duplicated (case-insensitively), and may not
+// carry control characters or leading/trailing whitespace.
+func validateRequiredChecks(file, field string, names []string) []error {
+	var errs []error
+	if len(names) > MaxRequiredChecks {
+		errs = append(errs, fieldError(file, field,
+			"must have at most %d checks, got %d", MaxRequiredChecks, len(names)))
+	}
+	seen := make(map[string]bool, len(names))
+	for i, raw := range names {
+		itemField := fmt.Sprintf("%s[%d]", field, i)
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			errs = append(errs, fieldError(file, itemField, "must not be empty"))
+			continue
+		}
+		if name != raw {
+			errs = append(errs, fieldError(file, itemField,
+				"must not have leading or trailing whitespace"))
+		}
+		if len([]rune(name)) > MaxRequiredCheckNameLength {
+			errs = append(errs, fieldError(file, itemField,
+				"must be at most %d characters, got %d", MaxRequiredCheckNameLength, len([]rune(name))))
+		}
+		hasControl := false
+		for _, r := range name {
+			if r < 0x20 || r == 0x7f {
+				hasControl = true
+				break
+			}
+		}
+		if hasControl {
+			errs = append(errs, fieldError(file, itemField, "must be a single line with no control characters"))
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			errs = append(errs, fieldError(file, itemField, "duplicates required check %q", name))
+		}
+		seen[key] = true
 	}
 	return errs
 }

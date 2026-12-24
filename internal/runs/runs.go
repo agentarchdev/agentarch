@@ -567,6 +567,9 @@ type StartRequest struct {
 	// still decides when a card leaves a human stage. A human stage column is
 	// named here whether or not it lists approvers.
 	HumanColumns []string
+	// RequiredChecks are the workspace's declared GitHub check names pinned at
+	// create. The handoff reports them as ready or not ready on the card.
+	RequiredChecks []string
 	// ApprovalTimeout is how long the workflow waits for an approval decision
 	// before it cancels the run. Zero means the workspace has no approval
 	// gate. The window is a number, not the tree: a mid-run merge cannot

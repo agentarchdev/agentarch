@@ -789,6 +789,19 @@ func TestStartFailureDeletesTheMetadataWhenTheRunIsDiscarded(t *testing.T) {
 	}
 }
 
+func TestCreatePinsRequiredChecksInStartRequest(t *testing.T) {
+	snapshot := testSnapshot(factory.KindShell)
+	snapshot.Settings.Checks = &factory.WorkspaceChecks{RequiredChecks: []string{"unit", "lint"}}
+	starter := &fakeStarter{}
+	svc := newService(runs.NewMemoryStore(), &fakeKeys{}, starter, snapshot)
+	if _, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-required-checks", "h"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if len(starter.starts) != 1 || strings.Join(starter.starts[0].RequiredChecks, ",") != "unit,lint" {
+		t.Fatalf("StartRequest.RequiredChecks = %+v, want unit,lint", starter.starts)
+	}
+}
+
 func TestFailedStartReportsMetadataRetainedWhenDeleteFails(t *testing.T) {
 	store := runs.NewMemoryStore()
 	rm := newFakeRunMeta()

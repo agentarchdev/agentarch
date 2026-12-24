@@ -877,6 +877,7 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			ApprovalTimeout: plan.ApprovalTimeout,
 			Board:           resolved.boardConfigPinned(req.Stage, req.FailureColumn, req.SuccessColumn),
 			HumanColumns:    resolved.humanColumns(),
+			RequiredChecks:  append([]string(nil), resolved.requiredChecks...),
 			SkillsConfigMap: resolved.skillsConfigMap,
 			MCPServers:      resolved.mcpServers,
 			Repository:      resolved.repository,

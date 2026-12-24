@@ -15,7 +15,11 @@
 // the configuration version a run records.
 package factory
 
-import "github.com/agentarchdev/agentarch/internal/lesson"
+import (
+	"strings"
+
+	"github.com/agentarchdev/agentarch/internal/lesson"
+)
 
 // MaxInstructionsBytes bounds one agent's instructions. The snapshot carries
 // them to the pod as an environment variable, and an environment entry shares
@@ -32,6 +36,10 @@ const (
 	// MaxChecks and MaxCheckLength are the general names for the same bounds.
 	MaxChecks      = MaxVerifyChecks
 	MaxCheckLength = MaxVerifyCheckLength
+	// MaxRequiredChecks bounds the workspace's declared GitHub check names.
+	// A name is one completed check_run name from the repository's CI.
+	MaxRequiredChecks          = 32
+	MaxRequiredCheckNameLength = 200
 )
 
 // MaxNameLength keeps workspace and agent names inside Kubernetes object and
@@ -172,12 +180,34 @@ type Settings struct {
 // factory.yaml. Coding gate commands and verify acceptance commands are
 // separate lists: the implementing agent runs the gate and sees the verify
 // commands as acceptance criteria, while the verifier runs the verify list in
-// a read-only checkout.
+// a read-only checkout. RequiredChecks names the GitHub check_runs a linked
+// pull request head must complete before the card report calls it ready.
 type WorkspaceChecks struct {
 	// Coding overrides the coding gate commands.
 	Coding *CodingChecks `yaml:"coding" json:"coding,omitempty"`
 	// Verify overrides the verify bundle's check commands.
 	Verify []string `yaml:"verify" json:"verify,omitempty"`
+	// RequiredChecks are GitHub check_run names required on a linked pull
+	// request head. Empty keeps the legacy behavior: no readiness line.
+	RequiredChecks []string `yaml:"required_checks" json:"required_checks,omitempty"`
+}
+
+// Settings.RequiredChecks returns the workspace's declared check names, or nil
+// when it declares none.
+func (s Settings) RequiredChecks() []string {
+	if s.Checks == nil || len(s.Checks.RequiredChecks) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(s.Checks.RequiredChecks))
+	for _, raw := range s.Checks.RequiredChecks {
+		if name := strings.TrimSpace(raw); name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return names
 }
 
 // CodingChecks holds the coding run's gate command override.

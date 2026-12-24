@@ -19,6 +19,12 @@ const EventCheckRun = "check_run"
 const (
 	CheckActionCompleted = "completed"
 
+	checkActionCreated     = "created"
+	checkActionRequested   = "requested"
+	checkActionRerequested = "rerequested"
+
+	checkStatusCompleted = "completed"
+
 	checkConclusionFailure        = "failure"
 	checkConclusionTimedOut       = "timed_out"
 	checkConclusionCancelled      = "cancelled"
@@ -111,6 +117,16 @@ type CheckRunResult struct {
 	HeadRef           string
 	RunID             string
 	CheckName         string
+	// Status is the normalized check_run status: completed, queued,
+	// in_progress, or another provider value. Completed is true only when a
+	// completed check run has a conclusion; Failing is true only for a
+	// completed failed/timed-out/cancelled/action-required/startup-failure
+	// conclusion, which is what asks the card for an automatic follow-up.
+	Status    string
+	Completed bool
+	Failing   bool
+	// CheckConclusion is the normalized completed conclusion, empty while the
+	// check is pending.
 	CheckConclusion   string
 	CheckApp          string
 	CheckAppID        int64
@@ -143,6 +159,21 @@ func (r CheckRunResult) DecisionTime() time.Time {
 		}
 	}
 	return time.Unix(0, 0).UTC()
+}
+
+// ObservationTime is the timestamp a check status row should carry. It uses
+// the run's own times first and falls back to the delivery receive time so a
+// pending observation still has a real ordering value.
+func (r CheckRunResult) ObservationTime() time.Time {
+	for _, raw := range []string{r.CompletedAt, r.StartedAt} {
+		if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(raw)); err == nil && !parsed.IsZero() {
+			return parsed.UTC()
+		}
+	}
+	if !r.ReceivedAt.IsZero() {
+		return r.ReceivedAt.UTC()
+	}
+	return time.Now().UTC()
 }
 
 // FailingCheckConclusion reports whether a completed check conclusion is one
@@ -241,18 +272,31 @@ func DecodeCheckRun(event, deliveryID string, body []byte, now time.Time, exclud
 	if action == "" {
 		return CheckRunResult{}, errors.New("webhook: check_run payload has no action")
 	}
-	if action != CheckActionCompleted {
+	switch action {
+	case CheckActionCompleted, checkActionCreated, checkActionRequested, checkActionRerequested:
+	default:
 		return CheckRunResult{}, fmt.Errorf("%w: action %q", ErrCheckRunIgnored, action)
 	}
 	if payload.CheckRun == nil {
 		return CheckRunResult{}, errors.New("webhook: check_run payload has no check_run")
 	}
 	run := payload.CheckRun
-	if status := strings.ToLower(strings.TrimSpace(run.Status)); status != "" && status != CheckActionCompleted {
-		return CheckRunResult{}, fmt.Errorf("%w: status %q", ErrCheckRunIgnored, run.Status)
+	status := strings.ToLower(strings.TrimSpace(run.Status))
+	completed := action == CheckActionCompleted
+	if completed {
+		if status != "" && status != checkStatusCompleted {
+			return CheckRunResult{}, fmt.Errorf("%w: status %q", ErrCheckRunIgnored, run.Status)
+		}
+		status = checkStatusCompleted
+	} else if status == "" || status == checkStatusCompleted {
+		status = "queued"
 	}
-	if !FailingCheckConclusion(run.Conclusion) {
-		return CheckRunResult{}, fmt.Errorf("%w: conclusion %q", ErrCheckRunIgnored, run.Conclusion)
+	conclusion := ""
+	if completed {
+		conclusion = strings.ToLower(strings.TrimSpace(run.Conclusion))
+		if conclusion == "" {
+			return CheckRunResult{}, fmt.Errorf("%w: conclusion %q", ErrCheckRunIgnored, run.Conclusion)
+		}
 	}
 	suite := effectiveSuite(run, payload.CheckSuite)
 	if selfCheckApp(run.App, excludedLogins) || (suite != nil && selfCheckApp(suite.App, excludedLogins)) {
@@ -338,7 +382,10 @@ func DecodeCheckRun(event, deliveryID string, body []byte, now time.Time, exclud
 		HeadRef:            headRef,
 		RunID:              runID,
 		CheckName:          boundRunes(run.Name, 300),
-		CheckConclusion:    strings.ToLower(strings.TrimSpace(run.Conclusion)),
+		Status:             status,
+		Completed:          completed,
+		Failing:            completed && FailingCheckConclusion(conclusion),
+		CheckConclusion:    conclusion,
 		Sender:             payload.Sender,
 		ReceivedAt:         now.UTC(),
 		CompletedAt:        strings.TrimSpace(run.CompletedAt),

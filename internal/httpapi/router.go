@@ -15,6 +15,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/auth"
 	"github.com/agentarchdev/agentarch/internal/boardroute"
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
+	"github.com/agentarchdev/agentarch/internal/checkstatus"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/factoryreport"
@@ -132,6 +133,9 @@ type Deps struct {
 	// FactoryReports serves the read-only factory outcome scoreboard. Nil
 	// leaves the report route answering 503.
 	FactoryReports factoryreport.Reporter
+	// Checks records observed check_run statuses for required-check
+	// readiness. Nil records no check status.
+	Checks checkstatus.Recorder
 }
 
 // New builds the run API router. Register /healthz and /version on the

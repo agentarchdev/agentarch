@@ -130,17 +130,50 @@ func TestDecodeCheckRunAcceptsFailingCompletedHumanCheck(t *testing.T) {
 	if result.CheckConclusion != "failure" || result.CheckName != "verify" || result.CheckApp != "ci-app" {
 		t.Fatalf("unexpected check facts: %+v", result)
 	}
+	if result.Status != "completed" || !result.Completed || !result.Failing {
+		t.Fatalf("completed/failing facts = status %q completed %v failing %v", result.Status, result.Completed, result.Failing)
+	}
 	if got := result.DecisionTime().Format(time.RFC3339); got != "2026-12-15T10:00:00Z" {
 		t.Fatalf("DecisionTime = %s", got)
 	}
 }
 
-func TestDecodeCheckRunIgnoresNonFailingOrUntrusted(t *testing.T) {
+func TestDecodeCheckRunRecordsPassingPendingAndSkippedChecks(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		status     string
+		completed  bool
+		failing    bool
+		conclusion string
+	}{
+		{"success", checkRunBody("completed", "completed", "success", "alice", "User"), "completed", true, false, "success"},
+		{"neutral", checkRunBody("completed", "completed", "neutral", "alice", "User"), "completed", true, false, "neutral"},
+		{"skipped", checkRunBody("completed", "completed", "skipped", "alice", "User"), "completed", true, false, "skipped"},
+		{"created queued", checkRunBody("created", "queued", "", "alice", "User"), "queued", false, false, ""},
+		{"requested in progress", checkRunBody("requested", "in_progress", "", "alice", "User"), "in_progress", false, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := DecodeCheckRun(EventCheckRun, "delivery-1", []byte(tc.body), time.Now())
+			if err != nil {
+				t.Fatalf("DecodeCheckRun: %v", err)
+			}
+			if result.Status != tc.status || result.Completed != tc.completed ||
+				result.Failing != tc.failing || result.CheckConclusion != tc.conclusion {
+				t.Fatalf("result = %+v, want status %q completed %v failing %v conclusion %q",
+					result, tc.status, tc.completed, tc.failing, tc.conclusion)
+			}
+		})
+	}
+}
+
+func TestDecodeCheckRunIgnoresMalformedOrUntrustedChecks(t *testing.T) {
 	cases := map[string]string{
-		"action":  checkRunBody("requested", "completed", "failure", "alice", "User"),
-		"status":  checkRunBody("completed", "in_progress", "failure", "alice", "User"),
-		"success": checkRunBody("completed", "completed", "success", "alice", "User"),
-		"neutral": checkRunBody("completed", "completed", "neutral", "alice", "User"),
+		"unknown action":        checkRunBody("deleted", "completed", "failure", "alice", "User"),
+		"completed in_progress": checkRunBody("completed", "in_progress", "failure", "alice", "User"),
+		"completed without conclusion": strings.Replace(checkRunBody("completed", "completed", "failure", "alice", "User"),
+			`"conclusion": "failure"`, `"conclusion": ""`, 1),
 		"fork head": strings.Replace(checkRunBody("completed", "completed", "failure", "alice", "User"),
 			`"head": {"ref": "agentarch/run-run-1", "sha": "`+strings.Repeat("a", 40)+`", "repo": {"full_name": "o/r"}}`,
 			`"head": {"ref": "agentarch/run-run-1", "sha": "`+strings.Repeat("a", 40)+`", "repo": {"full_name": "fork/r"}}`, 1),

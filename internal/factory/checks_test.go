@@ -228,6 +228,83 @@ func TestWorkspaceChecksRejectInvalidListsAndUnknownKeys(t *testing.T) {
 	}
 }
 
+func TestWorkspaceRequiredChecksPinInSnapshot(t *testing.T) {
+	baseRoot := writeTree(t, checksFiles(""))
+	baseTree, err := Load(baseRoot, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() base error: %v", err)
+	}
+	baseSnapshot, err := BuildSnapshot(baseTree.Workspaces[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := baseSnapshot.Settings.RequiredChecks(); len(got) != 0 {
+		t.Fatalf("base required checks = %v, want none", got)
+	}
+
+	root := writeTree(t, checksFiles(`checks:
+  required_checks:
+    - unit
+    - "Go / test"
+`))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	snapshot, err := BuildSnapshot(tree.Workspaces[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot.Settings.RequiredChecks(); strings.Join(got, ",") != "unit,Go / test" {
+		t.Fatalf("snapshot required checks = %v, want unit and Go / test", got)
+	}
+	if snapshot.Version == baseSnapshot.Version {
+		t.Fatal("required_checks did not change the snapshot digest")
+	}
+	data, err := snapshot.data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(data[DataFactory], `"required_checks":["unit","Go / test"]`) {
+		t.Fatalf("snapshot data missing required_checks: %s", data[DataFactory])
+	}
+}
+
+func TestWorkspaceRequiredChecksRejectInvalidNames(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra string
+		field string
+	}{
+		{name: "blank", extra: "checks:\n  required_checks:\n    - \"   \"\n", field: "checks.required_checks[0]"},
+		{name: "leading whitespace", extra: "checks:\n  required_checks:\n    - \" unit\"\n", field: "checks.required_checks[0]"},
+		{name: "duplicate case-insensitive", extra: "checks:\n  required_checks:\n    - unit\n    - Unit\n", field: "checks.required_checks[1]"},
+		{name: "oversized", extra: "checks:\n  required_checks:\n    - " + strings.Repeat("x", MaxRequiredCheckNameLength+1) + "\n", field: "checks.required_checks[0]"},
+		{name: "control character", extra: "checks:\n  required_checks:\n    - \"unit\\tcheck\"\n", field: "checks.required_checks[0]"},
+		{name: "too many", field: "checks.required_checks"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "too many" {
+				var lines strings.Builder
+				lines.WriteString("checks:\n  required_checks:\n")
+				for i := 0; i <= MaxRequiredChecks; i++ {
+					lines.WriteString("    - check-" + strings.Repeat("x", i+1) + "\n")
+				}
+				tc.extra = lines.String()
+			}
+			root := writeTree(t, checksFiles(tc.extra))
+			_, err := Load(root, LoadOptions{})
+			if err == nil {
+				t.Fatal("Load() succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("Load() error = %v, want field %q", err, tc.field)
+			}
+		})
+	}
+}
+
 func TestCatalogueGateCommandsAreValidatedAndCodingOnly(t *testing.T) {
 	bundle := codingBundle()
 	bundle.GateCommands = []string{"go build ./...", "make verify"}

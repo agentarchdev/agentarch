@@ -794,12 +794,17 @@ state and head with the read-only `prread` client, never in the webhook
 request.
 
 The `check_run` ingress answers `202` for a delivery it accepts or ignores and
-`400` for a malformed payload. It acts only on a completed check run whose
-conclusion is failing (`failure`, `timed_out`, `cancelled`, `action_required`,
-or `startup_failure`), whose check and suite Apps are not the platform's own
-(`agentarch`, `agentarch-coding`, `agentarch-board`) or a configured board
-login, and whose payload names a same-repository pull request whose head
-matches the check head and whose head branch is `agentarch/run-<run id>`.
+`400` for a malformed payload. Completed `check_run` deliveries with any
+conclusion (`success`, `neutral`, `skipped`, or a failing conclusion) are
+recorded per repository, head commit, and check name in `check_statuses`;
+`created`, `requested`, and `rerequested` deliveries record a pending status
+(`queued`/`in_progress`). Only a completed check run whose conclusion is failing
+(`failure`, `timed_out`, `cancelled`, `action_required`, or
+`startup_failure`) signals the bounded auto-fix path. Check runs whose check
+and suite Apps are the platform's own (`agentarch`, `agentarch-coding`,
+`agentarch-board`) or a configured board login are ignored, and the payload
+must name a same-repository pull request whose head matches the check head and
+whose head branch is `agentarch/run-<run id>`.
 Same-repository identity is checked between the pull request's head/base
 repositories and the payload `repository` on every available `full_name`,
 numeric `id`, and trailing-slash-normalized `url`; at least one signal must be
@@ -814,12 +819,22 @@ workflow activity performs one bounded read-only lookup for the single open
 same-repository PR at that branch and head commit. A missing, closed, fork, or
 mismatched candidate, or a lookup error, is accepted and ignored without
 touching card state (the head remains retryable for a later delivery).
-Non-completed actions or status, passing or neutral conclusions, self or
-platform App checks, fork-head pulls, stale-head checks, pulls with no linked
-run branch, and unknown or mismatched runs are accepted and ignored; a missing
-delivery id answers `400` and a delivery already recorded in the durable
-delivery store answers `202` without side effects. No model or pod call happens
-in the request.
+Passing, neutral, skipped, and pending check runs are recorded for
+required-check readiness and never start a follow-up. A completed check whose
+`status` is not `completed`, a self or platform App check, a fork-head pull, a
+stale-head check, a pull with no linked run branch, and an unknown or
+mismatched run are accepted and ignored; a missing delivery id answers `400`
+and a delivery already recorded in the durable delivery store answers `202`
+without side effects. No model or pod call happens in the request.
+
+A workspace's `checks.required_checks` list is pinned in its snapshot and
+carried on every run. On a successful coding or verify handoff, the card
+comment reports `Required checks: **ready**` only when every required name has
+a completed `success` or `neutral` observation for the pull request head; a
+missing, pending, skipped, or failed name renders `Required checks: **not
+ready**` with the names grouped by state. A missing status store or lookup
+failure also fails closed as not ready. The readiness line is informational in
+this slice; it does not by itself block the handoff move.
 
 On `pull_request_review`, a human `CHANGES_REQUESTED` review still records its
 rejection signal and drives the lesson workflow on both routes. Only the

@@ -39,6 +39,15 @@ type HandoffRequest struct {
 	// PullRequest is the draft pull request a coding run opened. It was read
 	// from the wrapper's marker before the handoff.
 	PullRequest *handoff.PullRequest `json:"pull_request,omitempty"`
+	// TargetPullRequest is the pull request a verify run checked. Required
+	// checks are evaluated against it when set.
+	TargetPullRequest *handoff.PullRequest `json:"target_pull_request,omitempty"`
+	// Repository is the run's platform-resolved repository, used to look up
+	// required check statuses when the PR URL does not name one.
+	Repository string `json:"repository,omitempty"`
+	// RequiredChecks are the workspace's declared GitHub check names pinned at
+	// create; the handoff reports readiness for them.
+	RequiredChecks []string `json:"required_checks,omitempty"`
 	// Coding marks a run that implements a card and may open a pull request.
 	Coding bool `json:"coding,omitempty"`
 	// Outcome is the wrapper's structured failure marker, parsed before the
@@ -112,6 +121,17 @@ func handoffRequest(in Input, run runs.Run, outcome *handoff.RunOutcome) Handoff
 			HeadCommit: run.PullRequest.HeadCommit,
 		}
 	}
+	if in.TargetPullRequest != nil {
+		req.TargetPullRequest = &handoff.PullRequest{
+			URL:        in.TargetPullRequest.URL,
+			Number:     in.TargetPullRequest.Number,
+			Branch:     in.TargetPullRequest.Branch,
+			BaseCommit: in.TargetPullRequest.BaseCommit,
+			HeadCommit: in.TargetPullRequest.HeadCommit,
+		}
+	}
+	req.Repository = in.Repository
+	req.RequiredChecks = append([]string(nil), in.RequiredChecks...)
 	if in.ExternalRef != nil {
 		req.Provider = in.ExternalRef.Provider
 		req.Board = in.ExternalRef.Board
@@ -173,28 +193,31 @@ func handoffRequest(in Input, run runs.Run, outcome *handoff.RunOutcome) Handoff
 // toHandoff translates the activity input into the handoff package's request.
 func (r HandoffRequest) toHandoff() handoff.Request {
 	req := handoff.Request{
-		WorkspaceID:   r.WorkspaceID,
-		Provider:      r.Provider,
-		Ref:           board.ItemRef{Board: r.Board, Item: r.Item},
-		Status:        r.Status,
-		RunID:         r.RunID,
-		BudgetUSD:     r.BudgetUSD,
-		Coding:        r.Coding,
-		Outcome:       r.Outcome,
-		PullRequest:   r.PullRequest,
-		Verification:  r.Verification,
-		VerifierAgent: r.VerifierAgent,
-		VerifierModel: r.VerifierModel,
-		VerifierImage: r.VerifierImage,
-		TargetRunID:   r.TargetRunID,
-		TargetCommit:  r.TargetCommit,
-		StartedColumn: r.StartedColumn,
-		HumanColumns:  r.HumanColumns,
-		Lessons:       append([]lesson.LessonRef(nil), r.Lessons...),
-		CardKey:       r.CardKey,
-		ClaimID:       r.ClaimID,
-		FencingToken:  r.FencingToken,
-		OccurredAt:    r.OccurredAt,
+		WorkspaceID:       r.WorkspaceID,
+		Provider:          r.Provider,
+		Ref:               board.ItemRef{Board: r.Board, Item: r.Item},
+		Status:            r.Status,
+		RunID:             r.RunID,
+		BudgetUSD:         r.BudgetUSD,
+		Coding:            r.Coding,
+		Outcome:           r.Outcome,
+		PullRequest:       r.PullRequest,
+		TargetPullRequest: r.TargetPullRequest,
+		Repository:        r.Repository,
+		RequiredChecks:    append([]string(nil), r.RequiredChecks...),
+		Verification:      r.Verification,
+		VerifierAgent:     r.VerifierAgent,
+		VerifierModel:     r.VerifierModel,
+		VerifierImage:     r.VerifierImage,
+		TargetRunID:       r.TargetRunID,
+		TargetCommit:      r.TargetCommit,
+		StartedColumn:     r.StartedColumn,
+		HumanColumns:      r.HumanColumns,
+		Lessons:           append([]lesson.LessonRef(nil), r.Lessons...),
+		CardKey:           r.CardKey,
+		ClaimID:           r.ClaimID,
+		FencingToken:      r.FencingToken,
+		OccurredAt:        r.OccurredAt,
 	}
 	// A run created before board settings were pinned has an empty project
 	// number and uses the deprecated ConfigMap fallback.

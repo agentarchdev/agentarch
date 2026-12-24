@@ -53,7 +53,7 @@ never enter the repository. The platform's own release is not a team artifact.
 | Team | No entity; the workspace folder is the unit |
 | Project and board settings | `board:` in `factory.yaml`; the mapping is pinned into a run at create |
 | Per-team run policy | `policy:` in `factory.yaml`; create enforces timeout and budget bounds, and the workflow runs an approval gate |
-| Gate and verification commands | `checks:` in `factory.yaml`, overriding the catalogue defaults; pinned in the snapshot |
+| Gate, verification, and required-check names | `checks:` in `factory.yaml`, overriding the catalogue defaults and naming GitHub required checks; pinned in the snapshot |
 | A runtime image pinned by a team | Yes; `runtime.yaml`, digest-pinned and checked against the platform registry allow-list |
 | Execution compute slot | Yes; `runtime.yaml` `compute.mode`, strict and `ephemeral` only in this slice |
 | Squad and stage routing | Yes; `squad.yaml` maps board columns to leader, agent, verify, human or none stages, optional success/failure destinations, and child-card limits |
@@ -420,6 +420,9 @@ checks:
       - npm test
   verify:
     - npm test
+  required_checks:
+    - test
+    - lint
 ```
 
 Rules the loader enforces:
@@ -458,8 +461,19 @@ checks:
       - npm test
   verify:
     - npm test
+  required_checks:
+    - test
+    - lint
 ```
 
+- `checks.required_checks` names the GitHub `check_run` results that must be
+  completed `success` or `neutral` on the linked pull request head before the
+  card comment reports the work ready. A missing, pending (queued or
+  in-progress), skipped, or failed required check is listed as **not ready**;
+  a check is never silently treated as skipped-passed. The list accepts at most
+  32 names of at most 200 characters each, has no leading/trailing whitespace
+  or control characters, and is case-insensitively unique. Omitting it keeps
+  the old behavior: no readiness line in the card comment.
 - `checks.coding.gate` is the coding agent's gate. When omitted, a coding
   bundle's optional catalogue `gate_commands`, or a config runtime recipe's
   `defaults.gate_commands`, supplies the default. The shipped Go bundle
@@ -478,9 +492,12 @@ checks:
   4,096 characters, and each list holds at most 32 entries. An empty list, a
   blank command, or an unknown key under `checks` is a publish error naming the
   field.
-- The resolved lists are pinned in the workspace snapshot with the rest of the
-  resolved agent values, so a later change versions the workspace and cannot
-  alter an in-flight run. The coding agent's effective gate is delivered as
+- The resolved lists and `required_checks` are pinned in the workspace snapshot
+  with the rest of the resolved agent values, so a later change versions the
+  workspace and cannot alter an in-flight run. The handoff records each
+  observed `check_run` against the pull request head (repository, head commit,
+  and check name) and includes the required-check readiness line in the card
+  comment for successful coding and verify runs. The coding agent's effective gate is delivered as
   `AGENTARCH_GATE_COMMANDS` and the acceptance list as
   `AGENTARCH_VERIFY_COMMANDS`; the verify runner receives its `checks` as
   `AGENTARCH_VERIFY_COMMANDS`. Both wrappers refuse a missing required list

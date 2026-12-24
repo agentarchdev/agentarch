@@ -136,6 +136,9 @@ func GrantRuntime(ctx context.Context, db DB, role string) error {
 			// by the workflow worker.
 			`GRANT SELECT, INSERT, UPDATE ON board_outbox TO ` + quotedRole,
 			`GRANT USAGE ON SEQUENCE board_outbox_id_seq TO ` + quotedRole,
+			// Check status observations are upserted by the webhook handler and
+			// read by the handoff readiness report.
+			`GRANT SELECT, INSERT, UPDATE ON check_statuses TO ` + quotedRole,
 		}
 		for _, stmt := range stmts {
 			if _, err := tx.Exec(ctx, stmt); err != nil {

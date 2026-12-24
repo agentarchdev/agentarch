@@ -482,3 +482,33 @@ func TestHandoffRequestCarriesDeterministicOccurredAt(t *testing.T) {
 		t.Fatalf("handoff.Request.OccurredAt = %s, want %s", got, at)
 	}
 }
+
+func TestHandoffRequestCarriesRequiredChecksAndTargetPullRequest(t *testing.T) {
+	in := testInput()
+	in.RequiredChecks = []string{"unit", "lint"}
+	in.Repository = "owner/repo"
+	in.TargetPullRequest = &runs.PullRequest{
+		URL:        "https://github.com/owner/repo/pull/7",
+		Number:     7,
+		HeadCommit: "abcdef",
+	}
+	req := handoffRequest(in, runs.Run{ID: testRunID, Status: runs.StatusSucceeded}, nil)
+	if strings.Join(req.RequiredChecks, ",") != "unit,lint" || req.Repository != "owner/repo" {
+		t.Fatalf("HandoffRequest checks/repository = %v %q", req.RequiredChecks, req.Repository)
+	}
+	if req.TargetPullRequest == nil || req.TargetPullRequest.Number != 7 || req.TargetPullRequest.HeadCommit != "abcdef" {
+		t.Fatalf("HandoffRequest.TargetPullRequest = %+v", req.TargetPullRequest)
+	}
+	handoffReq := req.toHandoff()
+	if strings.Join(handoffReq.RequiredChecks, ",") != "unit,lint" ||
+		handoffReq.TargetPullRequest == nil || handoffReq.TargetPullRequest.URL == "" {
+		t.Fatalf("handoff.Request checks/target = %v %+v", handoffReq.RequiredChecks, handoffReq.TargetPullRequest)
+	}
+}
+
+func TestInputFromRequestCarriesRequiredChecks(t *testing.T) {
+	in := InputFromRequest(runs.StartRequest{RequiredChecks: []string{"unit"}})
+	if strings.Join(in.RequiredChecks, ",") != "unit" {
+		t.Fatalf("Input.RequiredChecks = %v, want unit", in.RequiredChecks)
+	}
+}

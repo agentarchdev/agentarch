@@ -45,6 +45,9 @@ type resolvedAgent struct {
 	// squad is the same snapshot's stage policy. A stage's on_failure is read
 	// from it at create, so the failure target is pinned with everything else.
 	squad *factory.Squad
+	// requiredChecks are the workspace's declared GitHub check names from the
+	// pinned snapshot; the handoff evaluates them against the PR head.
+	requiredChecks []string
 	// lessons and lessonRefs are the selected lessons from the pinned snapshot.
 	// The full selections travel to the wrapper; only the refs are public.
 	lessons    []lesson.Selected
@@ -186,6 +189,7 @@ func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent,
 		board:               snapshot.Settings.Board,
 		squad:               snapshot.Squad,
 		policy:              snapshot.Settings.Policy,
+		requiredChecks:      snapshot.Settings.RequiredChecks(),
 		provenance:          snapshot.Provenance,
 		skillsConfigMap:     snapshot.SkillsConfigMap,
 		mcpServers:          snapshot.MCPServers,

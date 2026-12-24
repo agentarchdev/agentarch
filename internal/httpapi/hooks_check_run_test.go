@@ -1,6 +1,8 @@
 package httpapi_test
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -8,12 +10,26 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/boardroute"
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
+	"github.com/agentarchdev/agentarch/internal/checkstatus"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
+
+type fakeCheckRecorder struct {
+	observations []checkstatus.Observation
+	err          error
+}
+
+func (f *fakeCheckRecorder) Record(_ context.Context, obs checkstatus.Observation) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.observations = append(f.observations, obs)
+	return nil
+}
 
 func checkRunPayload(sender, senderType, headSHA, branch, conclusion string) string {
 	return `{
@@ -177,6 +193,82 @@ func TestUnifiedCheckRunIgnoresUntrustedOrUnlinkedDeliveries(t *testing.T) {
 	}
 	if starter.count() != 0 || starter2.count() != 0 {
 		t.Fatalf("ignored check_run signalled: %d %d", starter.count(), starter2.count())
+	}
+}
+
+func TestUnifiedCheckRunRecordsStatusForPassingPendingAndSkippedChecks(t *testing.T) {
+	recorder := &fakeCheckRecorder{}
+	h, starter, _ := hookHarness(t, func(d *httpapi.Deps) { d.Checks = recorder })
+	h.runMeta.set(checkRunMeta())
+	head := strings.Repeat("a", 40)
+	cases := []struct {
+		delivery   string
+		body       string
+		status     string
+		conclusion string
+	}{
+		{"delivery-success", checkRunPayload("alice", "User", head, "agentarch/run-run-1", "success"), "completed", "success"},
+		{"delivery-skipped", checkRunPayload("alice", "User", head, "agentarch/run-run-1", "skipped"), "completed", "skipped"},
+		{"delivery-pending", checkRunPayload("alice", "User", head, "agentarch/run-run-1", ""), "completed", ""},
+	}
+	// The pending case needs an in-progress check_run body: the helper above
+	// still sends action completed.
+	cases[2].body = `{
+		"action": "created",
+		"check_run": {
+			"id": 99, "name": "verify", "head_sha": "` + head + `",
+			"status": "in_progress", "conclusion": null,
+			"app": {"slug": "ci-app", "name": "CI App"},
+			"pull_requests": [{
+				"number": 123,
+				"head": {"ref": "agentarch/run-run-1", "sha": "` + head + `", "repo": {"full_name": "` + pullRepo + `"}},
+				"base": {"repo": {"full_name": "` + pullRepo + `"}}
+			}]
+		},
+		"repository": {"full_name": "` + pullRepo + `"},
+		"sender": {"login": "alice", "type": "User"}
+	}`
+	cases[2].status = "in_progress"
+	for _, tc := range cases {
+		response := unifiedHookDo(t, h.handler, hookSecret, webhook.EventCheckRun, tc.delivery, tc.body)
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("%s status = %d body=%s, want 202", tc.delivery, response.Code, response.Body.String())
+		}
+		if tc.conclusion == "" && tc.status == "completed" {
+			t.Fatal("test case would have failed DecodeCheckRun without a conclusion")
+		}
+	}
+	if starter.count() != 0 {
+		t.Fatalf("non-failing check runs signalled %d times, want 0", starter.count())
+	}
+	if len(recorder.observations) != 3 {
+		t.Fatalf("observations = %+v, want 3", recorder.observations)
+	}
+	for i, tc := range cases {
+		obs := recorder.observations[i]
+		if obs.Repository != pullRepo || obs.HeadSHA != head || obs.Name != "verify" ||
+			obs.Status != tc.status || obs.Conclusion != tc.conclusion || obs.DeliveryID != tc.delivery {
+			t.Fatalf("observation %d = %+v, want status %q conclusion %q", i, obs, tc.status, tc.conclusion)
+		}
+	}
+
+	// A failing check records its status and still signals the bounded
+	// follow-up path.
+	failing := checkRunPayload("alice", "User", head, "agentarch/run-run-1", "failure")
+	response := unifiedHookDo(t, h.handler, hookSecret, webhook.EventCheckRun, "delivery-failure", failing)
+	if response.Code != http.StatusAccepted || starter.count() != 1 {
+		t.Fatalf("failing check status=%d signals=%d, want 202 and 1", response.Code, starter.count())
+	}
+	if len(recorder.observations) != 4 || recorder.observations[3].Conclusion != "failure" {
+		t.Fatalf("observations after failure = %+v", recorder.observations)
+	}
+
+	// A check status store failure answers 500 so GitHub can redeliver.
+	recorder.err = errors.New("store down")
+	response = unifiedHookDo(t, h.handler, hookSecret, webhook.EventCheckRun, "delivery-store-error",
+		checkRunPayload("alice", "User", head, "agentarch/run-run-1", "success"))
+	if response.Code != http.StatusInternalServerError || starter.count() != 1 {
+		t.Fatalf("store error status=%d signals=%d, want 500 and no new signal", response.Code, starter.count())
 	}
 }
 

@@ -6,7 +6,8 @@ moves the card to the workspace's success or failure column and posts one
 comment naming the run, reading each mutation back. Inbound, the unified App
 webhook route `POST /v1/hooks/github` verifies one signature and dispatches
 board deliveries to the workspace's squad card workflow, pull-request
-deliveries to the review lesson loop, and failed `check_run` deliveries to
+deliveries to the review lesson loop, completed/pending `check_run` statuses
+for required-check readiness, and failed `check_run` deliveries to
 bounded pull-request feedback auto-fix; a dedicated pull route remains. Neither
 inbound handler reads a card body to start work, and only GitHub Projects is
 adapted.
@@ -51,8 +52,9 @@ to `error`. A draft issue cannot be commented on; see
   `githubWebhookSecret`), caps the body at 1 MiB, answers `503` when the secret
   is unset and `401` when the signature does not match. It dispatches
   `pull_request` and `pull_request_review` to pull-request intake, `check_run`
-  to bounded PR feedback ingress, and `projects_v2_item` and `issue_comment` to
-  the board path; any other verified event is acknowledged with `202`. The
+  to status recording and bounded PR feedback ingress, and `projects_v2_item`
+  and `issue_comment` to the board path; any other verified event is
+  acknowledged with `202`. The
   handler returns `400` for an unreadable or oversized body and for a handled
   event without `X-GitHub-Delivery`.
 - **Board path.** The handler deduplicates by `X-GitHub-Delivery` in a durable

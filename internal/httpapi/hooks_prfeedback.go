@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
+	"github.com/agentarchdev/agentarch/internal/checkstatus"
 	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -85,6 +86,27 @@ func (h *handlers) handleCheckRunDelivery(w http.ResponseWriter, r *http.Request
 				"pull_request", result.PullRequestNumber, "repository", result.Repository,
 				"delivery", deliveryID, "reason", "run metadata repository or workspace does not match the check_run")
 		}
+		writeAccepted(w)
+		return
+	}
+	if deps.Checks != nil && strings.TrimSpace(result.CheckName) != "" && strings.TrimSpace(result.HeadSHA) != "" {
+		observation := checkstatus.Observation{
+			Repository: result.Repository,
+			HeadSHA:    result.HeadSHA,
+			Name:       result.CheckName,
+			Status:     result.Status,
+			Conclusion: result.CheckConclusion,
+			App:        result.CheckApp,
+			DeliveryID: deliveryID,
+			ObservedAt: result.ObservationTime(),
+		}
+		if err := deps.Checks.Record(r.Context(), observation); err != nil {
+			h.hookError(r, "record check status failed", err)
+			writeProblem(w, r, http.StatusInternalServerError, "could not record the check status")
+			return
+		}
+	}
+	if !result.Failing {
 		writeAccepted(w)
 		return
 	}

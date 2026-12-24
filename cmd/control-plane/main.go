@@ -34,6 +34,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/boardroute"
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
+	"github.com/agentarchdev/agentarch/internal/checkstatus"
 	"github.com/agentarchdev/agentarch/internal/claims"
 	"github.com/agentarchdev/agentarch/internal/config"
 	"github.com/agentarchdev/agentarch/internal/credscan"
@@ -610,6 +611,7 @@ func run(logger *slog.Logger) error {
 	defer dbPool.Close()
 	decisions := ledger.New(dbPool)
 	claimStore := cardclaim.New(dbPool, decisions)
+	checkStatuses := checkstatus.NewPostgresStore(dbPool)
 	factoryReports := factoryreport.NewService(factoryreport.NewPostgresSource(dbPool))
 
 	environment, err := config.Environment(config.EnvDevelopment)
@@ -813,6 +815,7 @@ func run(logger *slog.Logger) error {
 	if handoffRunner != nil {
 		handoffRunner.Claims = claimStore
 		handoffRunner.Decisions = decisions
+		handoffRunner.Checks = checkStatuses
 	}
 	rawCardBoards, err := buildCardBoards(logger, namespace)
 	if err != nil {
@@ -1179,6 +1182,7 @@ func run(logger *slog.Logger) error {
 		Decisions:               decisions,
 		RuntimeBuilds:           runtimeBuilderSvc,
 		FactoryReports:          factoryReports,
+		Checks:                  checkStatuses,
 	})
 
 	// The public half of the claims key, for any workload that verifies a

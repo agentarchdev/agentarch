@@ -22,6 +22,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/board/githubapp"
 	"github.com/agentarchdev/agentarch/internal/boardconfig"
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
+	"github.com/agentarchdev/agentarch/internal/checkstatus"
 	"github.com/agentarchdev/agentarch/internal/credscan"
 	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lesson"
@@ -94,6 +95,18 @@ type Request struct {
 	// PullRequest is the draft pull request the run opened, when one exists.
 	// It is read back from the wrapper's marker by the workflow.
 	PullRequest *PullRequest
+	// TargetPullRequest is the pull request a verify run checked. Required
+	// checks are evaluated against it when set.
+	TargetPullRequest *PullRequest
+	// Repository is the run's resolved owner/name repository, used to look up
+	// required check statuses when the PR URL does not name one.
+	Repository string
+	// RequiredChecks are the workspace's declared GitHub check names pinned at
+	// create. Empty omits the readiness line from the card comment.
+	RequiredChecks []string
+	// RequiredChecksReadiness is filled by Handoff for the comment. Callers do
+	// not set it; Body reads it when rendering the readiness line.
+	RequiredChecksReadiness *checkstatus.Readiness
 	// StartedColumn is the column the card was in when the run started, which
 	// is the stage the run served. Empty for a run that does not serve a card
 	// stage, such as a public create or a child run.
@@ -173,6 +186,11 @@ type Tokens interface {
 	Token(ctx context.Context, creds githubapp.Credentials) (string, error)
 }
 
+// CheckStatusReader reads observed check_run statuses for a repository head.
+type CheckStatusReader interface {
+	List(ctx context.Context, repository, headSHA string) ([]checkstatus.Check, error)
+}
+
 // Service performs handoffs. Its fields are interfaces so the workflow tests
 // can replace every dependency.
 type Service struct {
@@ -203,6 +221,10 @@ type Service struct {
 	Claims cardclaim.Store
 	// Decisions appends the handoff_recorded entry. Nil discards it.
 	Decisions HandoffDecisions
+	// Checks reads observed GitHub check_run statuses for the required-check
+	// readiness line. Nil reports configured required checks as not ready
+	// with the reason that check statuses are unavailable.
+	Checks CheckStatusReader
 
 	// deprecated remembers which workspaces have already logged the fallback,
 	// so the line appears once per workspace rather than once per run.
@@ -288,6 +310,9 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 		for _, id := range req.Artifact.Lessons {
 			req.Lessons = append(req.Lessons, lesson.LessonRef{ID: id})
 		}
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Status), "succeeded") && len(req.RequiredChecks) > 0 {
+		req.RequiredChecksReadiness = s.evaluateRequiredChecks(ctx, req)
 	}
 
 	// Credential minting stays retryable: GitHub answers 5xx for a busy
@@ -646,6 +671,9 @@ func Body(req Request) string {
 			fmt.Fprintf(&b, "- Findings: `%s`\n", strings.ReplaceAll(string(req.Verification.Findings), "`", "'"))
 		}
 	}
+	if readiness := req.RequiredChecksReadiness; readiness != nil {
+		fmt.Fprintf(&b, "- Required checks: %s\n", readinessLine(*readiness))
+	}
 	if line := lessonsLine(req); line != "" {
 		fmt.Fprintf(&b, "- Lessons: %s\n", line)
 	}
@@ -669,6 +697,107 @@ func Body(req Request) string {
 		fmt.Fprintf(&b, "- Trace: <%s>\n", req.Artifact.TraceURL)
 	}
 	return b.String()
+}
+
+// evaluateRequiredChecks reads the latest observed check statuses for the
+// pull request head and compares them with the pinned required check names.
+// A missing store, head, repository, or a lookup error fails closed as not
+// ready rather than letting an unanswered check look green.
+func (s *Service) evaluateRequiredChecks(ctx context.Context, req Request) *checkstatus.Readiness {
+	required := checkstatus.NormalizeRequired(req.RequiredChecks)
+	if len(required) == 0 {
+		return nil
+	}
+	readiness := checkstatus.Readiness{Required: required}
+	pull := req.TargetPullRequest
+	if pull == nil {
+		pull = req.PullRequest
+	}
+	if pull == nil {
+		readiness.Missing = required
+		readiness.Note = "no linked pull request"
+		return &readiness
+	}
+	head := strings.TrimSpace(req.TargetCommit)
+	if head == "" && pull != nil {
+		head = strings.TrimSpace(pull.HeadCommit)
+	}
+	repository := strings.TrimSpace(req.Repository)
+	if fromURL := repositoryFromPRURL(pull.URL); fromURL != "" {
+		repository = fromURL
+	}
+	if head == "" || repository == "" || s.Checks == nil {
+		readiness.Missing = required
+		switch {
+		case s.Checks == nil:
+			readiness.Note = "check status store is not configured"
+		case head == "":
+			readiness.Note = "pull request head commit is unknown"
+		default:
+			readiness.Note = "repository is unknown"
+		}
+		return &readiness
+	}
+	checks, err := s.Checks.List(ctx, repository, head)
+	if err != nil {
+		if s.Logger != nil {
+			s.Logger.Warn("required check status lookup failed",
+				"repository", repository, "head_commit", head, "error", err)
+		}
+		readiness.Missing = required
+		readiness.Note = "check status lookup unavailable"
+		return &readiness
+	}
+	evaluated := checkstatus.Evaluate(required, checks)
+	evaluated.Required = required
+	return &evaluated
+}
+
+// readinessLine renders one bounded line for the card comment. Check names
+// are trusted workspace configuration but are still kept on one line and
+// stripped of backticks so they cannot alter the comment structure.
+func readinessLine(readiness checkstatus.Readiness) string {
+	if readiness.Ready {
+		return "**ready**"
+	}
+	parts := make([]string, 0, 5)
+	for _, item := range []struct {
+		label string
+		names []string
+	}{
+		{"missing", readiness.Missing},
+		{"pending", readiness.Pending},
+		{"skipped", readiness.Skipped},
+		{"failed", readiness.Failed},
+	} {
+		if len(item.names) > 0 {
+			parts = append(parts, item.label+": "+boundedCheckNames(item.names))
+		}
+	}
+	if note := strings.TrimSpace(readiness.Note); note != "" {
+		parts = append(parts, note)
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "not ready")
+	}
+	return "**not ready** — " + strings.Join(parts, "; ")
+}
+
+func boundedCheckNames(names []string) string {
+	cleaned := make([]string, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "`", "'"), "\n", " "))
+		if name != "" {
+			cleaned = append(cleaned, name)
+		}
+	}
+	text := strings.Join(cleaned, ", ")
+	const maxRunes = 800
+	runes := []rune(text)
+	if len(runes) > maxRunes {
+		return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+	}
+	return text
 }
 
 // writeReport renders the bounded text-only agent report on the card. HTML
