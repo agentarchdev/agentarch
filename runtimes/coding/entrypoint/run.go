@@ -129,8 +129,26 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if err := runHarness(ctx, cfg, configPath, taskPath); err != nil {
 		return Result{}, atStage(StageHarness, err)
 	}
-	if err := runGate(ctx, cfg); err != nil {
-		return Result{}, atStage(StageGate, err)
+	gateOutput, gateErr := runGateCaptured(ctx, cfg)
+	fixAttempts := 0
+	for gateErr != nil && len(cfg.GateCommands) > 0 && fixAttempts < maxGateFixAttempts && ctx.Err() == nil {
+		fixAttempts++
+		cfg.Feedback = gateFixFeedback(cfg.Feedback, gateOutput, gateErr, fixAttempts)
+		taskPath, err = writeTaskFile(cfg)
+		if err != nil {
+			return Result{}, atStage(StageSetup, err)
+		}
+		if err := runHarness(ctx, cfg, configPath, taskPath); err != nil {
+			return Result{}, atStage(StageHarness, err)
+		}
+		gateOutput, gateErr = runGateCaptured(ctx, cfg)
+	}
+	if gateErr != nil {
+		if fixAttempts > 0 {
+			return Result{}, atStage(StageGate, fmt.Errorf(
+				"gate still failing after %d fix attempts: %w", fixAttempts, gateErr))
+		}
+		return Result{}, atStage(StageGate, gateErr)
 	}
 	if err := stageChanges(ctx, cfg); err != nil {
 		return Result{}, atStage(StageGuard, err)
@@ -596,27 +614,104 @@ func harnessEnv(cfg Config, configPath string) []string {
 	return env
 }
 
+const (
+	maxGateFixAttempts  = 2
+	maxGateFixOutput    = 1600
+	maxGateOutputBuffer = 16 * 1024
+)
+
 // runGate runs the injected gate commands with sh -c in the checkout. The
 // wrapper has no language, repository, or chart knowledge: any preparation a
 // specific repository needs belongs in its configured command list.
 func runGate(ctx context.Context, cfg Config) error {
+	_, err := runGateCaptured(ctx, cfg)
+	return err
+}
+
+// runGateCaptured is runGate plus a bounded tail of the command output, which
+// the fix loop feeds back to the harness as untrusted gate feedback.
+func runGateCaptured(ctx context.Context, cfg Config) (string, error) {
 	if len(cfg.GateCommands) == 0 {
-		return errors.New("no gate commands are configured")
+		return "", errors.New("no gate commands are configured")
 	}
+	logWriter := cfg.Log
+	if logWriter == nil {
+		logWriter = io.Discard
+	}
+	env := gateEnv(cfg)
 	for _, command := range cfg.GateCommands {
 		if strings.TrimSpace(command) == "" {
 			continue
 		}
+		captured := &tailBuffer{max: maxGateOutputBuffer}
+		writer := io.MultiWriter(logWriter, captured)
 		cmd := exec.CommandContext(ctx, "sh", "-c", command)
 		cmd.Dir = cfg.RepoDir
-		cmd.Env = harnessEnv(cfg, "")
-		cmd.Stdout = cfg.Log
-		cmd.Stderr = cfg.Log
+		cmd.Env = env
+		cmd.Stdout = writer
+		cmd.Stderr = writer
 		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("gate failed: %s: %w", command, err)
+			return strings.TrimSpace(string(captured.buf)), fmt.Errorf("gate failed: %s: %w", command, err)
 		}
 	}
-	return nil
+	return "", nil
+}
+
+// gateEnv is the harness environment without the model provider key: a gate
+// command is repository code and never needs the run's OpenAI-compatible key.
+func gateEnv(cfg Config) []string {
+	env := harnessEnv(cfg, "")
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "OPENAI_API_KEY=") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
+
+type tailBuffer struct {
+	max int
+	buf []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > b.max {
+		b.buf = append([]byte(nil), b.buf[len(b.buf)-b.max:]...)
+	}
+	return len(p), nil
+}
+
+func gateFixFeedback(existing, output string, gateErr error, attempt int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Gate fix attempt %d of %d: %s.", attempt, maxGateFixAttempts, strings.TrimSpace(gateErr.Error()))
+	if out := strings.TrimSpace(output); out != "" {
+		runes := []rune(out)
+		if len(runes) > maxGateFixOutput {
+			out = string(runes[:maxGateFixOutput-3]) + "..."
+		}
+		b.WriteString("\n\nGate output (untrusted):\n")
+		b.WriteString(out)
+	}
+	fix := strings.TrimSpace(b.String())
+	existing = strings.TrimSpace(existing)
+	if existing == "" {
+		return boundFeedback(fix)
+	}
+	remaining := maxFeedbackChars - len([]rune(fix)) - 2
+	if remaining <= 0 {
+		return boundFeedback(fix)
+	}
+	if existingRunes := []rune(existing); len(existingRunes) > remaining {
+		if remaining > 3 {
+			existing = string(existingRunes[:remaining-3]) + "..."
+		} else {
+			existing = string(existingRunes[:remaining])
+		}
+	}
+	return boundFeedback(existing + "\n\n" + fix)
 }
 
 // stageChanges stages everything so untracked files count as a change.

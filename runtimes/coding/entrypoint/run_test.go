@@ -425,6 +425,69 @@ func TestRunExecutesInjectedGateCommandsWithNoRepositorySpecificBehavior(t *test
 	}
 }
 
+func TestRunRetriesHarnessWithGateFeedbackWithinThePod(t *testing.T) {
+	requireGit(t)
+	t.Setenv("OPENAI_API_KEY", "sk-should-not-reach-gate")
+	bare, _ := seedRemote(t)
+	server := httptest.NewServer((&fakeGitHub{}).handler(t))
+	defer server.Close()
+
+	cfg := testConfig(t, bare, server.URL)
+	cfg.HarnessCommand = []string{"sh", "-c", `n=$(cat "$HOME/attempts" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$HOME/attempts";
+if [ "$n" -eq 1 ]; then echo bad > fix.txt; else grep -q "BROKEN_GATE_NEEDS_FIX" ../task.md && echo good > fix.txt; fi`}
+	cfg.GateCommands = []string{`test -z "$OPENAI_API_KEY" && test "$(cat fix.txt)" = good || { echo BROKEN_GATE_NEEDS_FIX; exit 1; }`}
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	if result.PullRequestURL == "" {
+		t.Fatalf("result = %+v, want a pull request after the gate recovered", result)
+	}
+	attempts, err := os.ReadFile(filepath.Join(cfg.Home, "attempts"))
+	if err != nil || strings.TrimSpace(string(attempts)) != "2" {
+		t.Fatalf("harness attempts = %q, %v; want 2", attempts, err)
+	}
+	task, err := os.ReadFile(filepath.Join(cfg.WorkDir, "task.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(task), "Gate fix attempt 1 of 2") ||
+		!strings.Contains(string(task), "BROKEN_GATE_NEEDS_FIX") {
+		t.Fatalf("task file missing gate feedback:\n%s", task)
+	}
+}
+
+func TestRunGateFixLoopStopsAtCapWithGateStage(t *testing.T) {
+	requireGit(t)
+	bare, _ := seedRemote(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("gate failure must not reach GitHub: %s %s", r.Method, r.URL)
+	}))
+	defer server.Close()
+
+	cfg := testConfig(t, bare, server.URL)
+	cfg.HarnessCommand = []string{"sh", "-c", `n=$(cat "$HOME/attempts" 2>/dev/null || echo 0); echo $((n+1)) > "$HOME/attempts"; echo still-bad > fix.txt`}
+	cfg.GateCommands = []string{`test "$(cat fix.txt)" = good || { echo GATE_STILL_BROKEN; exit 1; }`}
+	_, err := Run(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "gate still failing after 2 fix attempts") ||
+		!strings.Contains(err.Error(), "GATE_STILL_BROKEN") && !strings.Contains(err.Error(), "gate failed") {
+		t.Fatalf("Run() = %v, want gate failure after the fix cap", err)
+	}
+	var staged *StageError
+	if !errors.As(err, &staged) || staged.Stage != StageGate {
+		t.Fatalf("Run() error = %v, want a gate StageError", err)
+	}
+	attempts, _ := os.ReadFile(filepath.Join(cfg.Home, "attempts"))
+	if strings.TrimSpace(string(attempts)) != "3" {
+		t.Fatalf("harness attempts = %q, want initial run plus 2 fix attempts", attempts)
+	}
+	task, _ := os.ReadFile(filepath.Join(cfg.WorkDir, "task.md"))
+	if !strings.Contains(string(task), "Gate fix attempt 2 of 2") ||
+		!strings.Contains(string(task), "GATE_STILL_BROKEN") {
+		t.Fatalf("task file missing final gate feedback:\n%s", task)
+	}
+}
+
 func TestRunRefusesEmptyGateCommandsWithoutGuessing(t *testing.T) {
 	requireGit(t)
 	bare, _ := seedRemote(t)
