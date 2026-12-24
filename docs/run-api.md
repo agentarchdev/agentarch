@@ -600,6 +600,11 @@ seven days). The response is a `FactoryReport`:
   from the latest handoff into the gate column to the recorded approval.
 - `lessons`: runs citing at least one lesson, total lesson citations,
   distinct lesson ids, and `by_lesson` citation counts per lesson id.
+- `queue`: concurrency-queue activity. `queued` counts runs still waiting when
+  the snapshot was read, `dispatched` counts `queue_dispatched` ledger entries
+  in the window, `median_wait_seconds` is their median enqueue-to-start wait,
+  and `oldest_queued_seconds` is the oldest waiting run's age measured against
+  `until` (omitted when no run is queued).
 - `cost`: recorded model spend from terminal runs (`run_spend_recorded`
   ledger entries written before key revocation) and card leader turns
   (`leader_turn_recorded` entries). `recorded_usd` sums only priced rows;

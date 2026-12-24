@@ -23,6 +23,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
+	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -59,7 +60,10 @@ type Deps struct {
 	Claims cardclaim.Store
 	// Decisions is the append-only decision ledger. Nil discards decisions.
 	Decisions DecisionStore
-	Logger    *slog.Logger
+	// Metrics publishes queue depth, oldest age, and dispatch wait. Nil records
+	// nothing.
+	Metrics *metrics.Metrics
+	Logger  *slog.Logger
 }
 
 // DecisionStore is the ledger seam run creation uses.

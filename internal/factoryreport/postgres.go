@@ -54,7 +54,8 @@ func (s *PostgresSource) runs(ctx context.Context, q Query) ([]RunSample, error)
 		               COALESCE(r.payload->'external_ref'->>'board', '') || '-' ||
 		               COALESCE(r.payload->'external_ref'->>'item', '')
 		           ELSE '' END),
-		       COALESCE((r.payload->>'budget_usd')::double precision, 0)
+		       COALESCE((r.payload->>'budget_usd')::double precision, 0),
+		       r.created_at
 		FROM runs r
 		LEFT JOIN claim_runs cr ON cr.run_id = r.run_id
 		WHERE r.updated_at >= $1 AND r.updated_at < $2
@@ -74,7 +75,7 @@ func (s *PostgresSource) runs(ctx context.Context, q Query) ([]RunSample, error)
 		if err := rows.Scan(
 			&sample.RunID, &sample.WorkspaceID, &sample.Kind, &sample.Status,
 			&sample.Attempt, &sample.PRUpdate, &sample.VerificationResult, &lessonsJSON,
-			&sample.CardKey, &sample.BudgetUSD,
+			&sample.CardKey, &sample.BudgetUSD, &sample.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("factoryreport: scan run: %w", err)
 		}
@@ -111,7 +112,7 @@ func (s *PostgresSource) decisions(ctx context.Context, q Query) ([]DecisionSamp
 		WHERE d.occurred_at < $2
 		  AND (
 		    (d.kind IN ('stage_started', 'rework_recorded', 'approval_recorded', 'gate_refused', 'card_failed',
-		                'run_spend_recorded', 'leader_turn_recorded')
+		                'run_spend_recorded', 'leader_turn_recorded', 'queue_dispatched')
 		     AND d.occurred_at >= $1)
 		    OR (d.kind = 'handoff_recorded' AND d.occurred_at >= $3)
 		  )

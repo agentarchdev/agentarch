@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/sdk/converter"
 
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
+	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -204,5 +205,45 @@ func TestTemporalGatewayQueriesAndSignalsCard(t *testing.T) {
 	client.signalErr = serviceerror.NewNotFound("workflow not found")
 	if err := gateway.SignalCard(context.Background(), "card-1", event); !errors.Is(err, ErrCardNotRunning) {
 		t.Fatalf("signal not-found error = %v, want ErrCardNotRunning", err)
+	}
+}
+
+func TestReconcileRecordsStaleSLAAndAgeMetrics(t *testing.T) {
+	now := time.Date(2026, 4, 1, 12, 10, 0, 0, time.UTC)
+	run := cardStageRun("run-1", "ws", "7", "PVTI_1", "development", "succeeded", 1)
+	run.UpdatedAt = now.Add(-10 * time.Minute)
+	gateway := &fakeGateway{states: map[string]cardworkflow.CardState{
+		"card-ws-7-PVTI_1": {Stage: "development", Attempt: 1, Runs: map[string]string{"development": "run-1"}},
+	}}
+	metricSet := metrics.New()
+	reconciler := New(Config{
+		Source: &fakeSource{runs: []runs.Run{run}}, Cards: gateway, Metrics: metricSet,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return now },
+	})
+	if err := reconciler.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	families, err := metricSet.Gatherer().Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	found := false
+	for _, family := range families {
+		if family.GetName() != "agentarch_card_reconcile_total" {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "result" && l.GetValue() == "stale" {
+					found = true
+					if got := m.GetCounter().GetValue(); got != 1 {
+						t.Fatalf("stale reconcile count = %v, want 1", got)
+					}
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("agentarch_card_reconcile_total{result=stale} was not published")
 	}
 }

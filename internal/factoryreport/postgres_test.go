@@ -100,6 +100,8 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 		CardKey: "card-a", Outcome: map[string]any{"turn": 1, "stage": "intake", "spend_usd": 0.05, "spend_known": true, "spend_source": "spend_log"}})
 	appendEntry(ledger.Entry{ID: "leader-spend-b", Kind: "leader_turn_recorded", OccurredAt: base.Add(95 * time.Second),
 		CardKey: "card-b", Outcome: map[string]any{"turn": 1, "stage": "intake", "spend_usd": 0.0, "spend_known": true, "spend_source": "key"}})
+	appendEntry(ledger.Entry{ID: "queue-1", Kind: "queue_dispatched", OccurredAt: base.Add(100 * time.Second),
+		CardKey: "card-a", RunID: "run-1", Outcome: map[string]any{"wait_seconds": 12.5, "status": "pending"}})
 
 	source := NewPostgresSource(db.Pool)
 	query := Query{Since: base, Until: base.Add(24 * time.Hour)}
@@ -131,6 +133,10 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 	}
 	assertNear(t, "card-a total", report.Cost.ByCard[0].TotalUSD, 0.45)
 	assertNear(t, "merged PR total", report.Cost.ByMergedPR[0].TotalUSD, 0.45)
+	if report.Queue.Dispatched != 1 || report.Queue.MedianWaitSeconds == nil {
+		t.Fatalf("queue = %+v, want one dispatched run", report.Queue)
+	}
+	assertNear(t, "queue wait", *report.Queue.MedianWaitSeconds, 12.5)
 
 	ws1Query := Query{Workspace: "ws-1", Since: base, Until: base.Add(24 * time.Hour)}
 	ws1Snap, err := source.Snapshot(ctx, ws1Query)

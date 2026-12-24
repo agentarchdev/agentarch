@@ -181,6 +181,11 @@ func printFactoryReport(w io.Writer, report factoryreport.Report) {
 	fmt.Fprintf(w, "lessons: cited_runs=%d citations=%d unique=%d\n",
 		report.Lessons.CitedRuns, report.Lessons.Citations, report.Lessons.Unique,
 	)
+	fmt.Fprintf(w, "queue: queued=%d dispatched=%d median_wait=%s oldest_queued=%s\n",
+		report.Queue.Queued, report.Queue.Dispatched,
+		formatOptionalSeconds(report.Queue.MedianWaitSeconds),
+		formatOptionalSeconds(report.Queue.OldestQueuedSeconds),
+	)
 	if len(report.Lessons.ByLesson) > 0 {
 		fmt.Fprintf(w, "lessons_by_id: %s\n", formatCountMap(report.Lessons.ByLesson))
 	}

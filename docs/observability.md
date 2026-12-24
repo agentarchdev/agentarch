@@ -174,12 +174,17 @@ Prometheus index grows with run history.
 | --- | --- | --- | --- |
 | `agentarch_http_requests_total` | counter | `route`, `method`, `status` | API requests by fixed route name |
 | `agentarch_http_request_duration_seconds` | histogram | `route`, `method`, `status` | API latency |
-| `agentarch_run_creates_total` | counter | `outcome` | `created`, `replayed`, `conflict`, `invalid`, `start_failed`, `error` |
+| `agentarch_run_creates_total` | counter | `outcome` | `created`, `replayed`, `queued`, `policy_rejected`, `workspace_concurrency_limit`, `repository_concurrency_limit`, `card_concurrency_limit`, `card_claim_stale`, `card_claimed`, `conflict`, `invalid`, `start_failed`, `error` |
 | `agentarch_run_create_duration_seconds` | histogram | `outcome` | time to answer a create |
 | `agentarch_run_terminal_total` | counter | `status` | one per run that reached a terminal status |
 | `agentarch_run_duration_seconds` | histogram | `status` | create-to-terminal wall clock |
 | `agentarch_run_startup_total` | counter | `result` | `ready`, `startup_timeout`, `observe_failed`, `create_failed` |
 | `agentarch_run_spend_usd` | histogram | none | spend observed when a failed run's budget is classified |
+| `agentarch_run_queue_depth` | gauge | none | runs currently waiting in the concurrency queue |
+| `agentarch_run_queue_oldest_age_seconds` | gauge | none | age of the oldest queued run in seconds |
+| `agentarch_run_queue_wait_seconds` | histogram | none | time from enqueue to workflow start |
+| `agentarch_card_reconcile_total` | counter | `result` | reconciled missed card deliveries (`healed` or `stale` past SLA) |
+| `agentarch_card_reconcile_age_seconds` | histogram | none | age of a reconciled card stage run |
 | `agentarch_budget_classification_total` | counter | `result` | `within_budget`, `exhausted`, `error` |
 | `agentarch_key_revoke_total` | counter | `result` | `revoked`, `missing_key`, `error` |
 | `agentarch_key_revoke_duration_seconds` | histogram | `result` | revoke latency |
@@ -230,7 +235,7 @@ dashboard sidecar loads them; there is nothing to import by hand.
 | `agentarch-handoff` | Board handoff | moved, unchanged, unconfirmed, and not-configured handoffs, plus the unconfirmed share |
 | `agentarch-capacity` | Pod resources and capacity | requests and limits against allocatable, working set by namespace, top pods, PVC usage |
 | `agentarch-generations` | Generations | a run's prompt, completion, model, and tokens from its Tempo spans |
-| `agentarch-factory` | Factory outcomes | first-try verify pass rate, rework rate, PR open-to-merge median, human gate wait, rounds, pull requests, and lesson citation totals from the rolling factory report gauges; per-lesson citation counts (`lessons.by_lesson`) are in the report API and `factoryctl stats`, kept off Prometheus labels to avoid unbounded series |
+| `agentarch-factory` | Factory outcomes | first-try verify pass rate, rework rate, PR open-to-merge median, human gate wait, rounds, pull requests, lesson citation totals, recorded spend, cost per merged PR, unreported spend rows, queue depth/wait, stale-card reconciles, and create-stop rates; per-lesson citation counts (`lessons.by_lesson`) are in the report API and `factoryctl stats`, kept off Prometheus labels to avoid unbounded series |
 
 The capacity dashboard is the reason the stack exists for sizing: memory limits
 sit above allocatable on the local profile (about 130% measured), which is the

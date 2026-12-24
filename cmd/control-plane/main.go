@@ -828,6 +828,7 @@ func run(logger *slog.Logger) error {
 		RunMeta:                 runMeta,
 		Claims:                  claimStore,
 		Decisions:               decisions,
+		Metrics:                 metricSet,
 		Logger:                  logger,
 	})
 
@@ -1107,9 +1108,10 @@ func run(logger *slog.Logger) error {
 		logger.Info("run queue dispatcher started", "interval", runcreate.DefaultQueueDispatchInterval.String())
 		cardGateway := &cardreconciler.TemporalGateway{Client: temporalClient}
 		reconciler := cardreconciler.New(cardreconciler.Config{
-			Source: store,
-			Cards:  cardGateway,
-			Logger: logger,
+			Source:  store,
+			Cards:   cardGateway,
+			Metrics: metricSet,
+			Logger:  logger,
 		})
 		go reconciler.Run(ctx)
 		logger.Info("card reconciler started", "interval", reconciler.Interval().String())

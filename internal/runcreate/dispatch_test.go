@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
+	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -189,4 +190,58 @@ func (s *staleClaimStore) LinkIssue(context.Context, cardclaim.IssueLink) error 
 }
 func (s *staleClaimStore) LookupIssue(context.Context, string) (cardclaim.IssueLink, bool, error) {
 	return cardclaim.IssueLink{}, false, nil
+}
+
+func TestDispatchQueuedPublishesQueueMetricsAndDispatchDecision(t *testing.T) {
+	store := runs.NewMemoryStore()
+	keys := &fakeKeys{}
+	starter := &fakeStarter{}
+	metricSet := metrics.New()
+	decisions := &fakeDecisions{}
+	svc := &Service{deps: Deps{
+		Store: store, Keys: keys, Workflow: starter, Metrics: metricSet, Decisions: decisions,
+	}}
+	run := queuedRunForTest("run-queue-metric", runs.ConcurrencyLimits{})
+	run.CreatedAt = time.Now().UTC().Add(-30 * time.Second)
+	if _, err := store.Queue(context.Background(), run, "idem-qmetric", "h"); err != nil {
+		t.Fatalf("Queue: %v", err)
+	}
+	started, err := svc.DispatchQueued(context.Background())
+	if err != nil || started != 1 {
+		t.Fatalf("DispatchQueued = %d, %v; want 1", started, err)
+	}
+	var decided bool
+	for _, entry := range decisions.entries {
+		if entry.Kind == "queue_dispatched" && entry.RunID == run.ID {
+			decided = true
+			if wait := entry.Outcome.(map[string]any)["wait_seconds"].(float64); wait < 30 {
+				t.Fatalf("queue wait = %v, want >= 30", wait)
+			}
+		}
+	}
+	if !decided {
+		t.Fatalf("decisions = %+v, want queue_dispatched", decisions.entries)
+	}
+	families, err := metricSet.Gatherer().Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	foundDepth, foundWait := false, false
+	for _, family := range families {
+		switch family.GetName() {
+		case "agentarch_run_queue_depth":
+			foundDepth = true
+			if got := family.GetMetric()[0].GetGauge().GetValue(); got != 0 {
+				t.Fatalf("queue depth = %v, want 0 after dispatch", got)
+			}
+		case "agentarch_run_queue_wait_seconds":
+			foundWait = true
+			if got := family.GetMetric()[0].GetHistogram().GetSampleCount(); got != 1 {
+				t.Fatalf("queue wait samples = %d, want 1", got)
+			}
+		}
+	}
+	if !foundDepth || !foundWait {
+		t.Fatalf("queue metrics missing: depth=%v wait=%v", foundDepth, foundWait)
+	}
 }

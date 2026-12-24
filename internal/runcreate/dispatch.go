@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
+	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lesson"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -28,6 +29,7 @@ func (s *Service) DispatchQueued(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("list queued runs: %w", err)
 	}
+	s.publishQueueMetrics(queued, time.Now().UTC())
 	started := 0
 	for _, run := range queued {
 		if ctx.Err() != nil {
@@ -114,9 +116,49 @@ func (s *Service) DispatchQueued(ctx context.Context) (int, error) {
 			s.failQueued(ctx, updated, err, "could not start queued run workflow: "+err.Error())
 			continue
 		}
+		dispatchedAt := time.Now().UTC()
+		wait := dispatchedAt.Sub(run.CreatedAt)
+		if wait < 0 {
+			wait = 0
+		}
+		s.deps.Metrics.RunQueueWait(wait)
+		s.recordQueueDispatch(ctx, run, spec.CardKey, dispatchedAt, wait)
 		started++
 	}
+	if started > 0 {
+		if remaining, listErr := queueStore.ListQueued(ctx); listErr == nil {
+			s.publishQueueMetrics(remaining, time.Now().UTC())
+		}
+	}
 	return started, nil
+}
+
+func (s *Service) publishQueueMetrics(queued []runs.Run, now time.Time) {
+	oldest := time.Duration(0)
+	if len(queued) > 0 {
+		oldest = now.Sub(queued[0].CreatedAt)
+		if oldest < 0 {
+			oldest = 0
+		}
+	}
+	s.deps.Metrics.RunQueue(len(queued), oldest)
+}
+
+func (s *Service) recordQueueDispatch(ctx context.Context, run runs.Run, cardKey string, at time.Time, wait time.Duration) {
+	if s.deps.Decisions == nil {
+		return
+	}
+	if _, err := s.deps.Decisions.Append(ctx, ledger.Entry{
+		ID:          "run:" + run.ID + ":queue_dispatched",
+		Kind:        "queue_dispatched",
+		OccurredAt:  at,
+		CardKey:     cardKey,
+		RunID:       run.ID,
+		Outcome:     map[string]any{"wait_seconds": wait.Seconds(), "status": "pending"},
+		SourceRunID: run.ID,
+	}); err != nil && s.deps.Logger != nil {
+		s.deps.Logger.Warn("record queue dispatch decision failed", "run_id", run.ID, "error", err)
+	}
 }
 
 func (s *Service) revokeQueuedKey(ctx context.Context, key, runID string) {

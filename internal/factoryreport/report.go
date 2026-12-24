@@ -65,6 +65,7 @@ type RunSample struct {
 	LessonIDs          []string
 	CardKey            string
 	BudgetUSD          float64
+	CreatedAt          time.Time
 }
 
 // DecisionSample is one ledger entry the scoreboard reads. Only the outcome
@@ -141,6 +142,7 @@ type Report struct {
 	HumanGates   HumanGateSummary    `json:"human_gates"`
 	Lessons      LessonSummary       `json:"lessons"`
 	Cost         CostSummary         `json:"cost"`
+	Queue        QueueSummary        `json:"queue"`
 }
 
 // RunSummary counts runs by kind and status and reports the coding first-try
@@ -407,6 +409,7 @@ func Compute(q Query, snapshot Snapshot) Report {
 	}
 	report.PullRequests.MedianOpenToMergeSeconds = medianPointer(mergeDurations)
 	report.Cost = computeCost(q, snapshot)
+	report.Queue = computeQueue(q, snapshot)
 
 	return report
 }
@@ -426,6 +429,14 @@ func (r Report) MetricValues() map[string]float64 {
 	costPerMergedPR := 0.0
 	if r.Cost.CostPerMergedPRUSD != nil {
 		costPerMergedPR = *r.Cost.CostPerMergedPRUSD
+	}
+	queueMedian := 0.0
+	if r.Queue.MedianWaitSeconds != nil {
+		queueMedian = *r.Queue.MedianWaitSeconds
+	}
+	queueOldest := 0.0
+	if r.Queue.OldestQueuedSeconds != nil {
+		queueOldest = *r.Queue.OldestQueuedSeconds
 	}
 	return map[string]float64{
 		"runs_total":                                 float64(r.Runs.Total),
@@ -454,6 +465,10 @@ func (r Report) MetricValues() map[string]float64 {
 		"cost_known_runs":                            float64(r.Cost.KnownRuns),
 		"cost_not_reported_rows":                     float64(r.Cost.NotReportedRuns + r.Cost.NotReportedLeaderTurns),
 		"cost_per_merged_pr_usd":                     costPerMergedPR,
+		"queue_queued":                               float64(r.Queue.Queued),
+		"queue_dispatched":                           float64(r.Queue.Dispatched),
+		"queue_median_wait_seconds":                  queueMedian,
+		"queue_oldest_queued_age_seconds":            queueOldest,
 	}
 }
 

@@ -1713,6 +1713,7 @@ components:
         - human_gates
         - lessons
         - cost
+        - queue
       properties:
         workspace:
           type: string
@@ -1736,6 +1737,8 @@ components:
           $ref: '#/components/schemas/FactoryLessonSummary'
         cost:
           $ref: '#/components/schemas/FactoryCostSummary'
+        queue:
+          $ref: '#/components/schemas/FactoryQueueSummary'
     FactoryRunSummary:
       type: object
       additionalProperties: false
@@ -1862,6 +1865,27 @@ components:
           type: object
           additionalProperties:
             type: integer
+    FactoryQueueSummary:
+      type: object
+      additionalProperties: false
+      description: |
+        Concurrency-queue activity in the window. queued is the number of runs
+        still waiting when the snapshot was read; dispatched is the number of
+        queued runs whose workflow start was recorded. oldest_queued_seconds is
+        measured against the query until time and omitted when no run is
+        queued.
+      required:
+        - queued
+        - dispatched
+      properties:
+        queued:
+          type: integer
+        dispatched:
+          type: integer
+        median_wait_seconds:
+          type: number
+        oldest_queued_seconds:
+          type: number
     FactoryCostSummary:
       type: object
       additionalProperties: false

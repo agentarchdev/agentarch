@@ -36,7 +36,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] F-11 over-cap run queue/dispatcher (original cross-card puller remains in P2)
 - [x] F-12 cost accounting roll-up
 - [x] **P0** Verification environment ready
-- [ ] **P1** Reporting/operations gaps (F-01/F-03/F-04/F-06)
+- [x] **P1** Reporting/operations gaps (F-01/F-03/F-04/F-06)
 - [ ] **P2** Original F-11 cross-card priority puller (design first)
 - [ ] **P3** F-07 issue and alert intake
 - [ ] **P4** F-08 reviewer assignment/escalation/wait visibility
@@ -87,19 +87,36 @@ Known observations/risks:
 
 ## P1 — Reporting and operations gaps
 
-Scope:
-- Report/metric for policy and cap stops: `policy_rejected`, workspace/repository concurrency refusals/queues, card concurrency refusals.
-- Queue depth and wait metrics for queued runs: current depth, oldest queued age, dispatch wait duration.
-- Stuck-card SLA reporting: count/age over `cardreconciler.StaleAfter`, metric or report field instead of only a warning log.
-- Lesson citations already report; add expiry/curation warnings here or in P7.
-- Add Grafana tiles for F-12 cost metrics and new queue/report metrics.
+Status: complete (2026-12-24).
 
-Tests:
-- `internal/factoryreport` unit tests for each new summary field and deterministic ordering.
-- Metrics tests for fixed metric names/labels and empty-window zero values.
-- Reconciler tests for stale-card reporting while preserving human-approval exclusions.
-- Postgres source tests for new queries and workspace filters.
-- Live: create over-cap runs and observe queue depth/wait; free a slot and observe wait; confirm stale-card reporting clears after reconciliation/completion.
+Done:
+- Queue observability: dispatcher metrics `agentarch_run_queue_depth`,
+  `agentarch_run_queue_oldest_age_seconds`, and
+  `agentarch_run_queue_wait_seconds`; dispatcher writes a durable
+  `queue_dispatched` ledger entry with `wait_seconds`; factory report gains a
+  `queue` section (`queued`, `dispatched`, `median_wait_seconds`,
+  `oldest_queued_seconds`) and fixed gauge metrics `queue_queued`,
+  `queue_dispatched`, `queue_median_wait_seconds`,
+  `queue_oldest_queued_age_seconds`.
+- Stuck-card SLA: reconciler publishes `agentarch_card_reconcile_total{result}`
+  (`healed`/`stale`) and `agentarch_card_reconcile_age_seconds`; stale warning
+  log remains.
+- Policy/cap stops: existing `agentarch_run_creates_total{outcome}` covers
+  `policy_rejected`, `workspace_concurrency_limit`, `repository_concurrency_limit`,
+  `card_concurrency_limit`, `card_claim_stale`, `card_claimed`, and `queued`;
+  documented and added to the Grafana factory dashboard.
+- Grafana `agentarch-factory` dashboard gains cost tiles (recorded spend, cost
+  per merged PR, spend-not-reported rows), queue depth/oldest/wait tiles,
+  stale-card reconciliation rate, and cap/policy stop rate.
+- `factoryctl stats`, OpenAPI `FactoryReport.queue`, docs/observability, and
+  Postgres/report tests updated.
+- Deployed the current control-plane binary to k3s and verified the new metrics
+  appear on `/metrics`, including live cost gauges from the smoke run.
+- Updated `agentarchdev/agentarch-config` (PR #6, merge `905f558`) with the
+  `0.7.0` coding image digest, workspace coding gate, and README digest note.
+
+Tests: full `go test ./...`, `TEST_DATABASE_URL=... go test ./... -count=1`,
+and `make verify` all pass.
 
 ## P2 — Original F-11 cross-card priority puller (design first)
 

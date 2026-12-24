@@ -294,3 +294,37 @@ func TestComputeCostPerMergedPROmitsAverageWhenAnySpendIsUnreported(t *testing.T
 		t.Fatalf("cost per merged PR = %v, want omitted while spend is unreported", *report.Cost.CostPerMergedPRUSD)
 	}
 }
+
+func TestComputeQueueReportsDepthDispatchedAndWait(t *testing.T) {
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	q := Query{Since: base, Until: base.Add(2 * time.Hour)}
+	snapshot := Snapshot{
+		Runs: []RunSample{
+			{RunID: "run-queued", Kind: "coding", Status: "queued", CreatedAt: base.Add(time.Hour)},
+			{RunID: "run-running", Kind: "coding", Status: "running", CreatedAt: base.Add(30 * time.Minute)},
+		},
+		Decisions: []DecisionSample{
+			{ID: "dispatch-1", Kind: "queue_dispatched", OccurredAt: base.Add(30 * time.Second), RunID: "run-1",
+				Outcome: map[string]any{"wait_seconds": 45.0, "status": "pending"}},
+			{ID: "dispatch-old", Kind: "queue_dispatched", OccurredAt: base.Add(-time.Minute), RunID: "run-old",
+				Outcome: map[string]any{"wait_seconds": 5.0, "status": "pending"}},
+		},
+	}
+	report := Compute(q, snapshot)
+	if report.Queue.Queued != 1 || report.Queue.Dispatched != 1 {
+		t.Fatalf("queue = %+v, want one queued and one dispatched", report.Queue)
+	}
+	if report.Queue.MedianWaitSeconds == nil {
+		t.Fatal("queue median wait is nil, want 45s")
+	}
+	assertNear(t, "queue median wait", *report.Queue.MedianWaitSeconds, 45)
+	if report.Queue.OldestQueuedSeconds == nil {
+		t.Fatal("oldest queued age is nil, want 3600s")
+	}
+	assertNear(t, "oldest queued age", *report.Queue.OldestQueuedSeconds, 3600)
+	values := report.MetricValues()
+	assertNear(t, "queue queued metric", values["queue_queued"], 1)
+	assertNear(t, "queue dispatched metric", values["queue_dispatched"], 1)
+	assertNear(t, "queue median metric", values["queue_median_wait_seconds"], 45)
+	assertNear(t, "queue oldest metric", values["queue_oldest_queued_age_seconds"], 3600)
+}

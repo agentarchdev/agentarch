@@ -161,6 +161,7 @@ func New(d Deps) *http.ServeMux {
 			RunMeta:                 d.RunMeta,
 			Claims:                  d.Claims,
 			Decisions:               d.Decisions,
+			Metrics:                 d.Metrics,
 			Logger:                  d.Logger,
 		})
 	}

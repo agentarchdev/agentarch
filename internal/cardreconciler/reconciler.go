@@ -22,6 +22,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/cardref"
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
+	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
@@ -106,6 +107,7 @@ type Config struct {
 	Interval   time.Duration
 	Lookback   time.Duration
 	StaleAfter time.Duration
+	Metrics    *metrics.Metrics
 	Now        func() time.Time
 }
 
@@ -117,6 +119,7 @@ type Reconciler struct {
 	interval   time.Duration
 	lookback   time.Duration
 	staleAfter time.Duration
+	metrics    *metrics.Metrics
 	now        func() time.Time
 }
 
@@ -140,7 +143,8 @@ func New(cfg Config) *Reconciler {
 	}
 	return &Reconciler{
 		source: cfg.Source, cards: cfg.Cards, logger: cfg.Logger,
-		interval: interval, lookback: lookback, staleAfter: staleAfter, now: now,
+		interval: interval, lookback: lookback, staleAfter: staleAfter,
+		metrics: cfg.Metrics, now: now,
 	}
 }
 
@@ -243,8 +247,13 @@ func (r *Reconciler) reconcileRun(ctx context.Context, run runs.Run, now time.Ti
 		return
 	}
 	age := now.Sub(run.UpdatedAt)
+	result := "healed"
+	if age >= r.staleAfter {
+		result = "stale"
+	}
+	r.metrics.CardReconcile(result, age)
 	if r.logger != nil {
-		if age >= r.staleAfter {
+		if result == "stale" {
 			r.logger.Warn("reconciled stale card run",
 				"card", cardKey, "run_id", run.ID, "status", run.Status,
 				"stage", run.Stage, "age", age.String())

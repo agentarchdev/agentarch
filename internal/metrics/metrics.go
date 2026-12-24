@@ -30,22 +30,27 @@ const (
 type Metrics struct {
 	registry *prometheus.Registry
 
-	httpRequests   *prometheus.CounterVec
-	httpDuration   *prometheus.HistogramVec
-	runCreates     *prometheus.CounterVec
-	createDuration *prometheus.HistogramVec
-	runTerminal    *prometheus.CounterVec
-	runDuration    *prometheus.HistogramVec
-	runStartup     *prometheus.CounterVec
-	runSpend       prometheus.Histogram
-	keyRevokes     *prometheus.CounterVec
-	revokeDuration *prometheus.HistogramVec
-	handoffs       *prometheus.CounterVec
-	temporalQuery  *prometheus.CounterVec
-	budgetClass    *prometheus.CounterVec
-	sandboxCreate  prometheus.Histogram
-	workerUp       prometheus.Gauge
-	factoryReport  *prometheus.GaugeVec
+	httpRequests     *prometheus.CounterVec
+	httpDuration     *prometheus.HistogramVec
+	runCreates       *prometheus.CounterVec
+	createDuration   *prometheus.HistogramVec
+	runTerminal      *prometheus.CounterVec
+	runDuration      *prometheus.HistogramVec
+	runStartup       *prometheus.CounterVec
+	runSpend         prometheus.Histogram
+	keyRevokes       *prometheus.CounterVec
+	revokeDuration   *prometheus.HistogramVec
+	handoffs         *prometheus.CounterVec
+	temporalQuery    *prometheus.CounterVec
+	budgetClass      *prometheus.CounterVec
+	sandboxCreate    prometheus.Histogram
+	workerUp         prometheus.Gauge
+	factoryReport    *prometheus.GaugeVec
+	queueDepth       prometheus.Gauge
+	queueOldest      prometheus.Gauge
+	queueWait        prometheus.Histogram
+	cardReconcile    *prometheus.CounterVec
+	cardReconcileAge prometheus.Histogram
 }
 
 // New builds an isolated registry. The control plane creates one and passes it
@@ -126,12 +131,35 @@ func New() *Metrics {
 			Name: "agentarch_factory_report_value",
 			Help: "Factory outcome scoreboard values by fixed metric name and rolling window.",
 		}, []string{"metric", "window"}),
+		queueDepth: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "agentarch_run_queue_depth",
+			Help: "Runs currently waiting in the concurrency queue.",
+		}),
+		queueOldest: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "agentarch_run_queue_oldest_age_seconds",
+			Help: "Age in seconds of the oldest run waiting in the concurrency queue.",
+		}),
+		queueWait: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "agentarch_run_queue_wait_seconds",
+			Help:    "Time in seconds from enqueue to workflow start.",
+			Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600},
+		}),
+		cardReconcile: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "agentarch_card_reconcile_total",
+			Help: "Reconciled missed card deliveries by result (healed or stale past SLA).",
+		}, []string{"result"}),
+		cardReconcileAge: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "agentarch_card_reconcile_age_seconds",
+			Help:    "Age in seconds of a reconciled card stage run.",
+			Buckets: []float64{10, 30, 60, 300, 900, 3600, 86400},
+		}),
 	}
 	m.registry.MustRegister(
 		m.httpRequests, m.httpDuration, m.runCreates, m.createDuration,
 		m.runTerminal, m.runDuration, m.runStartup, m.runSpend,
 		m.keyRevokes, m.revokeDuration, m.handoffs, m.temporalQuery,
 		m.budgetClass, m.sandboxCreate, m.workerUp, m.factoryReport,
+		m.queueDepth, m.queueOldest, m.queueWait, m.cardReconcile, m.cardReconcileAge,
 	)
 	return m
 }
@@ -243,6 +271,43 @@ func (m *Metrics) SandboxCreate(d time.Duration) {
 		return
 	}
 	m.sandboxCreate.Observe(d.Seconds())
+}
+
+// RunQueue publishes the current queue depth and oldest wait age. A nil
+// Metrics is a no-op.
+func (m *Metrics) RunQueue(depth int, oldest time.Duration) {
+	if m == nil {
+		return
+	}
+	m.queueDepth.Set(float64(depth))
+	if oldest < 0 {
+		oldest = 0
+	}
+	m.queueOldest.Set(oldest.Seconds())
+}
+
+// RunQueueWait records the wait from enqueue to workflow start.
+func (m *Metrics) RunQueueWait(d time.Duration) {
+	if m == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	m.queueWait.Observe(d.Seconds())
+}
+
+// CardReconcile records one successful reconciliation of a missed card
+// delivery, its result (healed or stale), and the run's age.
+func (m *Metrics) CardReconcile(result string, age time.Duration) {
+	if m == nil {
+		return
+	}
+	m.cardReconcile.WithLabelValues(result).Inc()
+	if age < 0 {
+		age = 0
+	}
+	m.cardReconcileAge.Observe(age.Seconds())
 }
 
 // SetWorkerUp reports whether the run workflow worker is running.

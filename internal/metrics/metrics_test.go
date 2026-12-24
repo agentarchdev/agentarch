@@ -27,6 +27,9 @@ func TestNilMetricsIsUsable(t *testing.T) {
 	m.SandboxCreate(time.Second)
 	m.SetWorkerUp(true)
 	m.SetFactoryReport("7d", map[string]float64{"runs_total": 1})
+	m.RunQueue(3, time.Minute)
+	m.RunQueueWait(time.Minute)
+	m.CardReconcile("stale", 10*time.Minute)
 }
 
 func TestLabelNamesAreBounded(t *testing.T) {
@@ -47,6 +50,9 @@ func TestLabelNamesAreBounded(t *testing.T) {
 	m.SandboxCreate(time.Second)
 	m.SetWorkerUp(true)
 	m.SetFactoryReport("7d", map[string]float64{"runs_total": 1})
+	m.RunQueue(3, time.Minute)
+	m.RunQueueWait(time.Minute)
+	m.CardReconcile("stale", 10*time.Minute)
 
 	families, err := m.registry.Gather()
 	if err != nil {
@@ -70,6 +76,11 @@ func TestLabelNamesAreBounded(t *testing.T) {
 		"agentarch_sandbox_create_duration_seconds": nil,
 		"agentarch_worker_up":                       nil,
 		"agentarch_factory_report_value":            {"metric", "window"},
+		"agentarch_run_queue_depth":                 nil,
+		"agentarch_run_queue_oldest_age_seconds":    nil,
+		"agentarch_run_queue_wait_seconds":          nil,
+		"agentarch_card_reconcile_total":            {"result"},
+		"agentarch_card_reconcile_age_seconds":      nil,
 	}
 
 	seen := make(map[string]bool, len(families))
