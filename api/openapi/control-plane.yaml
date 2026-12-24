@@ -26,6 +26,8 @@ tags:
     description: Platform-hosted runtime image builds and pin proposals.
   - name: decisions
     description: Read-only append-only decision history.
+  - name: reports
+    description: Read-only factory outcome reports.
 paths:
   /v1/runs:
     post:
@@ -234,6 +236,65 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '401':
           description: Missing or invalid bearer token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /v1/reports/factory:
+    get:
+      operationId: getFactoryReport
+      summary: Read the factory outcome scoreboard
+      description: |
+        Read-only factory outcome metrics over the selected workspace (all
+        workspaces when omitted) and time window. The window defaults to the
+        last seven days when since or until is omitted. Rates are 0 when no
+        decided item exists; a median is omitted when there is no pair to
+        measure. Card failures with reason "PR was merged" are reported as
+        merged pull requests, not as coding failures.
+      tags:
+        - reports
+      parameters:
+        - name: workspace
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+        - name: since
+          in: query
+          required: false
+          description: Window start as RFC 3339; defaults to seven days before until.
+          schema:
+            type: string
+            format: date-time
+        - name: until
+          in: query
+          required: false
+          description: Window end as RFC 3339; defaults to now.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: The factory outcome scoreboard.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FactoryReport'
+        '400':
+          description: Invalid workspace, timestamp, or window.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: The factory report is not configured.
           content:
             application/problem+json:
               schema:
@@ -1513,6 +1574,161 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/RuntimeBuildBaseUpdateSkipped'
+    FactoryReport:
+      type: object
+      additionalProperties: false
+      required:
+        - since
+        - until
+        - runs
+        - cards
+        - verification
+        - pull_requests
+        - human_gates
+        - lessons
+      properties:
+        workspace:
+          type: string
+        since:
+          type: string
+          format: date-time
+        until:
+          type: string
+          format: date-time
+        runs:
+          $ref: '#/components/schemas/FactoryRunSummary'
+        cards:
+          $ref: '#/components/schemas/FactoryCardSummary'
+        verification:
+          $ref: '#/components/schemas/FactoryVerificationSummary'
+        pull_requests:
+          $ref: '#/components/schemas/FactoryPullRequestSummary'
+        human_gates:
+          $ref: '#/components/schemas/FactoryHumanGateSummary'
+        lessons:
+          $ref: '#/components/schemas/FactoryLessonSummary'
+    FactoryRunSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - by_kind
+        - by_status
+        - coding_first_try_total
+        - coding_first_try_succeeded
+        - coding_first_try_success_rate
+        - follow_up_runs
+      properties:
+        total:
+          type: integer
+        by_kind:
+          type: object
+          additionalProperties:
+            type: integer
+        by_status:
+          type: object
+          additionalProperties:
+            type: integer
+        coding_first_try_total:
+          type: integer
+        coding_first_try_succeeded:
+          type: integer
+        coding_first_try_success_rate:
+          type: number
+        follow_up_runs:
+          type: integer
+    FactoryCardSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - started
+        - with_rework
+        - rework_rate
+        - mean_attempts
+        - rework_events
+        - rework_stops
+      properties:
+        started:
+          type: integer
+        with_rework:
+          type: integer
+        rework_rate:
+          type: number
+        mean_attempts:
+          type: number
+        rework_events:
+          type: integer
+        rework_stops:
+          type: integer
+    FactoryVerificationSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - passed
+        - failed
+        - pending
+        - pass_rate
+        - first_try_total
+        - first_try_passed
+        - first_try_pass_rate
+      properties:
+        total:
+          type: integer
+        passed:
+          type: integer
+        failed:
+          type: integer
+        pending:
+          type: integer
+        pass_rate:
+          type: number
+        first_try_total:
+          type: integer
+        first_try_passed:
+          type: integer
+        first_try_pass_rate:
+          type: number
+    FactoryPullRequestSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - opened
+        - merged
+      properties:
+        opened:
+          type: integer
+        merged:
+          type: integer
+        median_open_to_merge_seconds:
+          type: number
+    FactoryHumanGateSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - approvals
+        - refusals
+      properties:
+        approvals:
+          type: integer
+        refusals:
+          type: integer
+        median_wait_seconds:
+          type: number
+    FactoryLessonSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - cited_runs
+        - citations
+        - unique
+      properties:
+        cited_runs:
+          type: integer
+        citations:
+          type: integer
+        unique:
+          type: integer
     Problem:
       type: object
       description: RFC 9457 problem details.

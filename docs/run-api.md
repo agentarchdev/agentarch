@@ -532,6 +532,48 @@ prints after the entry lines. The bearer token is never printed. `--limit` and
 `--cursor` page through larger views. There is no mutation endpoint, and the
 runtime database role has no `UPDATE` or `DELETE` privilege on `decisions`.
 
+## Factory outcome report
+
+`GET /v1/reports/factory` is the read-only factory scoreboard. It requires the
+user bearer and accepts optional `workspace`, `since`, and `until` query
+parameters (`since` and `until` are RFC 3339; the default window is the last
+seven days). The response is a `FactoryReport`:
+
+- `runs`: total, counts by kind and status, first-try coding success (terminal
+  card-started non-follow-up coding runs with attempt 1), and follow-up runs.
+- `cards`: distinct cards started from `stage_started`, cards with rework
+  (highest observed attempt above 1), rework rate, mean attempts, accepted
+  rework events, and rework stops at the cap.
+- `verification`: verify runs passed, failed, pending, pass rate, and
+  first-try (attempt 1) pass rate.
+- `pull_requests`: linked PRs observed opened via the first `handoff_recorded`
+  with a PR link and merged via the `card_failed` entry with the exact reason
+  `PR was merged`, plus the median seconds from open handoff to merge. A merged
+  PR is counted here, not as a coding failure.
+- `human_gates`: recorded approvals, refused gate moves, and the median seconds
+  from the latest handoff into the gate column to the recorded approval.
+- `lessons`: runs citing at least one lesson, total lesson citations, and
+  distinct lesson ids.
+
+Rates are `0` when the denominator is zero, and a median is omitted when there
+is no pair to measure. `factoryctl stats` calls the same route and never
+connects to Postgres:
+
+```text
+factoryctl stats --url http://127.0.0.1:8080
+factoryctl stats --workspace ws-1 --since 7d --url http://127.0.0.1:8080
+factoryctl stats --since 2026-04-01T00:00:00Z --until 2026-04-02T00:00:00Z --json
+```
+
+`--since` accepts RFC 3339 or a positive duration such as `24h` or `7d`;
+`--until` is RFC 3339. Without `--json` the command prints one line per
+section. The deployment also publishes the fixed metric set as
+`agentarch_factory_report_value{metric="...",window="24h|7d|30d"}` for the
+Grafana `agentarch-factory` dashboard; see [Observability](observability.md).
+The report starts with what existing runs and ledger records can prove. Cost
+per successful PR is not in this report yet because per-run spend is not
+persisted on the run record.
+
 ## Durable run metadata and pull-request ingress
 
 A coding run writes a create-only, non-secret metadata ConfigMap in the

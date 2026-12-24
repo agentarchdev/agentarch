@@ -110,6 +110,10 @@ Upgrading an existing install or runtime image from the old name? The
 - Card and workflow ledger reads are served by
   `GET /v1/decisions?card=...|run=...|pull_request=...` and
   `factoryctl ledger --card|--run|--pr`, oldest-first with cursor paging.
+  `GET /v1/reports/factory` and `factoryctl stats` read the factory outcome
+  scoreboard (first-try verify pass, rework, PR open-to-merge, gate wait, and
+  lesson citations); its rolling gauges feed the `agentarch-factory` Grafana
+  dashboard.
   Entries carry attributed principals from `members.yaml` (or a workspace/
   service resolution), claim events, question and answer outcomes,
   verification results, runs, handoffs, and rejection signals. Reads require
@@ -467,10 +471,11 @@ kubectl -n observability get secret agentarch-grafana-admin \
   -o jsonpath='{.data.admin-password}' | base64 -d
 ```
 
-Grafana opens on <http://localhost:13001> with seven dashboards: running tasks
-and agents, runs and outcomes, platform health, model spend, board handoff, pod
-resources and capacity, and generations. The generations dashboard reads a
-run's prompt, completion, model, and tokens from its Tempo spans. On an
+Grafana opens on <http://localhost:13001> with eight dashboards: running tasks
+and agents, runs and outcomes, factory outcomes, platform health, model spend,
+board handoff, pod resources and capacity, and generations. The generations
+dashboard reads a run's prompt, completion, model, and tokens from its Tempo
+spans. On an
 in-cluster k3s control plane use `make observability-k3s` instead of
 `make observability`. The control plane publishes
 metrics only when `METRICS_ADDR` is set, so run the acceptance (or a manual

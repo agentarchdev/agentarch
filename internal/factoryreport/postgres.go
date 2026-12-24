@@ -1,0 +1,145 @@
+package factoryreport
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/agentarchdev/agentarch/internal/postgres"
+)
+
+// handoffLookback is how far before the report window the source reads
+// handoff entries so an approval or merge early in the window can still be
+// paired with the handoff that parked the card.
+const handoffLookback = 30 * 24 * time.Hour
+
+// PostgresSource reads report inputs from the control plane's runs and
+// decisions tables.
+type PostgresSource struct {
+	db postgres.DB
+}
+
+// NewPostgresSource returns a source over the control-plane database.
+func NewPostgresSource(db postgres.DB) *PostgresSource {
+	return &PostgresSource{db: db}
+}
+
+// Snapshot implements Source.
+func (s *PostgresSource) Snapshot(ctx context.Context, q Query) (Snapshot, error) {
+	if s == nil || s.db == nil {
+		return Snapshot{}, fmt.Errorf("factoryreport: database is not configured")
+	}
+	runs, err := s.runs(ctx, q)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	decisions, err := s.decisions(ctx, q)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{Runs: runs, Decisions: decisions}, nil
+}
+
+func (s *PostgresSource) runs(ctx context.Context, q Query) ([]RunSample, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT run_id, workspace_id, kind, status,
+		       COALESCE((payload->>'attempt')::int, 0),
+		       COALESCE((payload->>'pr_update')::boolean, false),
+		       COALESCE(payload->'verification'->>'result', ''),
+		       COALESCE(payload->'lessons', '[]'::jsonb)
+		FROM runs
+		WHERE updated_at >= $1 AND updated_at < $2
+		  AND ($3 = '' OR workspace_id = $3)
+		ORDER BY updated_at, run_id`,
+		q.Since, q.Until, q.Workspace,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("factoryreport: query runs: %w", err)
+	}
+	defer rows.Close()
+
+	samples := make([]RunSample, 0)
+	for rows.Next() {
+		var sample RunSample
+		var lessonsJSON []byte
+		if err := rows.Scan(
+			&sample.RunID, &sample.WorkspaceID, &sample.Kind, &sample.Status,
+			&sample.Attempt, &sample.PRUpdate, &sample.VerificationResult, &lessonsJSON,
+		); err != nil {
+			return nil, fmt.Errorf("factoryreport: scan run: %w", err)
+		}
+		var refs []struct {
+			ID string `json:"id"`
+		}
+		if len(lessonsJSON) > 0 {
+			if err := json.Unmarshal(lessonsJSON, &refs); err != nil {
+				return nil, fmt.Errorf("factoryreport: decode run lessons %s: %w", sample.RunID, err)
+			}
+		}
+		for _, ref := range refs {
+			if ref.ID != "" {
+				sample.LessonIDs = append(sample.LessonIDs, ref.ID)
+			}
+		}
+		samples = append(samples, sample)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("factoryreport: read runs: %w", err)
+	}
+	return samples, nil
+}
+
+func (s *PostgresSource) decisions(ctx context.Context, q Query) ([]DecisionSample, error) {
+	lookback := q.Since.Add(-handoffLookback)
+	rows, err := s.db.Query(ctx, `
+		SELECT d.id, d.kind, d.occurred_at,
+		       COALESCE(d.card_key, ''), COALESCE(d.run_id, ''),
+		       COALESCE(d.pull_request_repo, ''), COALESCE(d.pull_request_number, 0),
+		       COALESCE(d.pull_request_url, ''),
+		       COALESCE(d.outcome::text, '')
+		FROM decisions d
+		WHERE d.occurred_at < $2
+		  AND (
+		    (d.kind IN ('stage_started', 'rework_recorded', 'approval_recorded', 'gate_refused', 'card_failed')
+		     AND d.occurred_at >= $1)
+		    OR (d.kind = 'handoff_recorded' AND d.occurred_at >= $3)
+		  )
+		  AND ($4 = '' OR
+		       EXISTS (SELECT 1 FROM runs r
+		               WHERE r.run_id = d.run_id AND r.workspace_id = $4)
+		       OR EXISTS (SELECT 1 FROM claim_runs cr
+		                  JOIN runs r ON r.run_id = cr.run_id
+		                  WHERE cr.card_key = d.card_key AND r.workspace_id = $4))
+		ORDER BY d.occurred_at, d.id`,
+		q.Since, q.Until, lookback, q.Workspace,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("factoryreport: query decisions: %w", err)
+	}
+	defer rows.Close()
+
+	samples := make([]DecisionSample, 0)
+	for rows.Next() {
+		var sample DecisionSample
+		var outcomeText string
+		if err := rows.Scan(
+			&sample.ID, &sample.Kind, &sample.OccurredAt,
+			&sample.CardKey, &sample.RunID,
+			&sample.PullRequestRepo, &sample.PullRequestNumber, &sample.PullRequestURL,
+			&outcomeText,
+		); err != nil {
+			return nil, fmt.Errorf("factoryreport: scan decision: %w", err)
+		}
+		if outcomeText != "" {
+			if err := json.Unmarshal([]byte(outcomeText), &sample.Outcome); err != nil {
+				return nil, fmt.Errorf("factoryreport: decode decision %s outcome: %w", sample.ID, err)
+			}
+		}
+		samples = append(samples, sample)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("factoryreport: read decisions: %w", err)
+	}
+	return samples, nil
+}

@@ -198,7 +198,7 @@ development-only Secrets by design.
 
 `make observability` installs a second release (`agentarch-observability` in
 namespace `observability`) with Prometheus, Grafana, Loki, and Alloy, and
-provisions Grafana with a Tempo datasource and the seven dashboards. It is
+provisions Grafana with a Tempo datasource and the eight dashboards. It is
 optional: `make verify` and `make acceptance` never resolve or install it, and
 the platform stack runs the same with or without it. For an in-cluster k3s
 control plane, run `make observability-k3s` instead.

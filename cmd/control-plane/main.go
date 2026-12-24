@@ -39,6 +39,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/credscan"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/factoryreport"
 	"github.com/agentarchdev/agentarch/internal/gitcred"
 	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
@@ -587,6 +588,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	metricsEnabled := metricsAddr != ""
 	// The collector set exists even when the endpoint is off: activity and
 	// workflow code record into it unconditionally.
 	metricSet := metrics.New()
@@ -608,6 +610,7 @@ func run(logger *slog.Logger) error {
 	defer dbPool.Close()
 	decisions := ledger.New(dbPool)
 	claimStore := cardclaim.New(dbPool, decisions)
+	factoryReports := factoryreport.NewService(factoryreport.NewPostgresSource(dbPool))
 
 	environment, err := config.Environment(config.EnvDevelopment)
 	if err != nil {
@@ -1060,6 +1063,11 @@ func run(logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if metricsEnabled {
+		go refreshFactoryMetrics(ctx, logger, factoryReports, metricSet, factoryReportRefreshInterval)
+		logger.Info("factory report metrics refresh enabled", "interval", factoryReportRefreshInterval.String())
+	}
+
 	if outboxEnabled && runWorker && outboxStore != nil && rawCardBoards != nil {
 		outboxWorker := boardoutbox.NewWorker(outboxStore, boardoutbox.Boards(rawCardBoards), boardoutbox.WorkerOptions{
 			RatePerSecond: outboxRate,
@@ -1170,6 +1178,7 @@ func run(logger *slog.Logger) error {
 		IssueCards:              claimStore,
 		Decisions:               decisions,
 		RuntimeBuilds:           runtimeBuilderSvc,
+		FactoryReports:          factoryReports,
 	})
 
 	// The public half of the claims key, for any workload that verifies a
@@ -1214,7 +1223,6 @@ func run(logger *slog.Logger) error {
 		Handler:           metricSet.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	metricsEnabled := metricsAddr != ""
 
 	// Both durable record families are kept for 90 days. Pruning is best
 	// effort: a failed pass logs and leaves the records for the next hour.
@@ -1310,6 +1318,58 @@ func run(logger *slog.Logger) error {
 // recordPruneInterval is how often the control plane removes run metadata and
 // lesson-loop records past their 90-day retention.
 const recordPruneInterval = time.Hour
+
+// factoryReportRefreshInterval is how often the rolling scoreboard gauges are
+// recomputed from Postgres for Prometheus.
+const factoryReportRefreshInterval = time.Minute
+
+var factoryReportWindows = []struct {
+	label  string
+	window time.Duration
+}{
+	{label: "24h", window: 24 * time.Hour},
+	{label: "7d", window: 7 * 24 * time.Hour},
+	{label: "30d", window: 30 * 24 * time.Hour},
+}
+
+func refreshFactoryMetrics(
+	ctx context.Context,
+	logger *slog.Logger,
+	reporter factoryreport.Reporter,
+	metricSet *metrics.Metrics,
+	interval time.Duration,
+) {
+	if interval <= 0 {
+		interval = factoryReportRefreshInterval
+	}
+	refresh := func() {
+		now := time.Now().UTC()
+		for _, window := range factoryReportWindows {
+			report, err := reporter.Report(ctx, factoryreport.Query{
+				Since: now.Add(-window.window),
+				Until: now,
+			})
+			if err != nil {
+				if ctx.Err() == nil {
+					logger.Warn("factory report metrics refresh failed", "window", window.label, "error", err)
+				}
+				continue
+			}
+			metricSet.SetFactoryReport(window.label, report.MetricValues())
+		}
+	}
+	refresh()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refresh()
+		}
+	}
+}
 
 func pruneLessonRecords(ctx context.Context, logger *slog.Logger, runMeta runmeta.K8s, rejections rejection.K8s) {
 	prune := func() {

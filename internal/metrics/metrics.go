@@ -45,6 +45,7 @@ type Metrics struct {
 	budgetClass    *prometheus.CounterVec
 	sandboxCreate  prometheus.Histogram
 	workerUp       prometheus.Gauge
+	factoryReport  *prometheus.GaugeVec
 }
 
 // New builds an isolated registry. The control plane creates one and passes it
@@ -121,12 +122,16 @@ func New() *Metrics {
 			Name: "agentarch_worker_up",
 			Help: "1 when the run workflow worker is running.",
 		}),
+		factoryReport: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "agentarch_factory_report_value",
+			Help: "Factory outcome scoreboard values by fixed metric name and rolling window.",
+		}, []string{"metric", "window"}),
 	}
 	m.registry.MustRegister(
 		m.httpRequests, m.httpDuration, m.runCreates, m.createDuration,
 		m.runTerminal, m.runDuration, m.runStartup, m.runSpend,
 		m.keyRevokes, m.revokeDuration, m.handoffs, m.temporalQuery,
-		m.budgetClass, m.sandboxCreate, m.workerUp,
+		m.budgetClass, m.sandboxCreate, m.workerUp, m.factoryReport,
 	)
 	return m
 }
@@ -250,4 +255,19 @@ func (m *Metrics) SetWorkerUp(up bool) {
 		return
 	}
 	m.workerUp.Set(0)
+}
+
+// SetFactoryReport publishes one rolling-window scoreboard snapshot. window
+// is a fixed label ("24h", "7d", "30d") and keys are the enumerated metric
+// names from factoryreport.Report.MetricValues, so both labels stay bounded.
+func (m *Metrics) SetFactoryReport(window string, values map[string]float64) {
+	if m == nil || window == "" {
+		return
+	}
+	for metric, value := range values {
+		if metric == "" {
+			continue
+		}
+		m.factoryReport.WithLabelValues(metric, window).Set(value)
+	}
 }

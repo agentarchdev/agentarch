@@ -1,0 +1,505 @@
+// Package factoryreport computes the factory outcome scoreboard from the
+// durable run records and decision ledger.
+//
+// The report is read-only. It deliberately reports what the stored data can
+// prove, and leaves a value absent or zero rather than estimating it from a
+// different source: rates are 0 when no decided item exists, and a median is
+// omitted when there is no pair to measure. Card failures whose reason is
+// "PR was merged" belong to the pull-request outcome, not to the failure rate.
+package factoryreport
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// DefaultWindow is the report window used when the caller names no bounds.
+const DefaultWindow = 7 * 24 * time.Hour
+
+// ErrInvalidWindow reports a query whose since is not before its until.
+var ErrInvalidWindow = errors.New("factoryreport: since must be before until")
+
+// Query selects one workspace (empty means all workspaces) and one time window.
+type Query struct {
+	Workspace string
+	Since     time.Time
+	Until     time.Time
+}
+
+// Normalize fills the default window and puts timestamps in UTC.
+func (q Query) Normalize(now time.Time) (Query, error) {
+	q.Workspace = strings.TrimSpace(q.Workspace)
+	if now.IsZero() {
+		now = time.Now()
+	}
+	until := q.Until
+	if until.IsZero() {
+		until = now
+	}
+	until = until.UTC()
+	since := q.Since
+	if since.IsZero() {
+		since = until.Add(-DefaultWindow)
+	}
+	since = since.UTC()
+	if !since.Before(until) {
+		return Query{}, ErrInvalidWindow
+	}
+	q.Since, q.Until = since, until
+	return q, nil
+}
+
+// RunSample is the bounded run projection the scoreboard reads.
+type RunSample struct {
+	RunID              string
+	WorkspaceID        string
+	Kind               string
+	Status             string
+	Attempt            int
+	PRUpdate           bool
+	VerificationResult string
+	LessonIDs          []string
+}
+
+// DecisionSample is one ledger entry the scoreboard reads. Only the outcome
+// keys named by the report are interpreted; the rest stay unread.
+type DecisionSample struct {
+	ID                string
+	Kind              string
+	OccurredAt        time.Time
+	CardKey           string
+	RunID             string
+	PullRequestRepo   string
+	PullRequestNumber int64
+	PullRequestURL    string
+	Outcome           map[string]any
+}
+
+// Snapshot is the source data for one Query.
+type Snapshot struct {
+	Runs      []RunSample
+	Decisions []DecisionSample
+}
+
+// Source reads the scoreboard inputs. Implementations apply the Query's
+// workspace and time filters.
+type Source interface {
+	Snapshot(ctx context.Context, q Query) (Snapshot, error)
+}
+
+// Reporter answers one scoreboard query.
+type Reporter interface {
+	Report(ctx context.Context, q Query) (Report, error)
+}
+
+// Service resolves defaults and computes a report from a Source.
+type Service struct {
+	Source Source
+	Now    func() time.Time
+}
+
+// NewService returns a service over source using the wall clock.
+func NewService(source Source) *Service {
+	return &Service{Source: source, Now: time.Now}
+}
+
+// Report normalizes q, reads one snapshot and computes the report.
+func (s *Service) Report(ctx context.Context, q Query) (Report, error) {
+	if s == nil || s.Source == nil {
+		return Report{}, errors.New("factoryreport: source is not configured")
+	}
+	now := time.Now()
+	if s.Now != nil {
+		now = s.Now()
+	}
+	normalized, err := q.Normalize(now)
+	if err != nil {
+		return Report{}, err
+	}
+	snapshot, err := s.Source.Snapshot(ctx, normalized)
+	if err != nil {
+		return Report{}, err
+	}
+	return Compute(normalized, snapshot), nil
+}
+
+// Report is the scoreboard response shared by the API and CLI.
+type Report struct {
+	Workspace    string              `json:"workspace,omitempty"`
+	Since        time.Time           `json:"since"`
+	Until        time.Time           `json:"until"`
+	Runs         RunSummary          `json:"runs"`
+	Cards        CardSummary         `json:"cards"`
+	Verification VerificationSummary `json:"verification"`
+	PullRequests PullRequestSummary  `json:"pull_requests"`
+	HumanGates   HumanGateSummary    `json:"human_gates"`
+	Lessons      LessonSummary       `json:"lessons"`
+}
+
+// RunSummary counts runs by kind and status and reports the coding first-try
+// success rate. A first-try coding run is a card-started, non-follow-up
+// coding run with attempt 1 that reached a terminal status.
+type RunSummary struct {
+	Total                     int            `json:"total"`
+	ByKind                    map[string]int `json:"by_kind"`
+	ByStatus                  map[string]int `json:"by_status"`
+	CodingFirstTryTotal       int            `json:"coding_first_try_total"`
+	CodingFirstTrySucceeded   int            `json:"coding_first_try_succeeded"`
+	CodingFirstTrySuccessRate float64        `json:"coding_first_try_success_rate"`
+	FollowUpRuns              int            `json:"follow_up_runs"`
+}
+
+// CardSummary reports per-card attempts and rework events. MeanAttempts is
+// the mean of the highest attempt seen per card, so a fresh card counts as 1.
+type CardSummary struct {
+	Started      int     `json:"started"`
+	WithRework   int     `json:"with_rework"`
+	ReworkRate   float64 `json:"rework_rate"`
+	MeanAttempts float64 `json:"mean_attempts"`
+	ReworkEvents int     `json:"rework_events"`
+	ReworkStops  int     `json:"rework_stops"`
+}
+
+// VerificationSummary reports independent verify runs. PassRate is over
+// decided runs (passed + failed); first-try counts only attempt 1.
+type VerificationSummary struct {
+	Total            int     `json:"total"`
+	Passed           int     `json:"passed"`
+	Failed           int     `json:"failed"`
+	Pending          int     `json:"pending"`
+	PassRate         float64 `json:"pass_rate"`
+	FirstTryTotal    int     `json:"first_try_total"`
+	FirstTryPassed   int     `json:"first_try_passed"`
+	FirstTryPassRate float64 `json:"first_try_pass_rate"`
+}
+
+// PullRequestSummary reports linked pull requests observed opened and merged
+// in the window. A merged pull request is a card failure with the exact
+// reason "PR was merged"; it is counted here and not as a coding failure.
+// MedianOpenToMergeSeconds is omitted when no opened/merged pair exists.
+type PullRequestSummary struct {
+	Opened                   int      `json:"opened"`
+	Merged                   int      `json:"merged"`
+	MedianOpenToMergeSeconds *float64 `json:"median_open_to_merge_seconds,omitempty"`
+}
+
+// HumanGateSummary reports human gate decisions and the median wait from the
+// platform handoff into the gate column to the recorded approval. A gate whose
+// preceding handoff is not in the source snapshot contributes no wait sample.
+type HumanGateSummary struct {
+	Approvals         int      `json:"approvals"`
+	Refusals          int      `json:"refusals"`
+	MedianWaitSeconds *float64 `json:"median_wait_seconds,omitempty"`
+}
+
+// LessonSummary reports lesson citations carried by runs in the window.
+type LessonSummary struct {
+	CitedRuns int `json:"cited_runs"`
+	Citations int `json:"citations"`
+	Unique    int `json:"unique"`
+}
+
+// Compute builds the report from an already-filtered snapshot.
+func Compute(q Query, snapshot Snapshot) Report {
+	report := Report{
+		Workspace: q.Workspace,
+		Since:     q.Since.UTC(),
+		Until:     q.Until.UTC(),
+		Runs: RunSummary{
+			ByKind:   map[string]int{},
+			ByStatus: map[string]int{},
+		},
+	}
+	inWindow := func(at time.Time) bool {
+		return !at.Before(q.Since) && at.Before(q.Until)
+	}
+
+	lessons := map[string]bool{}
+	for _, run := range snapshot.Runs {
+		report.Runs.Total++
+		kind := strings.TrimSpace(run.Kind)
+		if kind == "" {
+			kind = "unknown"
+		}
+		report.Runs.ByKind[kind]++
+		status := strings.TrimSpace(run.Status)
+		if status == "" {
+			status = "unknown"
+		}
+		report.Runs.ByStatus[status]++
+		if run.PRUpdate {
+			report.Runs.FollowUpRuns++
+		}
+		if len(run.LessonIDs) > 0 {
+			report.Lessons.CitedRuns++
+			report.Lessons.Citations += len(run.LessonIDs)
+			for _, id := range run.LessonIDs {
+				if id = strings.TrimSpace(id); id != "" {
+					lessons[id] = true
+				}
+			}
+		}
+		if kind == "coding" && !run.PRUpdate && run.Attempt == 1 && terminalStatus(status) {
+			report.Runs.CodingFirstTryTotal++
+			if status == "succeeded" {
+				report.Runs.CodingFirstTrySucceeded++
+			}
+		}
+		if kind == "verify" {
+			report.Verification.Total++
+			result := strings.ToLower(strings.TrimSpace(run.VerificationResult))
+			decided := false
+			switch result {
+			case "pass", "passed":
+				report.Verification.Passed++
+				decided = true
+			case "fail", "failed":
+				report.Verification.Failed++
+				decided = true
+			default:
+				report.Verification.Pending++
+			}
+			if decided && run.Attempt == 1 {
+				report.Verification.FirstTryTotal++
+				if result == "pass" || result == "passed" {
+					report.Verification.FirstTryPassed++
+				}
+			}
+		}
+	}
+	report.Runs.CodingFirstTrySuccessRate = ratio(
+		report.Runs.CodingFirstTrySucceeded, report.Runs.CodingFirstTryTotal)
+	report.Verification.PassRate = ratio(
+		report.Verification.Passed, report.Verification.Passed+report.Verification.Failed)
+	report.Verification.FirstTryPassRate = ratio(
+		report.Verification.FirstTryPassed, report.Verification.FirstTryTotal)
+	report.Lessons.Unique = len(lessons)
+
+	// Card attempts and rework events.
+	cardAttempts := map[string]int{}
+	handoffsByCardColumn := map[string][]time.Time{}
+	approvals := make([]DecisionSample, 0)
+	for _, d := range snapshot.Decisions {
+		at := d.OccurredAt.UTC()
+		switch d.Kind {
+		case "stage_started":
+			if !inWindow(at) || strings.TrimSpace(d.CardKey) == "" {
+				continue
+			}
+			attempt := intOutcome(d.Outcome, "attempt")
+			if attempt < 1 {
+				attempt = 1
+			}
+			if attempt > cardAttempts[d.CardKey] {
+				cardAttempts[d.CardKey] = attempt
+			}
+		case "rework_recorded":
+			if !inWindow(at) {
+				continue
+			}
+			if boolOutcome(d.Outcome, "stopped") {
+				report.Cards.ReworkStops++
+			} else {
+				report.Cards.ReworkEvents++
+			}
+		case "handoff_recorded":
+			if column := stringOutcome(d.Outcome, "column"); column != "" && d.CardKey != "" {
+				key := d.CardKey + "\x00" + column
+				handoffsByCardColumn[key] = append(handoffsByCardColumn[key], at)
+			}
+		case "approval_recorded":
+			if inWindow(at) {
+				report.HumanGates.Approvals++
+				approvals = append(approvals, d)
+			}
+		case "gate_refused":
+			if inWindow(at) {
+				report.HumanGates.Refusals++
+			}
+		}
+	}
+	report.Cards.Started = len(cardAttempts)
+	totalAttempts := 0
+	for _, attempt := range cardAttempts {
+		totalAttempts += attempt
+		if attempt > 1 {
+			report.Cards.WithRework++
+		}
+	}
+	report.Cards.ReworkRate = ratio(report.Cards.WithRework, report.Cards.Started)
+	report.Cards.MeanAttempts = ratio(totalAttempts, report.Cards.Started)
+
+	// Human gate wait: the latest handoff into the gate column at or before
+	// the approval.
+	var waits []float64
+	for _, approval := range approvals {
+		column := stringOutcome(approval.Outcome, "column")
+		if column == "" || approval.CardKey == "" {
+			continue
+		}
+		key := approval.CardKey + "\x00" + column
+		var parked time.Time
+		for _, at := range handoffsByCardColumn[key] {
+			if !at.After(approval.OccurredAt) && at.After(parked) {
+				parked = at
+			}
+		}
+		if !parked.IsZero() && !approval.OccurredAt.Before(parked) {
+			waits = append(waits, approval.OccurredAt.Sub(parked).Seconds())
+		}
+	}
+	report.HumanGates.MedianWaitSeconds = medianPointer(waits)
+
+	// Linked pull request open/merge pair. Earliest handoff with a pull
+	// request is its open observation; a card_failed entry with the exact
+	// merge reason is its merge observation.
+	openTimes := map[string]time.Time{}
+	mergeTimes := map[string]time.Time{}
+	for _, d := range snapshot.Decisions {
+		at := d.OccurredAt.UTC()
+		if d.PullRequestRepo == "" || d.PullRequestNumber <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(d.PullRequestRepo)) + "#" + strconv.FormatInt(d.PullRequestNumber, 10)
+		switch d.Kind {
+		case "handoff_recorded":
+			if at.Before(q.Until) {
+				if existing, ok := openTimes[key]; !ok || at.Before(existing) {
+					openTimes[key] = at
+				}
+			}
+		case "card_failed":
+			if inWindow(at) && stringOutcome(d.Outcome, "reason") == "PR was merged" {
+				if existing, ok := mergeTimes[key]; !ok || at.Before(existing) {
+					mergeTimes[key] = at
+				}
+			}
+		}
+	}
+	for _, at := range openTimes {
+		if inWindow(at) {
+			report.PullRequests.Opened++
+		}
+	}
+	report.PullRequests.Merged = len(mergeTimes)
+	var mergeDurations []float64
+	for key, mergedAt := range mergeTimes {
+		openedAt, ok := openTimes[key]
+		if !ok || mergedAt.Before(openedAt) {
+			continue
+		}
+		mergeDurations = append(mergeDurations, mergedAt.Sub(openedAt).Seconds())
+	}
+	report.PullRequests.MedianOpenToMergeSeconds = medianPointer(mergeDurations)
+
+	return report
+}
+
+// MetricValues returns the fixed enumerated gauge values for the report. A
+// missing median is reported as 0 so dashboards can display "no data" from
+// the paired count panels rather than an omitted series.
+func (r Report) MetricValues() map[string]float64 {
+	openToMerge := 0.0
+	if r.PullRequests.MedianOpenToMergeSeconds != nil {
+		openToMerge = *r.PullRequests.MedianOpenToMergeSeconds
+	}
+	gateWait := 0.0
+	if r.HumanGates.MedianWaitSeconds != nil {
+		gateWait = *r.HumanGates.MedianWaitSeconds
+	}
+	return map[string]float64{
+		"runs_total":                                 float64(r.Runs.Total),
+		"runs_coding_first_try_success_rate":         r.Runs.CodingFirstTrySuccessRate,
+		"runs_follow_up":                             float64(r.Runs.FollowUpRuns),
+		"cards_started":                              float64(r.Cards.Started),
+		"cards_with_rework":                          float64(r.Cards.WithRework),
+		"cards_rework_rate":                          r.Cards.ReworkRate,
+		"cards_mean_attempts":                        r.Cards.MeanAttempts,
+		"cards_rework_events":                        float64(r.Cards.ReworkEvents),
+		"cards_rework_stops":                         float64(r.Cards.ReworkStops),
+		"verify_total":                               float64(r.Verification.Total),
+		"verify_pass_rate":                           r.Verification.PassRate,
+		"verify_first_try_pass_rate":                 r.Verification.FirstTryPassRate,
+		"pull_requests_opened":                       float64(r.PullRequests.Opened),
+		"pull_requests_merged":                       float64(r.PullRequests.Merged),
+		"pull_requests_open_to_merge_median_seconds": openToMerge,
+		"human_gate_approvals":                       float64(r.HumanGates.Approvals),
+		"human_gate_refusals":                        float64(r.HumanGates.Refusals),
+		"human_gate_wait_median_seconds":             gateWait,
+		"lessons_cited_runs":                         float64(r.Lessons.CitedRuns),
+		"lessons_citations":                          float64(r.Lessons.Citations),
+		"lessons_unique":                             float64(r.Lessons.Unique),
+	}
+}
+
+func terminalStatus(status string) bool {
+	switch status {
+	case "succeeded", "failed", "canceled", "budget_exhausted":
+		return true
+	default:
+		return false
+	}
+}
+
+func ratio(numerator, denominator int) float64 {
+	if denominator <= 0 {
+		return 0
+	}
+	return float64(numerator) / float64(denominator)
+}
+
+func medianPointer(values []float64) *float64 {
+	if len(values) == 0 {
+		return nil
+	}
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	middle := len(sorted) / 2
+	var value float64
+	if len(sorted)%2 == 1 {
+		value = sorted[middle]
+	} else {
+		value = (sorted[middle-1] + sorted[middle]) / 2
+	}
+	return &value
+}
+
+func stringOutcome(outcome map[string]any, key string) string {
+	if outcome == nil {
+		return ""
+	}
+	value, ok := outcome[key]
+	if !ok {
+		return ""
+	}
+	text, _ := value.(string)
+	return strings.TrimSpace(text)
+}
+
+func intOutcome(outcome map[string]any, key string) int {
+	if outcome == nil {
+		return 0
+	}
+	switch value := outcome[key].(type) {
+	case float64:
+		return int(value)
+	case int:
+		return value
+	case int64:
+		return int(value)
+	default:
+		return 0
+	}
+}
+
+func boolOutcome(outcome map[string]any, key string) bool {
+	if outcome == nil {
+		return false
+	}
+	value, _ := outcome[key].(bool)
+	return value
+}

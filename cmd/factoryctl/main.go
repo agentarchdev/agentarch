@@ -51,6 +51,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runBoardInit(args[1:], stdout, stderr)
 	case "ledger":
 		return runLedger(args[1:], stdout, stderr)
+	case "stats":
+		return runStats(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -471,4 +473,5 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  board-init create or ensure a GitHub project, its Status options and board view")
 	fmt.Fprintln(w, "  board-view create or update a GitHub project view")
 	fmt.Fprintln(w, "  ledger     read a card, run, or pull request decision ledger view")
+	fmt.Fprintln(w, "  stats      read the factory outcome scoreboard")
 }

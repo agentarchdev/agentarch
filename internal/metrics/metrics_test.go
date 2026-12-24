@@ -26,6 +26,7 @@ func TestNilMetricsIsUsable(t *testing.T) {
 	m.BudgetClassification("budget_exhausted")
 	m.SandboxCreate(time.Second)
 	m.SetWorkerUp(true)
+	m.SetFactoryReport("7d", map[string]float64{"runs_total": 1})
 }
 
 func TestLabelNamesAreBounded(t *testing.T) {
@@ -45,6 +46,7 @@ func TestLabelNamesAreBounded(t *testing.T) {
 	m.BudgetClassification("budget_exhausted")
 	m.SandboxCreate(time.Second)
 	m.SetWorkerUp(true)
+	m.SetFactoryReport("7d", map[string]float64{"runs_total": 1})
 
 	families, err := m.registry.Gather()
 	if err != nil {
@@ -67,6 +69,7 @@ func TestLabelNamesAreBounded(t *testing.T) {
 		"agentarch_budget_classification_total":     {"result"},
 		"agentarch_sandbox_create_duration_seconds": nil,
 		"agentarch_worker_up":                       nil,
+		"agentarch_factory_report_value":            {"metric", "window"},
 	}
 
 	seen := make(map[string]bool, len(families))

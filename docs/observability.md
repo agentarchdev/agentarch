@@ -187,6 +187,7 @@ Prometheus index grows with run history.
 | `agentarch_temporal_query_total` | counter | `result` | `ok`, `not_found`, `not_ready`, `error` |
 | `agentarch_sandbox_create_duration_seconds` | histogram | none | sandbox creation latency |
 | `agentarch_worker_up` | gauge | none | 1 while the workflow worker is registered |
+| `agentarch_factory_report_value` | gauge | `metric`, `window` | rolling factory outcome scoreboard values; `window` is `24h`, `7d`, or `30d`, and `metric` is one of the fixed keys emitted by the factory report |
 
 Workflow-level families (`agentarch_run_terminal_total`,
 `agentarch_run_duration_seconds`, `agentarch_run_startup_total`,
@@ -202,9 +203,18 @@ canceled run and a run whose handoff could not be confirmed. A run that never
 becomes terminal (for example the control plane dies) is absent from both; the
 Temporal UI is the place to look for those.
 
+When `METRICS_ADDR` is set, the control plane recomputes the factory outcome
+scoreboard every minute for the trailing `24h`, `7d`, and `30d` windows and
+publishes each value as `agentarch_factory_report_value{metric="...",window="..."}`
+(`internal/factoryreport`). The same values are available on demand from
+`GET /v1/reports/factory` and `factoryctl stats`; see
+[Run API › Factory outcome report](run-api.md#factory-outcome-report). The
+gauge refresh is best effort: a failed query logs one warning and keeps the
+previous gauge value until the next minute.
+
 ## Dashboards
 
-The seven dashboards are plain JSON in `deploy/observability/dashboards/` and
+The eight dashboards are plain JSON in `deploy/observability/dashboards/` and
 are rendered into labelled ConfigMaps by `templates/dashboards.yaml`. Grafana's
 dashboard sidecar loads them; there is nothing to import by hand.
 
@@ -217,6 +227,7 @@ dashboard sidecar loads them; there is nothing to import by hand.
 | `agentarch-handoff` | Board handoff | moved, unchanged, unconfirmed, and not-configured handoffs, plus the unconfirmed share |
 | `agentarch-capacity` | Pod resources and capacity | requests and limits against allocatable, working set by namespace, top pods, PVC usage |
 | `agentarch-generations` | Generations | a run's prompt, completion, model, and tokens from its Tempo spans |
+| `agentarch-factory` | Factory outcomes | first-try verify pass rate, rework rate, PR open-to-merge median, human gate wait, rounds, pull requests, and lesson citations from the rolling factory report gauges |
 
 The capacity dashboard is the reason the stack exists for sizing: memory limits
 sit above allocatable on the local profile (about 130% measured), which is the
@@ -423,7 +434,7 @@ make observability-log-check  # needs the release: writes a fixture key to a pod
 ```
 
 `make observability-verify` runs `helm lint` with and without the local values,
-renders the chart, parses all seven dashboards, asserts the rendered Alloy
+renders the chart, parses all eight dashboards, asserts the rendered Alloy
 ClusterRole has neither a `secrets` nor a `pods/log` rule, and runs the
 redaction fixtures against the rendered expression.
 

@@ -1,0 +1,178 @@
+package factoryreport
+
+import (
+	"context"
+	"errors"
+	"math"
+	"testing"
+	"time"
+)
+
+func TestComputeBuildsScoreboardFromStoredFacts(t *testing.T) {
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	q := Query{Since: base, Until: base.Add(24 * time.Hour)}
+	snapshot := Snapshot{
+		Runs: []RunSample{
+			{RunID: "coding-1", Kind: "coding", Status: "succeeded", Attempt: 1, LessonIDs: []string{"L-1", "L-2"}},
+			{RunID: "coding-2", Kind: "coding", Status: "failed", Attempt: 1, LessonIDs: []string{"L-2"}},
+			{RunID: "coding-3", Kind: "coding", Status: "succeeded", Attempt: 2},
+			{RunID: "coding-4", Kind: "coding", Status: "succeeded", Attempt: 1, PRUpdate: true},
+			{RunID: "coding-pending", Kind: "coding", Status: "running", Attempt: 1},
+			{RunID: "verify-1", Kind: "verify", Status: "succeeded", Attempt: 1, VerificationResult: "pass"},
+			{RunID: "verify-2", Kind: "verify", Status: "failed", Attempt: 1, VerificationResult: "fail"},
+			{RunID: "verify-3", Kind: "verify", Status: "failed", Attempt: 2, VerificationResult: "fail"},
+			{RunID: "verify-pending", Kind: "verify", Status: "running", Attempt: 1},
+		},
+		Decisions: []DecisionSample{
+			{ID: "s-a", Kind: "stage_started", OccurredAt: base.Add(time.Minute), CardKey: "card-a", Outcome: map[string]any{"attempt": float64(1)}},
+			{ID: "s-b", Kind: "stage_started", OccurredAt: base.Add(time.Minute), CardKey: "card-b", Outcome: map[string]any{"attempt": float64(2)}},
+			{ID: "r-b", Kind: "rework_recorded", OccurredAt: base.Add(2 * time.Minute), CardKey: "card-b", Outcome: map[string]any{"stopped": false}},
+			{ID: "r-c", Kind: "rework_recorded", OccurredAt: base.Add(3 * time.Minute), CardKey: "card-c", Outcome: map[string]any{"stopped": true}},
+
+			{ID: "h-a", Kind: "handoff_recorded", OccurredAt: base.Add(10 * time.Second), CardKey: "card-a", Outcome: map[string]any{"column": "Review"}},
+			{ID: "a-a", Kind: "approval_recorded", OccurredAt: base.Add(70 * time.Second), CardKey: "card-a", Outcome: map[string]any{"column": "Review"}},
+			{ID: "h-b", Kind: "handoff_recorded", OccurredAt: base.Add(10 * time.Second), CardKey: "card-b", Outcome: map[string]any{"column": "Review"}},
+			{ID: "a-b", Kind: "approval_recorded", OccurredAt: base.Add(130 * time.Second), CardKey: "card-b", Outcome: map[string]any{"column": "Review"}},
+			{ID: "refused", Kind: "gate_refused", OccurredAt: base.Add(2 * time.Minute), CardKey: "card-b"},
+
+			{ID: "open-1", Kind: "handoff_recorded", OccurredAt: base.Add(10 * time.Second), CardKey: "card-a",
+				PullRequestRepo: "Owner/Repo", PullRequestNumber: 1, Outcome: map[string]any{"column": "Review"}},
+			{ID: "open-1-followup", Kind: "handoff_recorded", OccurredAt: base.Add(20 * time.Second), CardKey: "card-a",
+				PullRequestRepo: "Owner/Repo", PullRequestNumber: 1, Outcome: map[string]any{"column": "Review"}},
+			{ID: "open-2", Kind: "handoff_recorded", OccurredAt: base.Add(30 * time.Second), CardKey: "card-a",
+				PullRequestRepo: "owner/repo", PullRequestNumber: 2, Outcome: map[string]any{"column": "Review"}},
+			{ID: "closed-2", Kind: "card_failed", OccurredAt: base.Add(5 * time.Minute), CardKey: "card-a",
+				PullRequestRepo: "owner/repo", PullRequestNumber: 2, Outcome: map[string]any{"reason": "other reason"}},
+			{ID: "open-3-before", Kind: "handoff_recorded", OccurredAt: base.Add(-time.Hour), CardKey: "card-b",
+				PullRequestRepo: "owner/repo", PullRequestNumber: 3, Outcome: map[string]any{"column": "Review"}},
+			{ID: "merge-1", Kind: "card_failed", OccurredAt: base.Add(110 * time.Second), CardKey: "card-a",
+				PullRequestRepo: "owner/repo", PullRequestNumber: 1, Outcome: map[string]any{"reason": "PR was merged"}},
+			{ID: "merge-3", Kind: "card_failed", OccurredAt: base.Add(60 * time.Second), CardKey: "card-b",
+				PullRequestRepo: "owner/repo", PullRequestNumber: 3, Outcome: map[string]any{"reason": "PR was merged"}},
+		},
+	}
+
+	report := Compute(q, snapshot)
+
+	if report.Runs.Total != 9 {
+		t.Fatalf("runs total = %d, want 9", report.Runs.Total)
+	}
+	if report.Runs.ByKind["coding"] != 5 || report.Runs.ByKind["verify"] != 4 {
+		t.Fatalf("by kind = %v", report.Runs.ByKind)
+	}
+	if report.Runs.CodingFirstTryTotal != 2 || report.Runs.CodingFirstTrySucceeded != 1 {
+		t.Fatalf("coding first try = %d/%d, want 1/2", report.Runs.CodingFirstTrySucceeded, report.Runs.CodingFirstTryTotal)
+	}
+	assertNear(t, "coding first-try rate", report.Runs.CodingFirstTrySuccessRate, 0.5)
+	if report.Runs.FollowUpRuns != 1 {
+		t.Fatalf("follow-up runs = %d, want 1", report.Runs.FollowUpRuns)
+	}
+	if report.Cards.Started != 2 || report.Cards.WithRework != 1 || report.Cards.ReworkEvents != 1 || report.Cards.ReworkStops != 1 {
+		t.Fatalf("cards = %+v", report.Cards)
+	}
+	assertNear(t, "rework rate", report.Cards.ReworkRate, 0.5)
+	assertNear(t, "mean attempts", report.Cards.MeanAttempts, 1.5)
+	if report.Verification.Total != 4 || report.Verification.Passed != 1 || report.Verification.Failed != 2 || report.Verification.Pending != 1 {
+		t.Fatalf("verification = %+v", report.Verification)
+	}
+	assertNear(t, "verification pass rate", report.Verification.PassRate, 1.0/3.0)
+	if report.Verification.FirstTryTotal != 2 || report.Verification.FirstTryPassed != 1 {
+		t.Fatalf("verification first try = %d/%d, want 1/2", report.Verification.FirstTryPassed, report.Verification.FirstTryTotal)
+	}
+	assertNear(t, "verification first-try rate", report.Verification.FirstTryPassRate, 0.5)
+	if report.PullRequests.Opened != 2 || report.PullRequests.Merged != 2 {
+		t.Fatalf("pull requests = %+v", report.PullRequests)
+	}
+	if report.PullRequests.MedianOpenToMergeSeconds == nil {
+		t.Fatal("median open-to-merge is nil, want a median")
+	}
+	// PR 1 took 100s; PR 3 opened before the window at -1h and merged at +60s,
+	// so its duration is 3660s. The median of the two is 1880s.
+	assertNear(t, "median open-to-merge", *report.PullRequests.MedianOpenToMergeSeconds, 1880)
+	if report.HumanGates.Approvals != 2 || report.HumanGates.Refusals != 1 {
+		t.Fatalf("human gates = %+v", report.HumanGates)
+	}
+	if report.HumanGates.MedianWaitSeconds == nil {
+		t.Fatal("median gate wait is nil, want a median")
+	}
+	// Card A's latest handoff into Review before its 70s approval is the PR
+	// handoff at 30s, so its wait is 40s; card B's is 120s. Median 80s.
+	assertNear(t, "median gate wait", *report.HumanGates.MedianWaitSeconds, 80)
+	if report.Lessons.CitedRuns != 2 || report.Lessons.Citations != 3 || report.Lessons.Unique != 2 {
+		t.Fatalf("lessons = %+v", report.Lessons)
+	}
+}
+
+func TestComputeEmptySnapshotOmitsMediansAndReportsZeroRates(t *testing.T) {
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	report := Compute(Query{Since: base, Until: base.Add(time.Hour)}, Snapshot{})
+	if report.Runs.Total != 0 || report.Cards.Started != 0 || report.Verification.Total != 0 {
+		t.Fatalf("empty report carried counts: %+v", report)
+	}
+	if report.PullRequests.MedianOpenToMergeSeconds != nil || report.HumanGates.MedianWaitSeconds != nil {
+		t.Fatal("empty report carried a median")
+	}
+	for name, value := range report.MetricValues() {
+		if value != 0 {
+			t.Fatalf("empty metric %q = %v, want 0", name, value)
+		}
+	}
+}
+
+func TestQueryNormalizeDefaultsAndRejectsInvertedWindow(t *testing.T) {
+	now := time.Date(2026, 4, 2, 12, 0, 0, 0, time.UTC)
+	q, err := (Query{Workspace: "  ws-1 "}).Normalize(now)
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if q.Workspace != "ws-1" || !q.Until.Equal(now) || !q.Since.Equal(now.Add(-DefaultWindow)) {
+		t.Fatalf("normalized = %+v", q)
+	}
+	_, err = (Query{Since: now, Until: now.Add(-time.Minute)}).Normalize(now)
+	if !errors.Is(err, ErrInvalidWindow) {
+		t.Fatalf("inverted window error = %v, want ErrInvalidWindow", err)
+	}
+}
+
+func TestServiceUsesClockAndSourceErrors(t *testing.T) {
+	now := time.Date(2026, 4, 2, 12, 0, 0, 0, time.UTC)
+	source := &fakeSource{}
+	service := &Service{Source: source, Now: func() time.Time { return now }}
+	report, err := service.Report(context.Background(), Query{})
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if !source.q.Since.Equal(now.Add(-DefaultWindow)) || !source.q.Until.Equal(now) {
+		t.Fatalf("source query = %+v", source.q)
+	}
+	if !report.Since.Equal(now.Add(-DefaultWindow)) || report.Runs.Total != 1 {
+		t.Fatalf("report = %+v", report)
+	}
+	source.err = errors.New("boom")
+	if _, err := service.Report(context.Background(), Query{}); err == nil {
+		t.Fatal("source error was not returned")
+	}
+	if _, err := (&Service{}).Report(context.Background(), Query{}); err == nil {
+		t.Fatal("missing source was not refused")
+	}
+}
+
+type fakeSource struct {
+	q   Query
+	err error
+}
+
+func (f *fakeSource) Snapshot(_ context.Context, q Query) (Snapshot, error) {
+	f.q = q
+	if f.err != nil {
+		return Snapshot{}, f.err
+	}
+	return Snapshot{Runs: []RunSample{{RunID: "run-1", Kind: "shell", Status: "succeeded"}}}, nil
+}
+
+func assertNear(t *testing.T, name string, got, want float64) {
+	t.Helper()
+	if math.Abs(got-want) > 1e-9 {
+		t.Fatalf("%s = %v, want %v", name, got, want)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/factoryreport"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
@@ -128,6 +129,9 @@ type Deps struct {
 	// RuntimeBuilds serves the platform-hosted runtime builder API. Nil
 	// leaves the runtime build routes answering 503.
 	RuntimeBuilds *runtimebuild.Service
+	// FactoryReports serves the read-only factory outcome scoreboard. Nil
+	// leaves the report route answering 503.
+	FactoryReports factoryreport.Reporter
 }
 
 // New builds the run API router. Register /healthz and /version on the
@@ -162,6 +166,9 @@ func New(d Deps) *http.ServeMux {
 	))
 	mux.Handle("GET /v1/decisions", instrument(
 		d.Metrics, "listDecisions", requireAuth(d.UserAuth, http.HandlerFunc(h.listDecisions)),
+	))
+	mux.Handle("GET /v1/reports/factory", instrument(
+		d.Metrics, "factoryReport", requireAuth(d.UserAuth, http.HandlerFunc(h.factoryReport)),
 	))
 	mux.Handle("POST /v1/runs/{run_id}/cancel", instrument(
 		d.Metrics, "cancelRun", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRun)),
