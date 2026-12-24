@@ -50,7 +50,8 @@ type IssueFinding struct {
 // Findings is the bounded JSON emitted after the pass/fail marker. Issues
 // keeps the check/harness failures; Findings is the structured model rubric,
 // with explicit checked-and-fine and not-sure lists. Truncated records that a
-// bound was applied and must fail closed.
+// model-rubric bound had to be applied and must fail closed; it is not set for
+// bounded check-output excerpts.
 type Findings struct {
 	Rubric         string         `json:"rubric,omitempty"`
 	Checks         []CheckResult  `json:"checks,omitempty"`
@@ -480,10 +481,11 @@ func reviewWithModel(ctx context.Context, cfg Config, head string, findings Find
 	prompt := fmt.Sprintf(
 		"You are an independent verifier. Review repository %s at exact commit %s "+
 			"(target run %s, pull request %s, card %q). Do not modify anything. "+
+			"The platform already ran the checks listed below; use the supplied task, diff, and check results as your evidence. "+
 			"Return only one JSON object with keys: review (short summary), "+
-			"findings (list of {file, line, evidence, message} for correctness or security issues), "+
-			"checked_and_fine (list of checks/areas you verified), not_sure (list of uncertainties; "+
-			"never hide uncertainty).\n\nTask:\n%s\n\nChange summary (%s):\n%s\n\nDiff:\n%s\n\nChecks:\n%s",
+			"findings (list of {file, line, evidence, message} for concrete correctness or security issues; empty if none), "+
+			"checked_and_fine (list of checks/areas you verified), not_sure (list of concrete uncertainties about the correctness or security of this change; "+
+			"leave empty if none; do not include generic caveats about lacking shell access, not re-running the listed checks, or not seeing the full repository).\n\nTask:\n%s\n\nChange summary (%s):\n%s\n\nDiff:\n%s\n\nChecks:\n%s",
 		cfg.Repository, head, cfg.TargetRunID, cfg.TargetPRURL, cfg.CardTitle,
 		boundedPromptText(cfg.Task, maxPromptTaskBytes, "task"),
 		basis,
@@ -752,7 +754,6 @@ func BoundFindings(findings Findings) Findings {
 	for i := range bound.Checks {
 		if len(bound.Checks[i].Output) > 240 {
 			bound.Checks[i].Output = truncate(bound.Checks[i].Output, 240)
-			bound.Truncated = true
 		}
 	}
 	bound.Issues = append([]string(nil), findings.Issues...)
@@ -790,18 +791,22 @@ func BoundFindings(findings Findings) Findings {
 		if len(raw) <= maxFindingsBytes {
 			return bound
 		}
-		bound.Truncated = true
 		switch {
 		case len(bound.Review) > 200:
 			bound.Review = bound.Review[:len(bound.Review)/2]
+			bound.Truncated = true
 		case len(bound.Issues) > 1:
 			bound.Issues = bound.Issues[:len(bound.Issues)-1]
+			bound.Truncated = true
 		case len(bound.Findings) > 1:
 			bound.Findings = bound.Findings[:len(bound.Findings)-1]
+			bound.Truncated = true
 		case len(bound.CheckedAndFine) > 1:
 			bound.CheckedAndFine = bound.CheckedAndFine[:len(bound.CheckedAndFine)-1]
+			bound.Truncated = true
 		case len(bound.NotSure) > 1:
 			bound.NotSure = bound.NotSure[:len(bound.NotSure)-1]
+			bound.Truncated = true
 		case len(bound.Checks) > 1:
 			bound.Checks = bound.Checks[:len(bound.Checks)-1]
 		default:
@@ -810,6 +815,7 @@ func BoundFindings(findings Findings) Findings {
 				if len(bound.Review) == 0 {
 					bound.Review = ""
 				}
+				bound.Truncated = true
 			}
 			for i := range bound.Checks {
 				if len(bound.Checks[i].Output) > 0 {
@@ -822,23 +828,25 @@ func BoundFindings(findings Findings) Findings {
 			}
 			if len(bound.Issues) > 0 {
 				bound.Issues = nil
+				bound.Truncated = true
 				continue
 			}
 			if len(bound.Findings) > 0 {
 				bound.Findings = nil
+				bound.Truncated = true
 				continue
 			}
 			if len(bound.CheckedAndFine) > 0 {
 				bound.CheckedAndFine = nil
+				bound.Truncated = true
 				continue
 			}
 			if len(bound.NotSure) > 0 {
 				bound.NotSure = nil
+				bound.Truncated = true
 				continue
 			}
-			bound.Review = ""
 			bound.Checks = nil
-			bound.Truncated = true
 			return bound
 		}
 	}

@@ -73,6 +73,20 @@ func TestRunStructuredRubricUncertainFailsVerification(t *testing.T) {
 	}
 }
 
+func TestBoundFindingsBoundsCheckOutputWithoutFailingRubric(t *testing.T) {
+	bound := BoundFindings(Findings{
+		Rubric: rubricVersion,
+		Checks: []CheckResult{{Command: "go vet ./...", Passed: true, Output: strings.Repeat("x", 400)}},
+		Review: "clean", CheckedAndFine: []string{"checks"},
+	})
+	if bound.Truncated {
+		t.Fatal("long check output marked the model rubric truncated")
+	}
+	if len(bound.Checks[0].Output) > 240 {
+		t.Fatalf("check output length = %d, want bounded", len(bound.Checks[0].Output))
+	}
+}
+
 func TestBoundFindingsMarksTruncatedAndBoundsFields(t *testing.T) {
 	bound := BoundFindings(Findings{
 		Rubric: rubricVersion,
