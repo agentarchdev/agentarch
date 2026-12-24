@@ -826,8 +826,8 @@ with `resolution: non_user_actor`. A missing sender is `missing_actor`, and a
 direct API create is `api_request`.
 
 The shipped catalogue includes a platform-owned `bundles.verify` entry pinned
-by digest to the published `0.8.0` verify runner:
-`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:1d87de47fb4d7d4c7d76bb3fe79732700c291ef51cdff61bc94e6633f6279b63`.
+by digest to the published `0.8.2` verify runner:
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:debae2f55f3a6b57ccb20b90a221472227981d0b1b4027e5d7edcd7405bc1fde`.
 The runner computes the full PR-base review diff with bounded merge-base
 deepening and parent fallback, emits framed verification markers with an exact
 head-commit check and required non-empty model review, and returns the bounded

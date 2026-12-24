@@ -21,7 +21,7 @@ bundles:
     # The coding harness. Its image prints the result, pull-request, outcome,
     # report, and head-commit markers; the pod receives its gate through
     # AGENTARCH_GATE_COMMANDS and the pod carries the resource profile and the
-    # execution cap a checkout needs. Digest-pinned from the 0.8.0 multi-arch
+    # execution cap a checkout needs. Digest-pinned from the 0.8.2 multi-arch
     # publish, with the injected gate commands, framed markers, report marker,
     # configurable in-pod gate-fix retries, and mounted-secret diff scan. The
     # bundled Go/Helm behavior below is equivalent: go build, then make verify
@@ -31,7 +31,7 @@ bundles:
     # commits never include chart archives. A tag would make the snapshot's
     # digest lie about what runs.
     kind: coding
-    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e78a457be788b083f2d09224b55e9a76a435cfb3b2f0c9633b1b7e627a288864
+    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:61ab79452c33d7f2c257f00bb7d20aff1baf25ff5ce660388abdea37141c2262
     default_model: deepseek-flash
     models:
       - deepseek-flash
@@ -78,7 +78,7 @@ bundles:
     # The independent verifier. It fetches the exact target commit read-only,
     # runs the checks in this list (workspace checks.verify overrides it),
     # asks the verifier model for a review, and emits framed pass/fail findings
-    # markers. Digest-pinned from the 0.8.0 multi-arch publish, which adds the
+    # markers. Digest-pinned from the 0.8.2 multi-arch publish, which adds the
     # structured verifier rubric (bounded findings, checked_and_fine, not_sure,
     # fail-closed truncation/uncertainty) and verifier_model selection on top of
     # framed markers, exact head-commit check, non-empty model review, full
@@ -87,7 +87,7 @@ bundles:
     # The verify image intentionally carries no Helm or baked module cache, so
     # the checks below stay toolchain-light.
     kind: verify
-    image: ghcr.io/agentarchdev/agentarch/verify-runner@sha256:1d87de47fb4d7d4c7d76bb3fe79732700c291ef51cdff61bc94e6633f6279b63
+    image: ghcr.io/agentarchdev/agentarch/verify-runner@sha256:debae2f55f3a6b57ccb20b90a221472227981d0b1b4027e5d7edcd7405bc1fde
     default_model: deepseek-flash
     models:
       - deepseek-flash

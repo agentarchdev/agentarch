@@ -1071,9 +1071,9 @@ links from their linked run (`original_run_id = run_id`,
 link writer fills them from the original run and preserves them as a same-card
 follow-up updates the linked run and head. Cross-card links, stale tokens, changed branch or
 original run, and same-run head conflicts are refused. The catalogue pins the
-published `0.8.0` coding-harness image (built from commit `81d40e4` by the
-`runtime-image.yml` `workflow_dispatch` run `51661341051`), digest
-`ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e78a457be788b083f2d09224b55e9a76a435cfb3b2f0c9633b1b7e627a288864`,
+published `0.8.2` coding-harness image (built from commit `d9a08a8` by the
+`runtime-image.yml` `workflow_dispatch` run `51669386410`), digest
+`ghcr.io/agentarchdev/agentarch/coding-harness@sha256:61ab79452c33d7f2c257f00bb7d20aff1baf25ff5ce660388abdea37141c2262`,
 which contains the follow-up branch, bounded feedback, stop marker,
 nonce-framed outcome and report markers, injected gate commands, the
 configurable bounded in-pod gate-fix loop, mounted secret-value diff scanning,
@@ -1247,9 +1247,9 @@ a valid but unlisted folder (`ws-unlisted`) never gets one. That assertion is
 not one of the twenty-six checks.
 
 **Verify image publish and pin.** `factory/catalog.yaml` pins the published
-`0.8.0` verify runner by digest (built from commit `81d40e4` by the
-`runtime-image.yml` `workflow_dispatch` run `51661341051`):
-`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:1d87de47fb4d7d4c7d76bb3fe79732700c291ef51cdff61bc94e6633f6279b63`.
+`0.8.2` verify runner by digest (built from commit `d9a08a8` by the
+`runtime-image.yml` `workflow_dispatch` run `51669386410`):
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:debae2f55f3a6b57ccb20b90a221472227981d0b1b4027e5d7edcd7405bc1fde`.
 It adds the structured verifier rubric (`rubric: v1`; bounded findings,
 `checked_and_fine`, `not_sure`, and fail-closed truncation/uncertainty),
 verifier-model selection via `verifier_model`, and the full PR-base review diff

@@ -307,17 +307,30 @@ Done:
   because it needs the cluster. Full unit/Postgres/`make verify` passed.
 
 
-## Runtime image 0.8.0 publish
+## Runtime image 0.8.2 publish and P5/P6 live verification
 
-Published multi-arch runtime images from `main` at `81d40e4` by the
-`runtime-image.yml` `workflow_dispatch` run `51661341051`:
+Published multi-arch runtime images from `main` at `d9a08a8` by the
+`runtime-image.yml` `workflow_dispatch` run `51669386410`:
 
-- coding-harness `0.8.0`: `ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e78a457be788b083f2d09224b55e9a76a435cfb3b2f0c9633b1b7e627a288864`
-- verify-runner `0.8.0`: `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:1d87de47fb4d7d4c7d76bb3fe79732700c291ef51cdff61bc94e6633f6279b63`
+- coding-harness `0.8.2`: `ghcr.io/agentarchdev/agentarch/coding-harness@sha256:61ab79452c33d7f2c257f00bb7d20aff1baf25ff5ce660388abdea37141c2262`
+- verify-runner `0.8.2`: `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:debae2f55f3a6b57ccb20b90a221472227981d0b1b4027e5d7edcd7405bc1fde`
 
-Both digests are pinned in `factory/catalog.yaml` and the scaffold catalogue
-and documented in `docs/coding-harness.md`, `docs/run-api.md`,
-`docs/team-config.md`, `docs/board-integration.md`, and
-`runtimes/coding/README.md`. The images add the configurable in-pod gate-fix
-loop and mounted-secret diff scanning to the coding harness, and the bounded
-structured verifier rubric with `verifier_model` support to the verify runner.
+Both digests are pinned in `factory/catalog.yaml`, the scaffold catalogue, and
+`repocompanion/agentarch-config` (commit `23d5ea7`), and documented in
+`docs/coding-harness.md`, `docs/run-api.md`, `docs/team-config.md`,
+`docs/board-integration.md`, and `runtimes/coding/README.md`. The images add
+the configurable in-pod gate-fix loop and mounted-secret diff scanning to the
+coding harness, and the bounded structured verifier rubric with
+`verifier_model` support to the verify runner.
+
+Live k3s P5/P6 reruns passed on `0.8.2`: verification produced `rubric: v1`
+with a clean pass and `verifier_model=deepseek-chat` override (card #84),
+negative workflow-edit and credential-pattern cards failed closed at the guard
+and scan stages (cards #90/#91), configurable gate-fix retries recovered from
+an intentional first gate failure with feedback in the same pod (card #88), and
+default zero failed after one gate attempt with no retry and no
+`OPENAI_API_KEY` in the gate env (card #92). Verify fixes in `0.8.1`/`0.8.2`:
+JSON-mode request plus preamble/fenced rubric parsing; bounded check-output
+excerpts no longer mark the model rubric truncated; and the verifier prompt
+limits `not_sure` to concrete change uncertainty. Details are in
+`docs/plans/k3s-live-test-plan.md`.

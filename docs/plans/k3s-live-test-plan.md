@@ -133,21 +133,55 @@ Live bugs found and fixed in this checkout:
   live metrics refreshed to `human_gate_pending=1`,
   `human_gate_escalations=1`, `human_gate_refusals=1`,
   `human_gate_approvals=3`.
-- **P5 — verifier rubric, model separation, negative refusals: BLOCKED (live
-  image-dependent checks).**
-  Published runtime images are `0.7.0` and predate P5 (no structured rubric
-  validation, `verifier_model`, mounted-secret scan). A temporary snapshot with
-  `verifier_model: deepseek-flash` was accepted and pinned by the control plane,
-  confirming config parsing, but no new `verify-runner` image was built or
-  published in this session to run the live rubric/secret-scan checks. Local
-  `make negative-acceptance` and unit/Postgres coverage pass; live P5 requires
-  a rebuilt verify image.
-- **P6 — configurable gate-fix loop: BLOCKED (live image-dependent checks).**
-  A temporary snapshot with `checks.coding.gate_fix_attempts: 1` was accepted
-  and pinned by the control plane. The published `0.7.0` `coding-harness` image
-  does not implement the wrapper gate-fix loop or read
-  `AGENTARCH_GATE_FIX_ATTEMPTS`; no new coding harness image was built or
-  published. Live retry/env/pod checks require a rebuilt coding image.
+- **P5 — verifier rubric, model separation, negative refusals: PASS (rerun on
+  runtime images `0.8.2`, 2026-12-24).**
+  Live reruns exposed and fixed two verify-runner issues before this passed:
+  `0.8.0` failed the first verify run with `model review exceeds the bound`;
+  `0.8.1` fixed JSON mode (`response_format: json_object`) and preamble/fenced
+  object extraction, then the rerun failed closed on `not_sure` plus
+  `verification findings were truncated`. `0.8.2` fixed `BoundFindings` so
+  clipping bounded check-output excerpts does not mark the model rubric
+  truncated, and clarified the verifier prompt that the platform ran the
+  listed checks and `not_sure` is only for concrete correctness/security
+  uncertainty. Final live card #84 (`PVTI_lADOFL1es84BwIiVzhU1MIE`): coding run
+  `9927e8b0-fe94-4355-b1fd-43bee1fa974f` used `deepseek-flash` and the `0.8.2`
+  coding image; verify run `6467cbc1-a446-4ed5-8382-fb3dbf78c9f3` used
+  `deepseek-chat` (workspace `verifier_model` overrode the verifier agent's
+  fallback) and the `0.8.2` verify image. Verify pod env and
+  `verification_recorded` showed `verifier_model=deepseek-chat`,
+  `implementer_model=deepseek-flash`, `result=pass`, `rubric=v1`, non-empty
+  `checked_and_fine`, empty `not_sure`, no truncation; the card comment rendered
+  `Verification: pass by verifier / deepseek-chat`, and the card moved to
+  Review. Negative live checks: card #90 workflow edit failed closed at stage
+  `guard` (`push rejected: the run token cannot modify .github/workflows...`)
+  with no branch/PR; card #91 credential-shaped diff failed closed at stage
+  `scan` (`the diff contains a credential pattern (ghp_[A-Za-z0-9]{20,}); the
+  run was stopped before the push`) with no branch/PR; live egress proxy
+  returned 403 for `example.com` and 200 for `api.github.com`. The
+  mounted-secret exact-value scan and push-to-main refusal remain covered by
+  the local `make negative-acceptance` suite rather than live cards.
+- **P6 — configurable gate-fix loop: PASS (rerun on runtime images `0.8.2`,
+  2026-12-24).**
+  - Retry loop card #88 (`PVTI_lADOFL1es84BwIiVzhU1Uo0`): snapshot pinned
+    `checks.coding.gate_fix_attempts: 1`; coding run
+    `548ff97b-674a-49dc-8286-c1eb995e9abf` on pod
+    `run-548ff97b-674a-49dc-8286-c1eb995e9abf` had a gate requiring
+    `docs/p6-gate-fix-marker.txt` and checked the gate env for
+    `OPENAI_API_KEY`. The first harness wrote `docs/live-p6-retry.md` and left
+    the marker absent; the wrapper gate failed with
+    `missing docs/p6-gate-fix-marker.txt` and logged
+    `gate-env-openai-key=absent`; the wrapper re-ran the harness in the same
+    pod with `Gate fix attempt 1 of 1` feedback; the second harness created
+    the marker; the gate passed and the run emitted
+    `outcome succeeded` / PR #89. Verify run
+    `f3b7a8fb-c6bb-43bb-b826-b160e075b511` passed with rubric `v1` and the card
+    reached Review.
+  - Default zero card #92 (`PVTI_lADOFL1es84BwIiVzhU1ghs`): snapshot omitted
+    `gate_fix_attempts` (default `0`); coding run
+    `b004c121-541a-4968-8e49-e7830ddce853` failed the gate after one attempt
+    with `outcome failed stage gate reason gate failed: ... exit status 1`
+    (no `fix attempts` text), logged `gate-env-openai-key=absent`, moved the
+    card to Blocked, and started no retry harness or PR.
 - **P7 — lesson recurrence and curation warnings: PASS.**
   Temporary lesson `L-LIVEP70001` (near-future expiry, 2026-11-01 created)
   produced a report `lessons.warnings` `near_expiry` entry and aggregate metric
@@ -162,13 +196,15 @@ Live bugs found and fixed in this checkout:
   `lessons_recurrence_events=1`; no per-lesson Prometheus label was present.
 - **Runtime image follow-up (2026-12-24):** the P5/P6 image blocker was
   resolved after this run. `runtime-image.yml` workflow_dispatch run
-  `51661341051` built both multi-arch images from `main` at `81d40e4`:
-  - coding-harness `0.8.0`:
-    `ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e78a457be788b083f2d09224b55e9a76a435cfb3b2f0c9633b1b7e627a288864`
-  - verify-runner `0.8.0`:
-    `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:1d87de47fb4d7d4c7d76bb3fe79732700c291ef51cdff61bc94e6633f6279b63`
-  Both digests are public and pinned in `factory/catalog.yaml` and docs; the
-  live P5/P6 checks still need a rerun against these images.
+  `51669386410` built both multi-arch images from `main` at `d9a08a8`:
+  - coding-harness `0.8.2`:
+    `ghcr.io/agentarchdev/agentarch/coding-harness@sha256:61ab79452c33d7f2c257f00bb7d20aff1baf25ff5ce660388abdea37141c2262`
+  - verify-runner `0.8.2`:
+    `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:debae2f55f3a6b57ccb20b90a221472227981d0b1b4027e5d7edcd7405bc1fde`
+  Both digests are public and pinned in `factory/catalog.yaml` and docs and in
+  `repocompanion/agentarch-config` (commit `23d5ea7`, snapshot
+  `agentarch-factory-companion-510c327694f5`). Intermediate `0.8.1` fixed
+  verify JSON mode/parsing; the final live P5/P6 reruns used `0.8.2`.
 
 - **P8 — steering design spike: PASS.**
   Re-ran `TEST_DATABASE_URL=... make steering-probe`: busybox control-file
@@ -195,3 +231,16 @@ Live bugs found and fixed in this checkout:
   single-slot capacity check.
 - Observability dashboard ConfigMaps were applied from the repository;
   `agentarch-dashboard-agentarch-factory` is live in `observability`.
+
+
+### P5/P6 rerun cleanup
+
+- Restored `repocompanion/agentarch-config` workspace files to the original
+  `31c2fd1` tree while keeping only the `0.8.2` catalogue pin; final config
+  commit `23d5ea7`, snapshot `agentarch-factory-companion-510c327694f5`.
+- Closed/deleted test issues #84, #88, #90, #91, #92, PRs #85/#89, their
+  branches, and project items; terminated the open test card workflows and
+  deleted the test Sandboxes/run pods and test delivery/rejection/runmeta/
+  snapshot ConfigMaps.
+- Main repository verify fixes and `0.8.2` pins are committed and pushed;
+  test evidence stays in the append-only decision ledger.
