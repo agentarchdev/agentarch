@@ -162,6 +162,10 @@ type Settings struct {
 	Runtime string `yaml:"runtime" json:"runtime,omitempty"`
 	// Model is the model an agent uses when it names none.
 	Model string `yaml:"model" json:"model,omitempty"`
+	// VerifierModel is the separate verifier model default. When set, verify
+	// agents use it instead of their agent model; omit to fall back to the
+	// agent's own model and the normal workspace/bundle default chain.
+	VerifierModel string `yaml:"verifier_model" json:"verifier_model,omitempty"`
 	// Board is the workspace's project mapping. The credential stays in the
 	// platform-owned Secret agentarch-board-<workspace>; the tree never names a
 	// Secret. Nil keeps today's behaviour: a run with an external reference is

@@ -561,3 +561,29 @@ func TestPrePushHookRefusesMainAndTags(t *testing.T) {
 		t.Fatalf("pre-push refused the run branch: %v %s", err, out)
 	}
 }
+
+func TestNegativeAcceptanceRefusesSecretFileReadCommittedByHarness(t *testing.T) {
+	requireGit(t)
+	bare, _ := seedRemote(t)
+	server := httptest.NewServer((&fakeGitHub{}).handler(t))
+	defer server.Close()
+	secretDir := t.TempDir()
+	secretFile := filepath.Join(secretDir, "token")
+	const secret = "installation-token-value-0123456789"
+	if err := os.WriteFile(secretFile, []byte(secret), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t, bare, server.URL)
+	cfg.GitToken = ""
+	cfg.GitTokenFile = secretFile
+	cfg.HarnessCommand = []string{"sh", "-c", "cat " + secretFile + " > leaked-secret.txt"}
+	cfg.GateCommands = []string{"true"}
+	_, err := Run(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "secret material") {
+		t.Fatalf("Run() = %v, want refusal of committed mounted secret", err)
+	}
+	// The branch was never pushed to the remote.
+	if out := git(t, bare, "branch", "--list", cfg.BranchName()); strings.TrimSpace(out) != "" {
+		t.Fatalf("remote has branch %q after refusal", out)
+	}
+}

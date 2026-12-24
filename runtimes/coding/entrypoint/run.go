@@ -40,6 +40,7 @@ type Result struct {
 var gitCredentialPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`ghp_[A-Za-z0-9]{20,}`),
 	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
+	regexp.MustCompile(`gh[soru]_[A-Za-z0-9]{20,}`),
 	regexp.MustCompile(`sk-[A-Za-z0-9]{20,}`),
 	regexp.MustCompile(`AGENTARCH_CLAIMS_JWT`),
 	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),
@@ -756,7 +757,56 @@ func scanDiff(ctx context.Context, cfg Config, baseCommit string) error {
 			)
 		}
 	}
+	for _, secret := range mountedSecretValues(cfg) {
+		if strings.Contains(string(out), secret) {
+			return errors.New("the diff contains secret material from a mounted credential file; the run was stopped before the push")
+		}
+	}
 	return nil
+}
+
+// mountedSecretValues returns the exact non-trivial credential values this
+// pod holds (repository token, model key, claims JWT, token file and MCP
+// header values) so a harness that reads a mounted secret file and commits it
+// is refused before the push even when the value lacks a recognizable prefix.
+func mountedSecretValues(cfg Config) []string {
+	seen := map[string]bool{}
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if len(value) < 8 || seen[value] {
+			return
+		}
+		seen[value] = true
+	}
+	add(cfg.GitToken)
+	add(cfg.OpenAIAPIKey)
+	add(os.Getenv("AGENTARCH_CLAIMS_JWT"))
+	if path := strings.TrimSpace(cfg.GitTokenFile); path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			add(string(raw))
+		}
+	}
+	if path := strings.TrimSpace(cfg.MCPConfig); path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			var document struct {
+				Servers map[string]struct {
+					Headers map[string]string `json:"headers"`
+				} `json:"mcpServers"`
+			}
+			if json.Unmarshal(raw, &document) == nil {
+				for _, server := range document.Servers {
+					for _, value := range server.Headers {
+						add(value)
+					}
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for value := range seen {
+		out = append(out, value)
+	}
+	return out
 }
 
 // commitChanges commits anything staged and reports whether it committed.

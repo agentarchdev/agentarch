@@ -482,6 +482,10 @@ Rules the loader enforces:
   platform fallback. A supplied value above the workspace max is refused with
   `422`, never clamped, and the effective value is checked against the platform
   ceilings too.
+- `verifier_model` is an optional model catalog entry used by verify agents
+  instead of their agent model. Omitted keeps the existing verifier agent
+  model and the normal workspace/bundle default chain. An unknown model is a
+  publish error naming `verifier_model`.
 - `intake.*.stage` must name a squad stage with action `agent`, `leader`, or
   `verify`; human/none or unknown stages are rejected. `intake.issues.labels`
   must list one to twenty unique non-empty labels. Issue and generic-signal

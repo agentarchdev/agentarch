@@ -21,20 +21,91 @@ func verificationEvidenceIssue(targetCommit string, artifact handoff.Artifact, r
 	case !strings.EqualFold(strings.TrimSpace(artifact.HeadCommit), strings.TrimSpace(targetCommit)):
 		return fmt.Sprintf("verification checked commit %s does not match target commit %s",
 			clipVerificationIssue(artifact.HeadCommit, 64), clipVerificationIssue(targetCommit, 64))
-	case result == "pass" && !verificationReviewPresent(artifact.Verification.Findings):
-		return "verification model review is missing from findings"
+	}
+	if result == "pass" || result == "fail" {
+		if issue := verificationFindingsIssue(artifact.Verification.Findings, result); issue != "" {
+			return issue
+		}
 	}
 	return ""
 }
 
-func verificationReviewPresent(raw json.RawMessage) bool {
-	var findings struct {
-		Review string `json:"review"`
+const (
+	verificationRubricVersion  = "v1"
+	maxVerificationFindings    = 20
+	maxVerificationChecked     = 20
+	maxVerificationNotSure     = 20
+	maxVerificationMessage     = 300
+	maxVerificationFile        = 300
+	maxVerificationEvidence    = 1000
+	maxVerificationLine        = 1000000
+	maxVerificationReviewRunes = 4000
+)
+
+func verificationFindingsIssue(raw json.RawMessage, result string) string {
+	if len(raw) == 0 {
+		if result == "pass" {
+			return "verification model review is missing from findings"
+		}
+		return ""
 	}
-	if err := json.Unmarshal(raw, &findings); err != nil {
-		return false
+	var doc struct {
+		Rubric   string `json:"rubric"`
+		Review   string `json:"review"`
+		Findings []struct {
+			File     string `json:"file"`
+			Line     int    `json:"line"`
+			Evidence string `json:"evidence"`
+			Message  string `json:"message"`
+		} `json:"findings"`
+		CheckedAndFine []string `json:"checked_and_fine"`
+		NotSure        []string `json:"not_sure"`
+		Truncated      bool     `json:"truncated"`
 	}
-	return strings.TrimSpace(findings.Review) != ""
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "verification findings are invalid JSON"
+	}
+	if doc.Rubric != "" && doc.Rubric != verificationRubricVersion {
+		return "verification findings rubric is unsupported"
+	}
+	if doc.Truncated {
+		return "verification findings are truncated"
+	}
+	if len(doc.Findings) > maxVerificationFindings {
+		return "verification findings exceed the issue bound"
+	}
+	for _, finding := range doc.Findings {
+		if strings.TrimSpace(finding.Message) == "" ||
+			len([]rune(finding.Message)) > maxVerificationMessage ||
+			len([]rune(finding.File)) > maxVerificationFile ||
+			len([]rune(finding.Evidence)) > maxVerificationEvidence ||
+			finding.Line < 0 || finding.Line > maxVerificationLine {
+			return "verification findings exceed field bounds"
+		}
+	}
+	if len(doc.CheckedAndFine) > maxVerificationChecked || len(doc.NotSure) > maxVerificationNotSure {
+		return "verification findings lists exceed bounds"
+	}
+	for _, entry := range append(append([]string(nil), doc.CheckedAndFine...), doc.NotSure...) {
+		if len([]rune(entry)) > maxVerificationMessage {
+			return "verification findings list entry exceeds bounds"
+		}
+	}
+	if len([]rune(doc.Review)) > maxVerificationReviewRunes {
+		return "verification review exceeds the bound"
+	}
+	if len(doc.NotSure) > 0 {
+		return "verification reported uncertain findings: " + clipVerificationIssue(strings.Join(doc.NotSure, "; "), 200)
+	}
+	if result == "pass" {
+		if strings.TrimSpace(doc.Review) == "" {
+			return "verification model review is missing from findings"
+		}
+		if doc.Rubric == verificationRubricVersion && len(doc.CheckedAndFine) == 0 {
+			return "verification findings rubric is missing checked_and_fine"
+		}
+	}
+	return ""
 }
 
 func appendVerificationIssue(raw json.RawMessage, issue string) json.RawMessage {

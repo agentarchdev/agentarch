@@ -39,12 +39,40 @@ type CheckResult struct {
 	Output  string `json:"output,omitempty"`
 }
 
-// Findings is the bounded JSON emitted after the pass/fail marker.
-type Findings struct {
-	Checks []CheckResult `json:"checks,omitempty"`
-	Review string        `json:"review,omitempty"`
-	Issues []string      `json:"issues,omitempty"`
+// IssueFinding is one model-reported issue with bounded location and evidence.
+type IssueFinding struct {
+	File     string `json:"file,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
+	Message  string `json:"message"`
 }
+
+// Findings is the bounded JSON emitted after the pass/fail marker. Issues
+// keeps the check/harness failures; Findings is the structured model rubric,
+// with explicit checked-and-fine and not-sure lists. Truncated records that a
+// bound was applied and must fail closed.
+type Findings struct {
+	Rubric         string         `json:"rubric,omitempty"`
+	Checks         []CheckResult  `json:"checks,omitempty"`
+	Review         string         `json:"review,omitempty"`
+	Issues         []string       `json:"issues,omitempty"`
+	Findings       []IssueFinding `json:"findings,omitempty"`
+	CheckedAndFine []string       `json:"checked_and_fine,omitempty"`
+	NotSure        []string       `json:"not_sure,omitempty"`
+	Truncated      bool           `json:"truncated,omitempty"`
+}
+
+const (
+	rubricVersion     = "v1"
+	maxRubricFindings = 20
+	maxRubricChecked  = 20
+	maxRubricNotSure  = 20
+	maxRubricMessage  = 300
+	maxRubricFile     = 300
+	maxRubricEvidence = 1000
+	maxRubricLine     = 1000000
+	maxReviewBytes    = 4000
+)
 
 // Result is what the verifier reports. HeadCommit is the exact checked commit.
 type Result struct {
@@ -94,14 +122,38 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		result.Passed = false
 		result.Findings.Issues = append(result.Findings.Issues, "model review skipped: "+contextIssue(ctxErr))
-	} else if review, err := reviewWithModel(ctx, cfg, head, result.Findings); err != nil {
+	} else if rubric, err := reviewWithModel(ctx, cfg, head, result.Findings); err != nil {
 		result.Passed = false
 		result.Findings.Issues = append(result.Findings.Issues, "model review failed: "+err.Error())
 	} else {
-		result.Findings.Review = review
+		result.Findings.Review = rubric.Review
+		if rubric.Structured {
+			result.Findings.Rubric = rubricVersion
+			result.Findings.Findings = rubric.Findings
+			result.Findings.CheckedAndFine = rubric.CheckedAndFine
+			result.Findings.NotSure = rubric.NotSure
+			for _, finding := range rubric.Findings {
+				result.Findings.Issues = append(result.Findings.Issues, finding.Message)
+			}
+			for _, unsure := range rubric.NotSure {
+				result.Findings.Issues = append(result.Findings.Issues, "verifier is not sure: "+unsure)
+			}
+			if strings.TrimSpace(rubric.Review) == "" {
+				result.Findings.Issues = append(result.Findings.Issues, "model review summary is missing from rubric")
+			}
+			if len(rubric.CheckedAndFine) == 0 {
+				result.Findings.Issues = append(result.Findings.Issues, "model review rubric is missing checked_and_fine")
+			}
+		}
 	}
 	if len(result.Findings.Issues) > 0 {
 		result.Passed = false
+	}
+	result.Findings = BoundFindings(result.Findings)
+	if result.Findings.Truncated {
+		result.Passed = false
+		result.Findings.Issues = append(result.Findings.Issues, "verification findings were truncated")
+		result.Findings = BoundFindings(result.Findings)
 	}
 	return result, nil
 }
@@ -409,10 +461,18 @@ func excerpt(text string) string {
 // the task, a bounded change summary, a bounded unified diff (against the
 // real parent/base, or the empty tree for a root commit), and the check
 // outcomes. Any truncated section ends with an explicit marker.
-func reviewWithModel(ctx context.Context, cfg Config, head string, findings Findings) (string, error) {
+type modelRubric struct {
+	Review         string         `json:"review"`
+	Findings       []IssueFinding `json:"findings"`
+	CheckedAndFine []string       `json:"checked_and_fine"`
+	NotSure        []string       `json:"not_sure"`
+	Structured     bool           `json:"-"`
+}
+
+func reviewWithModel(ctx context.Context, cfg Config, head string, findings Findings) (modelRubric, error) {
 	summary, diff, basis, err := changeContext(ctx, cfg, head)
 	if err != nil {
-		return "", err
+		return modelRubric{}, err
 	}
 	if diff == "" {
 		diff = "(no diff)"
@@ -420,7 +480,10 @@ func reviewWithModel(ctx context.Context, cfg Config, head string, findings Find
 	prompt := fmt.Sprintf(
 		"You are an independent verifier. Review repository %s at exact commit %s "+
 			"(target run %s, pull request %s, card %q). Do not modify anything. "+
-			"Report correctness or security issues, or say no issues found.\n\nTask:\n%s\n\nChange summary (%s):\n%s\n\nDiff:\n%s\n\nChecks:\n%s",
+			"Return only one JSON object with keys: review (short summary), "+
+			"findings (list of {file, line, evidence, message} for correctness or security issues), "+
+			"checked_and_fine (list of checks/areas you verified), not_sure (list of uncertainties; "+
+			"never hide uncertainty).\n\nTask:\n%s\n\nChange summary (%s):\n%s\n\nDiff:\n%s\n\nChecks:\n%s",
 		cfg.Repository, head, cfg.TargetRunID, cfg.TargetPRURL, cfg.CardTitle,
 		boundedPromptText(cfg.Task, maxPromptTaskBytes, "task"),
 		basis,
@@ -436,26 +499,26 @@ func reviewWithModel(ctx context.Context, cfg Config, head string, findings Find
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return "", err
+		return modelRubric{}, err
 	}
 	endpoint := strings.TrimRight(cfg.OpenAIBaseURL, "/") + "/chat/completions"
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return "", err
+		return modelRubric{}, err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+cfg.OpenAIAPIKey)
 	response, err := cfg.HTTP.Do(request)
 	if err != nil {
-		return "", err
+		return modelRubric{}, err
 	}
 	defer response.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
-		return "", err
+		return modelRubric{}, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return "", fmt.Errorf("gateway answered %d: %s", response.StatusCode, excerpt(string(payload)))
+		return modelRubric{}, fmt.Errorf("gateway answered %d: %s", response.StatusCode, excerpt(string(payload)))
 	}
 	var completion struct {
 		Choices []struct {
@@ -465,16 +528,83 @@ func reviewWithModel(ctx context.Context, cfg Config, head string, findings Find
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(payload, &completion); err != nil {
-		return "", fmt.Errorf("decode gateway response: %w", err)
+		return modelRubric{}, fmt.Errorf("decode gateway response: %w", err)
 	}
 	if len(completion.Choices) == 0 {
-		return "", errors.New("gateway returned no choices")
+		return modelRubric{}, errors.New("gateway returned no choices")
 	}
 	content := strings.TrimSpace(completion.Choices[0].Message.Content)
 	if content == "" {
-		return "", errors.New("gateway returned an empty review")
+		return modelRubric{}, errors.New("gateway returned an empty review")
 	}
-	return content, nil
+	return parseModelRubric(content)
+}
+
+// parseModelRubric accepts the strict JSON rubric, or a plain legacy review
+// string when the model did not return JSON. A JSON object that fails to parse
+// or violates the bounds fails closed.
+func parseModelRubric(content string) (modelRubric, error) {
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "```") {
+		trimmed = strings.TrimPrefix(trimmed, "```json")
+		trimmed = strings.TrimPrefix(trimmed, "```")
+		trimmed = strings.TrimSuffix(strings.TrimSpace(trimmed), "```")
+		trimmed = strings.TrimSpace(trimmed)
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		if utf8.RuneCountInString(content) > maxReviewBytes {
+			return modelRubric{}, errors.New("model review exceeds the bound")
+		}
+		return modelRubric{Review: content}, nil
+	}
+	var rubric modelRubric
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&rubric); err != nil {
+		return modelRubric{}, fmt.Errorf("decode review rubric: %w", err)
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return modelRubric{}, errors.New("review rubric has trailing content")
+	}
+	if err := validateModelRubric(rubric); err != nil {
+		return modelRubric{}, err
+	}
+	rubric.Structured = true
+	return rubric, nil
+}
+
+func validateModelRubric(rubric modelRubric) error {
+	if strings.TrimSpace(rubric.Review) == "" {
+		return errors.New("review rubric is missing review summary")
+	}
+	if utf8.RuneCountInString(rubric.Review) > maxReviewBytes {
+		return fmt.Errorf("review rubric summary exceeds %d characters", maxReviewBytes)
+	}
+	if len(rubric.Findings) > maxRubricFindings {
+		return fmt.Errorf("review rubric has more than %d findings", maxRubricFindings)
+	}
+	for _, finding := range rubric.Findings {
+		if strings.TrimSpace(finding.Message) == "" {
+			return errors.New("review rubric finding is missing message")
+		}
+		if utf8.RuneCountInString(finding.Message) > maxRubricMessage ||
+			utf8.RuneCountInString(finding.File) > maxRubricFile ||
+			utf8.RuneCountInString(finding.Evidence) > maxRubricEvidence {
+			return errors.New("review rubric finding exceeds its field bound")
+		}
+		if finding.Line < 0 || finding.Line > maxRubricLine {
+			return errors.New("review rubric finding line is out of bounds")
+		}
+	}
+	if len(rubric.CheckedAndFine) > maxRubricChecked || len(rubric.NotSure) > maxRubricNotSure {
+		return errors.New("review rubric lists exceed the item bound")
+	}
+	for _, entry := range append(append([]string(nil), rubric.CheckedAndFine...), rubric.NotSure...) {
+		if utf8.RuneCountInString(entry) > maxRubricMessage {
+			return errors.New("review rubric list entry exceeds the character bound")
+		}
+	}
+	return nil
 }
 
 func summarizeChecks(checks []CheckResult) string {
@@ -560,36 +690,117 @@ func WriteMarkers(w io.Writer, result Result) {
 	fmt.Fprintf(w, "%s%s\n", MarkerEndPrefix, nonce)
 }
 
-// BoundFindings trims optional text until the JSON fits the platform bound.
+// BoundFindings bounds every rubric field and sets Truncated when anything was
+// cut, so the platform can fail closed instead of trusting a partial result.
 func BoundFindings(findings Findings) Findings {
 	bound := findings
 	bound.Checks = append([]CheckResult(nil), findings.Checks...)
 	for i := range bound.Checks {
-		bound.Checks[i].Output = truncate(bound.Checks[i].Output, 240)
+		if len(bound.Checks[i].Output) > 240 {
+			bound.Checks[i].Output = truncate(bound.Checks[i].Output, 240)
+			bound.Truncated = true
+		}
 	}
 	bound.Issues = append([]string(nil), findings.Issues...)
+	if len(bound.Issues) > maxRubricFindings {
+		bound.Issues = bound.Issues[:maxRubricFindings]
+		bound.Truncated = true
+	}
+	if len(bound.Review) > maxReviewBytes {
+		bound.Review = truncate(bound.Review, maxReviewBytes)
+		bound.Truncated = true
+	}
+	bound.Findings = append([]IssueFinding(nil), findings.Findings...)
+	if len(bound.Findings) > maxRubricFindings {
+		bound.Findings = bound.Findings[:maxRubricFindings]
+		bound.Truncated = true
+	}
+	for i := range bound.Findings {
+		if len(bound.Findings[i].Message) > maxRubricMessage {
+			bound.Findings[i].Message = truncate(bound.Findings[i].Message, maxRubricMessage)
+			bound.Truncated = true
+		}
+		if len(bound.Findings[i].File) > maxRubricFile {
+			bound.Findings[i].File = truncate(bound.Findings[i].File, maxRubricFile)
+			bound.Truncated = true
+		}
+		if len(bound.Findings[i].Evidence) > maxRubricEvidence {
+			bound.Findings[i].Evidence = truncate(bound.Findings[i].Evidence, maxRubricEvidence)
+			bound.Truncated = true
+		}
+	}
+	bound.CheckedAndFine = boundList(findings.CheckedAndFine, maxRubricChecked, maxRubricMessage, &bound.Truncated)
+	bound.NotSure = boundList(findings.NotSure, maxRubricNotSure, maxRubricMessage, &bound.Truncated)
 	for {
 		raw, _ := json.Marshal(bound)
 		if len(raw) <= maxFindingsBytes {
 			return bound
 		}
+		bound.Truncated = true
 		switch {
 		case len(bound.Review) > 200:
 			bound.Review = bound.Review[:len(bound.Review)/2]
 		case len(bound.Issues) > 1:
 			bound.Issues = bound.Issues[:len(bound.Issues)-1]
+		case len(bound.Findings) > 1:
+			bound.Findings = bound.Findings[:len(bound.Findings)-1]
+		case len(bound.CheckedAndFine) > 1:
+			bound.CheckedAndFine = bound.CheckedAndFine[:len(bound.CheckedAndFine)-1]
+		case len(bound.NotSure) > 1:
+			bound.NotSure = bound.NotSure[:len(bound.NotSure)-1]
 		case len(bound.Checks) > 1:
 			bound.Checks = bound.Checks[:len(bound.Checks)-1]
 		default:
-			bound.Review = ""
+			if len(bound.Review) > 0 {
+				bound.Review = truncate(bound.Review, len(bound.Review)/2)
+				if len(bound.Review) == 0 {
+					bound.Review = ""
+				}
+			}
 			for i := range bound.Checks {
-				bound.Checks[i].Output = ""
+				if len(bound.Checks[i].Output) > 0 {
+					bound.Checks[i].Output = truncate(bound.Checks[i].Output, len(bound.Checks[i].Output)/2)
+				}
 			}
 			raw, _ = json.Marshal(bound)
-			if len(raw) > maxFindingsBytes {
-				bound.Issues = nil
+			if len(raw) <= maxFindingsBytes {
+				return bound
 			}
+			if len(bound.Issues) > 0 {
+				bound.Issues = nil
+				continue
+			}
+			if len(bound.Findings) > 0 {
+				bound.Findings = nil
+				continue
+			}
+			if len(bound.CheckedAndFine) > 0 {
+				bound.CheckedAndFine = nil
+				continue
+			}
+			if len(bound.NotSure) > 0 {
+				bound.NotSure = nil
+				continue
+			}
+			bound.Review = ""
+			bound.Checks = nil
+			bound.Truncated = true
 			return bound
 		}
 	}
+}
+
+func boundList(values []string, maxItems, maxLen int, truncated *bool) []string {
+	out := append([]string(nil), values...)
+	if len(out) > maxItems {
+		out = out[:maxItems]
+		*truncated = true
+	}
+	for i := range out {
+		if len(out[i]) > maxLen {
+			out[i] = truncate(out[i], maxLen)
+			*truncated = true
+		}
+	}
+	return out
 }

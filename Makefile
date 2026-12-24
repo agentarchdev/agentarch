@@ -304,7 +304,10 @@ custom-runtime-harness:
 prebuilt-runtime-harness:
 	go run ./scripts/acceptance/second-repo --root . --prebuilt-runtime
 
-verify: lint test openapi runtime-builder-test factory-validate recipe-validate helm-deps-test install-helper-test release-manifest-check release-manifest-test helm-lint helm-template chart-render-matrix egress-policy
+negative-acceptance:
+	bash scripts/acceptance/negative.sh
+
+verify: lint test openapi runtime-builder-test factory-validate recipe-validate helm-deps-test install-helper-test release-manifest-check release-manifest-test helm-lint helm-template chart-render-matrix negative-acceptance egress-policy
 
 # ==============================================================================
 # Observability is optional and local. `make verify` never resolves or lints

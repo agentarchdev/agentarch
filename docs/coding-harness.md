@@ -81,6 +81,18 @@ wrapper itself has no AgentArch-specific branch.
 
 ### Pull-request follow-up mode
 
+The independent verifier emits a bounded structured findings rubric: a review
+summary, per-issue `file`/`line`/`evidence`/`message` entries, an explicit
+`checked_and_fine` list, and an explicit `not_sure` list. A JSON rubric is
+strict and bounded; uncertainty, truncation, invalid/oversized fields, or a
+missing `checked_and_fine` list fail closed. Legacy plain-text reviews remain
+readable for old logs, and legacy unframed markers are still parsed by the
+platform but rejected for new verification evidence. Workspaces may set
+`verifier_model` in `factory.yaml` for a separate verifier model; otherwise the
+verifier agent's model is the fallback. `make negative-acceptance` runs the
+repeatable refusal suite (unlisted egress host, push to main, workflow edit,
+credential-shaped diff, secret-file read) against local fixtures.
+
 A bounded pull-request feedback run (the card workflow starts at most three per
 card) and a board rework that reuses an open linked pull request use this
 wrapper with two optional environment variables. The adapter injects

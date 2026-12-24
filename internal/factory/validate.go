@@ -121,13 +121,18 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 
 	model := raw.Model
 	modelSource := "agent"
-	if model == "" {
-		model = settings.Model
-		modelSource = "factory.yaml"
-	}
-	if model == "" && catalogueBundle {
-		model = bundle.DefaultModel
-		modelSource = "the bundle's default_model"
+	if kind == KindVerify && strings.TrimSpace(settings.VerifierModel) != "" {
+		model = strings.TrimSpace(settings.VerifierModel)
+		modelSource = "factory.yaml verifier_model"
+	} else {
+		if model == "" {
+			model = settings.Model
+			modelSource = "factory.yaml"
+		}
+		if model == "" && catalogueBundle {
+			model = bundle.DefaultModel
+			modelSource = "the bundle's default_model"
+		}
 	}
 	switch {
 	case model == "":
@@ -238,6 +243,12 @@ func validateSettings(file string, settings Settings, catalog Catalog, runtimes 
 		if _, ok := catalog.Models[settings.Model]; !ok {
 			errs = append(errs, fieldError(file, "model",
 				"unknown model %q: models are defined in catalog.yaml", settings.Model))
+		}
+	}
+	if settings.VerifierModel != "" {
+		if _, ok := catalog.Models[settings.VerifierModel]; !ok {
+			errs = append(errs, fieldError(file, "verifier_model",
+				"unknown model %q: models are defined in catalog.yaml", settings.VerifierModel))
 		}
 	}
 	errs = append(errs, validateBoard(file, settings.Board)...)

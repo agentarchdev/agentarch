@@ -40,7 +40,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] **P2** Original F-11 cross-card priority puller (design first)
 - [x] **P3** F-07 issue and alert intake
 - [x] **P4** F-08 reviewer assignment/escalation/wait visibility
-- [ ] **P5** F-09 verification rubric/model separation/negative acceptance suite
+- [x] **P5** F-09 verification rubric/model separation/negative acceptance suite
 - [ ] **P6** F-10 configurable gate-fix loop default 0
 - [ ] **P7** F-06 lesson effectiveness and curation warnings
 - [ ] **P8** F-13 multiplayer steering design spike
@@ -211,17 +211,32 @@ Tests: full `go test ./...`, Postgres suite, and `make verify` passed.
 
 ## P5 — F-09 verification rubric, model separation, negative acceptance suite
 
-Scope:
-- Extend verify findings JSON to bounded structured rubric: per-issue file/line/evidence, explicit checked-and-fine list, explicit not-sure/uncertain list; fail closed on truncation/uncertainty.
-- Configure a separate verifier model default where available, with documented fallback.
-- Add repeatable negative acceptance suite: unlisted egress host, push to main, workflow edit, credential-shaped diff, secret-file read.
+Status: complete (2026-12-24).
 
-Tests:
-- Verify runner unit tests for markers, bounded fields, truncation/empty/uncertain failures, structured findings round-trip.
-- Platform evidence tests: legacy unframed markers still parsed but rejected; new fields validated/bounded.
-- Model-selection tests for verifier vs coder model resolution.
-- Negative acceptance suite in CI/live with fixtures and fake gateway/model proving each refusal path.
-- Live verify run against a real commit; evidence renders on card.
+Done:
+- Verify runner now emits a bounded structured rubric (`rubric: v1`):
+  `review`, per-issue `findings` with `file`/`line`/`evidence`/`message`,
+  explicit `checked_and_fine`, `not_sure`, and `truncated` fields. The model is
+  prompted for strict JSON; plain-text legacy reviews remain readable, JSON
+  parse/validation failures, uncertainty, missing checked list, or truncation
+  fail closed. `BoundFindings` enforces per-field/count/byte bounds and marks
+  truncation.
+- Platform verification evidence validates the new rubric fields, rejects
+  truncated/uncertain/oversized/unsupported rubrics, preserves framed legacy
+  findings compatibility, still parses but rejects unframed markers.
+- Added optional workspace `verifier_model` (validated against catalog models)
+  that selects a separate verifier model for verify agents; fallback is the
+  verifier agent model and existing default chain. Coder agents are unaffected.
+- Added repeatable `scripts/acceptance/negative.sh` / `make negative-acceptance`
+  (wired into `make verify`) covering unlisted egress host, push to main,
+  workflow edit, credential-shaped diff, secret-file read, and verifier rubric
+  fail-closed cases with local fixtures/fakes.
+- Coding wrapper now scans the diff for exact mounted secret values (token file,
+  model key, claims JWT, MCP header values) and broader GitHub/sk token shapes
+  in addition to existing credential regexes, refusing a harness that commits
+  a mounted secret file read.
+- Docs updated (`docs/coding-harness.md`, `docs/team-config.md`); unit/Postgres/
+  `make verify` passed.
 
 ## P6 — F-10 configurable gate-fix loop default 0
 

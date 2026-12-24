@@ -415,3 +415,73 @@ func TestComputeSnapshotRoundTripAndOldSnapshotReadsEphemeral(t *testing.T) {
 		t.Fatalf("old snapshot compute = %+v mode = %q, want nil/ephemeral", old.Compute, old.ComputeMode())
 	}
 }
+
+func TestVerifierModelDefaultIsSeparateFromCoderModel(t *testing.T) {
+	catalog := `bundles:
+  coding:
+    kind: coding
+    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:` + strings.Repeat("c", 64) + `
+    default_model: deepseek-chat
+    models: [deepseek-chat, deepseek-flash]
+    gate_commands: [true]
+    max_execution_seconds: 2400
+    resources:
+      requests: {cpu: 500m, memory: 1Gi}
+      limits: {cpu: "2", memory: 4Gi, ephemeral-storage: 8Gi}
+  verify:
+    kind: verify
+    image: ghcr.io/agentarchdev/agentarch/verify-runner@sha256:` + strings.Repeat("d", 64) + `
+    default_model: deepseek-chat
+    models: [deepseek-chat, deepseek-flash]
+    checks: [true]
+    max_execution_seconds: 1200
+    resources:
+      requests: {cpu: 500m, memory: 1Gi}
+      limits: {cpu: "2", memory: 4Gi, ephemeral-storage: 8Gi}
+models:
+  deepseek-chat: {provider: deepseek}
+  deepseek-flash: {provider: deepseek}
+`
+	files := map[string]string{
+		"catalog.yaml": catalog,
+		"ws/factory.yaml": `runtime: coding
+model: deepseek-flash
+verifier_model: deepseek-chat
+`,
+		"ws/agents/coder.yaml":    "agent: coder\nruntime: coding\nmodel: deepseek-flash\ninstructions: code\n",
+		"ws/agents/verifier.yaml": "agent: verifier\nruntime: verify\nmodel: deepseek-flash\ninstructions: verify\n",
+	}
+	root := writeTree(t, files)
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load verifier_model: %v", err)
+	}
+	snapshot, err := BuildSnapshot(tree.Workspaces[0])
+	if err != nil {
+		t.Fatalf("BuildSnapshot: %v", err)
+	}
+	if snapshot.Agents["coder"].Model != "deepseek-flash" {
+		t.Fatalf("coder model = %q, want deepseek-flash", snapshot.Agents["coder"].Model)
+	}
+	if snapshot.Agents["verifier"].Model != "deepseek-chat" {
+		t.Fatalf("verifier model = %q, want verifier_model deepseek-chat", snapshot.Agents["verifier"].Model)
+	}
+	// Fallback: removing verifier_model restores the verifier agent's model.
+	files["ws/factory.yaml"] = "runtime: coding\nmodel: deepseek-flash\n"
+	root = writeTree(t, files)
+	tree, err = Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load fallback: %v", err)
+	}
+	for _, agent := range tree.Workspaces[0].Agents {
+		if agent.Name == "verifier" && agent.Model != "deepseek-flash" {
+			t.Fatalf("fallback verifier model = %q, want deepseek-flash", agent.Model)
+		}
+	}
+	// Unknown verifier_model is rejected at load naming the field.
+	files["ws/factory.yaml"] = "runtime: coding\nverifier_model: nope\n"
+	root = writeTree(t, files)
+	if _, err := Load(root, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "verifier_model") {
+		t.Fatalf("unknown verifier_model error = %v, want field finding", err)
+	}
+}
