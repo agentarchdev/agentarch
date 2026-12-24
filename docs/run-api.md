@@ -1059,10 +1059,11 @@ links from their linked run (`original_run_id = run_id`,
 link writer fills them from the original run and preserves them as a same-card
 follow-up updates the linked run and head. Cross-card links, stale tokens, changed branch or
 original run, and same-run head conflicts are refused. The catalogue pins the
-published `0.6.0` coding-harness image, the multi-arch digest built from commit
-`091c582` by the `runtime-image.yml` `workflow_dispatch` run `49941715888`,
+published `0.7.0` coding-harness image, digest
+`ghcr.io/agentarchdev/agentarch/coding-harness@sha256:10fd6ad6452d58c2284f3ba64de2672c040fbcc1da4ae4122c5110fdbeecb1da`,
 which contains the follow-up branch, bounded feedback, stop marker,
-nonce-framed markers, the writable per-run Go module cache with its proxy
+nonce-framed outcome and report markers, injected gate commands, the bounded
+in-pod gate-fix loop, the writable per-run Go module cache with its proxy
 fallback, AgentArch-only baked chart injection cleaned up before staging, and
 case-insensitive mapping of the workflows-permission push rejection to the
 named refusal; a deployment still pinned to an older image keeps the older
@@ -1233,13 +1234,13 @@ a valid but unlisted folder (`ws-unlisted`) never gets one. That assertion is
 not one of the twenty-six checks.
 
 **Verify image publish and pin.** `factory/catalog.yaml` pins the published
-`0.6.0` verify runner by digest:
-`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:bf38fc2c139aada70aa981bf3c35989b6023f604b7e5b4ee06627f762f7cbefe`.
-It was built from commit `091c582` by the `runtime-image.yml`
-`workflow_dispatch` run `49941715888`, and adds the full PR-base review diff
-(`AGENTARCH_TARGET_BASE_COMMIT` with bounded merge-base deepening and parent
-fallback) on top of real parent/merge/root diff context in the review prompt
-and writable per-run Go caches under `$HOME`. The catalogue bundle carries
+`0.7.0` verify runner by digest:
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:ef1fe9f1910d7b1f2e9eb9ffd08f0f5c90d7d9a2533829017530e8175ae6bf54`.
+It adds the full PR-base review diff (`AGENTARCH_TARGET_BASE_COMMIT` with
+bounded merge-base deepening and parent fallback) on top of real
+parent/merge/root diff context in the review prompt, framed verification
+markers, exact head-commit checking, a required non-empty model review, and
+writable per-run Go caches under `$HOME`. The catalogue bundle carries
 `kind: verify`, `default_model`, allowed models, skills, the required `checks`
 command list, `max_execution_seconds`, and resources requests and limits
 including `limits.ephemeral-storage`. Check 25 runs that bundle live against a

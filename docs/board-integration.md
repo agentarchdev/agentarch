@@ -512,7 +512,7 @@ handoff, not at create, so the run still spends its budget first.
   acknowledged without side effects. Follow-ups never mark a PR ready, approve,
   merge, or dismiss a review. The App must subscribe to `check_run` with
   `Checks: read` and `Issues: write` for the marked PR comments. The wrapper
-  changes are in the published `0.6.0` coding-harness image.
+  changes are in the published `0.7.0` coding-harness image.
 - **The move and the comment are not atomic** and a retried comment can
   duplicate. The run id in the body is the marker a reader uses to recognise
   the duplicate.

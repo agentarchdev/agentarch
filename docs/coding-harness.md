@@ -189,34 +189,26 @@ visibility, pull the pinned digest from a machine with no prior login to prove
 the run pod's path:
 
 ```sh
-docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:723f06fdb19c368c0b189ad89d6018adc390f5a2123235354fb0755cc7bbfaf1
+docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:10fd6ad6452d58c2284f3ba64de2672c040fbcc1da4ae4122c5110fdbeecb1da
 ```
 
 If that answers `unauthorized`, the run pod cannot pull it either.
 
-The repository catalogue pins the `0.6.0` coding-harness digest above, built
-from commit `091c582` by the `runtime-image.yml` `workflow_dispatch` run
-`49941715888`. That published image contains `AGENTARCH_BRANCH`,
-`AGENTARCH_FEEDBACK`, the `no_change` stop marker, the wrapper's marker nonce
-frame, the writable per-run Go module cache with its proxy fallback,
-AgentArch-only baked chart injection cleaned up before staging so target
-commits never include chart archives, and the case-insensitive
-workflows-permission push refusal mapping. The source wrapper now reads the
-injected gate and acceptance lists and stages its framed outcome markers, but
-the pinned `0.6.0` image predates that contract: it still runs its built-in Go
-gate and ignores `AGENTARCH_GATE_COMMANDS` and the new injection. The catalogue
-therefore carries the equivalent Go and chart recipe in the coding bundle's
-`gate_commands` so current and future images agree. Publishing a base image
-with the injected-command wrapper belongs to the runtime-image phase; until
-then the source wrapper's command injection is covered by its tests and
-acceptance scripts pass the variables for the future image. To publish a later
-coding-harness runtime image, trigger the `runtime-image.yml` `coding-harness`
-job on a `runtime-v*` tag (or via workflow dispatch), replace the digest on the
-coding bundle's `image:` line in `factory/catalog.yaml` with the new multi-arch
-digest, verify the manifest, and run `go run ./cmd/factoryctl validate --source
-factory` (and `make factory-sync` for the local profile). A deployment still
-pinned to an image older than `0.4.0` keeps the first-run wrapper behavior and
-will not honor the follow-up branch, framed markers, or stop marker.
+The repository catalogue pins the `0.7.0` coding-harness digest above. That
+published image contains `AGENTARCH_BRANCH`, `AGENTARCH_FEEDBACK`,
+`AGENTARCH_GATE_COMMANDS`, the `no_change` stop marker, the wrapper's framed
+outcome and report markers, the bounded in-pod gate-fix loop with feedback, the
+writable per-run Go module cache with its proxy fallback, AgentArch-only baked
+chart injection cleaned up before staging so target commits never include
+chart archives, and the case-insensitive workflows-permission push refusal
+mapping. To publish a later coding-harness runtime image, trigger the
+`runtime-image.yml` `coding-harness` job on a `runtime-v*` tag (or via workflow
+dispatch), replace the digest on the coding bundle's `image:` line in
+`factory/catalog.yaml` with the new multi-arch digest, verify the manifest, and
+run `go run ./cmd/factoryctl validate --source factory` (and `make factory-sync`
+for the local profile). A deployment still pinned to an image older than
+`0.4.0` keeps the first-run wrapper behavior and will not honor the follow-up
+branch, framed markers, stop marker, or injected gate commands.
 
 ### Generic harness base and runtime recipes
 
@@ -246,7 +238,7 @@ optional (`provider=github`); the default `provider=none` supports external or
 prebuilt images rendered with `factoryctl runtime-context` and pinned with
 `factoryctl runtime-pin`. No runtime image has been built and pinned from the
 Go/Helm recipe in a live deployment yet, so the catalogue bundles and their
-pinned `0.6.0` images above remain what current runs use. Never configure an
+pinned `0.7.0` images above remain what current runs use. Never configure an
 all-zero/all-`f` placeholder as a live `RUNTIME_HARNESS_BASE`,
 `--harness-base` or chart `runtimeHarnessBase`; the loader rejects it. The
 recipe schema, exact base-reference matching and platform-builder mirror
@@ -505,7 +497,7 @@ What that does **not** prove:
 - **Follow-up mode is tested, not live.** The wrapper's branch validation,
   bounded feedback, same-branch fast-forward push, PR reuse, `no_change` stop,
   and marker nonce frame are covered by Go tests and included in the pinned
-  `0.6.0` image built from `091c582`; acceptance check 26 drives the platform
+  `0.7.0` image; acceptance check 26 drives the platform
   path against `cmd/board-stub`. No live run has exercised follow-up mode.
 - The run token has `contents: write`, so it can technically target `main`.
   The controls are the repository ruleset, the wrapper's
@@ -527,7 +519,7 @@ What that does **not** prove:
   without credentials. The Go/Helm recipe has not been built and pinned by a
   live builder deployment or a real external CI registry workflow, and no
   Kubernetes cluster run has selected a config-runtime snapshot. The
-  catalogue's Go/Helm bundles continue to run the pinned `0.6.0` coding and
+  catalogue's Go/Helm bundles continue to run the pinned `0.7.0` coding and
   verify images until a runtime pin merges and a snapshot publishes.
 - Cosign signing is optional in the image workflow. Digest pinning is the
   supply-chain control; a signature, when present, is an extra.

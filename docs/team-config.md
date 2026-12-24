@@ -795,11 +795,11 @@ with `resolution: non_user_actor`. A missing sender is `missing_actor`, and a
 direct API create is `api_request`.
 
 The shipped catalogue includes a platform-owned `bundles.verify` entry pinned
-by digest to the published `0.6.0` verify runner:
-`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:bf38fc2c139aada70aa981bf3c35989b6023f604b7e5b4ee06627f762f7cbefe`
-(built from commit `091c582` by the `runtime-image.yml` `workflow_dispatch`
-run `49941715888`). The runner computes the full PR-base review diff with
-bounded merge-base deepening and parent fallback. It carries `kind: verify`,
+by digest to the published `0.7.0` verify runner:
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:ef1fe9f1910d7b1f2e9eb9ffd08f0f5c90d7d9a2533829017530e8175ae6bf54`.
+The runner computes the full PR-base review diff with bounded merge-base
+deepening and parent fallback and emits framed verification markers with an
+exact head-commit check and required non-empty model review. It carries `kind: verify`,
 allowed models, a non-empty `checks` list of command lines, positive
 `max_execution_seconds`, and resources requests/limits including
 `limits.ephemeral-storage`. `checks` is required for a `kind: verify` bundle
