@@ -1080,6 +1080,7 @@ func TestRunEnvInjectsVerifyChecksForVerifyAndCodingRuns(t *testing.T) {
 	coding.Kind = "coding"
 	coding.Checks = []string{"npm test"}
 	coding.GateCommands = []string{"npm run build", "npm test"}
+	coding.GateFixAttempts = 3
 	codingEnv := envMap(adapter.runEnv("run-"+testRunID, coding))
 	if got := codingEnv[envVerifyChecks]; got != `["npm test"]` {
 		t.Fatalf("coding %s = %q, want acceptance commands", envVerifyChecks, got)
@@ -1087,8 +1088,14 @@ func TestRunEnvInjectsVerifyChecksForVerifyAndCodingRuns(t *testing.T) {
 	if got := codingEnv[envGateCommands]; got != `["npm run build","npm test"]` {
 		t.Fatalf("coding %s = %q, want gate commands", envGateCommands, got)
 	}
+	if got := codingEnv[envGateFixAttempts]; got != "3" {
+		t.Fatalf("coding %s = %q, want 3", envGateFixAttempts, got)
+	}
 	if _, found := env[envGateCommands]; found {
 		t.Fatalf("verify run received %s, want gate commands only on coding runs", envGateCommands)
+	}
+	if _, found := env[envGateFixAttempts]; found {
+		t.Fatalf("verify run received %s, want gate fix attempts only on coding runs", envGateFixAttempts)
 	}
 }
 

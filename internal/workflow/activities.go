@@ -400,6 +400,7 @@ func (a *Activities) CreateRun(ctx context.Context, in Input) (sandbox.RunRef, e
 		Feedback:         combineFeedback(in.Feedback, formatPRFeedback(in.PRFeedback)),
 		Checks:           append([]string(nil), in.Definition.Checks...),
 		GateCommands:     append([]string(nil), in.Definition.GateCommands...),
+		GateFixAttempts:  in.Definition.GateFixAttempts,
 		SkillsConfigMap:  in.SkillsConfigMap,
 		MCPServers:       in.MCPServers,
 		Lessons:          append([]lesson.Selected(nil), lessons...),

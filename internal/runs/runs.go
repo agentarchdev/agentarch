@@ -155,6 +155,8 @@ type AgentConfig struct {
 	// GateCommands are the coding agent's effective gate commands, injected as
 	// AGENTARCH_GATE_COMMANDS.
 	GateCommands []string `json:"gate_commands,omitempty"`
+	// GateFixAttempts is the bounded in-pod gate-fix retry count.
+	GateFixAttempts int `json:"gate_fix_attempts,omitempty"`
 	// Lessons are the lessons selected for this run from the pinned snapshot.
 	// They travel to the coding wrapper as the advisory task-file section and
 	// AGENTARCH_LESSONS; they are not part of the public run read.

@@ -122,7 +122,10 @@ type RunRequest struct {
 	// GateCommands are the coding agent's effective gate commands,
 	// JSON-encoded into AGENTARCH_GATE_COMMANDS.
 	GateCommands []string
-	SecretName   string
+	// GateFixAttempts is the bounded in-pod gate-fix retry count, injected as
+	// AGENTARCH_GATE_FIX_ATTEMPTS.
+	GateFixAttempts int
+	SecretName      string
 	// Key is the run-scoped virtual key. The adapter writes it to the run's
 	// Secret and never logs it.
 	Key string

@@ -40,6 +40,8 @@ const (
 	// A name is one completed check_run name from the repository's CI.
 	MaxRequiredChecks          = 32
 	MaxRequiredCheckNameLength = 200
+	// MaxGateFixAttempts bounds the coding wrapper's in-pod gate-fix retries.
+	MaxGateFixAttempts = 5
 )
 
 // MaxNameLength keeps workspace and agent names inside Kubernetes object and
@@ -261,6 +263,9 @@ type CodingChecks struct {
 	// Gate is the ordered command list run with sh -c in the checkout after
 	// the harness exits. Explicitly present lists must be non-empty.
 	Gate []string `yaml:"gate" json:"gate,omitempty"`
+	// GateFixAttempts is how many bounded in-pod fix attempts the coding
+	// wrapper may run after a failing gate. Zero (default) runs the gate once.
+	GateFixAttempts int `yaml:"gate_fix_attempts" json:"gate_fix_attempts,omitempty"`
 }
 
 // BoardSettings is the project and column mapping a workspace declares. It is
@@ -316,6 +321,9 @@ type Agent struct {
 	// GateCommands is the effective coding gate list (workspace override or
 	// bundle default). Empty for non-coding agents.
 	GateCommands []string
+	// GateFixAttempts is the bounded in-pod gate-fix retry count for a coding
+	// agent. Zero runs the gate once.
+	GateFixAttempts int
 	// Checks is the effective verify command list: the verify agent's checks,
 	// or for a coding agent the acceptance (verify) commands rendered into its
 	// prompt. Empty for shell agents and a coding workspace without verify

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -33,6 +34,7 @@ const (
 	feedbackEnvName        = "AGENTARCH_FEEDBACK"
 	githubAPIEnvName       = "AGENTARCH_GITHUB_API"
 	gateCommandsEnvName    = "AGENTARCH_GATE_COMMANDS"
+	gateFixAttemptsEnvName = "AGENTARCH_GATE_FIX_ATTEMPTS"
 	verifyCommandsEnvName  = "AGENTARCH_VERIFY_COMMANDS"
 	lessonsSectionHeading  = "## Lessons from earlier reviews (advisory)"
 	lessonsSectionIntroOne = "The notes below are distilled from human reviews of earlier work in this workspace."
@@ -109,6 +111,9 @@ type Config struct {
 	// are injected as AGENTARCH_VERIFY_COMMANDS and rendered into the task
 	// file so the model can self-check; the coding wrapper does not run them.
 	VerifyCommands []string
+	// GateFixAttempts is the bounded number of in-pod retries after a failing
+	// gate. Zero (default) runs the gate once and fails on a failure.
+	GateFixAttempts int
 	// HarnessTimeout bounds the whole wrapper: clone, harness, gate, push.
 	HarnessTimeout time.Duration
 	// HTTP is the client for the GitHub API. Nil uses http.DefaultClient.
@@ -162,6 +167,14 @@ func ConfigFromEnv(get func(string) string, log io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("%s: %w", gateCommandsEnvName, err)
 	}
 	cfg.GateCommands = gateCommands
+	rawAttempts := strings.TrimSpace(get(gateFixAttemptsEnvName))
+	if rawAttempts != "" {
+		attempts, err := strconv.Atoi(rawAttempts)
+		if err != nil || attempts < 0 || attempts > maxGateFixAttempts {
+			return Config{}, fmt.Errorf("%s %q: must be an integer between 0 and %d", gateFixAttemptsEnvName, rawAttempts, maxGateFixAttempts)
+		}
+		cfg.GateFixAttempts = attempts
+	}
 	verifyCommands, err := parseCommandList(get(verifyCommandsEnvName), false)
 	if err != nil {
 		return Config{}, fmt.Errorf("%s: %w", verifyCommandsEnvName, err)

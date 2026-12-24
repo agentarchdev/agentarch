@@ -435,6 +435,7 @@ func TestRunRetriesHarnessWithGateFeedbackWithinThePod(t *testing.T) {
 	cfg := testConfig(t, bare, server.URL)
 	cfg.HarnessCommand = []string{"sh", "-c", `n=$(cat "$HOME/attempts" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$HOME/attempts";
 if [ "$n" -eq 1 ]; then echo bad > fix.txt; else grep -q "BROKEN_GATE_NEEDS_FIX" ../task.md && echo good > fix.txt; fi`}
+	cfg.GateFixAttempts = 2
 	cfg.GateCommands = []string{`test -z "$OPENAI_API_KEY" && test "$(cat fix.txt)" = good || { echo BROKEN_GATE_NEEDS_FIX; exit 1; }`}
 	result, err := Run(context.Background(), cfg)
 	if err != nil {
@@ -467,6 +468,7 @@ func TestRunGateFixLoopStopsAtCapWithGateStage(t *testing.T) {
 
 	cfg := testConfig(t, bare, server.URL)
 	cfg.HarnessCommand = []string{"sh", "-c", `n=$(cat "$HOME/attempts" 2>/dev/null || echo 0); echo $((n+1)) > "$HOME/attempts"; echo still-bad > fix.txt`}
+	cfg.GateFixAttempts = 2
 	cfg.GateCommands = []string{`test "$(cat fix.txt)" = good || { echo GATE_STILL_BROKEN; exit 1; }`}
 	_, err := Run(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "gate still failing after 2 fix attempts") ||
@@ -585,5 +587,55 @@ func TestNegativeAcceptanceRefusesSecretFileReadCommittedByHarness(t *testing.T)
 	// The branch was never pushed to the remote.
 	if out := git(t, bare, "branch", "--list", cfg.BranchName()); strings.TrimSpace(out) != "" {
 		t.Fatalf("remote has branch %q after refusal", out)
+	}
+}
+
+func TestGateFixDefaultsToZeroRunsGateOnce(t *testing.T) {
+	requireGit(t)
+	bare, _ := seedRemote(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("gate failure must not call GitHub: %s %s", r.Method, r.URL)
+	}))
+	defer server.Close()
+	cfg := testConfig(t, bare, server.URL)
+	cfg.HarnessCommand = []string{"sh", "-c", `n=$(cat "$HOME/attempts" 2>/dev/null || echo 0); echo $((n+1)) > "$HOME/attempts"; echo bad > fix.txt`}
+	cfg.GateCommands = []string{`test "$(cat fix.txt)" = good || { echo GATE_STILL_BROKEN; exit 1; }`}
+	_, err := Run(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "gate failed") {
+		t.Fatalf("Run() = %v, want immediate gate failure", err)
+	}
+	attempts, _ := os.ReadFile(filepath.Join(cfg.Home, "attempts"))
+	if strings.TrimSpace(string(attempts)) != "1" {
+		t.Fatalf("harness attempts = %q, want one attempt with default retry count 0", attempts)
+	}
+	task, _ := os.ReadFile(filepath.Join(cfg.WorkDir, "task.md"))
+	if strings.Contains(string(task), "Gate fix attempt") {
+		t.Fatalf("task file got gate feedback despite default 0:\n%s", task)
+	}
+}
+
+func TestGateFixConfiguredAttemptsAndEnvBounds(t *testing.T) {
+	requireGit(t)
+	bare, _ := seedRemote(t)
+	server := httptest.NewServer((&fakeGitHub{}).handler(t))
+	defer server.Close()
+	cfg := testConfig(t, bare, server.URL)
+	cfg.GateFixAttempts = 3
+	cfg.HarnessCommand = []string{"sh", "-c", `n=$(cat "$HOME/attempts" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$HOME/attempts"; if [ "$n" -eq 4 ]; then echo good > fix.txt; else echo bad > fix.txt; fi`}
+	cfg.GateCommands = []string{`test "$(cat fix.txt)" = good || { echo NEED_FIX; exit 1; }`}
+	result, err := Run(context.Background(), cfg)
+	if err != nil || result.PullRequestURL == "" {
+		t.Fatalf("Run() = %+v, %v; want pass after 3 retries", result, err)
+	}
+	attempts, _ := os.ReadFile(filepath.Join(cfg.Home, "attempts"))
+	if strings.TrimSpace(string(attempts)) != "4" {
+		t.Fatalf("harness attempts = %q, want initial + 3 retries", attempts)
+	}
+	for _, raw := range []string{"-1", "6", "nope"} {
+		env := map[string]string{"AGENTARCH_GATE_FIX_ATTEMPTS": raw, "AGENTARCH_GATE_COMMANDS": `["true"]`}
+		if _, err := ConfigFromEnv(func(k string) string { return env[k] }, io.Discard); err == nil ||
+			!strings.Contains(err.Error(), "AGENTARCH_GATE_FIX_ATTEMPTS") {
+			t.Fatalf("ConfigFromEnv with attempts %q = %v, want bound error", raw, err)
+		}
 	}
 }

@@ -250,3 +250,28 @@ func TestCodingRunCarriesReworkFeedbackToThePod(t *testing.T) {
 		t.Fatalf("sandbox feedback = %+v, want the rework feedback", creates)
 	}
 }
+
+func TestCodingRunPinsGateFixAttemptsIntoRuntimeRequest(t *testing.T) {
+	env := newTestEnv(t, sandbox.RunPending, sandbox.RunRunning, sandbox.RunSucceeded)
+	env.activities.Cards = &fakeCardReader{card: Card{Title: "Fix", Body: "Do it"}}
+	env.activities.GitTokens = &fakeGitTokens{token: "ghs_test"}
+	env.activities.Logs = &fakeLogs{tail: handoff.LogChunk{Text: strings.Join([]string{
+		"agentarch-run: branch agentarch/run-" + testRunID,
+		"agentarch-run: pull-request https://github.com/agentarchdev/agentarch/pull/9",
+		"agentarch-run: result opened",
+	}, "\n")}}
+	withHandoff(env, nil)
+	in := codingInput()
+	in.Definition.GateCommands = []string{"true"}
+	in.Definition.GateFixAttempts = 4
+	_, err := env.executeInput(t, in, func(env *testsuite.TestWorkflowEnvironment) {
+		signalApproval(env, ApprovalSignal{Decision: runs.ApprovalApprove})
+	})
+	if err != nil {
+		t.Fatalf("workflow error = %v", err)
+	}
+	creates := env.runtime.createRequests()
+	if len(creates) != 1 || creates[0].GateFixAttempts != 4 {
+		t.Fatalf("runtime create requests = %+v, want GateFixAttempts=4", creates)
+	}
+}

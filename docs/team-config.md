@@ -426,6 +426,7 @@ checks:
     gate:
       - npm ci
       - npm test
+    gate_fix_attempts: 2         # optional bounded retries, default 0, max 5
   verify:
     - npm test
   required_checks:
@@ -508,6 +509,7 @@ checks:
     gate:
       - npm ci
       - npm test
+    gate_fix_attempts: 2         # optional bounded retries, default 0, max 5
   verify:
     - npm test
   required_checks:
@@ -527,6 +529,10 @@ checks:
   failure/rework column (falling back to the workspace `failure_column`) with an
   evidence-routing line in the handoff comment; coding runs still report the
   readiness line without being routed by it.
+- `checks.coding.gate_fix_attempts` is the bounded number of in-pod gate-fix
+  retries the coding wrapper may run after a failing gate. Omitted or 0 (the
+  default) runs the gate once and fails on a failure; the platform ceiling is
+  5 and negative/oversized values are publish errors.
 - `checks.coding.gate` is the coding agent's gate. When omitted, a coding
   bundle's optional catalogue `gate_commands`, or a config runtime recipe's
   `defaults.gate_commands`, supplies the default. The shipped Go bundle

@@ -41,7 +41,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] **P3** F-07 issue and alert intake
 - [x] **P4** F-08 reviewer assignment/escalation/wait visibility
 - [x] **P5** F-09 verification rubric/model separation/negative acceptance suite
-- [ ] **P6** F-10 configurable gate-fix loop default 0
+- [x] **P6** F-10 configurable gate-fix loop default 0
 - [ ] **P7** F-06 lesson effectiveness and curation warnings
 - [ ] **P8** F-13 multiplayer steering design spike
 
@@ -240,17 +240,20 @@ Done:
 
 ## P6 — F-10 configurable gate-fix loop default 0
 
-Scope:
-- Make retry count configurable with default `0`; validate and bound in config/snapshot/policy.
-- Pass resolved value to coding harness; preserve same-pod operation, timeout, credential scrubbing, bounded feedback.
-- Surface whether retries happened / final attempt in run outcome or report if useful.
+Status: complete (2026-12-24).
 
-Tests:
-- Config loader validation for negative/oversized values and default.
-- Wrapper tests: default 0 runs gate once; N retries exactly N; bounds; timeout preserved; `OPENAI_API_KEY` absent during gate.
-- Start-request/workflow tests pinning the pod env value.
-- Live: gate failure then in-pod fix within N; verify pass; final failure names attempts.
-- Regression: default behavior and F-09 markers unchanged.
+Done:
+- Added `checks.coding.gate_fix_attempts` (default 0, non-negative, platform
+  ceiling 5) validated by the loader and pinned into Agent, snapshot,
+  `runs.AgentConfig`, sandbox RunRequest, and workflow start.
+- Adapter injects `AGENTARCH_GATE_FIX_ATTEMPTS` on coding runs only; the coding
+  wrapper parses and bounds it (0-5, invalid refused), defaults to 0 (gate runs
+  once), and runs exactly N retries when configured under the same timeout,
+  same pod, scrubbed env, and bounded gate feedback. Failure after retries names
+  the attempt counts; default failure keeps the gate stage error.
+- Updated wrapper, adapter, factory snapshot/digest, workflow pin tests and docs
+  (`docs/coding-harness.md`, `docs/team-config.md`). Full unit/Postgres/
+  `make verify` passed.
 
 ## P7 — F-06 lesson effectiveness and curation warnings
 

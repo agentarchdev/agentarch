@@ -41,6 +41,8 @@ type SnapshotAgent struct {
 	// override or catalogue default), injected as AGENTARCH_GATE_COMMANDS.
 	// Part of the digest so changing the gate is a new configuration version.
 	GateCommands []string `json:"gate_commands,omitempty"`
+	// GateFixAttempts is the coding wrapper's bounded gate-fix retry count.
+	GateFixAttempts int `json:"gate_fix_attempts,omitempty"`
 }
 
 // SnapshotRuntime records one config-repository runtime bundle pinned into a
@@ -212,6 +214,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 			Env:                 agent.Bundle.Env,
 			Checks:              append([]string(nil), checks...),
 			GateCommands:        append([]string(nil), gateCommands...),
+			GateFixAttempts:     agent.GateFixAttempts,
 		})
 	}
 	sort.Slice(agents, func(i, j int) bool { return agents[i].Name < agents[j].Name })

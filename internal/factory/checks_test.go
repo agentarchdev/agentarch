@@ -336,3 +336,62 @@ func TestCatalogueGateCommandsAreValidatedAndCodingOnly(t *testing.T) {
 		t.Fatalf("verify gate_commands errors = %v, want rejection", errs)
 	}
 }
+
+func TestGateFixAttemptsDefaultBoundsAndSnapshot(t *testing.T) {
+	root := writeTree(t, checksFiles(""))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	var coder Agent
+	for _, agent := range tree.Workspaces[0].Agents {
+		if agent.Name == "coder" {
+			coder = agent
+		}
+	}
+	if coder.GateFixAttempts != 0 {
+		t.Fatalf("default GateFixAttempts = %d, want 0", coder.GateFixAttempts)
+	}
+	baseSnap, err := BuildSnapshot(tree.Workspaces[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseSnap.Agents["coder"].GateFixAttempts != 0 {
+		t.Fatalf("default snapshot GateFixAttempts = %d, want 0", baseSnap.Agents["coder"].GateFixAttempts)
+	}
+
+	overrideRoot := writeTree(t, checksFiles(`checks:
+  coding:
+    gate:
+      - make verify
+    gate_fix_attempts: 3
+`))
+	overrideTree, err := Load(overrideRoot, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load override: %v", err)
+	}
+	snap, err := BuildSnapshot(overrideTree.Workspaces[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Agents["coder"].GateFixAttempts != 3 {
+		t.Fatalf("snapshot GateFixAttempts = %d, want 3", snap.Agents["coder"].GateFixAttempts)
+	}
+	if snap.Version == baseSnap.Version {
+		t.Fatal("gate_fix_attempts override did not change the snapshot digest")
+	}
+
+	for _, tc := range []struct {
+		value string
+		field string
+	}{
+		{"-1", "checks.coding.gate_fix_attempts"},
+		{"6", "checks.coding.gate_fix_attempts"},
+	} {
+		root := writeTree(t, checksFiles("checks:\n  coding:\n    gate:\n      - make verify\n    gate_fix_attempts: "+tc.value+"\n"))
+		_, err := Load(root, LoadOptions{})
+		if err == nil || !strings.Contains(err.Error(), tc.field) {
+			t.Fatalf("Load gate_fix_attempts=%s error = %v, want %s finding", tc.value, err, tc.field)
+		}
+	}
+}

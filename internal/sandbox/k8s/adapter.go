@@ -65,6 +65,7 @@ const (
 	envTargetBaseCommit = "AGENTARCH_TARGET_BASE_COMMIT"
 	envVerifyChecks     = "AGENTARCH_VERIFY_COMMANDS"
 	envGateCommands     = "AGENTARCH_GATE_COMMANDS"
+	envGateFixAttempts  = "AGENTARCH_GATE_FIX_ATTEMPTS"
 	// envRunnerRole selects the wrapper the generic harness base dispatcher
 	// runs: "coding" or "verify". One runtime image serves both roles.
 	envRunnerRole = "AGENTARCH_RUNNER_ROLE"
@@ -169,6 +170,7 @@ var (
 		envTargetBaseCommit: true,
 		envVerifyChecks:     true,
 		envGateCommands:     true,
+		envGateFixAttempts:  true,
 		envRunnerRole:       true,
 		envBranch:           true,
 		envFeedback:         true,
@@ -750,6 +752,9 @@ func (a *Adapter) runEnv(secretName string, req sandbox.RunRequest) []map[string
 			if payload, err := json.Marshal(req.GateCommands); err == nil {
 				env = append(env, map[string]any{"name": envGateCommands, "value": string(payload)})
 			}
+		}
+		if req.Kind == "coding" {
+			env = append(env, map[string]any{"name": envGateFixAttempts, "value": fmt.Sprintf("%d", req.GateFixAttempts)})
 		}
 		// A coding run receives the acceptance (verify) commands so the
 		// wrapper can render them into the task file; only a verify run

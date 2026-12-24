@@ -132,9 +132,9 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	}
 	gateOutput, gateErr := runGateCaptured(ctx, cfg)
 	fixAttempts := 0
-	for gateErr != nil && len(cfg.GateCommands) > 0 && fixAttempts < maxGateFixAttempts && ctx.Err() == nil {
+	for gateErr != nil && len(cfg.GateCommands) > 0 && fixAttempts < cfg.GateFixAttempts && ctx.Err() == nil {
 		fixAttempts++
-		cfg.Feedback = gateFixFeedback(cfg.Feedback, gateOutput, gateErr, fixAttempts)
+		cfg.Feedback = gateFixFeedback(cfg.Feedback, gateOutput, gateErr, fixAttempts, cfg.GateFixAttempts)
 		taskPath, err = writeTaskFile(cfg)
 		if err != nil {
 			return Result{}, atStage(StageSetup, err)
@@ -147,7 +147,7 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if gateErr != nil {
 		if fixAttempts > 0 {
 			return Result{}, atStage(StageGate, fmt.Errorf(
-				"gate still failing after %d fix attempts: %w", fixAttempts, gateErr))
+				"gate still failing after %d fix attempts (%d total attempts): %w", fixAttempts, fixAttempts+1, gateErr))
 		}
 		return Result{}, atStage(StageGate, gateErr)
 	}
@@ -616,7 +616,10 @@ func harnessEnv(cfg Config, configPath string) []string {
 }
 
 const (
-	maxGateFixAttempts  = 2
+	// maxGateFixAttempts is the wrapper's hard ceiling; the platform validates
+	// the same bound and injects the resolved value as
+	// AGENTARCH_GATE_FIX_ATTEMPTS. Default zero runs the gate once.
+	maxGateFixAttempts  = 5
 	maxGateFixOutput    = 1600
 	maxGateOutputBuffer = 16 * 1024
 )
@@ -685,9 +688,9 @@ func (b *tailBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func gateFixFeedback(existing, output string, gateErr error, attempt int) string {
+func gateFixFeedback(existing, output string, gateErr error, attempt, total int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Gate fix attempt %d of %d: %s.", attempt, maxGateFixAttempts, strings.TrimSpace(gateErr.Error()))
+	fmt.Fprintf(&b, "Gate fix attempt %d of %d: %s.", attempt, total, strings.TrimSpace(gateErr.Error()))
 	if out := strings.TrimSpace(output); out != "" {
 		runes := []rune(out)
 		if len(runes) > maxGateFixOutput {

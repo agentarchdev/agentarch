@@ -177,8 +177,12 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 	}
 
 	gateCommands := append([]string(nil), gateDefaults...)
+	gateFixAttempts := 0
 	checks := append([]string(nil), checkDefaults...)
 	if settings.Checks != nil {
+		if kind == KindCoding && settings.Checks.Coding != nil {
+			gateFixAttempts = settings.Checks.Coding.GateFixAttempts
+		}
 		if kind == KindCoding && settings.Checks.Coding != nil && settings.Checks.Coding.Gate != nil {
 			gateCommands = append([]string(nil), settings.Checks.Coding.Gate...)
 		}
@@ -205,6 +209,7 @@ func resolveAgent(file string, raw agentFile, settings Settings, catalog Catalog
 		MaxExecutionSeconds: maxExecutionSeconds,
 		Resources:           resources,
 		GateCommands:        gateCommands,
+		GateFixAttempts:     gateFixAttempts,
 		Checks:              checks,
 		Bundle:              resolvedBundle,
 	}, errs
@@ -353,6 +358,13 @@ func validateWorkspaceChecks(file string, checks *WorkspaceChecks) []error {
 				"is required when checks.coding is declared"))
 		} else {
 			errs = append(errs, validateCommandList(file, "checks.coding.gate", checks.Coding.Gate, true)...)
+		}
+		if checks.Coding.GateFixAttempts < 0 {
+			errs = append(errs, fieldError(file, "checks.coding.gate_fix_attempts",
+				"must be zero or positive, got %d", checks.Coding.GateFixAttempts))
+		} else if checks.Coding.GateFixAttempts > MaxGateFixAttempts {
+			errs = append(errs, fieldError(file, "checks.coding.gate_fix_attempts",
+				"must be at most %d, the platform ceiling", MaxGateFixAttempts))
 		}
 	}
 	if checks.Verify != nil {
