@@ -174,9 +174,11 @@ func printFactoryReport(w io.Writer, report factoryreport.Report) {
 		report.PullRequests.Opened, report.PullRequests.Merged,
 		formatOptionalSeconds(report.PullRequests.MedianOpenToMergeSeconds),
 	)
-	fmt.Fprintf(w, "human_gates: approvals=%d refusals=%d median_wait=%s\n",
+	fmt.Fprintf(w, "human_gates: approvals=%d refusals=%d escalations=%d pending=%d median_wait=%s median_pending_wait=%s\n",
 		report.HumanGates.Approvals, report.HumanGates.Refusals,
+		report.HumanGates.Escalations, report.HumanGates.Pending,
 		formatOptionalSeconds(report.HumanGates.MedianWaitSeconds),
+		formatOptionalSeconds(report.HumanGates.MedianPendingWaitSeconds),
 	)
 	fmt.Fprintf(w, "lessons: cited_runs=%d citations=%d unique=%d\n",
 		report.Lessons.CitedRuns, report.Lessons.Citations, report.Lessons.Unique,

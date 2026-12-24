@@ -52,6 +52,15 @@ type stageFile struct {
 	Priority  int      `yaml:"priority"`
 	OnFailure string   `yaml:"on_failure"`
 	OnSuccess string   `yaml:"on_success"`
+	// Reviewers optionally names a deterministic advisory reviewer source for
+	// a human stage: "members" or "codeowners". It never changes who may
+	// approve; Approvers alone decides that.
+	Reviewers string `yaml:"reviewers"`
+	// ReviewerPaths are the paths resolved against CODEOWNERS when Reviewers
+	// is "codeowners". Empty defaults to "*".
+	ReviewerPaths []string `yaml:"reviewer_paths"`
+	// Escalation names bounded contacts named in the second reminder.
+	Escalation []string `yaml:"escalation"`
 }
 
 type limitsFile struct {
@@ -60,7 +69,10 @@ type limitsFile struct {
 	MaxDepth            int     `yaml:"max_depth"`
 	BudgetUSD           float64 `yaml:"budget_usd"`
 	HumanTimeoutSeconds int     `yaml:"human_timeout_seconds"`
-	MaxAttempts         int     `yaml:"max_attempts"`
+	// HumanEscalationSeconds is the second reminder delay from park time. Zero
+	// keeps the single reminder; positive must exceed human_timeout_seconds.
+	HumanEscalationSeconds int `yaml:"human_escalation_seconds"`
+	MaxAttempts            int `yaml:"max_attempts"`
 }
 
 // Squad is one workspace's validated roster, stages and limits. It travels in
@@ -115,17 +127,25 @@ type SquadStage struct {
 	// OnSuccess names the column a successful stage sends the card to. Omitted
 	// keeps the workspace board's success column.
 	OnSuccess string `json:"on_success,omitempty"`
+	// Reviewers is the optional advisory reviewer source ("members" or
+	// "codeowners") for a human stage.
+	Reviewers string `json:"reviewers,omitempty"`
+	// ReviewerPaths are CODEOWNERS lookup paths. Empty defaults to "*".
+	ReviewerPaths []string `json:"reviewer_paths,omitempty"`
+	// Escalation names bounded contacts for the second gate reminder.
+	Escalation []string `json:"escalation,omitempty"`
 }
 
 // SquadLimits bound one card. A zero limit means the workspace declares no
 // bound for it; a negative one is a configuration error.
 type SquadLimits struct {
-	MaxConcurrency      int     `json:"max_concurrency,omitempty"`
-	MaxChildren         int     `json:"max_children,omitempty"`
-	MaxDepth            int     `json:"max_depth,omitempty"`
-	BudgetUSD           float64 `json:"budget_usd,omitempty"`
-	HumanTimeoutSeconds int     `json:"human_timeout_seconds,omitempty"`
-	MaxAttempts         int     `json:"max_attempts,omitempty"`
+	MaxConcurrency         int     `json:"max_concurrency,omitempty"`
+	MaxChildren            int     `json:"max_children,omitempty"`
+	MaxDepth               int     `json:"max_depth,omitempty"`
+	BudgetUSD              float64 `json:"budget_usd,omitempty"`
+	HumanTimeoutSeconds    int     `json:"human_timeout_seconds,omitempty"`
+	HumanEscalationSeconds int     `json:"human_escalation_seconds,omitempty"`
+	MaxAttempts            int     `json:"max_attempts,omitempty"`
 }
 
 // Rework attempts per card. A card's attempt is the number of times its work
@@ -139,6 +159,16 @@ const (
 	// but not raise it past this, so one card can never loop unbounded.
 	MaxAttemptsCeiling = 8
 )
+
+// Reviewer source names accepted on a human stage.
+const (
+	ReviewerSourceMembers    = "members"
+	ReviewerSourceCodeowners = "codeowners"
+)
+
+// MaxGateReminderSeconds bounds the first reminder and escalation delays to
+// 30 days: a squad cannot arm a timer longer than the lesson retention window.
+const MaxGateReminderSeconds = 30 * 24 * 60 * 60
 
 // AttemptCap is the effective rework cap: the declared limit, the platform
 // default when none is declared, and never more than the ceiling.
@@ -288,6 +318,47 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember, ag
 			valid = false
 		}
 
+		if action != SquadActionHuman && (stage.Reviewers != "" || len(stage.ReviewerPaths) > 0 || len(stage.Escalation) > 0) {
+			errs = append(errs, fieldError(file, field+".reviewers",
+				"reviewers, reviewer_paths, and escalation are only for a human stage"))
+			valid = false
+		}
+		if stage.Reviewers != "" {
+			switch stage.Reviewers {
+			case ReviewerSourceMembers, ReviewerSourceCodeowners:
+			default:
+				errs = append(errs, fieldError(file, field+".reviewers",
+					"must be %q or %q, got %q", ReviewerSourceMembers, ReviewerSourceCodeowners, stage.Reviewers))
+				valid = false
+			}
+		}
+		if len(stage.ReviewerPaths) > 0 && stage.Reviewers != ReviewerSourceCodeowners {
+			errs = append(errs, fieldError(file, field+".reviewer_paths",
+				"requires reviewers: %s", ReviewerSourceCodeowners))
+			valid = false
+		}
+		if len(stage.ReviewerPaths) > 10 {
+			errs = append(errs, fieldError(file, field+".reviewer_paths", "must list at most 10 paths, got %d", len(stage.ReviewerPaths)))
+			valid = false
+		}
+		for pathIndex, path := range stage.ReviewerPaths {
+			if trimmed := strings.TrimSpace(path); trimmed == "" || len([]rune(trimmed)) > 256 {
+				errs = append(errs, fieldError(file, fmt.Sprintf("%s.reviewer_paths[%d]", field, pathIndex),
+					"must be a non-empty path of at most 256 characters"))
+				valid = false
+			}
+		}
+		if len(stage.Escalation) > 20 {
+			errs = append(errs, fieldError(file, field+".escalation", "must list at most 20 contacts, got %d", len(stage.Escalation)))
+			valid = false
+		}
+		for contactIndex, contact := range stage.Escalation {
+			if strings.TrimSpace(contact) == "" {
+				errs = append(errs, fieldError(file, fmt.Sprintf("%s.escalation[%d]", field, contactIndex), "must not be empty"))
+				valid = false
+			}
+		}
+
 		switch action {
 		case SquadActionLeader, SquadActionNone:
 			if stage.Role != "" {
@@ -429,13 +500,16 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember, ag
 
 		if valid {
 			stages = append(stages, SquadStage{
-				Column:    column,
-				Action:    action,
-				Role:      strings.TrimSpace(stage.Role),
-				Approvers: trimAll(stage.Approvers),
-				Priority:  stage.Priority,
-				OnFailure: strings.TrimSpace(stage.OnFailure),
-				OnSuccess: strings.TrimSpace(stage.OnSuccess),
+				Column:        column,
+				Action:        action,
+				Role:          strings.TrimSpace(stage.Role),
+				Approvers:     trimAll(stage.Approvers),
+				Priority:      stage.Priority,
+				OnFailure:     strings.TrimSpace(stage.OnFailure),
+				OnSuccess:     strings.TrimSpace(stage.OnSuccess),
+				Reviewers:     strings.TrimSpace(stage.Reviewers),
+				ReviewerPaths: trimAll(stage.ReviewerPaths),
+				Escalation:    trimAll(stage.Escalation),
 			})
 		}
 	}
@@ -547,6 +621,23 @@ func validateSquadLimits(file string, raw limitsFile) (SquadLimits, []error) {
 	}
 	if raw.HumanTimeoutSeconds < 0 {
 		errs = append(errs, fieldError(file, "limits.human_timeout_seconds", "must be zero or positive"))
+	} else if raw.HumanTimeoutSeconds > MaxGateReminderSeconds {
+		errs = append(errs, fieldError(file, "limits.human_timeout_seconds",
+			"must be at most %d seconds", MaxGateReminderSeconds))
+	}
+	if raw.HumanEscalationSeconds < 0 {
+		errs = append(errs, fieldError(file, "limits.human_escalation_seconds", "must be zero or positive"))
+	} else if raw.HumanEscalationSeconds > MaxGateReminderSeconds {
+		errs = append(errs, fieldError(file, "limits.human_escalation_seconds",
+			"must be at most %d seconds", MaxGateReminderSeconds))
+	} else if raw.HumanEscalationSeconds > 0 {
+		if raw.HumanTimeoutSeconds <= 0 {
+			errs = append(errs, fieldError(file, "limits.human_escalation_seconds",
+				"requires limits.human_timeout_seconds to be set"))
+		} else if raw.HumanEscalationSeconds <= raw.HumanTimeoutSeconds {
+			errs = append(errs, fieldError(file, "limits.human_escalation_seconds",
+				"must be greater than limits.human_timeout_seconds %d", raw.HumanTimeoutSeconds))
+		}
 	}
 	if raw.MaxAttempts < 0 {
 		errs = append(errs, fieldError(file, "limits.max_attempts", "must be zero or positive"))
@@ -556,12 +647,13 @@ func validateSquadLimits(file string, raw limitsFile) (SquadLimits, []error) {
 			"must be at most %d, the platform ceiling", MaxAttemptsCeiling))
 	}
 	return SquadLimits{
-		MaxConcurrency:      raw.MaxConcurrency,
-		MaxChildren:         raw.MaxChildren,
-		MaxDepth:            raw.MaxDepth,
-		BudgetUSD:           raw.BudgetUSD,
-		HumanTimeoutSeconds: raw.HumanTimeoutSeconds,
-		MaxAttempts:         raw.MaxAttempts,
+		MaxConcurrency:         raw.MaxConcurrency,
+		MaxChildren:            raw.MaxChildren,
+		MaxDepth:               raw.MaxDepth,
+		BudgetUSD:              raw.BudgetUSD,
+		HumanTimeoutSeconds:    raw.HumanTimeoutSeconds,
+		HumanEscalationSeconds: raw.HumanEscalationSeconds,
+		MaxAttempts:            raw.MaxAttempts,
 	}, errs
 }
 

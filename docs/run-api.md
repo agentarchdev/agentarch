@@ -596,8 +596,12 @@ seven days). The response is a `FactoryReport`:
   with a PR link and merged via the `card_failed` entry with the exact reason
   `PR was merged`, plus the median seconds from open handoff to merge. A merged
   PR is counted here, not as a coding failure.
-- `human_gates`: recorded approvals, refused gate moves, and the median seconds
-  from the latest handoff into the gate column to the recorded approval.
+- `human_gates`: human gate decisions and wait visibility. `approvals` counts
+  recorded approvals, `refusals` counts refused moves, `escalations` counts
+  second reminders, `median_wait_seconds` is the median from the latest handoff
+  into the gate column to the approval, and `pending` /
+  `median_pending_wait_seconds` cover cards still parked at a human gate at the
+  query's `until` time.
 - `lessons`: runs citing at least one lesson, total lesson citations,
   distinct lesson ids, and `by_lesson` citation counts per lesson id.
 - `queue`: concurrency-queue activity. `queued` counts runs still waiting when

@@ -893,3 +893,138 @@ func preSliceState(t *testing.T) *CardState {
 	}
 	return &state
 }
+
+func TestGateReviewerAssignmentIsAdvisoryAndCommentNamesIt(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	in := gateInput()
+	review := in.Columns["review"].Stage
+	review.Reviewers = factory.ReviewerSourceMembers
+	review.Approvers = []string{"alice", "bob"}
+	in.Columns["review"] = Column{OptionID: "OPT_review", Stage: review}
+	in.Members = factory.MemberDirectory{Members: []factory.Member{
+		{ID: "alice", DisplayName: "Alice", GitHubLogins: []string{"alice"}},
+		{ID: "bob", DisplayName: "Bob", GitHubLogins: []string{"bob"}},
+	}}
+
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "intake", "review", "pm", "User"),
+		gateEvent("d2", "review", "development", "mallory", "User"),
+		gateEvent("d3", "review", "development", "alice", "User"),
+	}, acts)
+
+	if len(state.Approvals) != 1 || state.Approvals[0].By != "alice" || creator.count() != 1 {
+		t.Fatalf("approvals = %+v creator=%d, want only alice's approval to start", state.Approvals, creator.count())
+	}
+	body := strings.Join(card.bodies(), "\n")
+	if !strings.Contains(body, "Assigned reviewer: @alice (members).") ||
+		!strings.Contains(body, "The approver list above still decides every move out.") {
+		t.Fatalf("park comment missing advisory reviewer line:\n%s", body)
+	}
+}
+
+func TestGateEscalationIsSecondReminderAndNeverApproves(t *testing.T) {
+	card := newGateBoard()
+	acts, creator := gateActivities(card)
+	decisions := &recordingDecisions{}
+	acts.Decisions = decisions
+	in := gateInput()
+	in.Squad.Limits.HumanTimeoutSeconds = 1
+	in.Squad.Limits.HumanEscalationSeconds = 2
+	review := in.Columns["review"].Stage
+	review.Escalation = []string{"ops"}
+	in.Columns["review"] = Column{OptionID: "OPT_review", Stage: review}
+
+	state := runQueryCardUntil(t, in, []CardEvent{
+		gateEvent("d1", "intake", "review", "pm", "User"),
+	}, acts, 4*time.Second, 5*time.Second)
+
+	if state.Gate == nil || !state.Gate.Reminded || !state.Gate.Escalated {
+		t.Fatalf("gate = %+v, want reminded and escalated", state.Gate)
+	}
+	if creator.count() != 0 || len(state.Approvals) != 0 {
+		t.Fatalf("creator=%d approvals=%+v, escalation must not approve or start", creator.count(), state.Approvals)
+	}
+	if !card.has("gate-remind:review/1") || !card.has("gate-escalate:review/1") {
+		t.Fatalf("markers = %v, want reminder and escalation", card.markers)
+	}
+	body := strings.Join(card.bodies(), "\n")
+	if !strings.Contains(body, "Escalation contacts: ops.") {
+		t.Fatalf("escalation comment lost contacts:\n%s", body)
+	}
+	found := false
+	for _, id := range decisions.ids() {
+		if id == "gate_escalated:review/1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("decisions = %v, want gate_escalated:review/1", decisions.ids())
+	}
+}
+
+func TestOldGateHistoryKeepsOldParkComment(t *testing.T) {
+	card := newGateBoard()
+	acts, _ := gateActivities(card)
+	in := gateInput()
+	in.State = &CardState{
+		ChildSettlement: 1, GatePatch: 1, ReworkPatch: 1, ClaimPatch: 1,
+		GateEvidencePatch: 1, GateRoutingPatch: 0,
+		Stage: "intake", Attempt: 1,
+	}
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "intake", "review", "pm", "User"),
+	}, acts)
+	if state.Gate == nil {
+		t.Fatal("gate = nil")
+	}
+	body := strings.Join(card.bodies(), "\n")
+	if strings.Contains(body, "Assigned reviewer") || strings.Contains(body, "Reviewer:") {
+		t.Fatalf("pre-routing history got a new park comment:\n%s", body)
+	}
+	if !strings.Contains(body, `This card is waiting at the "review" stage for an approval.`) {
+		t.Fatalf("old park comment changed:\n%s", body)
+	}
+}
+
+type cardReaderGateBoard struct {
+	*gateBoard
+	repo string
+}
+
+func (b *cardReaderGateBoard) ReadCard(context.Context, board.ItemRef) (board.Card, error) {
+	return board.Card{Repository: b.repo}, nil
+}
+
+type staticCodeowners struct{ text string }
+
+func (s staticCodeowners) ReadCodeowners(context.Context, string, string) (string, error) {
+	return s.text, nil
+}
+
+func TestResolveReviewerActivityResolvesCodeowners(t *testing.T) {
+	adapter := &cardReaderGateBoard{gateBoard: newGateBoard(), repo: "octo/repo"}
+	acts := &Activities{
+		Boards:     boardFor(adapter),
+		Codeowners: staticCodeowners{text: "*.go @alice\n/src/** @bob @ops\n"},
+	}
+	got, err := acts.ResolveReviewer(context.Background(), ReviewerRequest{
+		Card:   CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"},
+		Source: factory.ReviewerSourceCodeowners,
+		Paths:  []string{"src/main.go"},
+	})
+	if err != nil {
+		t.Fatalf("ResolveReviewer: %v", err)
+	}
+	if got.Login != "bob" || got.Source != factory.ReviewerSourceCodeowners || got.Reason != "" {
+		t.Fatalf("assignment = %+v, want deterministic bob", got)
+	}
+	missed, err := acts.ResolveReviewer(context.Background(), ReviewerRequest{
+		Card:   CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"},
+		Source: factory.ReviewerSourceCodeowners,
+		Paths:  []string{"README.md"},
+	})
+	if err != nil || missed.Login != "" || missed.Reason == "" {
+		t.Fatalf("missed assignment = %+v err=%v", missed, err)
+	}
+}

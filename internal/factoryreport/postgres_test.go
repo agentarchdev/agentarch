@@ -81,6 +81,10 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 		CardKey: "card-a", RunID: "run-1", Outcome: map[string]any{"column": "Review"}})
 	appendEntry(ledger.Entry{ID: "approval-1", Kind: "approval_recorded", OccurredAt: base.Add(11 * time.Minute),
 		CardKey: "card-a", Outcome: map[string]any{"column": "Review"}})
+	appendEntry(ledger.Entry{ID: "park-b", Kind: "gate_parked", OccurredAt: base.Add(30 * time.Second),
+		CardKey: "card-b", Outcome: map[string]any{"column": "Review", "attempt": 1, "assignee": "alice"}})
+	appendEntry(ledger.Entry{ID: "escalate-b", Kind: "gate_escalated", OccurredAt: base.Add(45 * time.Second),
+		CardKey: "card-b", Outcome: map[string]any{"column": "Review", "attempt": 1}})
 	appendEntry(ledger.Entry{ID: "handoff-pr", Kind: "handoff_recorded", OccurredAt: base.Add(20 * time.Second),
 		CardKey: "card-a", RunID: "run-1", PullRequestRepo: "owner/repo", PullRequestNumber: 7,
 		Outcome: map[string]any{"column": "Review"}})
@@ -125,6 +129,9 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 		t.Fatalf("human gates = %+v", report.HumanGates)
 	}
 	assertNear(t, "gate wait", *report.HumanGates.MedianWaitSeconds, 60)
+	if report.HumanGates.Pending != 1 || report.HumanGates.Escalations != 1 {
+		t.Fatalf("pending gates/escalations = %+v", report.HumanGates)
+	}
 	assertNear(t, "recorded spend", report.Cost.RecordedUSD, 0.75)
 	if len(report.Cost.ByCard) != 2 || report.Cost.ByCard[0].CardKey != "card-a" ||
 		report.Cost.ByCard[0].LeaderTurns != 1 || report.Cost.ByCard[0].Runs != 1 ||

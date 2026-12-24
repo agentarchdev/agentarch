@@ -169,7 +169,16 @@ card carries. A card that never moves again is not judged by anything.
 `limits.human_timeout_seconds` arms one reminder. The reminder is a status line
 in the card's comment thread: it never advances the card, never records an
 approval, and never starts anything. A squad that declares no timeout waits
-quietly.
+quietly. `limits.human_escalation_seconds` optionally arms a second bounded
+reminder (must be greater than `human_timeout_seconds` and at most 30 days)
+whose comment names the stage's `escalation` contacts (or approvers when none
+are listed); it also never advances the card or counts as an approval.
+
+A human stage may set `reviewers: members` or `reviewers: codeowners` (with
+optional `reviewer_paths`, default `*`) to choose and name an advisory reviewer
+in the park comment. Assignment is deterministic and never changes the gate:
+`approvers` still decides every move out, so an assigned reviewer or bot that
+the approvers do not allow is refused like any other sender.
 
 When the approval is accepted, the person who made it is recorded as
 `approved_by` on the run the approval starts, and the card's `card` query keeps

@@ -328,3 +328,33 @@ func TestComputeQueueReportsDepthDispatchedAndWait(t *testing.T) {
 	assertNear(t, "queue median metric", values["queue_median_wait_seconds"], 45)
 	assertNear(t, "queue oldest metric", values["queue_oldest_queued_age_seconds"], 3600)
 }
+
+func TestComputePendingGateWaitAndEscalations(t *testing.T) {
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	q := Query{Since: base, Until: base.Add(2 * time.Hour)}
+	snapshot := Snapshot{Decisions: []DecisionSample{
+		{ID: "park-a", Kind: "gate_parked", OccurredAt: base.Add(10 * time.Minute), CardKey: "card-a",
+			Outcome: map[string]any{"column": "Review", "attempt": float64(1), "assignee": "alice"}},
+		{ID: "approve-a", Kind: "approval_recorded", OccurredAt: base.Add(20 * time.Minute), CardKey: "card-a",
+			Outcome: map[string]any{"column": "Review", "attempt": float64(1)}},
+		{ID: "park-b", Kind: "gate_parked", OccurredAt: base.Add(30 * time.Minute), CardKey: "card-b",
+			Outcome: map[string]any{"column": "Review", "attempt": float64(1), "assignee": "bob"}},
+		{ID: "escalate-b", Kind: "gate_escalated", OccurredAt: base.Add(50 * time.Minute), CardKey: "card-b",
+			Outcome: map[string]any{"column": "Review", "attempt": float64(1), "assignee": "bob"}},
+		{ID: "park-old", Kind: "gate_parked", OccurredAt: base.Add(-5 * time.Minute), CardKey: "card-c",
+			Outcome: map[string]any{"column": "Review", "attempt": float64(1)}},
+	}}
+	report := Compute(q, snapshot)
+	if report.HumanGates.Approvals != 1 || report.HumanGates.Escalations != 1 || report.HumanGates.Pending != 2 {
+		t.Fatalf("human gates = %+v, want 1 approval, 1 escalation, 2 pending", report.HumanGates)
+	}
+	if report.HumanGates.MedianPendingWaitSeconds == nil {
+		t.Fatal("median pending wait is nil")
+	}
+	// card-b waited 90m and card-c 125m; median of two is 107.5m = 6450s.
+	assertNear(t, "median pending wait", *report.HumanGates.MedianPendingWaitSeconds, 6450)
+	values := report.MetricValues()
+	assertNear(t, "escalations metric", values["human_gate_escalations"], 1)
+	assertNear(t, "pending metric", values["human_gate_pending"], 2)
+	assertNear(t, "pending median metric", values["human_gate_pending_wait_median_seconds"], 6450)
+}

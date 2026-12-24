@@ -52,6 +52,9 @@ const (
 	// patchLeaderSpend gates recording each leader turn's priced spend in the
 	// decision ledger.
 	patchLeaderSpend = "leader-spend-accounting"
+	// patchGateRouting gates advisory reviewer assignment, the gate_parked
+	// decision, and the optional second escalation reminder.
+	patchGateRouting = "gate-reviewer-routing"
 )
 
 // The gate is gated like the others, and the reason is a recorded history: the
@@ -86,6 +89,7 @@ type cardPatches struct {
 	startComment    bool
 	gateEvidence    bool
 	leaderSpend     bool
+	gateRouting     bool
 }
 
 // askVersion takes one version answer and records it as a bit in the state.
@@ -108,6 +112,7 @@ func storedPatches(state *CardState) cardPatches {
 		startComment:    state.StartCommentPatch == 1,
 		gateEvidence:    state.GateEvidencePatch == 1,
 		leaderSpend:     state.LeaderSpendPatch == 1,
+		gateRouting:     state.GateRoutingPatch == 1,
 	}
 }
 
@@ -201,6 +206,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		state.StartCommentPatch = askVersion(ctx, patchStartComment)
 		state.GateEvidencePatch = askVersion(ctx, patchGateEvidence)
 		state.LeaderSpendPatch = askVersion(ctx, patchLeaderSpend)
+		state.GateRoutingPatch = askVersion(ctx, patchGateRouting)
 	}
 	patches := storedPatches(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {
@@ -214,9 +220,11 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 	// status timer and the retry timer in one: nothing else wakes a card whose
 	// children are still running.
 	var childrenTimer workflow.Future
-	// gateTimer is the one reminder a parked card arms. It never advances the
-	// card: a gate waits for a person, and a timeout is not one.
+	// gateTimer is the first reminder a parked card arms, and escalationTimer
+	// is the optional second. Neither advances the card: a gate waits for a
+	// person, and a timeout is not one.
 	var gateTimer workflow.Future
+	var escalationTimer workflow.Future
 	var claimTimer workflow.Future
 	for {
 		// Arm the poll from the state, not from the event that created it: a
@@ -231,6 +239,9 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		// new delivery both remind once and nothing else arms a timer.
 		if gateTimer == nil && reminderDue(state, in) {
 			gateTimer = workflow.NewTimer(ctx, reminderWait(ctx, state, in))
+		}
+		if escalationTimer == nil && patches.gateRouting && escalationDue(state, in) {
+			escalationTimer = workflow.NewTimer(ctx, escalationWait(ctx, state, in))
 		}
 		// The lease renews while this execution holds it. A card at rest
 		// releases it before arming another timer, so a parked card is not
@@ -257,6 +268,10 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		if gateTimer != nil {
 			selector.AddFuture(gateTimer, func(workflow.Future) { reminded = true })
 		}
+		escalated := false
+		if escalationTimer != nil {
+			selector.AddFuture(escalationTimer, func(workflow.Future) { escalated = true })
+		}
 		renewed := false
 		if claimTimer != nil {
 			selector.AddFuture(claimTimer, func(workflow.Future) { renewed = true })
@@ -270,6 +285,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		}
 		childrenTimer = nil
 		gateTimer = nil
+		escalationTimer = nil
 		claimTimer = nil
 		if renewed {
 			state.Events++
@@ -304,7 +320,17 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 			// The reminder is a history step like an event, so a card parked
 			// for a long time still hands off instead of growing forever.
 			state.Events++
-			if err := remindGate(ctx, &state, in); err != nil {
+			if err := remindGate(ctx, &state, in, patches.gateRouting); err != nil {
+				return err
+			}
+			if state.Events >= ContinueAsNewTrigger {
+				return continueAsNew(ctx, in, state)
+			}
+			continue
+		}
+		if escalated {
+			state.Events++
+			if err := escalateGate(ctx, &state, in); err != nil {
 				return err
 			}
 			if state.Events >= ContinueAsNewTrigger {
@@ -567,7 +593,7 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		// A gate parks the card and says who can let it through. It starts
 		// nothing itself: the person's move out is the approval, and the run
 		// the move starts records them.
-		return parkGate(ctx, state, in, column, event, patches.gateEvidence)
+		return parkGate(ctx, state, in, column, event, patches.gateEvidence, patches.gateRouting)
 	case factory.SquadActionLeader:
 		// The leader stage is its own decision: one turn, validated before any
 		// write. Human stages arrive in a later slice; none does nothing.

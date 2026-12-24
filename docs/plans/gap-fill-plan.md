@@ -39,7 +39,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] **P1** Reporting/operations gaps (F-01/F-03/F-04/F-06)
 - [x] **P2** Original F-11 cross-card priority puller (design first)
 - [x] **P3** F-07 issue and alert intake
-- [ ] **P4** F-08 reviewer assignment/escalation/wait visibility
+- [x] **P4** F-08 reviewer assignment/escalation/wait visibility
 - [ ] **P5** F-09 verification rubric/model separation/negative acceptance suite
 - [ ] **P6** F-10 configurable gate-fix loop default 0
 - [ ] **P7** F-06 lesson effectiveness and curation warnings
@@ -178,19 +178,36 @@ Done:
 
 Tests: full `go test ./...`, Postgres suite, and `make verify` passed.
 
-## P4 — F-08 reviewer assignment, escalation, wait visibility
+## P4 — F-08 reviewer assignment/escalation/wait visibility
 
-Scope:
-- Optional reviewer routing from `members.yaml` or CODEOWNERS with deterministic assignment and comment; preserve the gate rule that any approved mover is judged by approvers.
-- Configurable bounded reminder/escalation, defaulting to current single reminder.
-- Report/metric for pending gate wait, not only approved gates.
+Status: complete (2026-12-24).
 
-Tests:
-- Pure resolver tests for member lookup, CODEOWNERS parsing/ordering, missed/ambiguous reviewers.
-- Card workflow replay tests gated with a new patch: old histories get no new comment/reminder; new cards do.
-- Reminder/assignment idempotency tests across duplicate deliveries.
-- Report tests for pending wait and escalation counts.
-- Live: gate card assigned as expected, one reminder, escalation does not move the gate or count as approval.
+Done:
+- Added optional human-stage config `reviewers` (`members` or `codeowners`),
+  `reviewer_paths` (CODEOWNERS lookup paths, default `*`), `escalation`
+  contacts, and `limits.human_escalation_seconds` (bounded to 30 days, must
+  exceed `human_timeout_seconds`). Default remains the existing single reminder.
+- Added `internal/reviewer` deterministic resolver: member lookup prefers
+  sorted mapped approver logins (or all members), CODEOWNERS parses comments,
+  ordering, last-match rules, glob `**`/`*`/`?`, ignores team/email owners, and
+  picks the lexicographically first individual login; missed/ambiguous cases
+  return a bounded reason.
+- Added `ResolveReviewer` card activity and `Codeowners` reader interface; main
+  wires a GitHub contents reader for standard CODEOWNERS paths using the
+  workspace board App credential. Assignment is advisory only: `approvers`
+  still decides every gate move (tested).
+- New `patchGateRouting` gates park comments, assignment, `gate_parked`
+  decisions, and optional second escalation reminder; old histories keep the
+  old park comment and single reminder. Park comment names assigned reviewer
+  (or why none); reminder and escalation are status comments that never
+  advance/approve/start work. Escalation records `gate_escalated`.
+- Factory report/metrics gain pending gate count and median pending wait plus
+  escalation count (`gate_parked`/`gate_escalated` ledger entries), Postgres
+  source lookback, `factoryctl stats`, OpenAPI, docs, and Grafana pending/escalation
+  tiles. Resolver/activity, routing/approver preservation, escalation, old-patch
+  replay, config validation, report and Postgres tests added.
+
+Tests: full `go test ./...`, Postgres suite, and `make verify` passed.
 
 ## P5 — F-09 verification rubric, model separation, negative acceptance suite
 

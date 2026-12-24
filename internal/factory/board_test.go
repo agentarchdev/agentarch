@@ -366,3 +366,76 @@ intake:
 		t.Fatalf("missing labels error = %v, want labels finding", err)
 	}
 }
+
+func TestGateRoutingAndEscalationValidation(t *testing.T) {
+	prefix := `runtime: stub-shell
+model: deepseek-chat
+`
+	squad := func(extra string) string {
+		return `leader: coder
+members:
+  - role: writer
+    agent: coder
+stages:
+  - column: Todo
+    action: agent
+    role: writer
+  - column: Review
+    action: human
+    approvers: [alice]
+` + extra
+	}
+	valid := prefix + `board:
+  provider: github
+  project_number: "7"
+  success_column: Review
+  failure_column: Blocked
+`
+	root := writeTree(t, workspaceFiles(map[string]string{
+		"ws/factory.yaml": valid,
+		"ws/squad.yaml": squad(`    reviewers: codeowners
+    reviewer_paths: ["src/**"]
+    escalation: [ops]
+limits:
+  human_timeout_seconds: 60
+  human_escalation_seconds: 120
+`),
+	}))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	s := tree.Workspaces[0].Squad
+	var review SquadStage
+	for _, stage := range s.Stages {
+		if stage.Column == "Review" {
+			review = stage
+		}
+	}
+	if s.Limits.HumanEscalationSeconds != 120 || review.Reviewers != "codeowners" || len(review.Escalation) != 1 {
+		t.Fatalf("squad = %+v", s)
+	}
+
+	badEscalation := squad(`limits:
+  human_timeout_seconds: 120
+  human_escalation_seconds: 60
+`)
+	root = writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": valid, "ws/squad.yaml": badEscalation}))
+	if _, err := Load(root, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "human_escalation_seconds") {
+		t.Fatalf("bad escalation error = %v, want finding", err)
+	}
+
+	badReviewer := squad(`    reviewers: bots
+`)
+	root = writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": valid, "ws/squad.yaml": badReviewer}))
+	if _, err := Load(root, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "reviewers") {
+		t.Fatalf("bad reviewer source error = %v, want finding", err)
+	}
+
+	badPaths := squad(`    reviewer_paths: ["src/**"]
+`)
+	root = writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": valid, "ws/squad.yaml": badPaths}))
+	if _, err := Load(root, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "reviewer_paths") {
+		t.Fatalf("reviewer paths without codeowners error = %v, want finding", err)
+	}
+}

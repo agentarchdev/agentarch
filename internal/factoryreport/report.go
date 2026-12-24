@@ -192,13 +192,17 @@ type PullRequestSummary struct {
 	MedianOpenToMergeSeconds *float64 `json:"median_open_to_merge_seconds,omitempty"`
 }
 
-// HumanGateSummary reports human gate decisions and the median wait from the
-// platform handoff into the gate column to the recorded approval. A gate whose
-// preceding handoff is not in the source snapshot contributes no wait sample.
+// HumanGateSummary reports human gate decisions, escalations, and pending
+// waits. MedianWaitSeconds covers approved gates whose handoff is in the
+// snapshot; Pending and MedianPendingWaitSeconds cover cards still parked at
+// a human gate at the query's until time.
 type HumanGateSummary struct {
-	Approvals         int      `json:"approvals"`
-	Refusals          int      `json:"refusals"`
-	MedianWaitSeconds *float64 `json:"median_wait_seconds,omitempty"`
+	Approvals                int      `json:"approvals"`
+	Refusals                 int      `json:"refusals"`
+	Escalations              int      `json:"escalations"`
+	Pending                  int      `json:"pending"`
+	MedianWaitSeconds        *float64 `json:"median_wait_seconds,omitempty"`
+	MedianPendingWaitSeconds *float64 `json:"median_pending_wait_seconds,omitempty"`
 }
 
 // LessonSummary reports lesson citations carried by runs in the window,
@@ -296,6 +300,13 @@ func Compute(q Query, snapshot Snapshot) Report {
 	cardAttempts := map[string]int{}
 	handoffsByCardColumn := map[string][]time.Time{}
 	approvals := make([]DecisionSample, 0)
+	type parkedGate struct {
+		cardKey  string
+		column   string
+		attempt  int
+		parkedAt time.Time
+	}
+	parkedGates := map[string]parkedGate{}
 	for _, d := range snapshot.Decisions {
 		at := d.OccurredAt.UTC()
 		switch d.Kind {
@@ -333,6 +344,20 @@ func Compute(q Query, snapshot Snapshot) Report {
 			if inWindow(at) {
 				report.HumanGates.Refusals++
 			}
+		case "gate_escalated":
+			if inWindow(at) {
+				report.HumanGates.Escalations++
+			}
+		case "gate_parked":
+			column := stringOutcome(d.Outcome, "column")
+			if column == "" || d.CardKey == "" || !at.Before(q.Until) {
+				continue
+			}
+			attempt := intOutcome(d.Outcome, "attempt")
+			key := d.CardKey + "\x00" + column + "\x00" + strconv.Itoa(attempt)
+			if existing, ok := parkedGates[key]; !ok || at.After(existing.parkedAt) {
+				parkedGates[key] = parkedGate{cardKey: d.CardKey, column: column, attempt: attempt, parkedAt: at}
+			}
 		}
 	}
 	report.Cards.Started = len(cardAttempts)
@@ -366,6 +391,33 @@ func Compute(q Query, snapshot Snapshot) Report {
 		}
 	}
 	report.HumanGates.MedianWaitSeconds = medianPointer(waits)
+
+	var pendingWaits []float64
+	for _, parked := range parkedGates {
+		resolved := false
+		for _, approval := range snapshot.Decisions {
+			if approval.Kind != "approval_recorded" || approval.CardKey != parked.cardKey ||
+				stringOutcome(approval.Outcome, "column") != parked.column {
+				continue
+			}
+			if parked.attempt > 0 {
+				attempt := intOutcome(approval.Outcome, "attempt")
+				if attempt > 0 && attempt != parked.attempt {
+					continue
+				}
+			}
+			if !approval.OccurredAt.Before(parked.parkedAt) {
+				resolved = true
+				break
+			}
+		}
+		if resolved || !parked.parkedAt.Before(q.Until) {
+			continue
+		}
+		pendingWaits = append(pendingWaits, q.Until.Sub(parked.parkedAt).Seconds())
+	}
+	report.HumanGates.Pending = len(pendingWaits)
+	report.HumanGates.MedianPendingWaitSeconds = medianPointer(pendingWaits)
 
 	// Linked pull request open/merge pair. Earliest handoff with a pull
 	// request is its open observation; a card_failed entry with the exact
@@ -426,6 +478,10 @@ func (r Report) MetricValues() map[string]float64 {
 	if r.HumanGates.MedianWaitSeconds != nil {
 		gateWait = *r.HumanGates.MedianWaitSeconds
 	}
+	gatePendingMedian := 0.0
+	if r.HumanGates.MedianPendingWaitSeconds != nil {
+		gatePendingMedian = *r.HumanGates.MedianPendingWaitSeconds
+	}
 	costPerMergedPR := 0.0
 	if r.Cost.CostPerMergedPRUSD != nil {
 		costPerMergedPR = *r.Cost.CostPerMergedPRUSD
@@ -456,7 +512,10 @@ func (r Report) MetricValues() map[string]float64 {
 		"pull_requests_open_to_merge_median_seconds": openToMerge,
 		"human_gate_approvals":                       float64(r.HumanGates.Approvals),
 		"human_gate_refusals":                        float64(r.HumanGates.Refusals),
+		"human_gate_escalations":                     float64(r.HumanGates.Escalations),
+		"human_gate_pending":                         float64(r.HumanGates.Pending),
 		"human_gate_wait_median_seconds":             gateWait,
+		"human_gate_pending_wait_median_seconds":     gatePendingMedian,
 		"lessons_cited_runs":                         float64(r.Lessons.CitedRuns),
 		"lessons_citations":                          float64(r.Lessons.Citations),
 		"lessons_unique":                             float64(r.Lessons.Unique),

@@ -935,6 +935,12 @@ func run(logger *slog.Logger) error {
 		Credentials: gitcred.K8s{Client: factoryClient, Namespace: namespace},
 		Tokens:      githubapp.New(lessonAPIURL, nil),
 	}, nil)
+	codeownersReader := &githubCodeownersReader{
+		credentials: boardconfig.K8s{Client: factoryClient, Namespace: namespace},
+		tokens:      githubapp.New(lessonAPIURL, nil),
+		apiURL:      lessonAPIURL,
+	}
+	cardActivities.Codeowners = codeownersReader
 	cardActivities.PRReader = prFeedbackReader{client: lessonPRRead}
 	cardActivities.PRFeedback = prFeedbackReader{client: lessonPRRead}
 	cardActivities.PRHeads = prHeadLookup{client: lessonPRRead}

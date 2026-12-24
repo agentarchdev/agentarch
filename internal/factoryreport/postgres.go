@@ -111,10 +111,10 @@ func (s *PostgresSource) decisions(ctx context.Context, q Query) ([]DecisionSamp
 		FROM decisions d
 		WHERE d.occurred_at < $2
 		  AND (
-		    (d.kind IN ('stage_started', 'rework_recorded', 'approval_recorded', 'gate_refused', 'card_failed',
+		    (d.kind IN ('stage_started', 'rework_recorded', 'approval_recorded', 'gate_refused', 'gate_escalated', 'card_failed',
 		                'run_spend_recorded', 'leader_turn_recorded', 'queue_dispatched')
 		     AND d.occurred_at >= $1)
-		    OR (d.kind = 'handoff_recorded' AND d.occurred_at >= $3)
+		    OR (d.kind IN ('handoff_recorded', 'gate_parked') AND d.occurred_at >= $3)
 		  )
 		  AND ($4 = '' OR
 		       EXISTS (SELECT 1 FROM runs r

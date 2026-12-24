@@ -289,7 +289,7 @@ func gateMove(ctx workflow.Context, state *CardState, in Input, event CardEvent)
 // parkGate records a card waiting at a human stage and posts the one comment
 // that names who can let it through. It starts nothing. Evidence collection is
 // gated for older card histories so their recorded park comment stays matched.
-func parkGate(ctx workflow.Context, state *CardState, in Input, column string, event CardEvent, withEvidence bool) error {
+func parkGate(ctx workflow.Context, state *CardState, in Input, column string, event CardEvent, withEvidence, routing bool) error {
 	attempt := currentAttempt(*state)
 	if gate := state.Gate; gate != nil && gate.Column == column && gate.Attempt == attempt {
 		// Already parked at this gate on this attempt: a redelivery or a
@@ -304,6 +304,27 @@ func parkGate(ctx workflow.Context, state *CardState, in Input, column string, e
 	}
 	policy := in.Columns[column]
 	advance, rework := gateOptions(in, *state, column)
+	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: activityTimeout,
+		RetryPolicy:         cardRetryPolicy(),
+	})
+	if routing && strings.TrimSpace(policy.Stage.Reviewers) != "" {
+		var assigned ReviewerAssignment
+		if err := workflow.ExecuteActivity(actx, (*Activities).ResolveReviewer, ReviewerRequest{
+			Card:      in.Card,
+			Source:    policy.Stage.Reviewers,
+			Approvers: append([]string(nil), policy.Stage.Approvers...),
+			Members:   in.Members,
+			Paths:     append([]string(nil), policy.Stage.ReviewerPaths...),
+		}).Get(actx, &assigned); err != nil {
+			return err
+		}
+		state.Gate.Assignee = assigned.Login
+		state.Gate.AssigneeSource = assigned.Source
+		state.Gate.AssigneeReason = assigned.Reason
+	} else if routing {
+		state.Gate.AssigneeReason = "reviewer routing is not configured"
+	}
 	var evidence *GateEvidence
 	if withEvidence {
 		claimID, token := claimFence(state)
@@ -313,10 +334,6 @@ func parkGate(ctx workflow.Context, state *CardState, in Input, column string, e
 				runIDs = append(runIDs, runID)
 			}
 		}
-		actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-			StartToCloseTimeout: activityTimeout,
-			RetryPolicy:         cardRetryPolicy(),
-		})
 		var collected GateEvidence
 		if err := workflow.ExecuteActivity(actx, (*Activities).CollectGateEvidence, GateEvidenceRequest{
 			Card:           in.Card,
@@ -338,10 +355,47 @@ func parkGate(ctx workflow.Context, state *CardState, in Input, column string, e
 		column, approverNames(policy.Stage.Approvers), column,
 		gateOptionNames(advance), gateReworkNames(rework, attemptCap(in)),
 	)
+	if routing {
+		body += "\n\n" + reviewerLine(state.Gate) + " The approver list above still decides every move out."
+	}
 	if evidence != nil {
 		body += "\n\n" + gateEvidenceText(evidence, advance, rework, attemptCap(in))
 	}
+	if routing {
+		parked := RecordDecisionRequest{
+			ID: "gate_parked:" + event.DeliveryID, Kind: "gate_parked",
+			OccurredAt: workflow.Now(ctx),
+			Outcome: map[string]any{
+				"column": state.Gate.Column, "attempt": state.Gate.Attempt,
+				"assignee": state.Gate.Assignee, "assignee_source": state.Gate.AssigneeSource,
+			},
+			Why:              "card parked at human gate",
+			SourceDeliveryID: event.DeliveryID,
+		}
+		applyPrincipal(&parked, eventPrincipal(state, in, event))
+		if err := recordCardDecision(ctx, state, in, parked); err != nil {
+			return err
+		}
+	}
 	return commentCard(ctx, state, in.Card, "gate-park:"+AttemptKey(column, attempt), body)
+}
+
+func reviewerLine(gate *GateState) string {
+	if gate == nil {
+		return "Reviewer: not assigned."
+	}
+	if strings.TrimSpace(gate.Assignee) != "" {
+		source := strings.TrimSpace(gate.AssigneeSource)
+		if source == "" {
+			source = "configured source"
+		}
+		return fmt.Sprintf("Assigned reviewer: @%s (%s).", gate.Assignee, source)
+	}
+	reason := strings.TrimSpace(gate.AssigneeReason)
+	if reason == "" {
+		reason = "no reviewer was resolved"
+	}
+	return "Reviewer: not assigned (" + reason + ")."
 }
 
 // gateOptions splits the configured columns a person can move the card to out
@@ -420,7 +474,7 @@ func reminderWait(ctx workflow.Context, state CardState, in Input) time.Duration
 // not a decision: the card stays parked, nothing starts, and no approval is
 // recorded, because a timeout says the card is still waiting rather than that
 // someone said yes.
-func remindGate(ctx workflow.Context, state *CardState, in Input) error {
+func remindGate(ctx workflow.Context, state *CardState, in Input, routing bool) error {
 	gate := state.Gate
 	if gate == nil || gate.Reminded {
 		return nil
@@ -434,7 +488,82 @@ func remindGate(ctx workflow.Context, state *CardState, in Input) error {
 		gate.Column, gate.Since.UTC().Format(time.RFC3339),
 		approverNames(policy.Stage.Approvers), gate.Column,
 	)
+	if routing {
+		body = fmt.Sprintf(
+			"This card has been waiting at the %q gate since %s.\n\nApprovers: %s.\n%s\n\n"+
+				"Nothing has started and nothing will until one of them moves the card out of %q. "+
+				"This reminder does not approve anything; the card stays parked after it.",
+			gate.Column, gate.Since.UTC().Format(time.RFC3339),
+			approverNames(policy.Stage.Approvers), reviewerLine(gate), gate.Column,
+		)
+		if escalationDelay(in) > 0 {
+			body += " An escalation reminder follows if the card is still parked."
+		} else {
+			body += " This is the only reminder for this park."
+		}
+	}
 	return commentCard(ctx, state, in.Card, "gate-remind:"+AttemptKey(gate.Column, gate.Attempt), body)
+}
+
+// escalationDelay is the optional second reminder delay from park time. Zero
+// means the squad asked for the single reminder only.
+func escalationDelay(in Input) time.Duration {
+	seconds := in.Squad.Limits.HumanEscalationSeconds
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func escalationDue(state CardState, in Input) bool {
+	return state.Gate != nil && !state.Gate.Escalated && escalationDelay(in) > 0
+}
+
+func escalationWait(ctx workflow.Context, state CardState, in Input) time.Duration {
+	if state.Gate == nil {
+		return 0
+	}
+	wait := state.Gate.Since.Add(escalationDelay(in)).Sub(workflow.Now(ctx))
+	if wait < 0 {
+		return 0
+	}
+	return wait
+}
+
+// escalateGate posts the bounded second reminder. It never moves the card,
+// records an approval, or starts work.
+func escalateGate(ctx workflow.Context, state *CardState, in Input) error {
+	gate := state.Gate
+	if gate == nil || gate.Escalated {
+		return nil
+	}
+	gate.Escalated = true
+	policy := in.Columns[gate.Column]
+	contacts := policy.Stage.Escalation
+	if len(contacts) == 0 {
+		contacts = policy.Stage.Approvers
+	}
+	body := fmt.Sprintf(
+		"Escalation: this card has been waiting at the %q gate since %s.\n\nApprovers: %s.\n%s\n"+
+			"Escalation contacts: %s.\n\nNothing has started and nothing will until an approver moves the card out of %q. "+
+			"This escalation is a status line, not an approval; the card stays parked after it.",
+		gate.Column, gate.Since.UTC().Format(time.RFC3339),
+		approverNames(policy.Stage.Approvers), reviewerLine(gate),
+		approverNames(contacts), gate.Column,
+	)
+	if err := commentCard(ctx, state, in.Card, "gate-escalate:"+AttemptKey(gate.Column, gate.Attempt), body); err != nil {
+		return err
+	}
+	escalated := RecordDecisionRequest{
+		ID:         "gate_escalated:" + AttemptKey(gate.Column, gate.Attempt),
+		Kind:       "gate_escalated",
+		OccurredAt: workflow.Now(ctx),
+		Outcome: map[string]any{
+			"column": gate.Column, "attempt": gate.Attempt, "assignee": gate.Assignee,
+		},
+		Why: "second gate reminder sent",
+	}
+	return recordCardDecision(ctx, state, in, escalated)
 }
 
 // commentGate posts the refusal for one delivery. The marker carries the

@@ -266,6 +266,10 @@ type CardState struct {
 	// LeaderSpendPatch gates recording each leader turn's spend in the
 	// decision ledger. Zero is a card recorded before cost accounting existed.
 	LeaderSpendPatch int `json:"leader_spend_patch,omitempty"`
+	// GateRoutingPatch gates reviewer routing, gate_parked decisions, and the
+	// second escalation reminder. Zero keeps the old park comment and one
+	// reminder for pre-routing card histories.
+	GateRoutingPatch int `json:"gate_routing_patch,omitempty"`
 	// Attempt is how many times the card has entered its current round of
 	// work: 1 for the first, one more for every accepted rework. An old record
 	// carries zero and reads as one. Runs, leader turns and child markers are
@@ -365,9 +369,17 @@ type GateState struct {
 	// DeliveryID is the delivery that parked the card, so a redelivery of it
 	// posts no second park comment.
 	DeliveryID string `json:"delivery_id,omitempty"`
-	// Reminded records that the one reminder went out. A gate reminder never
-	// advances the card, so the flag only stops a second reminder.
+	// Reminded records that the first reminder went out. A gate reminder never
+	// advances the card, so the flag only stops a second first reminder.
 	Reminded bool `json:"reminded,omitempty"`
+	// Escalated records that the optional second reminder went out.
+	Escalated bool `json:"escalated,omitempty"`
+	// Assignee, AssigneeSource and AssigneeReason are the advisory reviewer
+	// chosen at park time. Empty on a pre-routing card or an unassigned gate;
+	// Approvers alone still decides who may approve.
+	Assignee       string `json:"assignee,omitempty"`
+	AssigneeSource string `json:"assignee_source,omitempty"`
+	AssigneeReason string `json:"assignee_reason,omitempty"`
 	// Evidence is the bounded evidence summary shown at park time. Nil on a
 	// pre-evidence card or one parked without a collection.
 	Evidence *GateEvidence `json:"evidence,omitempty"`

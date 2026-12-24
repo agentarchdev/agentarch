@@ -83,7 +83,7 @@ func TestStatsCommandRequestsReportAndPrintsSummary(t *testing.T) {
 		"cards: started=2 with_rework=1 rework_rate=50.0% mean_attempts=1.50 rework_events=1 rework_stops=1",
 		"verify: passed=1 failed=1 pending=0 pass_rate=50.0% first_try=1/1 (100.0%)",
 		"pull_requests: opened=2 merged=1 median_open_to_merge=1m30s",
-		"human_gates: approvals=1 refusals=1 median_wait=1m0s",
+		"human_gates: approvals=1 refusals=1 escalations=0 pending=0 median_wait=1m0s median_pending_wait=-",
 		"lessons: cited_runs=1 citations=2 unique=1",
 		"lessons_by_id: L-1=1 L-2=2",
 		"queue: queued=1 dispatched=2 median_wait=1m0s oldest_queued=1m30s",

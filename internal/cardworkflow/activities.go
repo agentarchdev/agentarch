@@ -73,6 +73,9 @@ type Activities struct {
 	// PRFeedback reads the latest human review/comment text for a board
 	// rework. Optional; without it the previous failure reason still travels.
 	PRFeedback PRFeedbackSource
+	// Codeowners reads a repository's CODEOWNERS text for advisory reviewer
+	// routing. Optional; nil leaves codeowners routing unassigned.
+	Codeowners CodeownerReader
 	// BoardLogins are platform-owned board logins excluded from human review
 	// text so platform comments are never treated as reviewer feedback.
 	BoardLogins []string

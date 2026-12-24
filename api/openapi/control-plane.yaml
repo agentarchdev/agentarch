@@ -1933,15 +1933,27 @@ components:
     FactoryHumanGateSummary:
       type: object
       additionalProperties: false
+      description: |
+        Human gate decisions and waits. median_wait_seconds covers approved
+        gates; pending and median_pending_wait_seconds cover cards still parked
+        at a human gate at the query until time.
       required:
         - approvals
         - refusals
+        - escalations
+        - pending
       properties:
         approvals:
           type: integer
         refusals:
           type: integer
+        escalations:
+          type: integer
+        pending:
+          type: integer
         median_wait_seconds:
+          type: number
+        median_pending_wait_seconds:
           type: number
     FactoryLessonSummary:
       type: object
