@@ -230,9 +230,10 @@ func inputForEntry(entry boardroute.Entry, card cardworkflow.CardRef) cardworkfl
 			Model:        entry.Leader.Model,
 			Instructions: entry.Leader.Instructions,
 		},
-		Lessons: entry.Lessons,
-		Members: entry.Members,
-		Policy:  entry.Policy,
+		Lessons:        entry.Lessons,
+		Members:        entry.Members,
+		Policy:         entry.Policy,
+		RequiredChecks: append([]string(nil), entry.RequiredChecks...),
 	}
 }
 

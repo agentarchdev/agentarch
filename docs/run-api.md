@@ -895,8 +895,11 @@ comment reports `Required checks: **ready**` only when every required name has
 a completed `success` or `neutral` observation for the pull request head; a
 missing, pending, skipped, or failed name renders `Required checks: **not
 ready**` with the names grouped by state. A missing status store or lookup
-failure also fails closed as not ready. The readiness line is informational in
-this slice; it does not by itself block the handoff move.
+failure also fails closed as not ready. A succeeded verify run whose
+verification result is not `pass` or whose required checks are not ready is
+routed to the verify stage's failure/rework column instead of the success
+column, and the handoff comment records the evidence-routing reason. For other
+runs the readiness line stays informational and does not change the move.
 
 On `pull_request_review`, a human `CHANGES_REQUESTED` review still records its
 rejection signal and drives the lesson workflow on both routes. Only the

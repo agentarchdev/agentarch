@@ -929,6 +929,8 @@ func run(logger *slog.Logger) error {
 	cardActivities.PRFeedback = prFeedbackReader{client: lessonPRRead}
 	cardActivities.PRHeads = prHeadLookup{client: lessonPRRead}
 	cardActivities.PRComments = prFeedbackComments{client: prCommentClient}
+	cardActivities.PRDiff = lessonPRRead
+	cardActivities.Checks = checkStatuses
 	var lessonCards lessonturn.CardFor
 	if cardBoards != nil {
 		lessonCards = func(ctx context.Context, workspace string) (board.CardReader, error) {

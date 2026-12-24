@@ -46,6 +46,9 @@ const (
 	// patchStartComment gates the card notice posted when a stage starts a
 	// run, so older card histories replay without that extra activity.
 	patchStartComment = "slice-start-comment"
+	// patchGateEvidence gates review-gate evidence collection and its park
+	// comment block, so older histories keep their recorded comment body.
+	patchGateEvidence = "review-gate-evidence"
 )
 
 // The gate is gated like the others, and the reason is a recorded history: the
@@ -78,6 +81,7 @@ type cardPatches struct {
 	claim           bool
 	prFeedback      bool
 	startComment    bool
+	gateEvidence    bool
 }
 
 // askVersion takes one version answer and records it as a bit in the state.
@@ -98,6 +102,7 @@ func storedPatches(state *CardState) cardPatches {
 		claim:           state.ClaimPatch == 1,
 		prFeedback:      state.PRFeedbackPatch == 1,
 		startComment:    state.StartCommentPatch == 1,
+		gateEvidence:    state.GateEvidencePatch == 1,
 	}
 }
 
@@ -189,6 +194,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		state.ClaimPatch = askVersion(ctx, patchClaim)
 		state.PRFeedbackPatch = askVersion(ctx, patchPRFeedback)
 		state.StartCommentPatch = askVersion(ctx, patchStartComment)
+		state.GateEvidencePatch = askVersion(ctx, patchGateEvidence)
 	}
 	patches := storedPatches(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {
@@ -555,7 +561,7 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		// A gate parks the card and says who can let it through. It starts
 		// nothing itself: the person's move out is the approval, and the run
 		// the move starts records them.
-		return parkGate(ctx, state, in, column, event)
+		return parkGate(ctx, state, in, column, event, patches.gateEvidence)
 	case factory.SquadActionLeader:
 		// The leader stage is its own decision: one turn, validated before any
 		// write. Human stages arrive in a later slice; none does nothing.

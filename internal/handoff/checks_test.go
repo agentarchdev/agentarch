@@ -92,6 +92,53 @@ func TestHandoffEvaluatesRequiredChecksAgainstTargetPullRequest(t *testing.T) {
 	}
 }
 
+func TestHandoffRoutesVerifyByEvidenceToFailureColumn(t *testing.T) {
+	t.Run("required checks not ready", func(t *testing.T) {
+		b := &fakeBoard{item: board.Item{Column: "In Progress"}}
+		svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+		svc.Checks = &fakeCheckReader{checks: []checkstatus.Check{
+			{Name: "unit", Status: "completed", Conclusion: "failure"},
+		}}
+		req := request()
+		req.Verification = &Verification{Result: "pass"}
+		req.TargetRunID = "target-run"
+		req.TargetCommit = "abcdef"
+		req.TargetPullRequest = &PullRequest{
+			URL: "https://github.com/owner/repo/pull/7", Number: 7, HeadCommit: "abcdef",
+		}
+		req.RequiredChecks = []string{"unit"}
+		outcome, err := svc.Handoff(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Handoff: %v", err)
+		}
+		if outcome.Column != "Blocked" || len(b.moves) != 1 || b.moves[0] != "Blocked" {
+			t.Fatalf("outcome = %+v moves = %v, want routed to Blocked", outcome, b.moves)
+		}
+		if len(b.comments) != 1 ||
+			!strings.Contains(b.comments[0], `Evidence routing: routed to "Blocked" because required checks are not ready`) ||
+			!strings.Contains(b.comments[0], "Required checks: **not ready**") {
+			t.Fatalf("comments = %v, want evidence routing and readiness", b.comments)
+		}
+	})
+	t.Run("verification failed", func(t *testing.T) {
+		b := &fakeBoard{item: board.Item{Column: "In Progress"}}
+		svc := service(&fakeProvider{ws: workspace()}, &fakeTokens{token: "tok"}, b)
+		req := request()
+		req.Verification = &Verification{Result: "fail"}
+		req.TargetRunID = "target-run"
+		outcome, err := svc.Handoff(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Handoff: %v", err)
+		}
+		if outcome.Column != "Blocked" || len(b.moves) != 1 || b.moves[0] != "Blocked" {
+			t.Fatalf("outcome = %+v moves = %v, want routed to Blocked", outcome, b.moves)
+		}
+		if len(b.comments) != 1 || !strings.Contains(b.comments[0], `verification result is "fail"`) {
+			t.Fatalf("comments = %v, want verification failure routing", b.comments)
+		}
+	})
+}
+
 func TestHandoffCommentIncludesRequiredCheckLine(t *testing.T) {
 	provider := &fakeProvider{ws: workspace()}
 	b := &fakeBoard{item: board.Item{Column: "Todo"}}

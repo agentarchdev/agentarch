@@ -101,6 +101,9 @@ type Input struct {
 	// keeps it so an event that arrives without a resolved principal can still
 	// be attributed to the same snapshot.
 	Members factory.MemberDirectory `json:"members,omitempty"`
+	// RequiredChecks are the workspace's declared required GitHub check names
+	// pinned with the squad for review-gate evidence.
+	RequiredChecks []string `json:"required_checks,omitempty"`
 	// State carries the bounded ledger across a ContinueAsNew handoff. The
 	// starter leaves it nil; only the workflow fills it in.
 	State *CardState `json:"state,omitempty"`
@@ -250,6 +253,9 @@ type CardState struct {
 	// carryInput), and from that execution on the answer is the bit.
 	GatePatch   int `json:"gate_patch,omitempty"`
 	ReworkPatch int `json:"rework_patch,omitempty"`
+	// GateEvidencePatch is the version answer for review-gate evidence on the
+	// park comment. Zero is a card recorded before that activity existed.
+	GateEvidencePatch int `json:"gate_evidence_patch,omitempty"`
 	// Attempt is how many times the card has entered its current round of
 	// work: 1 for the first, one more for every accepted rework. An old record
 	// carries zero and reads as one. Runs, leader turns and child markers are
@@ -352,6 +358,9 @@ type GateState struct {
 	// Reminded records that the one reminder went out. A gate reminder never
 	// advances the card, so the flag only stops a second reminder.
 	Reminded bool `json:"reminded,omitempty"`
+	// Evidence is the bounded evidence summary shown at park time. Nil on a
+	// pre-evidence card or one parked without a collection.
+	Evidence *GateEvidence `json:"evidence,omitempty"`
 }
 
 // Approval is one person letting a card through a gate.

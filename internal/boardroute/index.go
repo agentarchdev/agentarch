@@ -53,6 +53,9 @@ type Entry struct {
 	// Policy is the workspace's run policy from the same snapshot, used to
 	// check lesson text for contradictions with the current bounds.
 	Policy *factory.Policy
+	// RequiredChecks are the workspace's declared required check names from
+	// the same snapshot, used for review-gate evidence.
+	RequiredChecks []string
 }
 
 // Index is a read model from a board to its workspace. It is safe for
@@ -128,15 +131,16 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 			members = *snapshot.Members
 		}
 		index.entries[key] = Entry{
-			Workspace:     snapshot.Workspace,
-			PolicyVersion: snapshot.Version,
-			Squad:         &squad,
-			Leader:        leader,
-			FailureColumn: board.FailureColumn,
-			SuccessColumn: board.SuccessColumn,
-			Lessons:       lessons,
-			Members:       members,
-			Policy:        snapshot.Settings.Policy,
+			Workspace:      snapshot.Workspace,
+			PolicyVersion:  snapshot.Version,
+			Squad:          &squad,
+			Leader:         leader,
+			FailureColumn:  board.FailureColumn,
+			SuccessColumn:  board.SuccessColumn,
+			Lessons:        lessons,
+			Members:        members,
+			Policy:         snapshot.Settings.Policy,
+			RequiredChecks: snapshot.Settings.RequiredChecks(),
 		}
 	}
 	return index, nil

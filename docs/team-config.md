@@ -496,7 +496,11 @@ checks:
   a check is never silently treated as skipped-passed. The list accepts at most
   32 names of at most 200 characters each, has no leading/trailing whitespace
   or control characters, and is case-insensitively unique. Omitting it keeps
-  the old behavior: no readiness line in the card comment.
+  the old behavior: no readiness line in the card comment. For a succeeded
+  verify run, not-ready required checks route the card to the verify stage's
+  failure/rework column (falling back to the workspace `failure_column`) with an
+  evidence-routing line in the handoff comment; coding runs still report the
+  readiness line without being routed by it.
 - `checks.coding.gate` is the coding agent's gate. When omitted, a coding
   bundle's optional catalogue `gate_commands`, or a config runtime recipe's
   `defaults.gate_commands`, supplies the default. The shipped Go bundle

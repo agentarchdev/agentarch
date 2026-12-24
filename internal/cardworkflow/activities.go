@@ -66,6 +66,10 @@ type Activities struct {
 	PRReader   PRReader
 	PRHeads    PRHeadResolver
 	PRComments PRCommenter
+	// PRDiff reads a redacted bounded diff summary for review-gate evidence.
+	PRDiff PRDiffReader
+	// Checks reads observed required-check statuses for review-gate evidence.
+	Checks CheckStatusReader
 	// PRFeedback reads the latest human review/comment text for a board
 	// rework. Optional; without it the previous failure reason still travels.
 	PRFeedback PRFeedbackSource

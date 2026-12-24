@@ -97,6 +97,19 @@ A stage with `action: human` parks the card. Moving a card into that column
 starts nothing: the card records the park and posts one comment naming who can
 let it through. The move *out* is the approval.
 
+The park comment also carries a bounded review-evidence block assembled from
+the card's latest linked pull request, verify run and pinned required checks:
+the verification result and bounded findings, required-check readiness, a
+redacted bounded diff summary (at most 2,000 characters, with a details block),
+and an evidence verdict (`pass`, `fail` or `unknown`). The evidence route is
+advisory: `pass` names the advance option(s), `fail` names the rework option(s),
+and `unknown` asks for manual review; the person's move out of the gate remains
+the only approval. The approval decision records the evidence verdict and the
+route it took. A succeed verify handoff routes to its failure/rework column
+rather than the review gate when its verification result is not `pass` or a
+required check is not ready. Cards recorded before this evidence block existed
+replay their old park comment unchanged.
+
 | Sender | Accepted when |
 |---|---|
 | a person on `approvers` | always |
@@ -248,7 +261,9 @@ written before attempts reads as attempt 1; nothing is rewritten.
 
 A run's failure lands the card on its stage's effective failure column: the
 stage's `on_failure` when it names one, and the workspace's `failure_column`
-otherwise. The card passes the column it will classify the run's outcome against
+otherwise. A verify run that succeeded but reports a non-`pass` result or
+not-ready required checks uses that same failure/rework route, with an
+evidence-routing line on the card comment. The card passes the column it will classify the run's outcome against
 in the request that starts the run, and the run pins that value instead of
 resolving it from the snapshot it is created with. So a squad published between
 the card's first delivery and the run's create cannot make the card and the run

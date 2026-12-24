@@ -107,6 +107,9 @@ type Request struct {
 	// RequiredChecksReadiness is filled by Handoff for the comment. Callers do
 	// not set it; Body reads it when rendering the readiness line.
 	RequiredChecksReadiness *checkstatus.Readiness
+	// EvidenceRouting is filled by Handoff when verification or required-check
+	// evidence routes a succeeded verify run to the failure/rework column.
+	EvidenceRouting string
 	// StartedColumn is the column the card was in when the run started, which
 	// is the stage the run served. Empty for a run that does not serve a card
 	// stage, such as a public create or a child run.
@@ -313,6 +316,28 @@ func (s *Service) Handoff(ctx context.Context, req Request) (Outcome, error) {
 	}
 	if strings.EqualFold(strings.TrimSpace(req.Status), "succeeded") && len(req.RequiredChecks) > 0 {
 		req.RequiredChecksReadiness = s.evaluateRequiredChecks(ctx, req)
+	}
+	// A succeeded verify run reaches the review gate only with passing
+	// evidence. A failed verification or not-ready required checks routes to
+	// the stage's failure/rework column instead, while the comment keeps both
+	// the run's status and the reason it was routed.
+	if column == mapping.SuccessColumn &&
+		(req.Verification != nil || strings.TrimSpace(req.TargetRunID) != "" || req.TargetPullRequest != nil) {
+		reason := ""
+		if req.Verification == nil {
+			reason = "verification evidence is missing"
+		} else if result := strings.TrimSpace(req.Verification.Result); !strings.EqualFold(result, "pass") {
+			reason = fmt.Sprintf("verification result is %q", result)
+		}
+		if reason == "" && req.RequiredChecksReadiness != nil && !req.RequiredChecksReadiness.Ready {
+			reason = "required checks are not ready"
+		}
+		if reason != "" {
+			if failure := strings.TrimSpace(mapping.FailureColumn); failure != "" && failure != column {
+				column = failure
+				req.EvidenceRouting = fmt.Sprintf("routed to %q because %s", failure, reason)
+			}
+		}
 	}
 
 	// Credential minting stays retryable: GitHub answers 5xx for a busy
@@ -673,6 +698,9 @@ func Body(req Request) string {
 	}
 	if readiness := req.RequiredChecksReadiness; readiness != nil {
 		fmt.Fprintf(&b, "- Required checks: %s\n", readinessLine(*readiness))
+	}
+	if routing := strings.TrimSpace(req.EvidenceRouting); routing != "" {
+		fmt.Fprintf(&b, "- Evidence routing: %s\n", routing)
 	}
 	if line := lessonsLine(req); line != "" {
 		fmt.Fprintf(&b, "- Lessons: %s\n", line)

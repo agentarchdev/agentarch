@@ -256,10 +256,26 @@ func gateMove(ctx workflow.Context, state *CardState, in Input, event CardEvent)
 	}
 	state.Approvals = appendBounded(state.Approvals, *approval, MaxApprovals)
 	state.Gate = nil
+	approvalOutcome := map[string]any{
+		"column": column, "attempt": attempt, "approver": approval.By,
+		"decision": gateAdvance, "target": event.To,
+	}
+	if gate.Evidence != nil {
+		approvalOutcome["evidence_verdict"] = gate.Evidence.Verdict
+	}
+	route := "advance"
+	if event.To == column {
+		route = "stay"
+	} else if ranThisAttempt(*state, event.To) {
+		route = "rework"
+	} else if failure, ok := failureColumn(in, event.From); ok && failure == event.To {
+		route = "rework"
+	}
+	approvalOutcome["route"] = route
 	approved := RecordDecisionRequest{
 		ID: "approval_recorded:" + event.DeliveryID, Kind: "approval_recorded",
 		OccurredAt:       workflow.Now(ctx),
-		Outcome:          map[string]any{"column": column, "attempt": attempt, "approver": approval.By, "decision": gateAdvance},
+		Outcome:          approvalOutcome,
 		Why:              "gate approved by " + approval.By,
 		SourceDeliveryID: event.DeliveryID,
 	}
@@ -271,8 +287,9 @@ func gateMove(ctx workflow.Context, state *CardState, in Input, event CardEvent)
 }
 
 // parkGate records a card waiting at a human stage and posts the one comment
-// that names who can let it through. It starts nothing.
-func parkGate(ctx workflow.Context, state *CardState, in Input, column string, event CardEvent) error {
+// that names who can let it through. It starts nothing. Evidence collection is
+// gated for older card histories so their recorded park comment stays matched.
+func parkGate(ctx workflow.Context, state *CardState, in Input, column string, event CardEvent, withEvidence bool) error {
 	attempt := currentAttempt(*state)
 	if gate := state.Gate; gate != nil && gate.Column == column && gate.Attempt == attempt {
 		// Already parked at this gate on this attempt: a redelivery or a
@@ -287,6 +304,33 @@ func parkGate(ctx workflow.Context, state *CardState, in Input, column string, e
 	}
 	policy := in.Columns[column]
 	advance, rework := gateOptions(in, *state, column)
+	var evidence *GateEvidence
+	if withEvidence {
+		claimID, token := claimFence(state)
+		runIDs := make([]string, 0, len(state.Runs))
+		for _, runID := range state.Runs {
+			if strings.TrimSpace(runID) != "" {
+				runIDs = append(runIDs, runID)
+			}
+		}
+		actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			StartToCloseTimeout: activityTimeout,
+			RetryPolicy:         cardRetryPolicy(),
+		})
+		var collected GateEvidence
+		if err := workflow.ExecuteActivity(actx, (*Activities).CollectGateEvidence, GateEvidenceRequest{
+			Card:           in.Card,
+			ClaimID:        claimID,
+			FencingToken:   token,
+			Workspace:      in.Card.Workspace,
+			RunIDs:         runIDs,
+			RequiredChecks: append([]string(nil), in.RequiredChecks...),
+		}).Get(actx, &collected); err != nil {
+			return err
+		}
+		evidence = &collected
+		state.Gate.Evidence = evidence
+	}
 	body := fmt.Sprintf(
 		"This card is waiting at the %q stage for an approval.\n\nApprovers: %s.\n\n"+
 			"Move the card out of %q to let it through. The move is recorded against the account that made it, "+
@@ -294,6 +338,9 @@ func parkGate(ctx workflow.Context, state *CardState, in Input, column string, e
 		column, approverNames(policy.Stage.Approvers), column,
 		gateOptionNames(advance), gateReworkNames(rework, attemptCap(in)),
 	)
+	if evidence != nil {
+		body += "\n\n" + gateEvidenceText(evidence, advance, rework, attemptCap(in))
+	}
 	return commentCard(ctx, state, in.Card, "gate-park:"+AttemptKey(column, attempt), body)
 }
 
