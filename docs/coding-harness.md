@@ -64,13 +64,14 @@ gate list is missing rather than guessing. Gate commands run without
 `AGENTARCH_CLAIMS_JWT` in their environment.
 
 If the gate fails after the harness exits, the wrapper runs a bounded in-pod
-fix loop of at most two more harness invocations within the same pod and the
-same overall timeout. Each retry rewrites `task.md` with the gate failure and
-a bounded tail (at most 1,600 characters) of the gate command output under the
-untrusted feedback section, then reruns the gate. A gate that recovers
-continues to staging, commit, push, and pull request; a gate still failing
-after the two fix attempts ends the run with stage `gate` and names the
-attempt count and failing command.
+fix loop only when `checks.coding.gate_fix_attempts` is greater than zero
+(default `0` runs the gate once). Configured retries rerun the harness within
+the same pod and overall timeout. Each retry rewrites `task.md` with the gate
+failure and a bounded tail (at most 1,600 characters) of the gate command
+output under the untrusted feedback section, then reruns the gate. A gate that
+recovers continues to staging, commit, push, and pull request; a gate still
+failing after the configured fix attempts ends the run with stage `gate` and
+names the attempt count and failing command.
 
 The shipped Go catalogue represents AgentArch's gate as configuration: its
 `gate_commands` run `go build ./...` and `make verify`, with an inline shell

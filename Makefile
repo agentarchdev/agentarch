@@ -307,6 +307,11 @@ prebuilt-runtime-harness:
 negative-acceptance:
 	bash scripts/acceptance/negative.sh
 
+# Live k3s transport probe for the F-13 mid-run steering design spike. Needs
+# the cluster and node ssh; not part of `make verify`.
+steering-probe:
+	bash scripts/acceptance/steering-probe.sh
+
 verify: lint test openapi runtime-builder-test factory-validate recipe-validate helm-deps-test install-helper-test release-manifest-check release-manifest-test helm-lint helm-template chart-render-matrix negative-acceptance egress-policy
 
 # ==============================================================================

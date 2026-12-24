@@ -43,7 +43,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] **P5** F-09 verification rubric/model separation/negative acceptance suite
 - [x] **P6** F-10 configurable gate-fix loop default 0
 - [x] **P7** F-06 lesson effectiveness and curation warnings
-- [ ] **P8** F-13 multiplayer steering design spike
+- [x] **P8** F-13 multiplayer steering design spike
 
 ## P0 — Verification environment ready
 
@@ -282,12 +282,26 @@ Done:
 
 ## P8 — F-13 multiplayer steering design spike
 
-Scope:
-- Design spike/ADR only until approved: bounded mid-run steering path (Temporal signal → input channel/control file → wrapper/sandbox turn or controlled follow-up), authorization/audit, cancellation/timeout, optional chat/Slack intake later.
-- Evaluate new turn vs queued follow-up vs bounded injected instruction.
+Status: design spike complete (2026-12-24); product implementation **not**
+approved or scheduled.
 
-Tests for the spike:
-- Prove transport independently against a stub runner with bounded observable effect; version-gate for replay safety.
-- Authorization tests: allowed principal/workspace only; ledger audit entry.
-- Negative/timeout tests: canceled run rejects steering; oversized/injection-shaped content bounded/redacted.
-- Live k3s probe: steer a running stub/probe container; verify result, logs, audit trail before product implementation is scheduled.
+Done:
+- Wrote `docs/design/mid-run-steering.md` evaluating a new turn, a controlled
+  queued follow-up, and a bounded control-file instruction observed at safe
+  checkpoints. Recommendation: future opt-in control-file steering at explicit
+  safe checkpoints with the existing follow-up path as fallback; never inside
+  gate commands or after staging starts.
+- Added unwired `internal/steering` spike transport/policy: bounded atomic
+  control-file channel (schema/digest/size/run-id validation), human/member
+  workspace authorization, sanitization/redaction of credentials and
+  injection-shaped directives, active-run guard (canceled/queued/terminal
+  refused), deterministic digest and `steering_delivered` ledger audit
+  (in-memory and Postgres tests), plus a `workflow.GetVersion` gate
+  (`mid-run-steering-v1`) with fresh-vs-legacy replay tests.
+- Proved transport independently against a polling stub runner with bounded
+  observable effect and log; `scripts/acceptance/steering-probe.sh` ran a live
+  k3s busybox probe reading the control file from a node hostPath, wrote one
+  bounded steer from the host, and verified `ack:bounded probe instruction`,
+  the `STEERED` container log, and audit tests.
+- `make steering-probe` runs the live probe; it is not part of `make verify`
+  because it needs the cluster. Full unit/Postgres/`make verify` passed.
