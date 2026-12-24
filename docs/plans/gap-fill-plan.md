@@ -35,7 +35,7 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 - [x] F-10 in-pod gate-fix loop (partial gap remains in P6)
 - [x] F-11 over-cap run queue/dispatcher (original cross-card puller remains in P2)
 - [x] F-12 cost accounting roll-up
-- [ ] **P0** Verification environment ready (in progress — local + live run done; image publication/config sync blocker)
+- [x] **P0** Verification environment ready
 - [ ] **P1** Reporting/operations gaps (F-01/F-03/F-04/F-06)
 - [ ] **P2** Original F-11 cross-card priority puller (design first)
 - [ ] **P3** F-07 issue and alert intake
@@ -47,53 +47,43 @@ Current baseline: `main` at `dfae29e` (F-12 cost roll-up committed). F-01 throug
 
 ## P0 — Verification environment ready
 
-Goal: unblock durable and live proof before feature work.
-
-Status: in progress (2026-12-24).
+Status: complete (2026-12-24).
 
 Done:
 - Disposable Postgres running locally at `127.0.0.1:55432` (`postgres:16` container
-  `agentarch-pg-test`, user `postgres`, db `agentarch_test`); full
+  `agentarch-pg-test`, user `postgres`, db `agentarch_test`). Full
   `TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/agentarch_test?sslmode=disable go test ./... -count=1`
-  now passes. Fixed the Postgres cost fixture's workspace attribution in
+  passes. Fixed the Postgres cost fixture's workspace attribution in
   `f9077dc` (the test was skipped before this phase).
 - k3s access uses local kubeconfig `~/.kube/agentarch.yaml` (context `agentarch`,
-  namespace `control-plane`). The control-plane Deployment executes
-  `/var/tmp/agentarch-bin/control-plane` from a hostPath volume; current `main`
-  binaries (`control-plane`, `migrate`) were built for linux/amd64 and deployed
-  there. Startup logs now show the queue dispatcher, card reconciler, and PR
-  conflict detector.
-- Current coding-harness and verify-runner images were built locally for
-  linux/amd64 and imported into k3s containerd:
-  - coding-harness index digest: `sha256:33747abcc69dd40c364eb52269b26ec1e4120d1781b83131170742759d394289`
-  - verify-runner index digest: `sha256:d8d36866000fc8722a1c32323c4ee8862acc9f334c4fd67ee9138df8ef2ac81b`
-- Manual test factory snapshot published as `agentarch-factory-companion-55def642c05e`
-  from a local copy of `repocompanion/agentarch-config` with:
-  - catalog image digests updated to the two local image digests,
-  - workspace `checks.coding.gate` and `checks.verify` added (required by the
-    current loader).
-  The factory-sync Deployment is scaled to `0/0` so it does not overwrite this
-  snapshot with the old config.
-- Live end-to-end coding + verify succeeded with the new images and framed F-09
-  markers: card/issue repocompanion/companion#63 → coding run
-  `5587ed1e-644d-4ed3-a6bd-bd7788e4fe2c` opened PR #64 → verify run
-  `b6370c2e-849a-4948-b2ae-0ab621fba945` passed with findings and moved the
-  card to `Review`. The test issue/PR were closed and the card moved to Done.
-- Observation: old card workflows recorded by the pre-upgrade binary can fail
-  replay (`Timer command expected at history event position 127`) under current
-  code; a fresh card worked. Card #52's old workflow was terminated during P0.
+  namespace `control-plane`). Current `main` binaries (`control-plane`,
+  `migrate`) were built for linux/amd64 and deployed to `/var/tmp/agentarch-bin`;
+  both `agentarch-control-plane` and `agentarch-control-plane-factory-sync`
+  now run that current binary via the hostPath volume.
+- Published multi-arch runtime images `0.7.0` to GHCR:
+  - coding-harness: `ghcr.io/agentarchdev/agentarch/coding-harness@sha256:10fd6ad6452d58c2284f3ba64de2672c040fbcc1da4ae4122c5110fdbeecb1da`
+  - verify-runner: `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:ef1fe9f1910d7b1f2e9eb9ffd08f0f5c90d7d9a2533829017530e8175ae6bf54`
+- Updated `repocompanion/agentarch-config` on `main` (`31c2fd1`) with the new
+  catalog digests and workspace `checks.coding.gate` / `checks.verify`; validation
+  passes and factory-sync publishes snapshot
+  `agentarch-factory-companion-c2558c33b4e6` (version
+  `c2558c33b4e6932ff10f0a6646d44d572986a6c8bcec798c0f8dcb38a440c8e6`).
+- Pinned the same `0.7.0` digests and docs in the main repository (`f28617d`).
+- Live end-to-end published-image smoke passed: card/issue
+  repocompanion/companion#65 → coding run `717731f1-...` pulled the published
+  coding image and opened PR #66 → verify run `32ea385d-...` pulled the
+  published verify-runner image and passed with framed markers, head-commit
+  check, structured findings, and model review → card moved to `Review`. Test
+  issue/PR #65/#66 were closed and the card moved to Done.
 
-Remaining P0 blocker:
-- Publishing the new multi-arch images to `ghcr.io/agentarchdev/agentarch`
-  failed with `permission_denied` (the local GitHub token has no
-  `write:packages` scope). Update `repocompanion/agentarch-config/catalog.yaml`
-  plus the workspace gate/verify checks in the public repo, restore factory-sync
-  (with current binary or rebuilt image), and re-run live smoke after images are
-  published. Until then the test cluster uses the manually imported local images
-  and the paused factory-sync Deployment.
+Known observations/risks:
+- Old card workflows recorded by the pre-upgrade binary can fail replay
+  (`Timer command expected at history event position 127`) under current code;
+  fresh cards work. Old card #52's workflow was terminated during the earlier
+  live attempt and the card restored to Blocked.
 - The running control-plane logs a warning that `AGENTARCH_CLAIMS_PRIVATE_KEY`
-  is unset (ephemeral signing key); decide whether that Secret key should be
-  provisioned for stable claims verification in the test cluster.
+  is unset (ephemeral signing key); worth provisioning for stable claims
+  verification outside throwaway tests.
 
 ## P1 — Reporting and operations gaps
 
