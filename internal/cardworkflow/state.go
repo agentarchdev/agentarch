@@ -270,6 +270,9 @@ type CardState struct {
 	// second escalation reminder. Zero keeps the old park comment and one
 	// reminder for pre-routing card histories.
 	GateRoutingPatch int `json:"gate_routing_patch,omitempty"`
+	// GateTimerClaimPatch gates reacquiring the card lease for the reminder and
+	// escalation comments after a parked card released it at rest.
+	GateTimerClaimPatch int `json:"gate_timer_claim_patch,omitempty"`
 	// Attempt is how many times the card has entered its current round of
 	// work: 1 for the first, one more for every accepted rework. An old record
 	// carries zero and reads as one. Runs, leader turns and child markers are

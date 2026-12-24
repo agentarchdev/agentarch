@@ -10,6 +10,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/principal"
 	"github.com/agentarchdev/agentarch/internal/runs"
 )
 
@@ -55,6 +56,8 @@ const (
 	// patchGateRouting gates advisory reviewer assignment, the gate_parked
 	// decision, and the optional second escalation reminder.
 	patchGateRouting = "gate-reviewer-routing"
+	// patchGateTimerClaim gates reacquiring the lease for gate timer comments.
+	patchGateTimerClaim = "gate-timer-claim"
 )
 
 // The gate is gated like the others, and the reason is a recorded history: the
@@ -90,6 +93,7 @@ type cardPatches struct {
 	gateEvidence    bool
 	leaderSpend     bool
 	gateRouting     bool
+	timerClaim      bool
 }
 
 // askVersion takes one version answer and records it as a bit in the state.
@@ -113,6 +117,7 @@ func storedPatches(state *CardState) cardPatches {
 		gateEvidence:    state.GateEvidencePatch == 1,
 		leaderSpend:     state.LeaderSpendPatch == 1,
 		gateRouting:     state.GateRoutingPatch == 1,
+		timerClaim:      state.GateTimerClaimPatch == 1,
 	}
 }
 
@@ -207,6 +212,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		state.GateEvidencePatch = askVersion(ctx, patchGateEvidence)
 		state.LeaderSpendPatch = askVersion(ctx, patchLeaderSpend)
 		state.GateRoutingPatch = askVersion(ctx, patchGateRouting)
+		state.GateTimerClaimPatch = askVersion(ctx, patchGateTimerClaim)
 	}
 	patches := storedPatches(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {
@@ -320,8 +326,21 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 			// The reminder is a history step like an event, so a card parked
 			// for a long time still hands off instead of growing forever.
 			state.Events++
+			if patches.timerClaim {
+				if ok, err := ensureGateTimerClaim(ctx, &state, in); err != nil || !ok {
+					if err != nil {
+						return err
+					}
+					return nil
+				}
+			}
 			if err := remindGate(ctx, &state, in, patches.gateRouting); err != nil {
 				return err
+			}
+			if patches.timerClaim {
+				if _, err := releaseAtRest(ctx, &state, in); err != nil {
+					return err
+				}
 			}
 			if state.Events >= ContinueAsNewTrigger {
 				return continueAsNew(ctx, in, state)
@@ -330,8 +349,21 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		}
 		if escalated {
 			state.Events++
+			if patches.timerClaim {
+				if ok, err := ensureGateTimerClaim(ctx, &state, in); err != nil || !ok {
+					if err != nil {
+						return err
+					}
+					return nil
+				}
+			}
 			if err := escalateGate(ctx, &state, in); err != nil {
 				return err
+			}
+			if patches.timerClaim {
+				if _, err := releaseAtRest(ctx, &state, in); err != nil {
+					return err
+				}
 			}
 			if state.Events >= ContinueAsNewTrigger {
 				return continueAsNew(ctx, in, state)
@@ -373,6 +405,16 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 			return continueAsNew(ctx, in, state)
 		}
 	}
+}
+
+// ensureGateTimerClaim reacquires the card lease before a reminder or
+// escalation comment. A parked card releases its lease at rest, so the fenced
+// comment needs a fresh lease rather than the -1 unleased sentinel.
+func ensureGateTimerClaim(ctx workflow.Context, state *CardState, in Input) (bool, error) {
+	if state.ClaimPatch != 1 || claimLeaseValid(state, workflow.Now(ctx)) {
+		return true, nil
+	}
+	return ensureClaimLease(ctx, state, in, CardEvent{Principal: principal.System("card-workflow")})
 }
 
 // apply handles one event. A duplicate and a stage already started are both

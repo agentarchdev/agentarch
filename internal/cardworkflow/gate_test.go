@@ -928,6 +928,8 @@ func TestGateEscalationIsSecondReminderAndNeverApproves(t *testing.T) {
 	acts, creator := gateActivities(card)
 	decisions := &recordingDecisions{}
 	acts.Decisions = decisions
+	claims := &scriptedClaims{}
+	acts.Claims = claims
 	in := gateInput()
 	in.Squad.Limits.HumanTimeoutSeconds = 1
 	in.Squad.Limits.HumanEscalationSeconds = 2
@@ -960,6 +962,9 @@ func TestGateEscalationIsSecondReminderAndNeverApproves(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("decisions = %v, want gate_escalated:review/1", decisions.ids())
+	}
+	if len(claims.verifyReqs) == 0 || claims.releaseCount() < 2 {
+		t.Fatalf("claims verifies=%d releases=%d, want fenced timer comments with reacquire/release", len(claims.verifyReqs), claims.releaseCount())
 	}
 }
 
