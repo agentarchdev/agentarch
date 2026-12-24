@@ -683,9 +683,17 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 		)
 	}
 
+	maxRuns, maxPerRepository, reservedVerify := resolved.policy.ConcurrencyLimits()
+	createCtx := ctx
+	if limits := (runs.ConcurrencyLimits{
+		MaxRuns: maxRuns, MaxRunsPerRepository: maxPerRepository, ReservedVerifyRuns: reservedVerify,
+	}); limits.Enabled() {
+		createCtx = runs.WithConcurrencyLimits(ctx, limits)
+	}
+
 	var mintedKey string
 	creation, err = s.deps.Store.Create(
-		ctx,
+		createCtx,
 		run,
 		idempotencyKey,
 		requestHash,
@@ -713,6 +721,24 @@ func (s *Service) Create(ctx context.Context, req Request, idempotencyKey, reque
 			// The store already held a different run under this id, so the
 			// run it returned is not this request's: no id to report.
 			Refused: true,
+		}
+	}
+	var limitErr *runs.ConcurrencyLimitError
+	if errors.As(err, &limitErr) {
+		if mintedKey != "" && !creation.Stored {
+			if deleteErr := s.deps.Keys.Delete(context.WithoutCancel(ctx), mintedKey); deleteErr != nil {
+				s.logErrorArgs("revoke key after concurrency refusal failed", deleteErr, "run_id", run.ID)
+			}
+		}
+		releaseDirectClaim(context.WithoutCancel(ctx))
+		return Result{}, &Failure{
+			Status:   409,
+			Problem:  limitErr.Error(),
+			Outcome:  limitErr.Outcome(),
+			Err:      err,
+			Refused:  true,
+			Recorded: false,
+			Kept:     false,
 		}
 	}
 	if err != nil {

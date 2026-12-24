@@ -201,6 +201,54 @@ func TestPolicyChangeMovesTheDigest(t *testing.T) {
 // An approval wait is part of a run's lifespan, so a workspace may not declare
 // one longer than the platform allows: the reservation the card holds covers
 // that wait, and an unbounded wait would make every hold unbounded.
+func TestLoadPolicyConcurrency(t *testing.T) {
+	settings := `runtime: stub-shell
+model: deepseek-chat
+policy:
+  concurrency:
+    max_runs: 4
+    max_runs_per_repository: 2
+    reserved_verify_runs: 1
+`
+	root := writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": settings}))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	policy := tree.Workspaces[0].Settings.Policy
+	if policy == nil || policy.Concurrency == nil ||
+		policy.Concurrency.MaxRuns != 4 || policy.Concurrency.MaxRunsPerRepository != 2 ||
+		policy.Concurrency.ReservedVerifyRuns != 1 {
+		t.Fatalf("concurrency policy = %+v", policy)
+	}
+	maxRuns, maxRepo, reserved := policy.ConcurrencyLimits()
+	if maxRuns != 4 || maxRepo != 2 || reserved != 1 {
+		t.Fatalf("ConcurrencyLimits = %d/%d/%d", maxRuns, maxRepo, reserved)
+	}
+
+	invalid := []struct {
+		name  string
+		block string
+		field string
+	}{
+		{"negative max", "    max_runs: -1\n", "policy.concurrency.max_runs"},
+		{"negative repository", "    max_runs_per_repository: -1\n", "policy.concurrency.max_runs_per_repository"},
+		{"negative reserved", "    reserved_verify_runs: -1\n", "policy.concurrency.reserved_verify_runs"},
+		{"reserved without max", "    reserved_verify_runs: 1\n", "policy.concurrency.reserved_verify_runs"},
+		{"reserved equal to max", "    max_runs: 2\n    reserved_verify_runs: 2\n", "policy.concurrency.reserved_verify_runs"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			block := "runtime: stub-shell\nmodel: deepseek-chat\npolicy:\n  concurrency:\n" + tc.block
+			root := writeTree(t, workspaceFiles(map[string]string{"ws/factory.yaml": block}))
+			_, err := Load(root, LoadOptions{})
+			if err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("Load() error = %v, want field %q", err, tc.field)
+			}
+		})
+	}
+}
+
 func TestApprovalTimeoutCeiling(t *testing.T) {
 	allowed := MaxApprovalTimeoutSeconds
 	if errs := validateApprovalPolicy("factory.yaml", &ApprovalPolicy{TimeoutSeconds: &allowed}); len(errs) != 0 {

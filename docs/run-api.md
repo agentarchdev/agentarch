@@ -93,6 +93,19 @@ to look up, so the record is the `422`, one `policy_rejected` create outcome,
 and one log line naming the workspace, field, requested value, and allowed
 value.
 
+`policy.concurrency` adds admission caps: `max_runs` bounds live runs in the
+workspace, `max_runs_per_repository` bounds live runs for one repository, and
+`reserved_verify_runs` reserves workspace slots for verify runs
+(`max_runs - reserved_verify_runs` is the live coding/shell cap). Live means
+any run whose status is not `succeeded`, `failed`, `canceled`, or
+`budget_exhausted`. A create over a cap is refused with `409`, outcome
+`workspace_concurrency_limit` or `repository_concurrency_limit`, before any
+workflow starts and without storing a run; the minted key is revoked. The
+Postgres store performs the count and insert under a workspace transaction
+advisory lock, so replicas cannot race the last slot. A replay of an existing
+idempotency key returns the stored run and is not re-admitted. Zero or absent
+limits preserve unlimited behavior.
+
 When `policy.approval.required` is true, the workflow sets
 `waiting_for_approval` before `CreateRun` and waits on the approval signal or
 a timer. A decision arrives at:

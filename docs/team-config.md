@@ -412,6 +412,10 @@ policy:
   approval:
     required: true
     timeout_seconds: 3600        # required when required is true
+  concurrency:
+    max_runs: 4                  # live runs in this workspace; 0/omitted is unlimited
+    max_runs_per_repository: 2   # live runs for one repository; 0/omitted is unlimited
+    reserved_verify_runs: 1      # workspace slots coding cannot take; must be < max_runs
 
 checks:
   coding:
@@ -443,6 +447,15 @@ Rules the loader enforces:
 - A team maximum above the platform ceilings fails publish. The ceilings are
   `POLICY_MAX_TIMEOUT_SECONDS` (default `86400`) and `POLICY_MAX_BUDGET_USD`
   (default `50`), set from the chart's `control-plane.factory` values.
+- `policy.concurrency.max_runs` caps live runs (pending, waiting for approval,
+  or running) in the workspace; `max_runs_per_repository` caps live runs for
+  one repository. Zero or an omitted field means unlimited. `reserved_verify_runs`
+  requires `max_runs` and must be less than it; coding/shell runs may occupy at
+  most `max_runs - reserved_verify_runs` live slots, while verify runs may use
+  the full `max_runs`. A create over a cap is refused with `409` and outcome
+  `workspace_concurrency_limit` or `repository_concurrency_limit`; admission is
+  checked in the run-persistence transaction under a workspace advisory lock so
+  concurrent API replicas cannot both take the last slot.
 - Create applies the request's value, then the workspace default, then the
   platform fallback. A supplied value above the workspace max is refused with
   `422`, never clamped, and the effective value is checked against the platform

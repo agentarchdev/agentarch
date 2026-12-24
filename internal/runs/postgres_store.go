@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -390,6 +391,9 @@ func (s *PostgresStore) mintAndPersist(
 		if err := validateWorkspaceLeaseTx(ctx, tx, r.WorkspaceID, workspaceLease); err != nil {
 			return err
 		}
+		if err := checkRunConcurrencyTx(ctx, tx, r); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO runs (run_id, workspace_id, kind, status, payload, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -423,6 +427,60 @@ func (s *PostgresStore) mintAndPersist(
 		return Creation{}, err
 	}
 	return Creation{Run: r, Key: minted, Stored: true}, nil
+}
+
+// checkRunConcurrencyTx enforces workspace and repository live-run caps in the
+// same transaction that inserts the run row. A transaction-scoped advisory
+// lock keyed by workspace serializes admissions for that workspace across API
+// replicas, so two creates cannot both see the last free slot.
+func checkRunConcurrencyTx(ctx context.Context, tx pgx.Tx, r Run) error {
+	limits, ok := concurrencyLimitsFromContext(ctx)
+	if !ok {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`,
+		"run-concurrency:"+r.WorkspaceID); err != nil {
+		return fmt.Errorf("runs: lock workspace concurrency: %w", err)
+	}
+	kind := strings.TrimSpace(r.Definition.Kind)
+	repository := strings.ToLower(strings.TrimSpace(r.Repository))
+	var total, nonVerify, repo int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*),
+		       count(*) FILTER (WHERE kind <> 'verify'),
+		       count(*) FILTER (WHERE lower(COALESCE(payload->>'repository', '')) = $2)
+		FROM runs
+		WHERE workspace_id = $1
+		  AND status NOT IN ('succeeded', 'failed', 'canceled', 'budget_exhausted')`,
+		r.WorkspaceID, repository,
+	).Scan(&total, &nonVerify, &repo); err != nil {
+		return fmt.Errorf("runs: count live runs: %w", err)
+	}
+	if limits.MaxRuns > 0 {
+		if kind == "verify" {
+			if total >= limits.MaxRuns {
+				return &ConcurrencyLimitError{
+					Scope: ConcurrencyScopeWorkspace, Live: total, Limit: limits.MaxRuns,
+					Reserved: limits.ReservedVerifyRuns, Kind: kind,
+				}
+			}
+		} else {
+			limit := limits.MaxRuns - limits.ReservedVerifyRuns
+			if limit <= 0 || nonVerify >= limit {
+				return &ConcurrencyLimitError{
+					Scope: ConcurrencyScopeWorkspace, Live: nonVerify, Limit: limit,
+					Reserved: limits.ReservedVerifyRuns, Kind: kind,
+				}
+			}
+		}
+	}
+	if limits.MaxRunsPerRepository > 0 && repository != "" && repo >= limits.MaxRunsPerRepository {
+		return &ConcurrencyLimitError{
+			Scope: ConcurrencyScopeRepository, Live: repo, Limit: limits.MaxRunsPerRepository,
+			Kind: kind,
+		}
+	}
+	return nil
 }
 
 // validateWorkspaceLeaseTx fences a coding-run persistence transaction on the

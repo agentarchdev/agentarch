@@ -802,6 +802,22 @@ func TestCreatePinsRequiredChecksInStartRequest(t *testing.T) {
 	}
 }
 
+func TestCreateMapsConcurrencyLimitTo409(t *testing.T) {
+	store := newFaultStore()
+	store.createErr = &runs.ConcurrencyLimitError{
+		Scope: runs.ConcurrencyScopeWorkspace, Live: 2, Limit: 2, Kind: "coding",
+	}
+	svc := newService(store, &fakeKeys{}, &fakeStarter{}, testSnapshot(factory.KindShell))
+	_, err := svc.Create(context.Background(), Request{WorkspaceID: "ws", Agent: "coder"}, "k-limit", "h")
+	var failure *Failure
+	if !errors.As(err, &failure) {
+		t.Fatalf("Create error = %v, want *Failure", err)
+	}
+	if failure.Status != 409 || failure.Outcome != "workspace_concurrency_limit" || !failure.Refused || failure.Recorded {
+		t.Fatalf("failure = %+v, want 409 workspace_concurrency_limit refusal with no stored run", failure)
+	}
+}
+
 func TestFailedStartReportsMetadataRetainedWhenDeleteFails(t *testing.T) {
 	store := runs.NewMemoryStore()
 	rm := newFakeRunMeta()

@@ -32,12 +32,14 @@ const (
 	DefaultPolicyMaxBudgetUSD      = 50.0
 )
 
-// Policy is one workspace's run policy: timeout, budget, and the approval
-// gate. Each block is optional, and a missing block means today's behaviour.
+// Policy is one workspace's run policy: timeout, budget, approval gate, and
+// concurrency limits. Each block is optional, and a missing block means
+// today's behaviour.
 type Policy struct {
-	Timeout   *TimeoutPolicy  `yaml:"timeout" json:"timeout,omitempty"`
-	BudgetUSD *BudgetPolicy   `yaml:"budget_usd" json:"budget_usd,omitempty"`
-	Approval  *ApprovalPolicy `yaml:"approval" json:"approval,omitempty"`
+	Timeout     *TimeoutPolicy     `yaml:"timeout" json:"timeout,omitempty"`
+	BudgetUSD   *BudgetPolicy      `yaml:"budget_usd" json:"budget_usd,omitempty"`
+	Approval    *ApprovalPolicy    `yaml:"approval" json:"approval,omitempty"`
+	Concurrency *ConcurrencyPolicy `yaml:"concurrency" json:"concurrency,omitempty"`
 }
 
 // TimeoutPolicy bounds a run's execution window. A default must not exceed the
@@ -69,6 +71,25 @@ type ApprovalPolicy struct {
 	TimeoutSeconds *int  `yaml:"timeout_seconds" json:"timeout_seconds,omitempty"`
 }
 
+// ConcurrencyPolicy bounds live runs in one workspace and repository.
+// Zero keeps the legacy unlimited behavior. ReservedVerifyRuns reserves that
+// many workspace slots for verify runs so coding saturation cannot starve the
+// checkers; it requires MaxRuns > ReservedVerifyRuns.
+type ConcurrencyPolicy struct {
+	MaxRuns              int `yaml:"max_runs" json:"max_runs,omitempty"`
+	MaxRunsPerRepository int `yaml:"max_runs_per_repository" json:"max_runs_per_repository,omitempty"`
+	ReservedVerifyRuns   int `yaml:"reserved_verify_runs" json:"reserved_verify_runs,omitempty"`
+}
+
+// Limits returns the concurrency limits in the runtime package's shape, or
+// zero limits when the workspace declares no concurrency block.
+func (p *Policy) ConcurrencyLimits() (maxRuns, maxPerRepository, reservedVerify int) {
+	if p == nil || p.Concurrency == nil {
+		return 0, 0, 0
+	}
+	return p.Concurrency.MaxRuns, p.Concurrency.MaxRunsPerRepository, p.Concurrency.ReservedVerifyRuns
+}
+
 // validatePolicy checks the workspace's policy against itself and against the
 // platform ceilings. maxTimeout and maxBudget are the effective platform
 // limits: the caller passes the configured values, or the defaults when it has
@@ -86,6 +107,35 @@ func validatePolicy(file string, policy *Policy, maxTimeout int, maxBudget float
 	}
 	if policy.Approval != nil {
 		errs = append(errs, validateApprovalPolicy(file, policy.Approval)...)
+	}
+	if policy.Concurrency != nil {
+		errs = append(errs, validateConcurrencyPolicy(file, policy.Concurrency)...)
+	}
+	return errs
+}
+
+func validateConcurrencyPolicy(file string, concurrency *ConcurrencyPolicy) []error {
+	const field = "policy.concurrency"
+	var errs []error
+	if concurrency.MaxRuns < 0 {
+		errs = append(errs, fieldError(file, field+".max_runs", "must be zero or positive, got %d", concurrency.MaxRuns))
+	}
+	if concurrency.MaxRunsPerRepository < 0 {
+		errs = append(errs, fieldError(file, field+".max_runs_per_repository",
+			"must be zero or positive, got %d", concurrency.MaxRunsPerRepository))
+	}
+	if concurrency.ReservedVerifyRuns < 0 {
+		errs = append(errs, fieldError(file, field+".reserved_verify_runs",
+			"must be zero or positive, got %d", concurrency.ReservedVerifyRuns))
+	}
+	if concurrency.ReservedVerifyRuns > 0 {
+		if concurrency.MaxRuns <= 0 {
+			errs = append(errs, fieldError(file, field+".reserved_verify_runs",
+				"requires max_runs to be set"))
+		} else if concurrency.ReservedVerifyRuns >= concurrency.MaxRuns {
+			errs = append(errs, fieldError(file, field+".reserved_verify_runs",
+				"must be less than max_runs %d", concurrency.MaxRuns))
+		}
 	}
 	return errs
 }

@@ -136,9 +136,12 @@ workspace allowlist. A direct API create names `repository` when the workspace
 allows more than one, and may omit it when the workspace allows exactly one.
 
 Coding runs are concurrent: a workspace may run several pods at once across or
-within its repositories, bounded by cluster capacity rather than a workspace
-queue. Each run clones its resolved repository, mints its own repository-scoped
-GitHub App token, and opens its own branch and pull request.
+within its repositories, bounded by cluster capacity unless its `factory.yaml`
+declares `policy.concurrency` workspace/repository caps (and optional
+`reserved_verify_runs` for verify capacity). A create over a cap is refused
+with `409`; creates are never queued. Each run clones its resolved repository,
+mints its own repository-scoped GitHub App token, and opens its own branch and
+pull request.
 
 ## Run report spool
 
