@@ -21,16 +21,17 @@ bundles:
     # The coding harness. Its image prints the result, pull-request, outcome,
     # report, and head-commit markers; the pod receives its gate through
     # AGENTARCH_GATE_COMMANDS and the pod carries the resource profile and the
-    # execution cap a checkout needs. Digest-pinned from the 0.7.0 multi-arch
+    # execution cap a checkout needs. Digest-pinned from the 0.8.0 multi-arch
     # publish, with the injected gate commands, framed markers, report marker,
-    # and bounded in-pod gate-fix loop. The bundled Go/Helm behavior below is
-    # equivalent: go build, then make verify with the image's baked chart
-    # archives copied in temporarily for the AgentArch chart. The copies are
+    # configurable in-pod gate-fix retries, and mounted-secret diff scan. The
+    # bundled Go/Helm behavior below is equivalent: go build, then make verify
+    # with the image's baked chart archives copied in temporarily for the
+    # AgentArch chart. The copies are
     # restored or removed before the wrapper stages the diff, so target
     # commits never include chart archives. A tag would make the snapshot's
     # digest lie about what runs.
     kind: coding
-    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:10fd6ad6452d58c2284f3ba64de2672c040fbcc1da4ae4122c5110fdbeecb1da
+    image: ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e78a457be788b083f2d09224b55e9a76a435cfb3b2f0c9633b1b7e627a288864
     default_model: deepseek-flash
     models:
       - deepseek-flash
@@ -77,15 +78,16 @@ bundles:
     # The independent verifier. It fetches the exact target commit read-only,
     # runs the checks in this list (workspace checks.verify overrides it),
     # asks the verifier model for a review, and emits framed pass/fail findings
-    # markers. Digest-pinned from the 0.7.0 multi-arch publish, which adds the
-    # framed markers, exact head-commit check, non-empty model review, and full
-    # PR-base review diff with bounded merge-base deepening and fallback on top
-    # of real parent/merge/root diff context and writable per-run Go caches
-    # under $HOME; a tag would make the snapshot's digest lie about what runs.
+    # markers. Digest-pinned from the 0.8.0 multi-arch publish, which adds the
+    # structured verifier rubric (bounded findings, checked_and_fine, not_sure,
+    # fail-closed truncation/uncertainty) and verifier_model selection on top of
+    # framed markers, exact head-commit check, non-empty model review, full
+    # PR-base review diff, and writable per-run Go caches under $HOME; a tag
+    # would make the snapshot's digest lie about what runs.
     # The verify image intentionally carries no Helm or baked module cache, so
     # the checks below stay toolchain-light.
     kind: verify
-    image: ghcr.io/agentarchdev/agentarch/verify-runner@sha256:ef1fe9f1910d7b1f2e9eb9ffd08f0f5c90d7d9a2533829017530e8175ae6bf54
+    image: ghcr.io/agentarchdev/agentarch/verify-runner@sha256:1d87de47fb4d7d4c7d76bb3fe79732700c291ef51cdff61bc94e6633f6279b63
     default_model: deepseek-flash
     models:
       - deepseek-flash

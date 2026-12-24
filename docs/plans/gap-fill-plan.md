@@ -305,3 +305,19 @@ Done:
   the `STEERED` container log, and audit tests.
 - `make steering-probe` runs the live probe; it is not part of `make verify`
   because it needs the cluster. Full unit/Postgres/`make verify` passed.
+
+
+## Runtime image 0.8.0 publish
+
+Published multi-arch runtime images from `main` at `81d40e4` by the
+`runtime-image.yml` `workflow_dispatch` run `51661341051`:
+
+- coding-harness `0.8.0`: `ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e78a457be788b083f2d09224b55e9a76a435cfb3b2f0c9633b1b7e627a288864`
+- verify-runner `0.8.0`: `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:1d87de47fb4d7d4c7d76bb3fe79732700c291ef51cdff61bc94e6633f6279b63`
+
+Both digests are pinned in `factory/catalog.yaml` and the scaffold catalogue
+and documented in `docs/coding-harness.md`, `docs/run-api.md`,
+`docs/team-config.md`, `docs/board-integration.md`, and
+`runtimes/coding/README.md`. The images add the configurable in-pod gate-fix
+loop and mounted-secret diff scanning to the coding harness, and the bounded
+structured verifier rubric with `verifier_model` support to the verify runner.

@@ -90,7 +90,10 @@ missing `checked_and_fine` list fail closed. Legacy plain-text reviews remain
 readable for old logs, and legacy unframed markers are still parsed by the
 platform but rejected for new verification evidence. Workspaces may set
 `verifier_model` in `factory.yaml` for a separate verifier model; otherwise the
-verifier agent's model is the fallback. `make negative-acceptance` runs the
+verifier agent's model is the fallback. The coding wrapper scans the diff for
+the run's exact mounted secret values (GitHub token file, model key, claims
+JWT, MCP header values) in addition to credential-shaped text, refusing a run
+that commits a mounted secret file. `make negative-acceptance` runs the
 repeatable refusal suite (unlisted egress host, push to main, workflow edit,
 credential-shaped diff, secret-file read) against local fixtures.
 
@@ -202,20 +205,23 @@ visibility, pull the pinned digest from a machine with no prior login to prove
 the run pod's path:
 
 ```sh
-docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:10fd6ad6452d58c2284f3ba64de2672c040fbcc1da4ae4122c5110fdbeecb1da
+docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e78a457be788b083f2d09224b55e9a76a435cfb3b2f0c9633b1b7e627a288864
 ```
 
 If that answers `unauthorized`, the run pod cannot pull it either.
 
-The repository catalogue pins the `0.7.0` coding-harness digest above. That
-published image contains `AGENTARCH_BRANCH`, `AGENTARCH_FEEDBACK`,
-`AGENTARCH_GATE_COMMANDS`, the `no_change` stop marker, the wrapper's framed
-outcome and report markers, the bounded in-pod gate-fix loop with feedback, the
-writable per-run Go module cache with its proxy fallback, AgentArch-only baked
-chart injection cleaned up before staging so target commits never include
-chart archives, and the case-insensitive workflows-permission push refusal
-mapping. To publish a later coding-harness runtime image, trigger the
-`runtime-image.yml` `coding-harness` job on a `runtime-v*` tag (or via workflow
+The repository catalogue pins the `0.8.0` coding-harness digest above, built
+from commit `81d40e4` by the `runtime-image.yml` `workflow_dispatch` run
+`51661341051`. That published image contains `AGENTARCH_BRANCH`,
+`AGENTARCH_FEEDBACK`, `AGENTARCH_GATE_COMMANDS`, the `no_change` stop marker,
+the wrapper's framed outcome and report markers, the configurable bounded
+in-pod gate-fix loop with feedback (`AGENTARCH_GATE_FIX_ATTEMPTS`), mounted
+secret-value diff scanning, the writable per-run Go module cache with its proxy
+fallback, AgentArch-only baked chart injection cleaned up before staging so
+target commits never include chart archives, and the case-insensitive
+workflows-permission push refusal mapping. To publish a later coding-harness
+runtime image, trigger the `runtime-image.yml` `coding-harness` job on a
+`runtime-v*` tag (or via workflow
 dispatch), replace the digest on the coding bundle's `image:` line in
 `factory/catalog.yaml` with the new multi-arch digest, verify the manifest, and
 run `go run ./cmd/factoryctl validate --source factory` (and `make factory-sync`
@@ -251,7 +257,7 @@ optional (`provider=github`); the default `provider=none` supports external or
 prebuilt images rendered with `factoryctl runtime-context` and pinned with
 `factoryctl runtime-pin`. No runtime image has been built and pinned from the
 Go/Helm recipe in a live deployment yet, so the catalogue bundles and their
-pinned `0.7.0` images above remain what current runs use. Never configure an
+pinned `0.8.0` images above remain what current runs use. Never configure an
 all-zero/all-`f` placeholder as a live `RUNTIME_HARNESS_BASE`,
 `--harness-base` or chart `runtimeHarnessBase`; the loader rejects it. The
 recipe schema, exact base-reference matching and platform-builder mirror
@@ -510,7 +516,7 @@ What that does **not** prove:
 - **Follow-up mode is tested, not live.** The wrapper's branch validation,
   bounded feedback, same-branch fast-forward push, PR reuse, `no_change` stop,
   and marker nonce frame are covered by Go tests and included in the pinned
-  `0.7.0` image; acceptance check 26 drives the platform
+  `0.8.0` image; acceptance check 26 drives the platform
   path against `cmd/board-stub`. No live run has exercised follow-up mode.
 - The run token has `contents: write`, so it can technically target `main`.
   The controls are the repository ruleset, the wrapper's
@@ -532,7 +538,7 @@ What that does **not** prove:
   without credentials. The Go/Helm recipe has not been built and pinned by a
   live builder deployment or a real external CI registry workflow, and no
   Kubernetes cluster run has selected a config-runtime snapshot. The
-  catalogue's Go/Helm bundles continue to run the pinned `0.7.0` coding and
+  catalogue's Go/Helm bundles continue to run the pinned `0.8.0` coding and
   verify images until a runtime pin merges and a snapshot publishes.
 - Cosign signing is optional in the image workflow. Digest pinning is the
   supply-chain control; a signature, when present, is an extra.

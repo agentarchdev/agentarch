@@ -160,6 +160,16 @@ Live bugs found and fixed in this checkout:
   Report showed `lessons.recurrence_events=1` and one recurrence detail
   (`L-LIVEP70002`, `recurrences=1`), and metrics refreshed to
   `lessons_recurrence_events=1`; no per-lesson Prometheus label was present.
+- **Runtime image follow-up (2026-12-24):** the P5/P6 image blocker was
+  resolved after this run. `runtime-image.yml` workflow_dispatch run
+  `51661341051` built both multi-arch images from `main` at `81d40e4`:
+  - coding-harness `0.8.0`:
+    `ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e78a457be788b083f2d09224b55e9a76a435cfb3b2f0c9633b1b7e627a288864`
+  - verify-runner `0.8.0`:
+    `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:1d87de47fb4d7d4c7d76bb3fe79732700c291ef51cdff61bc94e6633f6279b63`
+  Both digests are public and pinned in `factory/catalog.yaml` and docs; the
+  live P5/P6 checks still need a rerun against these images.
+
 - **P8 — steering design spike: PASS.**
   Re-ran `TEST_DATABASE_URL=... make steering-probe`: busybox control-file
   probe passed (`ack:bounded probe instruction`, `log=STEERED`), and the

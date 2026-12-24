@@ -1071,14 +1071,15 @@ links from their linked run (`original_run_id = run_id`,
 link writer fills them from the original run and preserves them as a same-card
 follow-up updates the linked run and head. Cross-card links, stale tokens, changed branch or
 original run, and same-run head conflicts are refused. The catalogue pins the
-published `0.7.0` coding-harness image, digest
-`ghcr.io/agentarchdev/agentarch/coding-harness@sha256:10fd6ad6452d58c2284f3ba64de2672c040fbcc1da4ae4122c5110fdbeecb1da`,
+published `0.8.0` coding-harness image (built from commit `81d40e4` by the
+`runtime-image.yml` `workflow_dispatch` run `51661341051`), digest
+`ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e78a457be788b083f2d09224b55e9a76a435cfb3b2f0c9633b1b7e627a288864`,
 which contains the follow-up branch, bounded feedback, stop marker,
-nonce-framed outcome and report markers, injected gate commands, the bounded
-in-pod gate-fix loop, the writable per-run Go module cache with its proxy
-fallback, AgentArch-only baked chart injection cleaned up before staging, and
-case-insensitive mapping of the workflows-permission push rejection to the
-named refusal; a deployment still pinned to an older image keeps the older
+nonce-framed outcome and report markers, injected gate commands, the
+configurable bounded in-pod gate-fix loop, mounted secret-value diff scanning,
+the writable per-run Go module cache with its proxy fallback, AgentArch-only
+baked chart injection cleaned up before staging, and case-insensitive mapping
+of the workflows-permission push rejection to the named refusal; a deployment still pinned to an older image keeps the older
 wrapper and cache behavior.
 
 ## Runner
@@ -1246,13 +1247,16 @@ a valid but unlisted folder (`ws-unlisted`) never gets one. That assertion is
 not one of the twenty-six checks.
 
 **Verify image publish and pin.** `factory/catalog.yaml` pins the published
-`0.7.0` verify runner by digest:
-`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:ef1fe9f1910d7b1f2e9eb9ffd08f0f5c90d7d9a2533829017530e8175ae6bf54`.
-It adds the full PR-base review diff (`AGENTARCH_TARGET_BASE_COMMIT` with
-bounded merge-base deepening and parent fallback) on top of real
-parent/merge/root diff context in the review prompt, framed verification
-markers, exact head-commit checking, a required non-empty model review, and
-writable per-run Go caches under `$HOME`. The catalogue bundle carries
+`0.8.0` verify runner by digest (built from commit `81d40e4` by the
+`runtime-image.yml` `workflow_dispatch` run `51661341051`):
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:1d87de47fb4d7d4c7d76bb3fe79732700c291ef51cdff61bc94e6633f6279b63`.
+It adds the structured verifier rubric (`rubric: v1`; bounded findings,
+`checked_and_fine`, `not_sure`, and fail-closed truncation/uncertainty),
+verifier-model selection via `verifier_model`, and the full PR-base review diff
+(`AGENTARCH_TARGET_BASE_COMMIT` with bounded merge-base deepening and parent
+fallback) on top of real parent/merge/root diff context in the review prompt,
+framed verification markers, exact head-commit checking, a required non-empty
+model review, and writable per-run Go caches under `$HOME`. The catalogue bundle carries
 `kind: verify`, `default_model`, allowed models, skills, the required `checks`
 command list, `max_execution_seconds`, and resources requests and limits
 including `limits.ephemeral-storage`. Check 25 runs that bundle live against a
