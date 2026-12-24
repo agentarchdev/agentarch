@@ -700,6 +700,22 @@ func (s *PostgresStore) CodingRuns(ctx context.Context, workspaceID string) ([]R
 	)
 }
 
+// RecentCardStageRuns returns terminal runs that served a card stage (not a
+// child task) and changed in [since, until). The card reconciler reads this
+// bounded list to heal a missed board delivery.
+func (s *PostgresStore) RecentCardStageRuns(ctx context.Context, since, until time.Time) ([]Run, error) {
+	return s.listRuns(ctx, `
+		SELECT payload FROM runs
+		WHERE updated_at >= $1 AND updated_at < $2
+		  AND status IN ('succeeded', 'failed', 'canceled', 'budget_exhausted')
+		  AND COALESCE(payload->>'stage', '') <> ''
+		  AND COALESCE(payload->>'parent', '') = ''
+		  AND payload ? 'external_ref'
+		ORDER BY updated_at, run_id`,
+		since, until,
+	)
+}
+
 func (s *PostgresStore) listRuns(ctx context.Context, query string, args ...any) ([]Run, error) {
 	rows, err := s.db.Query(ctx, query, args...)
 	if err != nil {

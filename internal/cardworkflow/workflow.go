@@ -361,6 +361,13 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		RetryPolicy:         cardRetryPolicy(),
 	})
 
+	// A reconciler event is the missed board delivery for a terminal stage
+	// run. Convert it to the column move before the intake record so the
+	// durable record and the normal stage machine see the same facts.
+	if event.Kind == EventReconcile {
+		normalizeReconcileEvent(*state, in, &event)
+	}
+
 	// The principal is pinned with the first accepted delivery and carried
 	// across every handoff, so a later member directory publish cannot rewrite
 	// who acted.
@@ -441,6 +448,12 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 	if event.Kind == EventPRMerged {
 		state.Events++
 		return handlePRMerged(ctx, state, in, event)
+	}
+	if event.Kind == EventReconcile {
+		// The reconciler facts no longer match the card (for example a normal
+		// delivery already advanced it); record the duplicate-free no-op.
+		state.Events++
+		return nil
 	}
 
 	column := event.To

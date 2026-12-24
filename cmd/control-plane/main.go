@@ -33,6 +33,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/boardoutbox"
 	"github.com/agentarchdev/agentarch/internal/boardroute"
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
+	"github.com/agentarchdev/agentarch/internal/cardreconciler"
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
 	"github.com/agentarchdev/agentarch/internal/checkstatus"
 	"github.com/agentarchdev/agentarch/internal/claims"
@@ -1069,6 +1070,16 @@ func run(logger *slog.Logger) error {
 	if metricsEnabled {
 		go refreshFactoryMetrics(ctx, logger, factoryReports, metricSet, factoryReportRefreshInterval)
 		logger.Info("factory report metrics refresh enabled", "interval", factoryReportRefreshInterval.String())
+	}
+
+	if runWorker {
+		reconciler := cardreconciler.New(cardreconciler.Config{
+			Source: store,
+			Cards:  &cardreconciler.TemporalGateway{Client: temporalClient},
+			Logger: logger,
+		})
+		go reconciler.Run(ctx)
+		logger.Info("card reconciler started", "interval", reconciler.Interval().String())
 	}
 
 	if outboxEnabled && runWorker && outboxStore != nil && rawCardBoards != nil {

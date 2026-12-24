@@ -309,19 +309,23 @@ asking the board.
 
 A card's own stage run is not like that. The card starts the run and stops
 watching; the run's handoff moves the card, and the delivery that move produces
-is the only thing the card ever reads. Nothing in the workflow polls the run it
-started, and no timer replaces that delivery.
+is normally what advances the card. Nothing in the card workflow polls the run
+it started.
 
-What follows, stated plainly, because it is a limit of the design as approved: a
-workspace whose webhook is down, misconfigured, or filtered to drop the
-platform's own actor leaves a finished run's card where it lies. The run record
-and the card comment both say what happened, the board shows the move, and the
-card still sits on the stage it ran — no rework, no failure classification, no
-`ReworkStop`, and no timer that would notice. It stays that way until a person
-moves the card, at which point the card classifies that move against the state it
-kept. The same is true of an approval: the move out of the gate column is the
-only evidence a gate accepts, and a filter that drops it leaves the card parked
-even though the board moved it.
+A separate periodic reconciler in the control plane heals the common case where
+that delivery never arrives (for example a webhook outage, a misconfigured
+filter, or a dropped platform-actor delivery). Every 30 seconds it scans
+terminal card stage runs updated in the last 24 hours, queries the card
+workflow state, and signals `EventReconcile` only when the run still owns the
+card's current stage and attempt. The card converts that signal into the same
+success or failure column move the delivery would have carried, including
+normal classification, rework, and cap handling; the signal uses a deterministic
+delivery id so a repeated sweep is a no-op. A run whose age at reconciliation is
+at least five minutes is logged as a stale card run. The reconciler never
+synthesizes a human gate move: an approval requires the sender identity from a
+real delivery, so a dropped approval delivery still leaves the card parked even
+though the board moved it. A missed delivery outside the lookback window also
+still waits for a person to move the card.
 
 The delivery is also the board's *report* of a move, not the move itself: the
 card never writes the column a delivery names, so an arrival it has to record

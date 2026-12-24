@@ -152,6 +152,18 @@ type CardEvent struct {
 	// PRFeedback carries bounded pull-request feedback facts. It is set on
 	// EventPRFeedback and carries the merged pull request on EventPRMerged.
 	PRFeedback *runs.PRFeedback `json:"pr_feedback,omitempty"`
+	// Reconcile carries the terminal stage-run facts the card reconciler
+	// observed. It is set only on EventReconcile.
+	Reconcile *ReconcileFacts `json:"reconcile,omitempty"`
+}
+
+// ReconcileFacts names the terminal stage run a periodic reconciler observed
+// when the board delivery never arrived.
+type ReconcileFacts struct {
+	RunID   string `json:"run_id"`
+	Status  string `json:"status"`
+	Stage   string `json:"stage"`
+	Attempt int    `json:"attempt"`
 }
 
 // CardFailure records a terminal failure the platform applied without a run:
