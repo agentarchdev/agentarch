@@ -457,7 +457,15 @@ const itemContentQuery = `query ItemContent($item: ID!) {
         number
       }
       content {
-        id
+        ... on Issue {
+          id
+        }
+        ... on PullRequest {
+          id
+        }
+        ... on DraftIssue {
+          id
+        }
       }
     }
   }
