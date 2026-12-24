@@ -72,11 +72,11 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 	appendEntry(ledger.Entry{ID: "stage-1", Kind: "stage_started", OccurredAt: base.Add(time.Minute),
 		CardKey: "card-a", RunID: "run-1", Outcome: map[string]any{"attempt": 1}})
 	appendEntry(ledger.Entry{ID: "stage-2", Kind: "stage_started", OccurredAt: base.Add(time.Minute),
-		CardKey: "card-w2", RunID: "run-3", Outcome: map[string]any{"attempt": 2}})
+		CardKey: "card-ws-2-7-PVTI_w2", RunID: "run-3", Outcome: map[string]any{"attempt": 2}})
 	appendEntry(ledger.Entry{ID: "rework-1", Kind: "rework_recorded", OccurredAt: base.Add(2 * time.Minute),
 		CardKey: "card-b", Outcome: map[string]any{"stopped": false}})
 	appendEntry(ledger.Entry{ID: "rework-2", Kind: "rework_recorded", OccurredAt: base.Add(2 * time.Minute),
-		CardKey: "card-w2", Outcome: map[string]any{"stopped": true}})
+		CardKey: "card-ws-2-7-PVTI_w2", Outcome: map[string]any{"stopped": true}})
 	appendEntry(ledger.Entry{ID: "handoff-gate", Kind: "handoff_recorded", OccurredAt: base.Add(10 * time.Minute),
 		CardKey: "card-a", RunID: "run-1", Outcome: map[string]any{"column": "Review"}})
 	appendEntry(ledger.Entry{ID: "approval-1", Kind: "approval_recorded", OccurredAt: base.Add(11 * time.Minute),
@@ -93,6 +93,9 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 	appendEntry(ledger.Entry{ID: "spend-2", Kind: "run_spend_recorded", OccurredAt: base.Add(90 * time.Second),
 		CardKey: "card-b", RunID: "run-2",
 		Outcome: map[string]any{"status": "succeeded", "spend_usd": 0.2, "spend_known": true, "spend_source": "key", "budget_usd": 1.0}})
+	appendEntry(ledger.Entry{ID: "spend-3", Kind: "run_spend_recorded", OccurredAt: base.Add(90 * time.Second),
+		RunID:   "run-3",
+		Outcome: map[string]any{"status": "failed", "spend_usd": 0.1, "spend_known": true, "spend_source": "key", "budget_usd": 1.0}})
 	appendEntry(ledger.Entry{ID: "leader-spend-a", Kind: "leader_turn_recorded", OccurredAt: base.Add(95 * time.Second),
 		CardKey: "card-a", Outcome: map[string]any{"turn": 1, "stage": "intake", "spend_usd": 0.05, "spend_known": true, "spend_source": "spend_log"}})
 	appendEntry(ledger.Entry{ID: "leader-spend-b", Kind: "leader_turn_recorded", OccurredAt: base.Add(95 * time.Second),
@@ -120,12 +123,14 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 		t.Fatalf("human gates = %+v", report.HumanGates)
 	}
 	assertNear(t, "gate wait", *report.HumanGates.MedianWaitSeconds, 60)
-	assertNear(t, "recorded spend", report.Cost.RecordedUSD, 0.65)
+	assertNear(t, "recorded spend", report.Cost.RecordedUSD, 0.75)
 	if len(report.Cost.ByCard) != 2 || report.Cost.ByCard[0].CardKey != "card-a" ||
 		report.Cost.ByCard[0].LeaderTurns != 1 || report.Cost.ByCard[0].Runs != 1 ||
-		len(report.Cost.ByMergedPR) != 1 || report.Cost.ByMergedPR[0].TotalUSD != 0.65 {
+		len(report.Cost.ByMergedPR) != 1 {
 		t.Fatalf("cost = %+v", report.Cost)
 	}
+	assertNear(t, "card-a total", report.Cost.ByCard[0].TotalUSD, 0.45)
+	assertNear(t, "merged PR total", report.Cost.ByMergedPR[0].TotalUSD, 0.45)
 
 	ws1Query := Query{Workspace: "ws-1", Since: base, Until: base.Add(24 * time.Hour)}
 	ws1Snap, err := source.Snapshot(ctx, ws1Query)
@@ -142,8 +147,9 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 	if ws1.HumanGates.Approvals != 1 || ws1.PullRequests.Merged != 1 {
 		t.Fatalf("ws-1 gates/pull requests = %+v %+v", ws1.HumanGates, ws1.PullRequests)
 	}
-	assertNear(t, "ws-1 recorded spend", ws1.Cost.RecordedUSD, 0.45)
-	if len(ws1.Cost.ByCard) != 1 || ws1.Cost.ByCard[0].CardKey != "card-a" {
+	assertNear(t, "ws-1 recorded spend", ws1.Cost.RecordedUSD, 0.65)
+	if len(ws1.Cost.ByCard) != 2 || ws1.Cost.ByCard[0].CardKey != "card-a" ||
+		ws1.Cost.ByCard[1].CardKey != "card-b" {
 		t.Fatalf("ws-1 cost cards = %+v", ws1.Cost.ByCard)
 	}
 
@@ -159,9 +165,9 @@ func TestPostgresSourceReadsRunsDecisionsAndWorkspaceFilter(t *testing.T) {
 	if ws2.Verification.Total != 0 || ws2.PullRequests.Opened != 0 || ws2.HumanGates.Approvals != 0 {
 		t.Fatalf("ws-2 leaked other-workspace decisions: %+v", ws2)
 	}
-	assertNear(t, "ws-2 recorded spend", ws2.Cost.RecordedUSD, 0.2)
-	if len(ws2.Cost.ByCard) != 1 || ws2.Cost.ByCard[0].CardKey != "card-b" {
-		t.Fatalf("ws-2 cost cards = %+v", ws2.Cost.ByCard)
+	assertNear(t, "ws-2 recorded spend", ws2.Cost.RecordedUSD, 0.1)
+	if len(ws2.Cost.ByCard) != 0 {
+		t.Fatalf("ws-2 leaked other-workspace card cost: %+v", ws2.Cost.ByCard)
 	}
 }
 
