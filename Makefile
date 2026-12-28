@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: build test vet lint openapi runtime-builder-test factory-validate recipe-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-deps-test helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness custom-runtime-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
+.PHONY: build test vet lint openapi specialist-acceptance runtime-builder-test factory-validate recipe-validate factory-sync factoryctl-image factoryctl-image-check helm-deps helm-deps-test helm-lint helm-template chart-render-matrix install-helper-test verify gateway-api-crds telemetry-prereqs dev-up dev-down dev-litellm dev-litellm-down dev-litellm-logs acceptance acceptance-production factory-sync-live second-repo-harness custom-runtime-harness observability-deps observability-verify observability-log-check observability observability-down langfuse-cleanup
 
 # Gateway API is not published as a Helm chart; the controller and our Gateway
 # and HTTPRoute objects need these CRDs. The version tracks agentgateway's
@@ -303,6 +303,9 @@ custom-runtime-harness:
 # services.
 prebuilt-runtime-harness:
 	go run ./scripts/acceptance/second-repo --root . --prebuilt-runtime
+
+specialist-acceptance:
+	bash scripts/acceptance/specialist-workflows.sh
 
 negative-acceptance:
 	bash scripts/acceptance/negative.sh

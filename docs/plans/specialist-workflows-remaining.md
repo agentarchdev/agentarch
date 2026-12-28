@@ -96,7 +96,14 @@ OpenAPI, `factoryctl stats`, aggregate Prometheus metrics
    repocompanion `security-review` workflow (after confirming spend tolerance)
    and add a squad/workflow example to the agentarchdev workspace if wanted.
 
-## R5 — Acceptance and live all-pass verification
+## R5 — Acceptance and live all-pass verification — in progress
+
+Done: `scripts/acceptance/specialist-workflows.sh` and `make specialist-acceptance`
+cover the hermetic flow (definitions/stores, card triggers/blocking/gate
+evidence, manual/PR/schedule starts, reconciler, result route, report, OpenAPI)
+and optional Postgres stores. Live all-pass/advisory/blocking/schedule/rework
+checks remain.
+
 
 1. Add `make acceptance` check 27 (or a dedicated script under
    `scripts/acceptance/`) covering: advisory trigger start, blocking stage
@@ -116,8 +123,8 @@ OpenAPI, `factoryctl stats`, aggregate Prometheus metrics
 
 ## R6 — Small follow-ups
 
-- Read route for cardless results by repository/PR/head (currently ledger, gate
-  evidence and report only; `?card=` covers card-owned results).
+- Done: read route supports cardless results by repository/pull_request/head
+  in addition to `?card=`.
 - `factoryctl` command for `specialist-results` / human-readable specialist
   summary if operators need it.
 - Update `docs/squad.md` / `docs/start` examples with a blocking workflow stage
