@@ -98,6 +98,12 @@ func (a *Activities) RunAnalysis(ctx context.Context, req AnalysisRequest) (Anal
 	// get an equal share of it.
 	budget := req.Input.Definition.Limits.BudgetUSD / float64(max(1, len(req.Input.Definition.Agents)))
 	timeoutSeconds := req.Input.Definition.Limits.TimeoutSeconds
+	targetRunID := strings.TrimSpace(req.Input.TargetRunID)
+	if targetRunID == "" {
+		// The baked verify runner requires a non-empty target run id env for
+		// its prompt; cardless pull-request/manual analysis has no target run.
+		targetRunID = "cardless"
+	}
 	createReq := runcreate.Request{
 		WorkspaceID:       req.Input.Workspace,
 		Agent:             agent,
@@ -106,7 +112,7 @@ func (a *Activities) RunAnalysis(ctx context.Context, req AnalysisRequest) (Anal
 		TimeoutSeconds:    &timeoutSeconds,
 		Stage:             "specialist/" + strings.TrimSpace(req.Input.Workflow),
 		RequestedBy:       principal.System("specialist:" + strings.TrimSpace(req.Input.Workflow)),
-		TargetRunID:       strings.TrimSpace(req.Input.TargetRunID),
+		TargetRunID:       targetRunID,
 		TargetCommit:      strings.TrimSpace(req.Input.TargetCommit),
 		TargetPullRequest: clonePullRequest(req.Input.TargetPullRequest),
 	}

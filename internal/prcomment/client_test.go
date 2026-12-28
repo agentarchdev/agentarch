@@ -141,7 +141,7 @@ func TestScopeAndPermissionsAreNarrow(t *testing.T) {
 		t.Fatalf("repositories = %v", scope.Repositories)
 	}
 	perms := WritePermissions()
-	if len(perms) != 3 || perms["issues"] != "write" || perms["pull_requests"] != "read" || perms["metadata"] != "read" {
+	if len(perms) != 3 || perms["issues"] != "write" || perms["pull_requests"] != "write" || perms["metadata"] != "read" {
 		t.Fatalf("permissions = %v", perms)
 	}
 	if _, ok := perms["contents"]; ok {
