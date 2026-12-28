@@ -125,8 +125,8 @@ checks remain.
 
 - Done: read route supports cardless results by repository/pull_request/head
   in addition to `?card=`.
-- `factoryctl` command for `specialist-results` / human-readable specialist
-  summary if operators need it.
+- Done: `factoryctl specialist-results` text/JSON read command for carded and
+  cardless results.
 - Update `docs/squad.md` / `docs/start` examples with a blocking workflow stage
   and manual/PR trigger example.
 - Audit `MAX`/body bounds and dashboard card for cardless result counts.
