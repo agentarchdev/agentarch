@@ -240,7 +240,7 @@ Validate from the configuration repository root:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564 \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:df8a5f397f8a939775ffd4b0c5ae98c93ce22c98e4af246910ea2a2ac4604829 \
   validate --source /config
 ```
 
@@ -1100,7 +1100,7 @@ jobs:
     uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:df8a5f397f8a939775ffd4b0c5ae98c93ce22c98e4af246910ea2a2ac4604829
 ```
 
 **A private platform repository** uses the workflow's source fallback
@@ -1267,7 +1267,7 @@ review validates against exactly the loader that will publish the tree:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564 \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:df8a5f397f8a939775ffd4b0c5ae98c93ce22c98e4af246910ea2a2ac4604829 \
   validate --source /config
 ```
 

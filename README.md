@@ -205,7 +205,7 @@ Upgrading an existing install or runtime image from the old name? The
   printed; the command reports the project number and the remaining
   `factory.yaml`, Secret, allow-list and factory-sync steps. The pinned
   `v0.4.0` `factoryctl` image
-  (`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564`)
+  (`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:df8a5f397f8a939775ffd4b0c5ae98c93ce22c98e4af246910ea2a2ac4604829`)
   includes `init` and `board-init`; older digests remain valid for `validate`
   but lack those commands.
 - `factoryctl sync` (and the control plane's watcher) publishes each

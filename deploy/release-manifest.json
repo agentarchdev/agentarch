@@ -26,14 +26,14 @@
       }
     },
     "factoryctl": {
-      "version": "0.4.0",
+      "version": "0.5.1",
       "repository": "ghcr.io/agentarchdev/agentarch/factoryctl",
-      "digest": "sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564",
-      "reference": "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564",
+      "digest": "sha256:df8a5f397f8a939775ffd4b0c5ae98c93ce22c98e4af246910ea2a2ac4604829",
+      "reference": "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:df8a5f397f8a939775ffd4b0c5ae98c93ce22c98e4af246910ea2a2ac4604829",
       "source": {
         "workflow": "publish-factoryctl.yml",
-        "runId": 49961986207,
-        "commit": "29711c1"
+        "runId": 52398421092,
+        "commit": "8bfcbec96ed4097c764a53314d6222bafdd7c44e"
       }
     },
     "egress-proxy": {
