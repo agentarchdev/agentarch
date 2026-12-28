@@ -178,13 +178,17 @@ func (a *Activities) PublishResult(ctx context.Context, req PublishRequest) (Pub
 	if a.Store == nil {
 		return PublishOutcome{}, errors.New("specialist: result store is not configured")
 	}
+	cardKey := ""
+	if !req.Input.Card.Ref().IsZero() {
+		cardKey = req.Input.Card.Key()
+	}
 	record := specialist.Record{
 		Workspace:         strings.TrimSpace(req.Input.Workspace),
 		Workflow:          strings.TrimSpace(req.Input.Workflow),
 		WorkflowVersion:   strings.TrimSpace(req.Input.WorkflowVersion),
 		Trigger:           strings.TrimSpace(req.Input.Trigger),
 		TriggerKey:        strings.TrimSpace(req.Input.TriggerKey),
-		CardKey:           req.Input.Card.Key(),
+		CardKey:           cardKey,
 		Repository:        repositoryFromPullRequest(req.Input.TargetPullRequest),
 		PullRequestNumber: pullRequestNumber(req.Input.TargetPullRequest),
 		HeadSHA:           strings.TrimSpace(req.Input.TargetCommit),

@@ -43,7 +43,20 @@ evidence; the result itself is always stored.
 
 `triggers` supports advisory column triggers: when a card enters or parks at
 the named column, the workflow starts once per stage and attempt. `mode` is
-`advisory` (the default).
+`advisory` (the default). A pull-request trigger has no card requirement:
+
+```yaml
+triggers:
+  - on: pull_request
+    actions: [opened, synchronize]   # default; reopened/ready_for_review allowed
+```
+
+The unified App hook matches the delivery's repository against the workspace
+repository allow-list, requires a same-repository head (forks are skipped), and
+starts each matching workflow once per repository, pull request, head commit
+and action. Results are cardless (`card_key` empty), linked to the repository,
+pull request and head commit, posted to the PR when `outputs.pr_comment` is on,
+and included in gate evidence for a linked card at that head.
 
 A squad stage can instead run one or more workflows as a blocking stage:
 
@@ -117,7 +130,9 @@ takes no `role`.
 
 `GET /v1/specialist-results?card=<card-key>&limit=<1..200>` (user bearer)
 returns the card's stored results newest first, including the bounded rubric
-per step. The factory report (`GET /v1/reports/factory`) also carries a
+per step. Cardless pull-request results are readable through the decision
+ledger (`/v1/decisions?pull_request=owner/repo#n`), gate evidence and the
+factory report. The factory report (`GET /v1/reports/factory`) also carries a
 `specialists` section with total/passed/failed/pass_rate and per-workflow
 counts and pass rates; Prometheus exposes only aggregate specialist metrics.
 
@@ -139,9 +154,10 @@ counts and pass rates; Prometheus exposes only aggregate specialist metrics.
 
 ## Limits in this slice
 
-- Advisory column triggers and blocking `action: workflow` stages exist;
-  PR-event triggers, scheduled triggers, optional specialist-triggered rework
-  requests and per-workflow spend reporting are not built yet.
+- Advisory column triggers, blocking `action: workflow` stages and
+  `pull_request` triggers exist; scheduled and on-request triggers, optional
+  specialist-triggered rework requests and per-workflow spend reporting are not
+  built yet.
 - A blocking stage's completion write uses the workspace board credential
   through the card workflow and confirms the move and comment by read-back; it
   never moves a card out of a human stage column.

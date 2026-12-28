@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -12,6 +13,9 @@ import (
 	"go.temporal.io/sdk/client"
 
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
+	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/specialist"
 )
 
 // Starter starts independent specialist workflows on the shared task queue.
@@ -23,9 +27,13 @@ type Starter struct {
 // WorkflowID is the deterministic id for one card, workflow definition
 // version and trigger key.
 func WorkflowID(in Input) string {
+	cardKey := ""
+	if !in.Card.Ref().IsZero() {
+		cardKey = in.Card.Key()
+	}
 	parts := []string{
 		strings.TrimSpace(in.Workspace),
-		in.Card.Key(),
+		cardKey,
 		strings.TrimSpace(in.Workflow),
 		strings.TrimSpace(in.WorkflowVersion),
 		strings.TrimSpace(in.Trigger),
@@ -38,19 +46,10 @@ func WorkflowID(in Input) string {
 // StartSpecialist implements cardworkflow.SpecialistStarter. A repeated start
 // for the same deterministic id is success.
 func (s *Starter) StartSpecialist(ctx context.Context, req cardworkflow.SpecialistStartRequest) (string, error) {
-	if s == nil || s.Client == nil {
-		return "", errors.New("specialistworkflow: starter has no Temporal client")
-	}
-	if s.TaskQueue == "" {
-		return "", errors.New("specialistworkflow: starter has no task queue")
-	}
-	if req.Card.Key() == "" {
+	if req.Card.Ref().IsZero() {
 		return "", errors.New("specialistworkflow: a card key is required")
 	}
-	if len(req.Definition.Agents) == 0 {
-		return "", errors.New("specialistworkflow: definition has no agents")
-	}
-	in := Input{
+	return s.StartInput(ctx, Input{
 		Workspace:         strings.TrimSpace(req.Workspace),
 		Card:              req.Card,
 		Workflow:          strings.TrimSpace(req.Definition.Name),
@@ -63,6 +62,59 @@ func (s *Starter) StartSpecialist(ctx context.Context, req cardworkflow.Speciali
 		TargetCommit:      strings.TrimSpace(req.TargetCommit),
 		TargetPullRequest: clonePullRequest(req.TargetPullRequest),
 		Definition:        req.Definition,
+	})
+}
+
+// PullRequestInput is one cardless specialist workflow start from a verified
+// pull_request webhook delivery.
+type PullRequestInput struct {
+	Workspace         string
+	Workflow          string
+	WorkflowVersion   string
+	Definition        factory.Workflow
+	Repository        string
+	PullRequestNumber int
+	PullRequestURL    string
+	HeadSHA           string
+	Branch            string
+	BaseSHA           string
+	Action            string
+}
+
+// StartPullRequest starts one specialist workflow for a pull_request action.
+// The deterministic trigger key includes repository, pull request, head commit
+// and action, so a redelivery or a new head gets the same or a new workflow
+// respectively.
+func (s *Starter) StartPullRequest(ctx context.Context, req PullRequestInput) (string, error) {
+	triggerKey := strings.ToLower(strings.TrimSpace(req.Repository)) + "#" +
+		fmt.Sprintf("%d", req.PullRequestNumber) + "@" +
+		strings.ToLower(strings.TrimSpace(req.HeadSHA)) + ":" +
+		strings.ToLower(strings.TrimSpace(req.Action))
+	return s.StartInput(ctx, Input{
+		Workspace:       strings.TrimSpace(req.Workspace),
+		Workflow:        strings.TrimSpace(req.Workflow),
+		WorkflowVersion: strings.TrimSpace(req.WorkflowVersion),
+		Trigger:         specialist.TriggerPullRequest,
+		TriggerKey:      triggerKey,
+		TargetCommit:    strings.TrimSpace(req.HeadSHA),
+		TargetPullRequest: &runs.PullRequest{
+			URL:        strings.TrimSpace(req.PullRequestURL),
+			Number:     req.PullRequestNumber,
+			Branch:     strings.TrimSpace(req.Branch),
+			BaseCommit: strings.TrimSpace(req.BaseSHA),
+			HeadCommit: strings.TrimSpace(req.HeadSHA),
+		},
+		Definition: req.Definition,
+	})
+}
+
+// StartInput starts one specialist workflow from a complete validated input.
+func (s *Starter) StartInput(ctx context.Context, in Input) (string, error) {
+	if s == nil || s.Client == nil {
+		return "", errors.New("specialistworkflow: starter has no Temporal client")
+	}
+	if s.TaskQueue == "" {
+		return "", errors.New("specialistworkflow: starter has no task queue")
 	}
 	if err := validateInput(in); err != nil {
 		return "", err

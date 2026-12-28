@@ -66,3 +66,50 @@ func TestSpecialistWorkflowRunsAgentsStoresResultAndNotifiesCard(t *testing.T) {
 		t.Fatalf("notification = %+v", notifier)
 	}
 }
+
+func TestSpecialistWorkflowCardlessPullRequestRun(t *testing.T) {
+	raw := json.RawMessage(`{"rubric":"v1","review":"clean","findings":[],"checked_and_fine":["checked"],"not_sure":[],"truncated":false}`)
+	store := specialist.NewMemoryStore()
+	comments := &fakePRCommenter{}
+	notifier := &fakeNotifier{}
+	acts := &Activities{
+		Creator: &fakeCreator{result: runcreate.Result{Creation: runs.Creation{Run: runs.Run{
+			ID: "run-analysis", Status: runs.StatusSucceeded,
+			Verification: &runs.VerificationResult{Result: "pass", Findings: raw},
+		}}}},
+		Store: store, PRComments: comments, Decisions: &fakeDecisions{}, Cards: notifier,
+	}
+	in := analysisInput()
+	in.Card = cardworkflow.CardRef{}
+	in.TargetRunID = ""
+	in.Trigger = specialist.TriggerPullRequest
+	in.TriggerKey = "owner/repo#7@abcdef:opened"
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(SpecialistWorkflow)
+	env.RegisterActivity(acts)
+	env.ExecuteWorkflow(SpecialistWorkflow, in)
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("SpecialistWorkflow() unexpected error: %v", err)
+	}
+	var outcome Outcome
+	if err := env.GetWorkflowResult(&outcome); err != nil {
+		t.Fatalf("GetWorkflowResult(): %v", err)
+	}
+	if outcome.Status != specialist.ResultPass {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	rec, err := store.Get(t.Context(), outcome.ResultID)
+	if err != nil {
+		t.Fatalf("store.Get(): %v", err)
+	}
+	if rec.CardKey != "" || rec.Repository != "owner/repo" || rec.PullRequestNumber != 7 || rec.Trigger != specialist.TriggerPullRequest {
+		t.Fatalf("record = %+v", rec)
+	}
+	if notifier.calls != 0 {
+		t.Fatalf("notifier calls = %d, want none for cardless result", notifier.calls)
+	}
+	if comments.calls != 1 {
+		t.Fatalf("pr comments = %d, want one", comments.calls)
+	}
+}

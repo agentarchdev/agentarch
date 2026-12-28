@@ -1,10 +1,9 @@
 # Specialist workflows
 
-Status: in progress. Phases 1-4 (definitions, result stores, advisory column
-trigger execution, result signal reconciler, blocking workflow stages) are
-implemented. Phase 5 is partly done: the results read route and factory report
-specialist summary are implemented; PR-event/scheduled triggers and optional
-rework requests remain.
+Status: in progress. Phases 1-4 and part of Phase 5 are implemented: results
+read route, factory report specialist summary and PR-event triggers are done;
+scheduled/on-request triggers, optional rework requests and per-workflow spend
+reporting remain.
 
 ## Goal
 
@@ -147,10 +146,16 @@ Done:
   metrics (`specialists_total`, `specialists_passed`, `specialists_failed`,
   `specialists_pass_rate`); docs updated.
 
+Done since:
+- PR-event triggers (`on: pull_request`, bounded actions opened/synchronize/
+  reopened/ready_for_review, default opened/synchronize) validated in workflow
+  definitions; unified App hook dispatches same-repository allow-listed PR
+  deliveries to cardless deterministic specialist workflows; cardless run path
+  allows no target run, stores repo/PR/head results, posts PR comments, and gate
+  evidence falls back to `ListForHead` for linked cards.
+
 Remaining:
-- PR-event (`pull_request` opened/synchronize/review), schedule and on-request
-  triggers matched from workspace config with existing delivery dedupe; results
-  link to a card when one is linked, otherwise to repo/PR/head.
+- Schedule and on-request triggers.
 - Optional bounded rework request through the existing PR-feedback cap.
 - Per-workflow spend reporting and dedicated Grafana specialist tiles.
 

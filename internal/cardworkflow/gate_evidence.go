@@ -205,11 +205,25 @@ func (a *Activities) CollectGateEvidence(ctx context.Context, req GateEvidenceRe
 		if err != nil {
 			addNote("specialist result lookup unavailable")
 		} else {
+			// Include cardless pull_request-trigger results for the same linked
+			// pull request head; card-owned results win when both exist.
+			if evidence.HeadSHA != "" {
+				if byHead, headErr := a.Specialists.ListForHead(ctx, repository, int(record.Number), evidence.HeadSHA); headErr == nil {
+					results = append(results, byHead...)
+				}
+			}
 			seen := make(map[string]bool, len(results))
 			for _, result := range results {
 				if !strings.EqualFold(strings.TrimSpace(result.Repository), repository) ||
 					result.PullRequestNumber != int(record.Number) {
 					continue
+				}
+				if evidence.HeadSHA != "" && !strings.EqualFold(result.HeadSHA, evidence.HeadSHA) {
+					// Only stale card-owned results are shown, marked stale; a
+					// cardless result for another head is irrelevant.
+					if result.CardKey == "" {
+						continue
+					}
 				}
 				if seen[result.Workflow] {
 					continue

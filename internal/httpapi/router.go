@@ -131,6 +131,9 @@ type Deps struct {
 	// RuntimeBuilds serves the platform-hosted runtime builder API. Nil
 	// leaves the runtime build routes answering 503.
 	RuntimeBuilds *runtimebuild.Service
+	// SpecialistPullStarter starts cardless specialist workflows from verified
+	// pull_request deliveries on the unified hook. Nil leaves PR triggers off.
+	SpecialistPullStarter SpecialistPullStarter
 	// Specialists reads stored specialist workflow results for the
 	// card-result read route and gate evidence. Nil makes the route answer 503.
 	Specialists specialist.Store

@@ -160,8 +160,9 @@ Upgrading an existing install or runtime image from the old name? The
   gate evidence. A squad column can use `action: workflow` to run one or more
   workflows as a blocking stage that routes the card on their joined result
   through a fenced completion write; a specialist workflow itself never moves a
-  card or approves a gate. See
-  [docs/specialist-workflows.md](docs/specialist-workflows.md).
+  card or approves a gate. A workflow may also trigger on same-repository
+  `pull_request` actions (opened, synchronize, reopened, ready_for_review) with
+  no card required. See [docs/specialist-workflows.md](docs/specialist-workflows.md).
 - `runtime.yaml` may pin a bundle image by digest and declare `compute.mode`.
   Only `ephemeral` is accepted; `persistent` is refused naming the file, field,
   slice limit, and supported value. An absent block resolves to `ephemeral`,

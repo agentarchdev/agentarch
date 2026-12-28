@@ -23,6 +23,18 @@ const (
 	// WorkflowTriggerModeAdvisory records and comments on a workflow result
 	// without moving the card or blocking the stage.
 	WorkflowTriggerModeAdvisory = "advisory"
+	// WorkflowTriggerPullRequest fires on a pull_request webhook action.
+	WorkflowTriggerPullRequest = "pull_request"
+)
+
+var (
+	// DefaultPullRequestTriggerActions fire when no actions are named.
+	DefaultPullRequestTriggerActions = []string{"opened", "synchronize"}
+	// AllowedPullRequestTriggerActions are the bounded GitHub pull_request
+	// actions a workflow trigger may name.
+	AllowedPullRequestTriggerActions = map[string]bool{
+		"opened": true, "synchronize": true, "reopened": true, "ready_for_review": true,
+	}
 )
 
 // workflowFile is the strict on-disk shape of workflows/<name>.yaml.
@@ -36,9 +48,10 @@ type workflowFile struct {
 }
 
 type workflowTriggerFile struct {
-	On     string `yaml:"on"`
-	Column string `yaml:"column"`
-	Mode   string `yaml:"mode"`
+	On      string   `yaml:"on"`
+	Column  string   `yaml:"column"`
+	Mode    string   `yaml:"mode"`
+	Actions []string `yaml:"actions"`
 }
 
 type workflowLimitsFile struct {
@@ -66,9 +79,30 @@ type Workflow struct {
 // WorkflowTrigger names one event that starts a specialist workflow without
 // changing the card's stage policy.
 type WorkflowTrigger struct {
-	On     string `json:"on"`
-	Column string `json:"column,omitempty"`
-	Mode   string `json:"mode"`
+	On      string   `json:"on"`
+	Column  string   `json:"column,omitempty"`
+	Mode    string   `json:"mode"`
+	Actions []string `json:"actions,omitempty"`
+}
+
+// TriggersPullRequest reports whether this workflow fires for a pull_request
+// webhook action.
+func (w Workflow) TriggersPullRequest(action string) bool {
+	action = strings.ToLower(strings.TrimSpace(action))
+	if action == "" {
+		return false
+	}
+	for _, trigger := range w.Triggers {
+		if trigger.On != WorkflowTriggerPullRequest {
+			continue
+		}
+		for _, allowed := range trigger.Actions {
+			if allowed == action {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // WorkflowLimits bound one specialist workflow's execution and spend.
@@ -248,14 +282,10 @@ func validateWorkflow(file, base string, raw workflowFile, agentKinds map[string
 	}
 	triggers := make([]WorkflowTrigger, 0, len(raw.Triggers))
 	seenColumns := make(map[string]bool, len(raw.Triggers))
+	seenPullActions := make(map[string]bool, len(raw.Triggers))
 	for i, trigger := range raw.Triggers {
 		field := "triggers[" + strconv.Itoa(i) + "]"
 		on := strings.TrimSpace(trigger.On)
-		if on != WorkflowTriggerColumn {
-			errs = append(errs, fieldError(file, field+".on",
-				"must be %q", WorkflowTriggerColumn))
-			valid = false
-		}
 		mode := strings.TrimSpace(trigger.Mode)
 		if mode == "" {
 			mode = WorkflowTriggerModeAdvisory
@@ -266,26 +296,74 @@ func validateWorkflow(file, base string, raw workflowFile, agentKinds map[string
 			valid = false
 		}
 		column := strings.TrimSpace(trigger.Column)
-		switch {
-		case column == "":
-			errs = append(errs, fieldError(file, field+".column", "is required"))
-			valid = false
-		case len(column) > MaxWorkflowTriggerKeyLength:
-			errs = append(errs, fieldError(file, field+".column",
-				"must be at most %d characters, got %d", MaxWorkflowTriggerKeyLength, len(column)))
-			valid = false
-		case !columns[column]:
-			errs = append(errs, fieldError(file, field+".column",
-				"column %q is not a configured squad stage", column))
-			valid = false
-		case seenColumns[column]:
-			errs = append(errs, fieldError(file, field+".column",
-				"repeats column %q", column))
-			valid = false
+		var actions []string
+		switch on {
+		case WorkflowTriggerColumn:
+			if len(trigger.Actions) > 0 {
+				errs = append(errs, fieldError(file, field+".actions",
+					"is only for a pull_request trigger"))
+				valid = false
+			}
+			switch {
+			case column == "":
+				errs = append(errs, fieldError(file, field+".column", "is required"))
+				valid = false
+			case len(column) > MaxWorkflowTriggerKeyLength:
+				errs = append(errs, fieldError(file, field+".column",
+					"must be at most %d characters, got %d", MaxWorkflowTriggerKeyLength, len(column)))
+				valid = false
+			case !columns[column]:
+				errs = append(errs, fieldError(file, field+".column",
+					"column %q is not a configured squad stage", column))
+				valid = false
+			case seenColumns[column]:
+				errs = append(errs, fieldError(file, field+".column",
+					"repeats column %q", column))
+				valid = false
+			default:
+				seenColumns[column] = true
+			}
+		case WorkflowTriggerPullRequest:
+			if column != "" {
+				errs = append(errs, fieldError(file, field+".column",
+					"is only for a column trigger"))
+				valid = false
+			}
+			if len(trigger.Actions) == 0 {
+				actions = append([]string(nil), DefaultPullRequestTriggerActions...)
+			} else {
+				if len(trigger.Actions) > len(AllowedPullRequestTriggerActions) {
+					errs = append(errs, fieldError(file, field+".actions",
+						"must list at most %d pull_request actions", len(AllowedPullRequestTriggerActions)))
+					valid = false
+				}
+				for j, rawAction := range trigger.Actions {
+					actionField := field + ".actions[" + strconv.Itoa(j) + "]"
+					action := strings.ToLower(strings.TrimSpace(rawAction))
+					switch {
+					case action == "":
+						errs = append(errs, fieldError(file, actionField, "must not be empty"))
+						valid = false
+					case !AllowedPullRequestTriggerActions[action]:
+						errs = append(errs, fieldError(file, actionField,
+							"unknown pull_request action %q", rawAction))
+						valid = false
+					case seenPullActions[action]:
+						errs = append(errs, fieldError(file, actionField,
+							"repeats pull_request action %q", action))
+						valid = false
+					default:
+						seenPullActions[action] = true
+						actions = append(actions, action)
+					}
+				}
+			}
 		default:
-			seenColumns[column] = true
+			errs = append(errs, fieldError(file, field+".on",
+				"must be %q or %q", WorkflowTriggerColumn, WorkflowTriggerPullRequest))
+			valid = false
 		}
-		triggers = append(triggers, WorkflowTrigger{On: on, Column: column, Mode: mode})
+		triggers = append(triggers, WorkflowTrigger{On: on, Column: column, Mode: mode, Actions: actions})
 	}
 	if !valid {
 		return Workflow{}, errs

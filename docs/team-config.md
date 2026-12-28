@@ -891,11 +891,14 @@ Rules the loader enforces:
   within the deployment's platform policy ceilings;
 - `outputs` enables at least one of `card_comment`, `pr_comment` or
   `gate_evidence`;
-- `triggers` is optional and lists at most four unique column triggers: `on`
-  must be `column`, `column` must be a configured squad stage, and `mode` is
-  `advisory` (the default). An advisory trigger starts the workflow when a card
-  enters or parks at that column; it records and comments on the result and
-  never moves the card.
+- `triggers` is optional and lists at most four triggers. A column trigger has
+  `on: column`, a `column` that is a configured squad stage, and `mode:
+  advisory` (the default); it starts when a card enters or parks at that column
+  and never moves the card. A pull-request trigger has `on: pull_request` and
+  optional `actions` (bounded subset of `opened`, `synchronize`, `reopened`,
+  `ready_for_review`, default `[opened, synchronize]`); the unified App hook
+  starts it for a same-repository pull request in an allow-listed workspace
+  repository, with no card required.
 
 The definitions travel in the snapshot (`workflows` data key) and change its
 digest only when a workspace declares them. Full behavior and limits are in

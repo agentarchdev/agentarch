@@ -143,6 +143,17 @@ func TestGateEvidenceIncludesSpecialistResults(t *testing.T) {
 	in.RequiredChecks = []string{"unit"}
 	in.State = specialistPatchesState("development", map[string]string{"development": runID})
 	store, record := storeSpecialistRecord(t, in.Card, "pass", "abcdef0123456789")
+	if _, err := store.Put(context.Background(), specialist.Record{
+		Workspace: "ws", Workflow: "qa-review", WorkflowVersion: "v1",
+		Trigger: specialist.TriggerPullRequest, TriggerKey: "owner/repo#7@abcdef0123456789:opened",
+		Repository: "agentarchdev/agentarch", PullRequestNumber: 7, HeadSHA: "abcdef0123456789",
+		Result: specialist.Result{Rubric: specialist.RubricVersion, Steps: []specialist.Step{{
+			Agent: "verifier-2", RunID: "run-analysis-2", Result: specialist.ResultPass,
+			CheckedAndFine: []string{"checked"},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	acts := &Activities{
 		Deliveries: &fakeRecorder{},
 		Runs: staticRunProjection{run: runs.Run{
@@ -169,10 +180,10 @@ func TestGateEvidenceIncludesSpecialistResults(t *testing.T) {
 		t.Fatalf("gate = %+v, want parked with evidence", state.Gate)
 	}
 	evidence := state.Gate.Evidence
-	if len(evidence.Specialists) != 1 || evidence.Specialists[0].Workflow != "security-review" ||
+	if len(evidence.Specialists) != 2 || evidence.Specialists[0].Workflow != "security-review" ||
 		evidence.Specialists[0].ResultID != record.ID || evidence.Specialists[0].Status != "pass" ||
-		evidence.Specialists[0].Stale {
-		t.Fatalf("specialists = %+v", evidence.Specialists)
+		evidence.Specialists[0].Stale || evidence.Specialists[1].Workflow != "qa-review" {
+		t.Fatalf("specialists = %+v, want card-owned and cardless results", evidence.Specialists)
 	}
 	if evidence.Verdict != GateVerdictPass {
 		t.Fatalf("verdict = %q, want pass", evidence.Verdict)

@@ -1321,6 +1321,7 @@ func run(logger *slog.Logger) error {
 		RuntimeBuilds:           runtimeBuilderSvc,
 		FactoryReports:          factoryReports,
 		Specialists:             specialistStore,
+		SpecialistPullStarter:   &specialistworkflow.Starter{Client: temporalClient, TaskQueue: taskQueue},
 		Checks:                  checkStatuses,
 		PRRead:                  lessonPRRead,
 		IntakeCards:             intakeCards,

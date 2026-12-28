@@ -308,9 +308,9 @@ func TestWorkflowColumnTriggerRequiresSquadColumn(t *testing.T) {
 		},
 		{
 			name:  "wrong event",
-			yaml:  validWorkflow + "triggers:\n  - on: pull_request\n    column: review\n",
+			yaml:  validWorkflow + "triggers:\n  - on: schedule\n    column: review\n",
 			field: "triggers[0].on",
-			want:  "must be \"column\"",
+			want:  "must be",
 		},
 		{
 			name:  "wrong mode",
@@ -446,6 +446,52 @@ func TestWorkflowStageValidation(t *testing.T) {
 			files["ws/squad.yaml"] = replaceDone(tc.stage)
 			_, err := Load(writeTree(t, files), LoadOptions{})
 			finding := findFieldError(t, err, "ws/squad.yaml", tc.field)
+			if finding == nil || !strings.Contains(finding.Problem, tc.want) {
+				t.Fatalf("error = %v, want field %q containing %q", err, tc.field, tc.want)
+			}
+		})
+	}
+}
+
+func TestWorkflowPullRequestTriggersValidate(t *testing.T) {
+	yaml := validWorkflow + "triggers:\n  - on: pull_request\n    actions: [opened, synchronize]\n"
+	files := workflowFiles("security-review.yaml", yaml)
+	tree, err := Load(writeTree(t, files), LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	wf := tree.Workspaces[0].Workflows["security-review"]
+	if !wf.TriggersPullRequest("opened") || !wf.TriggersPullRequest("SYNCHRONIZE") || wf.TriggersPullRequest("closed") {
+		t.Fatalf("triggers = %+v, want opened/synchronize only", wf.Triggers)
+	}
+	defaults := validWorkflow + "triggers:\n  - on: pull_request\n"
+	files = workflowFiles("security-review.yaml", defaults)
+	tree, err = Load(writeTree(t, files), LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load(default actions) unexpected error: %v", err)
+	}
+	wf = tree.Workspaces[0].Workflows["security-review"]
+	if !wf.TriggersPullRequest("opened") || !wf.TriggersPullRequest("synchronize") || wf.TriggersPullRequest("reopened") {
+		t.Fatalf("default triggers = %+v, want opened/synchronize", wf.Triggers)
+	}
+
+	cases := []struct {
+		name  string
+		yaml  string
+		field string
+		want  string
+	}{
+		{"column on pr trigger", validWorkflow + "triggers:\n  - on: pull_request\n    column: review\n", "triggers[0].column", "only for a column trigger"},
+		{"actions on column trigger", validWorkflow + "triggers:\n  - on: column\n    column: review\n    actions: [opened]\n", "triggers[0].actions", "only for a pull_request trigger"},
+		{"unknown action", validWorkflow + "triggers:\n  - on: pull_request\n    actions: [closed]\n", "triggers[0].actions[0]", "unknown pull_request action"},
+		{"duplicate action", validWorkflow + "triggers:\n  - on: pull_request\n    actions: [opened, opened]\n", "triggers[0].actions[1]", "repeats pull_request action"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := workflowFiles("security-review.yaml", tc.yaml)
+			files["ws/squad.yaml"] = validSquad
+			_, err := Load(writeTree(t, files), LoadOptions{})
+			finding := findFieldError(t, err, "ws/workflows/security-review.yaml", tc.field)
 			if finding == nil || !strings.Contains(finding.Problem, tc.want) {
 				t.Fatalf("error = %v, want field %q containing %q", err, tc.field, tc.want)
 			}

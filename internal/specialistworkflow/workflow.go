@@ -144,12 +144,14 @@ func SpecialistWorkflow(ctx workflow.Context, in Input) (Outcome, error) {
 			TriggerKey:      published.Record.TriggerKey,
 		},
 	}
-	var notified any
-	if err := workflow.ExecuteActivity(notifyCtx, acts.NotifyCard, NotifyRequest{
-		CardKey: in.Card.Key(),
-		Event:   event,
-	}).Get(notifyCtx, &notified); err != nil {
-		return Outcome{}, fmt.Errorf("specialistworkflow: notify card: %w", err)
+	if !in.Card.Ref().IsZero() {
+		var notified any
+		if err := workflow.ExecuteActivity(notifyCtx, acts.NotifyCard, NotifyRequest{
+			CardKey: in.Card.Key(),
+			Event:   event,
+		}).Get(notifyCtx, &notified); err != nil {
+			return Outcome{}, fmt.Errorf("specialistworkflow: notify card: %w", err)
+		}
 	}
 	return Outcome{ResultID: published.Record.ID, Status: published.Record.Status, Steps: len(result.Steps)}, nil
 }
@@ -164,8 +166,8 @@ func validateInput(in Input) error {
 		return errors.New("specialistworkflow: workflow version is required")
 	case len(in.Definition.Agents) == 0:
 		return errors.New("specialistworkflow: definition has no agents")
-	case strings.TrimSpace(in.TargetRunID) == "":
-		return errors.New("specialistworkflow: target run id is required")
+	case !in.Card.Ref().IsZero() && strings.TrimSpace(in.TargetRunID) == "":
+		return errors.New("specialistworkflow: card-started specialist workflow requires a target run id")
 	case strings.TrimSpace(in.TargetCommit) == "":
 		return errors.New("specialistworkflow: target commit is required")
 	case in.TargetPullRequest == nil || strings.TrimSpace(in.TargetPullRequest.URL) == "":
