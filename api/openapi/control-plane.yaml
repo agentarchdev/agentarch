@@ -392,18 +392,41 @@ paths:
       operationId: listSpecialistResults
       summary: List specialist workflow results for a card
       description: |
-        Read-only specialist workflow results stored for one card, newest
-        first. Each result is a bounded fail-closed rubric from a team-defined
-        specialist workflow; results are append-only and immutable.
+        Read-only specialist workflow results, newest first. Select either one
+        card, or a repository with pull_request and head for cardless
+        pull-request/manual/scheduled results. Each result is a bounded
+        fail-closed rubric from a team-defined specialist workflow; results are
+        append-only and immutable.
       tags:
         - specialists
       parameters:
         - name: card
           in: query
-          required: true
+          required: false
           schema:
             type: string
             maxLength: 512
+        - name: repository
+          in: query
+          required: false
+          description: Repository owner/name for a head lookup (requires pull_request and head).
+          schema:
+            type: string
+            maxLength: 300
+        - name: pull_request
+          in: query
+          required: false
+          description: Pull request number for a head lookup (requires repository and head).
+          schema:
+            type: integer
+            minimum: 1
+        - name: head
+          in: query
+          required: false
+          description: Head commit SHA for a head lookup (requires repository and pull_request).
+          schema:
+            type: string
+            maxLength: 128
         - name: limit
           in: query
           required: false
@@ -420,7 +443,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/SpecialistResultList'
         '400':
-          description: Missing card, oversized card, or invalid limit.
+          description: Missing or mixed filters, oversized values, or invalid limit.
           content:
             application/problem+json:
               schema:

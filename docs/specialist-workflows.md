@@ -170,9 +170,11 @@ comment output is skipped.
 
 `GET /v1/specialist-results?card=<card-key>&limit=<1..200>` (user bearer)
 returns the card's stored results newest first, including the bounded rubric
-per step. Cardless pull-request results are readable through the decision
-ledger (`/v1/decisions?pull_request=owner/repo#n`), gate evidence and the
-factory report. The factory report (`GET /v1/reports/factory`) also carries a `specialists`
+per step. Cardless results are read with
+`?repository=owner/repo&pull_request=<n>&head=<sha>` (filters are mutually
+exclusive with `card`). They are also visible through the decision ledger
+(`/v1/decisions?pull_request=owner/repo#n`), gate evidence and the factory
+report. The factory report (`GET /v1/reports/factory`) also carries a `specialists`
 section with total/passed/failed/pass_rate, recorded spend, unknown-spend count
 and per-workflow counts, pass rates, spend (`spend_usd`) and whether all step
 runs reported known spend (`spend_known`). Spend joins the result's step run
