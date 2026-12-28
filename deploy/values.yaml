@@ -86,7 +86,7 @@ database:
     image:
       repository: ghcr.io/agentarchdev/agentarch/factoryctl
       tag: ""
-      digest: sha256:df8a5f397f8a939775ffd4b0c5ae98c93ce22c98e4af246910ea2a2ac4604829
+      digest: sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772
       pullPolicy: IfNotPresent
     command:
       - /migrate
@@ -537,7 +537,7 @@ control-plane:
       image:
         repository: ghcr.io/agentarchdev/agentarch/factoryctl
         tag: ""
-        digest: sha256:df8a5f397f8a939775ffd4b0c5ae98c93ce22c98e4af246910ea2a2ac4604829
+        digest: sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772
         pullPolicy: IfNotPresent
   # Platform-hosted runtime builder (git image builds via a workflow in the
   # platform repository). Disabled by default. Enabling requires a live
