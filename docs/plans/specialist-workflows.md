@@ -154,8 +154,12 @@ Done since:
   allows no target run, stores repo/PR/head results, posts PR comments, and gate
   evidence falls back to `ListForHead` for linked cards.
 
+Done since:
+- On-request (manual) trigger (`on: manual`) and `POST /v1/specialist-workflows/runs`
+  for allow-listed repository/PR-head starts.
+
 Remaining:
-- Schedule and on-request triggers.
+- Schedule triggers.
 - Optional bounded rework request through the existing PR-feedback cap.
 - Per-workflow spend reporting and dedicated Grafana specialist tiles.
 

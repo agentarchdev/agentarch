@@ -332,6 +332,61 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+  /v1/specialist-workflows/runs:
+    post:
+      operationId: startSpecialistWorkflowRun
+      summary: Start a specialist workflow on request
+      description: |
+        Start a team-defined specialist workflow for an allowed workspace
+        repository and pull request head when the workflow declares an
+        `on: manual` trigger. The workflow id is deterministic for the
+        workspace, workflow definition, repository, pull request, head commit
+        and action; a repeated request is accepted and returns the same id.
+      tags:
+        - specialists
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpecialistManualRunRequest'
+      responses:
+        '202':
+          description: The specialist workflow start was accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecialistManualRunAccepted'
+        '400':
+          description: Invalid JSON, missing fields, or fields over bounds.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The workflow is not defined in the workspace.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Workspace not configured, repository not allow-listed, or workflow lacks a manual trigger.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Specialist workflow starts are not configured.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /v1/specialist-results:
     get:
       operationId: listSpecialistResults
@@ -1218,6 +1273,57 @@ components:
           items:
             $ref: '#/components/schemas/Decision'
         next_cursor:
+          type: string
+    SpecialistManualRunRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - workspace
+        - workflow
+        - repository
+        - pull_request_number
+        - head_sha
+      properties:
+        workspace:
+          type: string
+          maxLength: 128
+        workflow:
+          type: string
+          maxLength: 128
+        repository:
+          type: string
+          maxLength: 300
+        pull_request_number:
+          type: integer
+          minimum: 1
+        pull_request_url:
+          type: string
+          maxLength: 500
+        head_sha:
+          type: string
+          maxLength: 128
+        branch:
+          type: string
+          maxLength: 256
+        base_sha:
+          type: string
+          maxLength: 128
+    SpecialistManualRunAccepted:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - workflow_id
+        - workspace
+        - workflow
+      properties:
+        status:
+          type: string
+        workflow_id:
+          type: string
+        workspace:
+          type: string
+        workflow:
           type: string
     SpecialistResultList:
       type: object

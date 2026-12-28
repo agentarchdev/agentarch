@@ -898,7 +898,9 @@ Rules the loader enforces:
   optional `actions` (bounded subset of `opened`, `synchronize`, `reopened`,
   `ready_for_review`, default `[opened, synchronize]`); the unified App hook
   starts it for a same-repository pull request in an allow-listed workspace
-  repository, with no card required.
+  repository, with no card required. A manual trigger is just `on: manual` and
+  allows `POST /v1/specialist-workflows/runs` to start it on request for an
+  allowed repository and pull request head.
 
 The definitions travel in the snapshot (`workflows` data key) and change its
 digest only when a workspace declares them. Full behavior and limits are in

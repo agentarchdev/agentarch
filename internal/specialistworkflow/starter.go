@@ -79,6 +79,7 @@ type PullRequestInput struct {
 	Branch            string
 	BaseSHA           string
 	Action            string
+	Trigger           string
 }
 
 // StartPullRequest starts one specialist workflow for a pull_request action.
@@ -90,11 +91,15 @@ func (s *Starter) StartPullRequest(ctx context.Context, req PullRequestInput) (s
 		fmt.Sprintf("%d", req.PullRequestNumber) + "@" +
 		strings.ToLower(strings.TrimSpace(req.HeadSHA)) + ":" +
 		strings.ToLower(strings.TrimSpace(req.Action))
+	trigger := strings.TrimSpace(req.Trigger)
+	if trigger == "" {
+		trigger = specialist.TriggerPullRequest
+	}
 	return s.StartInput(ctx, Input{
 		Workspace:       strings.TrimSpace(req.Workspace),
 		Workflow:        strings.TrimSpace(req.Workflow),
 		WorkflowVersion: strings.TrimSpace(req.WorkflowVersion),
-		Trigger:         specialist.TriggerPullRequest,
+		Trigger:         trigger,
 		TriggerKey:      triggerKey,
 		TargetCommit:    strings.TrimSpace(req.HeadSHA),
 		TargetPullRequest: &runs.PullRequest{

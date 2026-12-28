@@ -194,6 +194,9 @@ func New(d Deps) *http.ServeMux {
 	mux.Handle("GET /v1/specialist-results", instrument(
 		d.Metrics, "listSpecialistResults", requireAuth(d.UserAuth, http.HandlerFunc(h.listSpecialistResults)),
 	))
+	mux.Handle("POST /v1/specialist-workflows/runs", instrument(
+		d.Metrics, "startSpecialistRun", requireAuth(d.UserAuth, http.HandlerFunc(h.startSpecialistRun)),
+	))
 	mux.Handle("POST /v1/runs/{run_id}/cancel", instrument(
 		d.Metrics, "cancelRun", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRun)),
 	))

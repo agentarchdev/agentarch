@@ -498,3 +498,22 @@ func TestWorkflowPullRequestTriggersValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkflowManualTriggerValidates(t *testing.T) {
+	files := workflowFiles("security-review.yaml", validWorkflow+"triggers:\n  - on: manual\n")
+	tree, err := Load(writeTree(t, files), LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !tree.Workspaces[0].Workflows["security-review"].TriggersManually() {
+		t.Fatal("workflow manual trigger not recognized")
+	}
+	bad := workflowFiles("security-review.yaml", validWorkflow+"triggers:\n  - on: manual\n    column: review\n")
+	files = bad
+	files["ws/squad.yaml"] = validSquad
+	_, err = Load(writeTree(t, files), LoadOptions{})
+	finding := findFieldError(t, err, "ws/workflows/security-review.yaml", "triggers[0].column")
+	if finding == nil || !strings.Contains(finding.Problem, "only for a column trigger") {
+		t.Fatalf("error = %v, want column rejection", err)
+	}
+}

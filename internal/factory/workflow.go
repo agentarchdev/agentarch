@@ -25,6 +25,8 @@ const (
 	WorkflowTriggerModeAdvisory = "advisory"
 	// WorkflowTriggerPullRequest fires on a pull_request webhook action.
 	WorkflowTriggerPullRequest = "pull_request"
+	// WorkflowTriggerManual allows an authenticated on-request start.
+	WorkflowTriggerManual = "manual"
 )
 
 var (
@@ -83,6 +85,16 @@ type WorkflowTrigger struct {
 	Column  string   `json:"column,omitempty"`
 	Mode    string   `json:"mode"`
 	Actions []string `json:"actions,omitempty"`
+}
+
+// TriggersManually reports whether this workflow allows an on-request start.
+func (w Workflow) TriggersManually() bool {
+	for _, trigger := range w.Triggers {
+		if trigger.On == WorkflowTriggerManual {
+			return true
+		}
+	}
+	return false
 }
 
 // TriggersPullRequest reports whether this workflow fires for a pull_request
@@ -358,9 +370,20 @@ func validateWorkflow(file, base string, raw workflowFile, agentKinds map[string
 					}
 				}
 			}
+		case WorkflowTriggerManual:
+			if column != "" {
+				errs = append(errs, fieldError(file, field+".column",
+					"is only for a column trigger"))
+				valid = false
+			}
+			if len(trigger.Actions) > 0 {
+				errs = append(errs, fieldError(file, field+".actions",
+					"is only for a pull_request trigger"))
+				valid = false
+			}
 		default:
 			errs = append(errs, fieldError(file, field+".on",
-				"must be %q or %q", WorkflowTriggerColumn, WorkflowTriggerPullRequest))
+				"must be %q, %q or %q", WorkflowTriggerColumn, WorkflowTriggerPullRequest, WorkflowTriggerManual))
 			valid = false
 		}
 		triggers = append(triggers, WorkflowTrigger{On: on, Column: column, Mode: mode, Actions: actions})

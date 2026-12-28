@@ -58,6 +58,19 @@ and action. Results are cardless (`card_key` empty), linked to the repository,
 pull request and head commit, posted to the PR when `outputs.pr_comment` is on,
 and included in gate evidence for a linked card at that head.
 
+An on-request start is declared with `on: manual`:
+
+```yaml
+triggers:
+  - on: manual
+```
+
+`POST /v1/specialist-workflows/runs` (user bearer) with workspace, workflow,
+repository, pull_request_number, head_sha and optional branch/base_sha/
+pull_request_url starts the same cardless workflow once per repository, pull
+request, head and `manual` action, provided the repository is allow-listed for
+the workspace and the workflow declares the manual trigger.
+
 A squad stage can instead run one or more workflows as a blocking stage:
 
 ```yaml
@@ -154,10 +167,10 @@ counts and pass rates; Prometheus exposes only aggregate specialist metrics.
 
 ## Limits in this slice
 
-- Advisory column triggers, blocking `action: workflow` stages and
-  `pull_request` triggers exist; scheduled and on-request triggers, optional
-  specialist-triggered rework requests and per-workflow spend reporting are not
-  built yet.
+- Advisory column triggers, blocking `action: workflow` stages, `pull_request`
+  triggers and `on: manual` on-request starts exist; scheduled triggers,
+  optional specialist-triggered rework requests and per-workflow spend
+  reporting are not built yet.
 - A blocking stage's completion write uses the workspace board credential
   through the card workflow and confirms the move and comment by read-back; it
   never moves a card out of a human stage column.
