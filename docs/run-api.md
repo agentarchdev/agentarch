@@ -610,9 +610,10 @@ seven days). The response is a `FactoryReport`:
 - `verification`: verify runs passed, failed, pending, pass rate, and
   first-try (attempt 1) pass rate.
 - `specialists`: stored specialist workflow results in the window, with total,
-  passed, failed, aggregate pass rate and per-workflow counts and pass rates
-  (`by_workflow`). Per-workflow counts stay in the report API/CLI; Prometheus
-  gauges carry only the aggregate totals and pass rate.
+  passed, failed, aggregate pass rate, recorded spend (`recorded_usd`),
+  `unknown_spend` and per-workflow counts, pass rates, `spend_usd` and
+  `spend_known` (`by_workflow`). Per-workflow counts/spend stay in the report
+  API/CLI; Prometheus gauges carry only aggregate values.
 - `pull_requests`: linked PRs observed opened via the first `handoff_recorded`
   with a PR link and merged via the `card_failed` entry with the exact reason
   `PR was merged`, plus the median seconds from open handoff to merge. A merged

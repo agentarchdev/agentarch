@@ -110,11 +110,24 @@ func (s *PostgresSource) runs(ctx context.Context, q Query) ([]RunSample, error)
 
 func (s *PostgresSource) specialists(ctx context.Context, q Query) ([]SpecialistSample, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id, workspace, workflow, status, created_at
-		FROM workflow_results
-		WHERE created_at >= $1 AND created_at < $2
-		  AND ($3 = '' OR workspace = $3)
-		ORDER BY created_at, id`,
+		SELECT wr.id, wr.workspace, wr.workflow, wr.status, wr.created_at,
+		       COALESCE(SUM(CASE WHEN d.run_id IS NOT NULL
+		           AND COALESCE((d.outcome->>'spend_known')::boolean, false)
+		           THEN COALESCE((d.outcome->>'spend_usd')::double precision, 0) ELSE 0 END), 0),
+		       COUNT(DISTINCT step.run_id),
+		       COUNT(DISTINCT d.run_id) FILTER (
+		           WHERE d.run_id IS NOT NULL
+		             AND COALESCE((d.outcome->>'spend_known')::boolean, false))
+		FROM workflow_results wr
+		LEFT JOIN LATERAL (
+			SELECT elem->>'run_id' AS run_id
+			FROM jsonb_array_elements(COALESCE(wr.result->'steps', '[]'::jsonb)) elem
+		) step ON true
+		LEFT JOIN decisions d ON d.run_id = step.run_id AND d.kind = 'run_spend_recorded'
+		WHERE wr.created_at >= $1 AND wr.created_at < $2
+		  AND ($3 = '' OR wr.workspace = $3)
+		GROUP BY wr.id, wr.workspace, wr.workflow, wr.status, wr.created_at
+		ORDER BY wr.created_at, wr.id`,
 		q.Since, q.Until, q.Workspace,
 	)
 	if err != nil {
@@ -124,9 +137,12 @@ func (s *PostgresSource) specialists(ctx context.Context, q Query) ([]Specialist
 	samples := make([]SpecialistSample, 0)
 	for rows.Next() {
 		var sample SpecialistSample
-		if err := rows.Scan(&sample.ID, &sample.Workspace, &sample.Workflow, &sample.Status, &sample.CreatedAt); err != nil {
+		var runs, knownRuns int
+		if err := rows.Scan(&sample.ID, &sample.Workspace, &sample.Workflow, &sample.Status, &sample.CreatedAt,
+			&sample.SpendUSD, &runs, &knownRuns); err != nil {
 			return nil, fmt.Errorf("factoryreport: scan specialist result: %w", err)
 		}
+		sample.SpendKnown = runs > 0 && knownRuns == runs
 		samples = append(samples, sample)
 	}
 	if err := rows.Err(); err != nil {

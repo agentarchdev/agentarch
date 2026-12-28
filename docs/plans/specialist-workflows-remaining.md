@@ -60,7 +60,7 @@ with no linked card do not start a coding run.
 4. Tests: routing to existing PR-fix path, cap/dedupe/closed/merged stops,
    cardless no-op; ledger entries and docs updated.
 
-## R3 — Spend reporting and Grafana specialist tiles
+## R3 — Spend reporting and Grafana specialist tiles — done
 
 1. Persist or join per-workflow spend: result steps already carry run ids; read
    `run_spend_recorded` ledger rows for those runs in `factoryreport` to add
@@ -74,6 +74,13 @@ with no linked card do not start a coding run.
    update `docs/observability.md` and dashboard checks.
 4. Tests: report compute + Postgres source join, OpenAPI invariants, dashboard
    render check.
+
+R3 implementation: `SpecialistSample` carries spend/known from a Postgres join
+of `workflow_results` steps to `run_spend_recorded` decisions; report has
+`recorded_usd`, `unknown_spend`, per-workflow `spend_usd`/`spend_known`;
+OpenAPI, `factoryctl stats`, aggregate Prometheus metrics
+(`specialists_recorded_usd`, `specialists_unknown_spend`) and an
+`agentarch-factory` specialist tile updated.
 
 ## R4 — Push platform and publish validator v0.5.x with live fixes
 

@@ -172,9 +172,13 @@ comment output is skipped.
 returns the card's stored results newest first, including the bounded rubric
 per step. Cardless pull-request results are readable through the decision
 ledger (`/v1/decisions?pull_request=owner/repo#n`), gate evidence and the
-factory report. The factory report (`GET /v1/reports/factory`) also carries a
-`specialists` section with total/passed/failed/pass_rate and per-workflow
-counts and pass rates; Prometheus exposes only aggregate specialist metrics.
+factory report. The factory report (`GET /v1/reports/factory`) also carries a `specialists`
+section with total/passed/failed/pass_rate, recorded spend, unknown-spend count
+and per-workflow counts, pass rates, spend (`spend_usd`) and whether all step
+runs reported known spend (`spend_known`). Spend joins the result's step run
+ids with `run_spend_recorded` ledger rows; unknown spend is never estimated.
+`factoryctl stats` prints the same summary and Prometheus exposes only
+aggregate specialist metrics and spend.
 
 ## Ledger and API
 
@@ -195,9 +199,8 @@ counts and pass rates; Prometheus exposes only aggregate specialist metrics.
 ## Limits in this slice
 
 - Advisory column triggers, blocking `action: workflow` stages, `pull_request`
-  triggers, `on: manual` on-request starts and `on: schedule` interval triggers
-  exist; optional specialist-triggered rework requests and per-workflow spend
-  reporting are not built yet.
+  triggers, `on: manual` on-request starts, `on: schedule` interval triggers,
+  optional carded rework requests and per-workflow spend reporting exist.
 - A blocking stage's completion write uses the workspace board credential
   through the card workflow and confirms the move and comment by read-back; it
   never moves a card out of a human stage column.

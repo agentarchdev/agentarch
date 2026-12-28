@@ -189,6 +189,21 @@ func printFactoryReport(w io.Writer, report factoryreport.Report) {
 		formatOptionalSeconds(report.Queue.MedianWaitSeconds),
 		formatOptionalSeconds(report.Queue.OldestQueuedSeconds),
 	)
+	fmt.Fprintf(w, "specialists: total=%d passed=%d failed=%d pass_rate=%.1f%% recorded_usd=%.4f unknown_spend=%d\n",
+		report.Specialists.Total, report.Specialists.Passed, report.Specialists.Failed,
+		report.Specialists.PassRate*100, report.Specialists.RecordedUSD, report.Specialists.UnknownSpend,
+	)
+	workflowNames := make([]string, 0, len(report.Specialists.ByWorkflow))
+	for name := range report.Specialists.ByWorkflow {
+		workflowNames = append(workflowNames, name)
+	}
+	sort.Strings(workflowNames)
+	for _, name := range workflowNames {
+		item := report.Specialists.ByWorkflow[name]
+		fmt.Fprintf(w, "specialist_workflow: name=%s total=%d passed=%d failed=%d pass_rate=%.1f%% spend_usd=%.4f spend_known=%t\n",
+			name, item.Total, item.Passed, item.Failed, item.PassRate*100, item.SpendUSD, item.SpendKnown,
+		)
+	}
 	if len(report.Lessons.ByLesson) > 0 {
 		fmt.Fprintf(w, "lessons_by_id: %s\n", formatCountMap(report.Lessons.ByLesson))
 	}

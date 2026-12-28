@@ -95,11 +95,13 @@ type LessonObservation struct {
 
 // SpecialistSample is one stored specialist workflow result in the window.
 type SpecialistSample struct {
-	ID        string
-	Workspace string
-	Workflow  string
-	Status    string
-	CreatedAt time.Time
+	ID         string
+	Workspace  string
+	Workflow   string
+	Status     string
+	SpendUSD   float64
+	SpendKnown bool
+	CreatedAt  time.Time
 }
 
 // Snapshot is the source data for one Query.
@@ -181,19 +183,23 @@ type Report struct {
 // SpecialistSummary counts stored specialist workflow results and pass/fail
 // outcome per workflow over the report window.
 type SpecialistSummary struct {
-	Total      int                                  `json:"total"`
-	Passed     int                                  `json:"passed"`
-	Failed     int                                  `json:"failed"`
-	PassRate   float64                              `json:"pass_rate"`
-	ByWorkflow map[string]SpecialistWorkflowSummary `json:"by_workflow,omitempty"`
+	Total        int                                  `json:"total"`
+	Passed       int                                  `json:"passed"`
+	Failed       int                                  `json:"failed"`
+	PassRate     float64                              `json:"pass_rate"`
+	RecordedUSD  float64                              `json:"recorded_usd"`
+	UnknownSpend int                                  `json:"unknown_spend"`
+	ByWorkflow   map[string]SpecialistWorkflowSummary `json:"by_workflow,omitempty"`
 }
 
 // SpecialistWorkflowSummary counts one workflow's results.
 type SpecialistWorkflowSummary struct {
-	Total    int     `json:"total"`
-	Passed   int     `json:"passed"`
-	Failed   int     `json:"failed"`
-	PassRate float64 `json:"pass_rate"`
+	Total      int     `json:"total"`
+	Passed     int     `json:"passed"`
+	Failed     int     `json:"failed"`
+	PassRate   float64 `json:"pass_rate"`
+	SpendUSD   float64 `json:"spend_usd"`
+	SpendKnown bool    `json:"spend_known"`
 }
 
 // RunSummary counts runs by kind and status and reports the coding first-try
@@ -567,8 +573,18 @@ func Compute(q Query, snapshot Snapshot) Report {
 		if report.Specialists.ByWorkflow == nil {
 			report.Specialists.ByWorkflow = map[string]SpecialistWorkflowSummary{}
 		}
-		item := report.Specialists.ByWorkflow[workflow]
+		item, existed := report.Specialists.ByWorkflow[workflow]
+		if !existed {
+			item = SpecialistWorkflowSummary{SpendKnown: true}
+		}
 		item.Total++
+		if sample.SpendKnown {
+			item.SpendUSD += sample.SpendUSD
+			report.Specialists.RecordedUSD += sample.SpendUSD
+		} else {
+			item.SpendKnown = false
+			report.Specialists.UnknownSpend++
+		}
 		status := strings.ToLower(strings.TrimSpace(sample.Status))
 		switch status {
 		case "pass", "passed":
@@ -658,6 +674,8 @@ func (r Report) MetricValues() map[string]float64 {
 		"specialists_passed":                         float64(r.Specialists.Passed),
 		"specialists_failed":                         float64(r.Specialists.Failed),
 		"specialists_pass_rate":                      r.Specialists.PassRate,
+		"specialists_recorded_usd":                   r.Specialists.RecordedUSD,
+		"specialists_unknown_spend":                  float64(r.Specialists.UnknownSpend),
 	}
 }
 
