@@ -113,6 +113,14 @@ takes no `role`.
   posts one refusal comment; a stage with no configured destination comment
   also records `specialist_skipped` and does not move the card.
 
+## Reading results
+
+`GET /v1/specialist-results?card=<card-key>&limit=<1..200>` (user bearer)
+returns the card's stored results newest first, including the bounded rubric
+per step. The factory report (`GET /v1/reports/factory`) also carries a
+`specialists` section with total/passed/failed/pass_rate and per-workflow
+counts and pass rates; Prometheus exposes only aggregate specialist metrics.
+
 ## Ledger and API
 
 `GET /v1/decisions?card=...` (and `factoryctl ledger --card ...`) shows:
@@ -132,10 +140,8 @@ takes no `role`.
 ## Limits in this slice
 
 - Advisory column triggers and blocking `action: workflow` stages exist;
-  PR-event triggers, scheduled triggers and per-workflow run counts/spend
-  reporting are not built yet.
-- A stored result has no public read route yet; the ledger and gate evidence
-  expose its summary and outcome.
+  PR-event triggers, scheduled triggers, optional specialist-triggered rework
+  requests and per-workflow spend reporting are not built yet.
 - A blocking stage's completion write uses the workspace board credential
   through the card workflow and confirms the move and comment by read-back; it
   never moves a card out of a human stage column.

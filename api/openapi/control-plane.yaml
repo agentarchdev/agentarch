@@ -332,6 +332,56 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+  /v1/specialist-results:
+    get:
+      operationId: listSpecialistResults
+      summary: List specialist workflow results for a card
+      description: |
+        Read-only specialist workflow results stored for one card, newest
+        first. Each result is a bounded fail-closed rubric from a team-defined
+        specialist workflow; results are append-only and immutable.
+      tags:
+        - specialists
+      parameters:
+        - name: card
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 512
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: Stored specialist results for the card.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecialistResultList'
+        '400':
+          description: Missing card, oversized card, or invalid limit.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Specialist results are not configured.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /v1/reports/factory:
     get:
       operationId: getFactoryReport
@@ -1169,6 +1219,119 @@ components:
             $ref: '#/components/schemas/Decision'
         next_cursor:
           type: string
+    SpecialistResultList:
+      type: object
+      additionalProperties: false
+      required:
+        - results
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpecialistResult'
+    SpecialistResult:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - workspace
+        - workflow
+        - workflow_version
+        - trigger
+        - trigger_key
+        - status
+        - result
+        - created_at
+      properties:
+        id:
+          type: string
+        workspace:
+          type: string
+        workflow:
+          type: string
+        workflow_version:
+          type: string
+        trigger:
+          type: string
+        trigger_key:
+          type: string
+        card_key:
+          type: string
+        repository:
+          type: string
+        pull_request_number:
+          type: integer
+        head_sha:
+          type: string
+        status:
+          type: string
+          enum: [pass, fail]
+        created_at:
+          type: string
+          format: date-time
+        result:
+          $ref: '#/components/schemas/SpecialistResultRubric'
+    SpecialistResultRubric:
+      type: object
+      additionalProperties: false
+      required:
+        - rubric
+        - steps
+      properties:
+        rubric:
+          type: string
+        steps:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpecialistStep'
+    SpecialistStep:
+      type: object
+      additionalProperties: false
+      required:
+        - agent
+        - run_id
+        - result
+      properties:
+        agent:
+          type: string
+        run_id:
+          type: string
+        result:
+          type: string
+          enum: [pass, fail]
+        review:
+          type: string
+        truncated:
+          type: boolean
+        checked_and_fine:
+          type: array
+          items:
+            type: string
+        not_sure:
+          type: array
+          items:
+            type: string
+        findings:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpecialistFinding'
+    SpecialistFinding:
+      type: object
+      additionalProperties: false
+      required:
+        - file
+        - line
+        - evidence
+        - message
+      properties:
+        file:
+          type: string
+        line:
+          type: integer
+        evidence:
+          type: string
+        message:
+          type: string
     LessonRef:
       type: object
       readOnly: true
@@ -1810,6 +1973,7 @@ components:
         - lessons
         - cost
         - queue
+        - specialists
       properties:
         workspace:
           type: string
@@ -1835,6 +1999,46 @@ components:
           $ref: '#/components/schemas/FactoryCostSummary'
         queue:
           $ref: '#/components/schemas/FactoryQueueSummary'
+        specialists:
+          $ref: '#/components/schemas/FactorySpecialistSummary'
+    FactorySpecialistSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - passed
+        - failed
+        - pass_rate
+      properties:
+        total:
+          type: integer
+        passed:
+          type: integer
+        failed:
+          type: integer
+        pass_rate:
+          type: number
+        by_workflow:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/FactorySpecialistWorkflowSummary'
+    FactorySpecialistWorkflowSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - passed
+        - failed
+        - pass_rate
+      properties:
+        total:
+          type: integer
+        passed:
+          type: integer
+        failed:
+          type: integer
+        pass_rate:
+          type: number
     FactoryRunSummary:
       type: object
       additionalProperties: false

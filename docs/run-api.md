@@ -609,6 +609,10 @@ seven days). The response is a `FactoryReport`:
   rework events, and rework stops at the cap.
 - `verification`: verify runs passed, failed, pending, pass rate, and
   first-try (attempt 1) pass rate.
+- `specialists`: stored specialist workflow results in the window, with total,
+  passed, failed, aggregate pass rate and per-workflow counts and pass rates
+  (`by_workflow`). Per-workflow counts stay in the report API/CLI; Prometheus
+  gauges carry only the aggregate totals and pass rate.
 - `pull_requests`: linked PRs observed opened via the first `handoff_recorded`
   with a PR link and merged via the `card_failed` entry with the exact reason
   `PR was merged`, plus the median seconds from open handoff to merge. A merged

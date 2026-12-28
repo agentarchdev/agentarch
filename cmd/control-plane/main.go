@@ -1320,6 +1320,7 @@ func run(logger *slog.Logger) error {
 		Decisions:               decisions,
 		RuntimeBuilds:           runtimeBuilderSvc,
 		FactoryReports:          factoryReports,
+		Specialists:             specialistStore,
 		Checks:                  checkStatuses,
 		PRRead:                  lessonPRRead,
 		IntakeCards:             intakeCards,

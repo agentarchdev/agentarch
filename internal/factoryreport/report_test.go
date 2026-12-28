@@ -426,3 +426,32 @@ func TestComputeLessonRecurrenceAndCurationWarnings(t *testing.T) {
 	assertNear(t, "uncited metric", values["lessons_uncited"], 1)
 	assertNear(t, "recurrence metric", values["lessons_recurrence_events"], 2)
 }
+
+func TestComputeSummarizesSpecialistResults(t *testing.T) {
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	report := Compute(Query{Since: base, Until: base.Add(time.Hour)}, Snapshot{
+		Specialists: []SpecialistSample{
+			{ID: "s1", Workspace: "ws", Workflow: "security-review", Status: "pass", CreatedAt: base},
+			{ID: "s2", Workspace: "ws", Workflow: "security-review", Status: "fail", CreatedAt: base},
+			{ID: "s3", Workspace: "ws", Workflow: "qa-review", Status: "pass", CreatedAt: base},
+		},
+	})
+	if report.Specialists.Total != 3 || report.Specialists.Passed != 2 || report.Specialists.Failed != 1 {
+		t.Fatalf("specialists = %+v", report.Specialists)
+	}
+	assertNear(t, "specialist pass rate", report.Specialists.PassRate, 2.0/3.0)
+	sec := report.Specialists.ByWorkflow["security-review"]
+	if sec.Total != 2 || sec.Passed != 1 || sec.Failed != 1 {
+		t.Fatalf("security-review = %+v", sec)
+	}
+	assertNear(t, "security-review pass rate", sec.PassRate, 0.5)
+	qa := report.Specialists.ByWorkflow["qa-review"]
+	if qa.Total != 1 || qa.Passed != 1 || qa.Failed != 0 {
+		t.Fatalf("qa-review = %+v", qa)
+	}
+	assertNear(t, "qa-review pass rate", qa.PassRate, 1)
+	metrics := report.MetricValues()
+	if metrics["specialists_total"] != 3 || metrics["specialists_pass_rate"] != report.Specialists.PassRate {
+		t.Fatalf("specialist metrics = %+v", metrics)
+	}
+}

@@ -2,7 +2,9 @@
 
 Status: in progress. Phases 1-4 (definitions, result stores, advisory column
 trigger execution, result signal reconciler, blocking workflow stages) are
-implemented. Phase 5 broader triggers/reporting is not wired yet.
+implemented. Phase 5 is partly done: the results read route and factory report
+specialist summary are implemented; PR-event/scheduled triggers and optional
+rework requests remain.
 
 ## Goal
 
@@ -135,13 +137,22 @@ declares workflows, so untouched trees keep their existing version.
 - Tests cover config validation, pass routing, failure routing/attempt bump,
   multi-workflow join, and the person-moved keep path.
 
-### Phase 5 - Broader triggers and reporting
+### Phase 5 - Broader triggers and reporting (partial)
 
+Done:
+- `GET /v1/specialist-results?card=...&limit=...` reads stored results for a
+  card newest first, with OpenAPI path and schemas.
+- Factory report `specialists` section: total, passed, failed, pass rate and
+  per-workflow counts/pass rates from `workflow_results`; aggregate Prometheus
+  metrics (`specialists_total`, `specialists_passed`, `specialists_failed`,
+  `specialists_pass_rate`); docs updated.
+
+Remaining:
 - PR-event (`pull_request` opened/synchronize/review), schedule and on-request
   triggers matched from workspace config with existing delivery dedupe; results
   link to a card when one is linked, otherwise to repo/PR/head.
 - Optional bounded rework request through the existing PR-feedback cap.
-- Factory report and Grafana tiles per workflow (runs, pass rate, spend).
+- Per-workflow spend reporting and dedicated Grafana specialist tiles.
 
 ## Acceptance
 

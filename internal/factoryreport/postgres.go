@@ -42,7 +42,11 @@ func (s *PostgresSource) Snapshot(ctx context.Context, q Query) (Snapshot, error
 	if err != nil {
 		return Snapshot{}, err
 	}
-	return Snapshot{Runs: runs, Decisions: decisions}, nil
+	specialists, err := s.specialists(ctx, q)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{Runs: runs, Decisions: decisions, Specialists: specialists}, nil
 }
 
 func (s *PostgresSource) runs(ctx context.Context, q Query) ([]RunSample, error) {
@@ -100,6 +104,33 @@ func (s *PostgresSource) runs(ctx context.Context, q Query) ([]RunSample, error)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("factoryreport: read runs: %w", err)
+	}
+	return samples, nil
+}
+
+func (s *PostgresSource) specialists(ctx context.Context, q Query) ([]SpecialistSample, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT id, workspace, workflow, status, created_at
+		FROM workflow_results
+		WHERE created_at >= $1 AND created_at < $2
+		  AND ($3 = '' OR workspace = $3)
+		ORDER BY created_at, id`,
+		q.Since, q.Until, q.Workspace,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("factoryreport: query specialist results: %w", err)
+	}
+	defer rows.Close()
+	samples := make([]SpecialistSample, 0)
+	for rows.Next() {
+		var sample SpecialistSample
+		if err := rows.Scan(&sample.ID, &sample.Workspace, &sample.Workflow, &sample.Status, &sample.CreatedAt); err != nil {
+			return nil, fmt.Errorf("factoryreport: scan specialist result: %w", err)
+		}
+		samples = append(samples, sample)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("factoryreport: read specialist results: %w", err)
 	}
 	return samples, nil
 }

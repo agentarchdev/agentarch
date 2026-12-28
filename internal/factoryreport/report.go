@@ -93,11 +93,21 @@ type LessonObservation struct {
 	ExpiresAt time.Time
 }
 
+// SpecialistSample is one stored specialist workflow result in the window.
+type SpecialistSample struct {
+	ID        string
+	Workspace string
+	Workflow  string
+	Status    string
+	CreatedAt time.Time
+}
+
 // Snapshot is the source data for one Query.
 type Snapshot struct {
-	Runs      []RunSample
-	Decisions []DecisionSample
-	Lessons   []LessonObservation
+	Runs        []RunSample
+	Decisions   []DecisionSample
+	Lessons     []LessonObservation
+	Specialists []SpecialistSample
 }
 
 // Source reads the scoreboard inputs. Implementations apply the Query's
@@ -165,6 +175,25 @@ type Report struct {
 	Lessons      LessonSummary       `json:"lessons"`
 	Cost         CostSummary         `json:"cost"`
 	Queue        QueueSummary        `json:"queue"`
+	Specialists  SpecialistSummary   `json:"specialists"`
+}
+
+// SpecialistSummary counts stored specialist workflow results and pass/fail
+// outcome per workflow over the report window.
+type SpecialistSummary struct {
+	Total      int                                  `json:"total"`
+	Passed     int                                  `json:"passed"`
+	Failed     int                                  `json:"failed"`
+	PassRate   float64                              `json:"pass_rate"`
+	ByWorkflow map[string]SpecialistWorkflowSummary `json:"by_workflow,omitempty"`
+}
+
+// SpecialistWorkflowSummary counts one workflow's results.
+type SpecialistWorkflowSummary struct {
+	Total    int     `json:"total"`
+	Passed   int     `json:"passed"`
+	Failed   int     `json:"failed"`
+	PassRate float64 `json:"pass_rate"`
 }
 
 // RunSummary counts runs by kind and status and reports the coding first-try
@@ -528,6 +557,34 @@ func Compute(q Query, snapshot Snapshot) Report {
 	report.Cost = computeCost(q, snapshot)
 	report.Queue = computeQueue(q, snapshot)
 
+	// Specialist workflow results.
+	for _, sample := range snapshot.Specialists {
+		workflow := strings.TrimSpace(sample.Workflow)
+		if workflow == "" {
+			workflow = "unknown"
+		}
+		report.Specialists.Total++
+		if report.Specialists.ByWorkflow == nil {
+			report.Specialists.ByWorkflow = map[string]SpecialistWorkflowSummary{}
+		}
+		item := report.Specialists.ByWorkflow[workflow]
+		item.Total++
+		status := strings.ToLower(strings.TrimSpace(sample.Status))
+		switch status {
+		case "pass", "passed":
+			report.Specialists.Passed++
+			item.Passed++
+		case "fail", "failed":
+			report.Specialists.Failed++
+			item.Failed++
+		}
+		report.Specialists.ByWorkflow[workflow] = item
+	}
+	report.Specialists.PassRate = ratio(report.Specialists.Passed, report.Specialists.Passed+report.Specialists.Failed)
+	for name, item := range report.Specialists.ByWorkflow {
+		item.PassRate = ratio(item.Passed, item.Passed+item.Failed)
+		report.Specialists.ByWorkflow[name] = item
+	}
 	return report
 }
 
@@ -597,6 +654,10 @@ func (r Report) MetricValues() map[string]float64 {
 		"queue_dispatched":                           float64(r.Queue.Dispatched),
 		"queue_median_wait_seconds":                  queueMedian,
 		"queue_oldest_queued_age_seconds":            queueOldest,
+		"specialists_total":                          float64(r.Specialists.Total),
+		"specialists_passed":                         float64(r.Specialists.Passed),
+		"specialists_failed":                         float64(r.Specialists.Failed),
+		"specialists_pass_rate":                      r.Specialists.PassRate,
 	}
 }
 
