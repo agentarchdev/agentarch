@@ -180,7 +180,9 @@ and per-workflow counts, pass rates, spend (`spend_usd`) and whether all step
 runs reported known spend (`spend_known`). Spend joins the result's step run
 ids with `run_spend_recorded` ledger rows; unknown spend is never estimated.
 `factoryctl stats` prints the same summary and Prometheus exposes only
-aggregate specialist metrics and spend.
+aggregate specialist metrics and spend. `factoryctl specialist-results` reads
+the result route for `--card` or `--repository/--pull-request/--head` with
+`--url` and `--token-env`.
 
 ## Ledger and API
 
