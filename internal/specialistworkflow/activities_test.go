@@ -94,6 +94,7 @@ func analysisInput() Input {
 		TargetCommit:    "abcdef",
 		TargetPullRequest: &runs.PullRequest{
 			URL: "https://github.com/Owner/Repo/pull/7", Number: 7, HeadCommit: "abcdef",
+			Branch: "agentarch/run-run-impl",
 		},
 		Definition: factory.Workflow{
 			Name:   "security-review",
@@ -180,7 +181,8 @@ func TestPublishResultStoresCommentsAndSignals(t *testing.T) {
 	if out.Record.ID == "" || out.Record.Status != specialist.ResultPass || !out.PRCommented {
 		t.Fatalf("outcome = %+v", out)
 	}
-	if out.Record.Repository != "owner/repo" || out.Record.PullRequestNumber != 7 || out.Record.HeadSHA != "abcdef" {
+	if out.Record.Repository != "owner/repo" || out.Record.PullRequestNumber != 7 || out.Record.HeadSHA != "abcdef" ||
+		out.Record.Branch != "agentarch/run-run-impl" || out.Record.OriginalRunID != "run-impl" {
 		t.Fatalf("record linkage = %+v", out.Record)
 	}
 	if comments.calls != 1 || comments.repo != "owner/repo" || comments.number != 7 ||

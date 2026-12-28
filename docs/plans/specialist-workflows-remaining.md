@@ -42,19 +42,19 @@ workspace/workflow/repository/ref/truncated time slot through
 `specialistworkflow.Starter.StartSchedule`; commit path allows no target PR for
 specialist verify runs, result records allow repository+head with PR number 0.
 
-## R2 — Optional specialist rework request
+## R2 — Optional specialist rework request — done (carded results)
 
 Goal: a failed specialist result can ask the existing coding follow-up path to
 fix the PR, bounded by the existing PR-feedback rules.
 
 1. Add `outputs.request_rework` (default false). Only meaningful with
    `pr_comment`/a linked PR; rejected or ignored with no PR.
-2. On a non-pass result, resolve the linked card for the repository/PR/head
-   (claim pull-request links / `RunMeta`), then deliver the existing
-   `EventPRFeedback` path with a new bounded source label for the specialist
-   workflow (never bypass `MaxPRFixes`, the per-head dedupe, caps, or the same
-   branch fast-forward rules). Cardless results with no linked card do not
-   start a coding run.
+Done (carded results): `outputs.request_rework`; stored records now keep
+`branch` and `original_run_id` (migration 0012); a failed carded result for a
+linked `agentarch/run-*` PR/run is delivered as a synthetic `EventPRFeedback`
+with source `specialist_workflow` and the bounded rendered result as text,
+through the existing cap/dedupe/branch/closed-merged rails. Cardless results
+with no linked card do not start a coding run.
 3. Ensure the feedback text is the bounded stored finding summary, marked
    untrusted, and that a specialist failure cannot lift `max_attempts`.
 4. Tests: routing to existing PR-fix path, cap/dedupe/closed/merged stops,

@@ -52,10 +52,16 @@ type SpecialistResultRequest struct {
 
 // SpecialistResultOutcome reports what the card result publication did.
 type SpecialistResultOutcome struct {
-	Found     bool
-	Commented bool
-	Workflow  string
-	Status    string
+	Found             bool
+	Commented         bool
+	Workflow          string
+	Status            string
+	Repository        string
+	PullRequestNumber int
+	HeadSHA           string
+	Branch            string
+	OriginalRunID     string
+	Feedback          string
 }
 
 // StartSpecialistWorkflow starts one specialist workflow for an advisory
@@ -193,7 +199,12 @@ func (a *Activities) PublishSpecialistResult(ctx context.Context, req Specialist
 	if record.CardKey != "" && record.CardKey != req.Card.Key() {
 		return SpecialistResultOutcome{}, fmt.Errorf("cardworkflow: specialist result %s belongs to another card", record.ID)
 	}
-	outcome := SpecialistResultOutcome{Found: true, Workflow: record.Workflow, Status: record.Status}
+	outcome := SpecialistResultOutcome{
+		Found: true, Workflow: record.Workflow, Status: record.Status,
+		Repository: record.Repository, PullRequestNumber: record.PullRequestNumber,
+		HeadSHA: record.HeadSHA, Branch: record.Branch, OriginalRunID: record.OriginalRunID,
+		Feedback: clipGateRunes(specialist.RenderComment(record), runs.MaxPRFeedbackRunes),
+	}
 	if !req.Comment {
 		return outcome, nil
 	}
@@ -372,8 +383,11 @@ func handleSpecialistResult(
 		return nil
 	}
 	comment := false
-	if definition, ok := in.Workflows[ev.Workflow]; ok {
+	requestRework := false
+	definition, knownWorkflow := in.Workflows[ev.Workflow]
+	if knownWorkflow {
 		comment = definition.Outputs.CardComment
+		requestRework = definition.Outputs.RequestRework
 	}
 	claimID, token := claimFence(state)
 	var outcome SpecialistResultOutcome
@@ -410,7 +424,65 @@ func handleSpecialistResult(
 	if err := recordCardDecision(ctx, state, in, decision); err != nil {
 		return err
 	}
+	blockingMatch := specialistPendingIncludes(state, ev.Workflow)
+	if outcome.Status != "pass" && requestRework && !blockingMatch {
+		if err := requestSpecialistRework(ctx, state, in, event, actx, patches, outcome, ev.Workflow); err != nil {
+			return err
+		}
+	}
 	return handleSpecialistStageResult(ctx, state, in, event, actx, patches, outcome.Status, ev.ResultID)
+}
+
+func specialistPendingIncludes(state *CardState, workflowName string) bool {
+	pending := state.SpecialistPending
+	if pending == nil || pending.Column != state.Stage || pending.Attempt != currentAttempt(*state) {
+		return false
+	}
+	for _, name := range pending.Workflows {
+		if name == workflowName {
+			return true
+		}
+	}
+	return false
+}
+
+// requestSpecialistRework feeds a failed specialist result into the existing
+// bounded PR-feedback path. The existing per-card cap, per-head dedupe, branch
+// guards and closed/merged stops all apply; an unlinked or cardless result is
+// ignored.
+func requestSpecialistRework(
+	ctx workflow.Context, state *CardState, in Input, event CardEvent, actx workflow.Context,
+	patches cardPatches, outcome SpecialistResultOutcome, workflowName string,
+) error {
+	if !patches.prFeedback {
+		return nil
+	}
+	repo := strings.TrimSpace(outcome.Repository)
+	branch := strings.TrimSpace(outcome.Branch)
+	head := strings.TrimSpace(outcome.HeadSHA)
+	original := strings.TrimSpace(outcome.OriginalRunID)
+	if repo == "" || outcome.PullRequestNumber <= 0 || head == "" || original == "" ||
+		!runs.ValidRunBranch(branch) || strings.TrimSpace(outcome.Feedback) == "" {
+		return nil
+	}
+	synthetic := CardEvent{
+		DeliveryID: "specialist-rework:" + event.Specialist.ResultID,
+		Kind:       EventPRFeedback,
+		Event:      "pull_request",
+		Action:     "specialist",
+		OccurredAt: workflow.Now(ctx),
+		Principal:  principal.System("specialist:" + workflowName),
+		PRFeedback: &runs.PRFeedback{
+			Source:            runs.FeedbackSourceSpecialist,
+			Repository:        repo,
+			PullRequestNumber: outcome.PullRequestNumber,
+			Branch:            branch,
+			HeadSHA:           head,
+			OriginalRunID:     original,
+			Text:              outcome.Feedback,
+		},
+	}
+	return apply(ctx, state, in, synthetic, patches)
 }
 
 // stageWorkflowNames returns the blocking workflow names a stage binds, in

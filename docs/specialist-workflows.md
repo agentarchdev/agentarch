@@ -110,6 +110,13 @@ takes no `role`.
 - If `outputs.card_comment` is on, the card workflow posts one marker-deduped
   comment with a claim fence. If `outputs.pr_comment` is on, the specialist
   workflow posts one marker-deduped PR comment with read-back.
+- If `outputs.request_rework` is on and a failed result belongs to a card with
+  a linked `agentarch/run-*` pull request and implementing run, the card
+  delivers the bounded result summary through the existing PR-feedback path:
+  same per-card cap, per-head dedupe, branch fast-forward rules, closed/merged
+  stops and rework rails apply. Blocking workflow stages route failures through
+  their normal stage failure/rework path instead, and cardless results without
+  a linked card do not start a coding run.
 - Review-gate evidence includes the latest stored result per workflow for the
   linked pull request, marks older-head results stale, and fails the advisory
   evidence verdict on a non-stale specialist failure.

@@ -72,9 +72,10 @@ type workflowLimitsFile struct {
 }
 
 type workflowOutputsFile struct {
-	CardComment  bool `yaml:"card_comment"`
-	PRComment    bool `yaml:"pr_comment"`
-	GateEvidence bool `yaml:"gate_evidence"`
+	CardComment   bool `yaml:"card_comment"`
+	PRComment     bool `yaml:"pr_comment"`
+	GateEvidence  bool `yaml:"gate_evidence"`
+	RequestRework bool `yaml:"request_rework"`
 }
 
 // Workflow is one validated specialist workflow definition. It travels in the
@@ -151,9 +152,10 @@ type WorkflowLimits struct {
 // result is always stored and appended to the ledger; these gates control the
 // card comment, the linked pull-request comment and gate evidence.
 type WorkflowOutputs struct {
-	CardComment  bool `json:"card_comment,omitempty"`
-	PRComment    bool `json:"pr_comment,omitempty"`
-	GateEvidence bool `json:"gate_evidence,omitempty"`
+	CardComment   bool `json:"card_comment,omitempty"`
+	PRComment     bool `json:"pr_comment,omitempty"`
+	GateEvidence  bool `json:"gate_evidence,omitempty"`
+	RequestRework bool `json:"request_rework,omitempty"`
 }
 
 // loadWorkflows reads the optional workflows/ directory of one workspace. One
@@ -300,9 +302,9 @@ func validateWorkflow(file, base string, raw workflowFile, agentKinds map[string
 			"must be at most the platform ceiling $%.2f, got $%.2f", ceiling, raw.Limits.BudgetUSD))
 		valid = false
 	}
-	if !raw.Outputs.CardComment && !raw.Outputs.PRComment && !raw.Outputs.GateEvidence {
+	if !raw.Outputs.CardComment && !raw.Outputs.PRComment && !raw.Outputs.GateEvidence && !raw.Outputs.RequestRework {
 		errs = append(errs, fieldError(file, "outputs",
-			"must enable at least one of card_comment, pr_comment or gate_evidence"))
+			"must enable at least one of card_comment, pr_comment, gate_evidence or request_rework"))
 		valid = false
 	}
 	columns := make(map[string]bool)
@@ -471,9 +473,10 @@ func validateWorkflow(file, base string, raw workflowFile, agentKinds map[string
 			BudgetUSD:      raw.Limits.BudgetUSD,
 		},
 		Outputs: WorkflowOutputs{
-			CardComment:  raw.Outputs.CardComment,
-			PRComment:    raw.Outputs.PRComment,
-			GateEvidence: raw.Outputs.GateEvidence,
+			CardComment:   raw.Outputs.CardComment,
+			PRComment:     raw.Outputs.PRComment,
+			GateEvidence:  raw.Outputs.GateEvidence,
+			RequestRework: raw.Outputs.RequestRework,
 		},
 		Triggers: triggers,
 	}, nil

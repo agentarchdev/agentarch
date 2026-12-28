@@ -198,6 +198,8 @@ func (a *Activities) PublishResult(ctx context.Context, req PublishRequest) (Pub
 		Repository:        inputRepository(req.Input),
 		PullRequestNumber: pullRequestNumber(req.Input.TargetPullRequest),
 		HeadSHA:           strings.TrimSpace(req.Input.TargetCommit),
+		Branch:            pullRequestBranch(req.Input.TargetPullRequest),
+		OriginalRunID:     strings.TrimSpace(req.Input.TargetRunID),
 		Result:            req.Result,
 		CreatedAt:         a.now(),
 	}
@@ -354,6 +356,13 @@ func repositoryFromPullRequest(pr *runs.PullRequest) string {
 		return ""
 	}
 	return strings.ToLower(parts[0] + "/" + parts[1])
+}
+
+func pullRequestBranch(pr *runs.PullRequest) string {
+	if pr == nil {
+		return ""
+	}
+	return strings.TrimSpace(pr.Branch)
 }
 
 func pullRequestNumber(pr *runs.PullRequest) int {

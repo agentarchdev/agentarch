@@ -57,15 +57,15 @@ func (s *PostgresStore) Put(ctx context.Context, record Record) (PutResult, erro
 	err = s.db.QueryRow(ctx, `
 		INSERT INTO workflow_results (
 			id, workspace, workflow, workflow_version, trigger, trigger_key,
-			card_key, repository, pull_request_number, head_sha,
+			card_key, repository, pull_request_number, head_sha, branch, original_run_id,
 			status, result, digest, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16)
 		ON CONFLICT (id) DO NOTHING
 		RETURNING created_at`,
 		record.ID, record.Workspace, record.Workflow, record.WorkflowVersion,
 		record.Trigger, record.TriggerKey, record.CardKey, record.Repository,
-		record.PullRequestNumber, record.HeadSHA, record.Status, string(encoded),
-		digest, created,
+		record.PullRequestNumber, record.HeadSHA, record.Branch, record.OriginalRunID,
+		record.Status, string(encoded), digest, created,
 	).Scan(&stored)
 	if err == nil {
 		record.CreatedAt = stored.UTC()
@@ -99,7 +99,7 @@ func (s *PostgresStore) Get(ctx context.Context, id string) (Record, error) {
 	}
 	row := s.db.QueryRow(ctx, `
 		SELECT id, workspace, workflow, workflow_version, trigger, trigger_key,
-		       card_key, repository, pull_request_number, head_sha,
+		       card_key, repository, pull_request_number, head_sha, branch, original_run_id,
 		       status, result, created_at
 		FROM workflow_results WHERE id = $1`, id)
 	record, err := scanRecord(row.Scan)
@@ -129,7 +129,7 @@ func (s *PostgresStore) ListForCard(ctx context.Context, cardKey string, limit i
 	}
 	rows, err := s.db.Query(ctx, `
 		SELECT id, workspace, workflow, workflow_version, trigger, trigger_key,
-		       card_key, repository, pull_request_number, head_sha,
+		       card_key, repository, pull_request_number, head_sha, branch, original_run_id,
 		       status, result, created_at
 		FROM workflow_results
 		WHERE card_key = $1
@@ -155,7 +155,7 @@ func (s *PostgresStore) ListRecent(ctx context.Context, since time.Time, limit i
 	}
 	rows, err := s.db.Query(ctx, `
 		SELECT id, workspace, workflow, workflow_version, trigger, trigger_key,
-		       card_key, repository, pull_request_number, head_sha,
+		       card_key, repository, pull_request_number, head_sha, branch, original_run_id,
 		       status, result, created_at
 		FROM workflow_results
 		WHERE created_at >= $1
@@ -181,7 +181,7 @@ func (s *PostgresStore) ListForHead(ctx context.Context, repository string, pull
 	}
 	rows, err := s.db.Query(ctx, `
 		SELECT id, workspace, workflow, workflow_version, trigger, trigger_key,
-		       card_key, repository, pull_request_number, head_sha,
+		       card_key, repository, pull_request_number, head_sha, branch, original_run_id,
 		       status, result, created_at
 		FROM workflow_results
 		WHERE repository = $1 AND pull_request_number = $2 AND head_sha = $3
@@ -199,7 +199,8 @@ func scanRecord(scan func(dest ...any) error) (Record, error) {
 	if err := scan(
 		&record.ID, &record.Workspace, &record.Workflow, &record.WorkflowVersion,
 		&record.Trigger, &record.TriggerKey, &record.CardKey, &record.Repository,
-		&record.PullRequestNumber, &record.HeadSHA, &record.Status, &raw, &record.CreatedAt,
+		&record.PullRequestNumber, &record.HeadSHA, &record.Branch, &record.OriginalRunID,
+		&record.Status, &raw, &record.CreatedAt,
 	); err != nil {
 		return Record{}, err
 	}

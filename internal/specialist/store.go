@@ -26,6 +26,8 @@ type Record struct {
 	Repository        string    `json:"repository,omitempty"`
 	PullRequestNumber int       `json:"pull_request_number,omitempty"`
 	HeadSHA           string    `json:"head_sha,omitempty"`
+	Branch            string    `json:"branch,omitempty"`
+	OriginalRunID     string    `json:"original_run_id,omitempty"`
 	Status            string    `json:"status"`
 	Result            Result    `json:"result"`
 	CreatedAt         time.Time `json:"created_at"`
@@ -74,6 +76,8 @@ func NormalizeAndValidate(record *Record) (string, error) {
 	record.CardKey = strings.TrimSpace(record.CardKey)
 	record.Repository = strings.ToLower(strings.TrimSpace(record.Repository))
 	record.HeadSHA = strings.ToLower(strings.TrimSpace(record.HeadSHA))
+	record.Branch = strings.TrimSpace(record.Branch)
+	record.OriginalRunID = strings.TrimSpace(record.OriginalRunID)
 	for _, field := range []struct {
 		name  string
 		value string
@@ -86,6 +90,8 @@ func NormalizeAndValidate(record *Record) (string, error) {
 		{"card_key", record.CardKey, 512},
 		{"repository", record.Repository, 300},
 		{"head_sha", record.HeadSHA, 128},
+		{"branch", record.Branch, 256},
+		{"original_run_id", record.OriginalRunID, 200},
 	} {
 		if utf8.RuneCountInString(field.value) > field.max {
 			return "", fmt.Errorf("%w: %s exceeds %d characters", ErrInvalid, field.name, field.max)
@@ -152,6 +158,8 @@ func Digest(record Record) (string, error) {
 		Repository        string `json:"repository,omitempty"`
 		PullRequestNumber int    `json:"pull_request_number,omitempty"`
 		HeadSHA           string `json:"head_sha,omitempty"`
+		Branch            string `json:"branch,omitempty"`
+		OriginalRunID     string `json:"original_run_id,omitempty"`
 		Status            string `json:"status"`
 		Result            Result `json:"result"`
 	}{
@@ -165,6 +173,8 @@ func Digest(record Record) (string, error) {
 		Repository:        record.Repository,
 		PullRequestNumber: record.PullRequestNumber,
 		HeadSHA:           record.HeadSHA,
+		Branch:            record.Branch,
+		OriginalRunID:     record.OriginalRunID,
 		Status:            record.Status,
 		Result:            record.Result,
 	}

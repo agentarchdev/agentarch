@@ -541,3 +541,17 @@ func TestWorkflowScheduleTriggerValidates(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkflowRequestReworkOutputValidates(t *testing.T) {
+	yaml := strings.Replace(validWorkflow,
+		"  card_comment: true\n  pr_comment: true\n  gate_evidence: true\n",
+		"  request_rework: true\n", 1)
+	root := writeTree(t, workflowFiles("security-review.yaml", yaml))
+	tree, err := Load(root, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !tree.Workspaces[0].Workflows["security-review"].Outputs.RequestRework {
+		t.Fatal("request_rework output not resolved")
+	}
+}

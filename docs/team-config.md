@@ -889,8 +889,10 @@ Rules the loader enforces:
   refused because a specialist workflow is read-only;
 - `limits.timeout_seconds` and `limits.budget_usd` are required positive values
   within the deployment's platform policy ceilings;
-- `outputs` enables at least one of `card_comment`, `pr_comment` or
-  `gate_evidence`;
+- `outputs` enables at least one of `card_comment`, `pr_comment`,
+  `gate_evidence` or `request_rework`; `request_rework` turns a failed carded
+  result into a bounded PR-feedback follow-up through the existing per-card
+  cap, per-head dedupe and branch guards;
 - `triggers` is optional and lists at most four triggers. A column trigger has
   `on: column`, a `column` that is a configured squad stage, and `mode:
   advisory` (the default); it starts when a card enters or parks at that column

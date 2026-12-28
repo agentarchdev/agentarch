@@ -183,6 +183,7 @@ const (
 	FeedbackSourceReviewChangesReq = "review_changes_requested"
 	FeedbackSourceRework           = "rework"
 	FeedbackSourceMerged           = "pull_request_merged"
+	FeedbackSourceSpecialist       = "specialist_workflow"
 	FeedbackSourceMergeConflict    = "pull_request_conflict"
 	FeedbackSourceBaseStale        = "pull_request_base_stale"
 	MaxPRFeedbackRunes             = 4000
@@ -263,6 +264,8 @@ func (f PRFeedback) SourceLabel() string {
 		return "changes-requested review"
 	case FeedbackSourceRework:
 		return "board review rework"
+	case FeedbackSourceSpecialist:
+		return "specialist workflow failure"
 	case FeedbackSourceMergeConflict:
 		return "pull request merge conflict"
 	case FeedbackSourceBaseStale:
