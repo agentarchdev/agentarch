@@ -176,6 +176,23 @@ type CardEvent struct {
 	Specialist *SpecialistEvent `json:"specialist,omitempty"`
 }
 
+// SpecialistStagePending is one blocking workflow stage waiting for all bound
+// workflows' results before the card moves.
+type SpecialistStagePending struct {
+	Column    string                            `json:"column"`
+	Attempt   int                               `json:"attempt"`
+	Key       string                            `json:"key"`
+	Workflows []string                          `json:"workflows"`
+	Results   map[string]SpecialistStageOutcome `json:"results,omitempty"`
+}
+
+// SpecialistStageOutcome is one bound workflow's recorded result for a
+// blocking stage.
+type SpecialistStageOutcome struct {
+	Status   string `json:"status"`
+	ResultID string `json:"result_id,omitempty"`
+}
+
 // SpecialistEvent names one stored specialist workflow result.
 type SpecialistEvent struct {
 	ResultID        string `json:"result_id"`
@@ -298,6 +315,13 @@ type CardState struct {
 	// SpecialistTriggers records the advisory workflows started for a stage
 	// and attempt key so a redelivery does not start them twice.
 	SpecialistTriggers map[string]string `json:"specialist_triggers,omitempty"`
+	// SpecialistStages records each blocking workflow stage this card started,
+	// keyed by stage and attempt, so a rework back into the stage is
+	// recognizable and a redelivery does not start it twice.
+	SpecialistStages map[string]string `json:"specialist_stages,omitempty"`
+	// SpecialistPending is the blocking workflow stage currently waiting for
+	// its workflows' results.
+	SpecialistPending *SpecialistStagePending `json:"specialist_pending,omitempty"`
 	// Attempt is how many times the card has entered its current round of
 	// work: 1 for the first, one more for every accepted rework. An old record
 	// carries zero and reads as one. Runs, leader turns and child markers are
@@ -568,6 +592,9 @@ func newState(in Input) CardState {
 		if state.SpecialistTriggers == nil {
 			state.SpecialistTriggers = make(map[string]string)
 		}
+		if state.SpecialistStages == nil {
+			state.SpecialistStages = make(map[string]string)
+		}
 		if state.ClaimID == "" {
 			state.ClaimID = in.Card.Key()
 		}
@@ -582,6 +609,7 @@ func newState(in Input) CardState {
 		Options:            make(map[string]string, len(in.Columns)),
 		LeaderTurns:        make(map[string]int),
 		SpecialistTriggers: make(map[string]string),
+		SpecialistStages:   make(map[string]string),
 	}
 }
 

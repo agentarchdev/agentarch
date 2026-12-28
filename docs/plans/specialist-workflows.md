@@ -1,8 +1,8 @@
 # Specialist workflows
 
-Status: in progress. Phases 1-3 (definitions, result stores, advisory column
-trigger execution, result signal reconciler) are implemented. Phase 4 blocking
-stages and Phase 5 broader triggers/reporting are not wired yet.
+Status: in progress. Phases 1-4 (definitions, result stores, advisory column
+trigger execution, result signal reconciler, blocking workflow stages) are
+implemented. Phase 5 broader triggers/reporting is not wired yet.
 
 ## Goal
 
@@ -114,13 +114,26 @@ declares workflows, so untouched trees keep their existing version.
   idempotent card event; migration `0011` indexes the lookback, and
   `ledger.Store.Has` checks the receipt.
 
-### Phase 4 - Blocking workflow stage
+### Phase 4 - Blocking workflow stage (done)
 
-- `action: workflow` in `squad.yaml` with `workflow`, `on_success`,
-  `on_failure`; card workflow waits for all bound workflow results, fails closed
-  on any non-pass, routes once through a governed completion write, and applies
-  existing attempt/rework/lesson rules.
-- Multiple blocking workflows per column join before the move.
+- `action: workflow` in `squad.yaml` with `workflow` or `workflows` (up to four,
+  mutually exclusive, names validated against workspace workflows), no `role`,
+  optional `on_success`/`on_failure`; workflow stages are also allowed as
+  pull/intake destinations.
+- Card workflow state tracks blocking stages and pending joins; on stage entry
+  it resolves the linked target once, starts each bound workflow with trigger
+  key `stage:<stage>/<attempt>`, and records starts/refusals in the ledger.
+- Results join in card state; any non-pass fails the stage closed. The
+  card workflow settles once through `CompleteSpecialistStage` (claim fenced,
+  board read check, move with read-back, marker-deduped summary comment), keeps
+  the card if a person already moved it, records `specialist_stage_completed`,
+  and applies the move locally so the destination stage/gate/rework starts even
+  without the board webhook; the later real delivery is a no-op.
+- Existing attempt bump, rework comment, lesson/rejection hooks and attempt cap
+  apply to a failed blocking stage; a workflow stage counts as run for rework
+  classification.
+- Tests cover config validation, pass routing, failure routing/attempt bump,
+  multi-workflow join, and the person-moved keep path.
 
 ### Phase 5 - Broader triggers and reporting
 

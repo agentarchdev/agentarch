@@ -12,6 +12,7 @@ import (
 // verify agents; it is not a general orchestration graph.
 const (
 	MaxWorkflowAgents           = 4
+	MaxStageWorkflows           = 4
 	MaxWorkflowTriggers         = 4
 	MaxWorkflowTriggerKeyLength = 128
 	MaxWorkflowDescriptionBytes = 1024
@@ -319,4 +320,30 @@ func snapshotWorkflows(workflows map[string]Workflow) map[string]Workflow {
 		result[name] = copied
 	}
 	return result
+}
+
+// workflowNamesIn lists the valid workflow names a workspace's workflows/
+// directory could define. The loader needs the names before it validates
+// squad.yaml (whose workflow stages reference them); the full workflow files
+// are validated afterwards.
+func workflowNamesIn(dir string) map[string]bool {
+	names := make(map[string]bool)
+	entries, err := os.ReadDir(filepath.Join(dir, "workflows"))
+	if err != nil {
+		return names
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		extension := strings.ToLower(filepath.Ext(entry.Name()))
+		if extension != ".yaml" && extension != ".yml" {
+			continue
+		}
+		base := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+		if base != "" && len(base) <= MaxNameLength && namePattern.MatchString(base) {
+			names[base] = true
+		}
+	}
+	return names
 }

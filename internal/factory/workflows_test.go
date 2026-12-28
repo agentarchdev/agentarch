@@ -360,3 +360,95 @@ func TestLoadRejectsDuplicateWorkflowDefinitionAndNonYAML(t *testing.T) {
 		t.Fatalf("error = %v, want directory error", err)
 	}
 }
+
+func TestWorkflowStageValidation(t *testing.T) {
+	valid := strings.Replace(validSquad, "  - column: done\n    action: none\n    priority: 30\n",
+		"  - column: security\n    action: workflow\n    workflow: security-review\n    priority: 22\n    on_success: review\n    on_failure: development\n"+
+			"  - column: audit\n    action: workflow\n    workflows: [security-review]\n    priority: 24\n"+
+			"  - column: done\n    action: none\n    priority: 30\n", 1)
+	if valid == validSquad {
+		t.Fatal("failed to build workflow squad fixture")
+	}
+	files := workflowFiles("security-review.yaml", validWorkflow)
+	files["ws/squad.yaml"] = valid
+	tree, err := Load(writeTree(t, files), LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	var security, audit *SquadStage
+	for i := range tree.Workspaces[0].Squad.Stages {
+		stage := &tree.Workspaces[0].Squad.Stages[i]
+		switch stage.Column {
+		case "security":
+			security = stage
+		case "audit":
+			audit = stage
+		}
+	}
+	if security == nil || security.Action != SquadActionWorkflow || security.Workflow != "security-review" ||
+		len(security.Workflows) != 0 || security.OnSuccess != "review" || security.OnFailure != "development" {
+		t.Fatalf("security stage = %+v", security)
+	}
+	if audit == nil || len(audit.Workflows) != 1 || audit.Workflows[0] != "security-review" {
+		t.Fatalf("audit stage = %+v", audit)
+	}
+
+	base := "  - column: security\n    action: workflow\n"
+	replaceDone := func(stage string) string {
+		return strings.Replace(validSquad, "  - column: done\n    action: none\n    priority: 30\n", stage, 1)
+	}
+	cases := []struct {
+		name  string
+		stage string
+		field string
+		want  string
+	}{
+		{
+			name:  "missing workflow name",
+			stage: "  - column: security\n    action: workflow\n    priority: 22\n",
+			field: "stages[4].workflow",
+			want:  "is required for a workflow stage",
+		},
+		{
+			name:  "unknown workflow name",
+			stage: base + "    workflow: ghost\n    priority: 22\n",
+			field: "stages[4].workflow",
+			want:  "is not defined",
+		},
+		{
+			name:  "role refused on workflow stage",
+			stage: base + "    workflow: security-review\n    role: writer\n    priority: 22\n",
+			field: "stages[4].role",
+			want:  "takes no role",
+		},
+		{
+			name:  "both single and list",
+			stage: base + "    workflow: security-review\n    workflows: [security-review]\n    priority: 22\n",
+			field: "stages[4].workflows",
+			want:  "either workflow or workflows, not both",
+		},
+		{
+			name:  "duplicate workflow in list",
+			stage: base + "    workflows: [security-review, security-review]\n    priority: 22\n",
+			field: "stages[4].workflows[1]",
+			want:  "repeats workflow",
+		},
+		{
+			name:  "workflow on non-workflow stage",
+			stage: "  - column: done\n    action: none\n    workflow: security-review\n    priority: 30\n",
+			field: "stages[4].workflow",
+			want:  "is only for a workflow stage",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := workflowFiles("security-review.yaml", validWorkflow)
+			files["ws/squad.yaml"] = replaceDone(tc.stage)
+			_, err := Load(writeTree(t, files), LoadOptions{})
+			finding := findFieldError(t, err, "ws/squad.yaml", tc.field)
+			if finding == nil || !strings.Contains(finding.Problem, tc.want) {
+				t.Fatalf("error = %v, want field %q containing %q", err, tc.field, tc.want)
+			}
+		})
+	}
+}

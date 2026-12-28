@@ -15,6 +15,9 @@ const (
 	// SquadActionVerify starts a read-only verification run for the stage's
 	// role.
 	SquadActionVerify = "verify"
+	// SquadActionWorkflow starts one or more blocking specialist workflows for
+	// the stage and routes the card when all their results are in.
+	SquadActionWorkflow = "workflow"
 	// SquadActionHuman parks the card until a person moves it.
 	SquadActionHuman = "human"
 	// SquadActionNone does nothing with the column.
@@ -48,6 +51,8 @@ type stageFile struct {
 	Column    string   `yaml:"column"`
 	Action    string   `yaml:"action"`
 	Role      string   `yaml:"role"`
+	Workflow  string   `yaml:"workflow"`
+	Workflows []string `yaml:"workflows"`
 	Approvers []string `yaml:"approvers"`
 	Priority  int      `yaml:"priority"`
 	OnFailure string   `yaml:"on_failure"`
@@ -116,9 +121,13 @@ type SquadMember struct {
 // the card workflow resolves it to the provider's option id on the first event
 // and pins that id, so a rename that keeps the option id stays safe.
 type SquadStage struct {
-	Column    string   `json:"column"`
-	Action    string   `json:"action"`
-	Role      string   `json:"role,omitempty"`
+	Column string `json:"column"`
+	Action string `json:"action"`
+	Role   string `json:"role,omitempty"`
+	// Workflow names one blocking specialist workflow; Workflows names
+	// several whose results join before the stage routes the card.
+	Workflow  string   `json:"workflow,omitempty"`
+	Workflows []string `json:"workflows,omitempty"`
 	Approvers []string `json:"approvers,omitempty"`
 	Priority  int      `json:"priority,omitempty"`
 	// OnFailure names the column a failed stage sends the card back to. Every
@@ -185,7 +194,7 @@ func (l SquadLimits) AttemptCap() int {
 
 // validateSquad resolves one squad.yaml against the workspace's agents. It
 // returns every finding it can, naming the file and the field.
-func validateSquad(file string, raw squadFile, agents map[string]string) (*Squad, []error) {
+func validateSquad(file string, raw squadFile, agents map[string]string, workflows map[string]bool) (*Squad, []error) {
 	var errs []error
 
 	leader := strings.TrimSpace(raw.Leader)
@@ -203,7 +212,7 @@ func validateSquad(file string, raw squadFile, agents map[string]string) (*Squad
 	members, memberErrs := validateSquadMembers(file, raw.Members, agents)
 	errs = append(errs, memberErrs...)
 
-	stages, stageErrs := validateSquadStages(file, raw.Stages, members, agents)
+	stages, stageErrs := validateSquadStages(file, raw.Stages, members, agents, workflows)
 	errs = append(errs, stageErrs...)
 
 	limits, limitErrs := validateSquadLimits(file, raw.Limits)
@@ -254,7 +263,7 @@ func validateSquadMembers(file string, raw []memberFile, agents map[string]strin
 	return members, errs
 }
 
-func validateSquadStages(file string, raw []stageFile, members []SquadMember, agents map[string]string) ([]SquadStage, []error) {
+func validateSquadStages(file string, raw []stageFile, members []SquadMember, agents map[string]string, workflows map[string]bool) ([]SquadStage, []error) {
 	var errs []error
 	roles := make(map[string]bool, len(members))
 	roleAgent := make(map[string]string, len(members))
@@ -397,6 +406,54 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember, ag
 					"role %q binds agent %q, which is not a verify bundle", stage.Role, roleAgent[stage.Role]))
 				valid = false
 			}
+		case SquadActionWorkflow:
+			if stage.Role != "" {
+				errs = append(errs, fieldError(file, field+".role",
+					"is only for an agent or verify stage; action %q takes no role", action))
+				valid = false
+			}
+			names := make([]string, 0, 1+len(stage.Workflows))
+			single := strings.TrimSpace(stage.Workflow)
+			if single != "" && len(stage.Workflows) > 0 {
+				errs = append(errs, fieldError(file, field+".workflows",
+					"use either workflow or workflows, not both"))
+				valid = false
+			} else if single != "" {
+				names = append(names, single)
+			} else {
+				names = append(names, trimAll(stage.Workflows)...)
+			}
+			if len(names) == 0 {
+				errs = append(errs, fieldError(file, field+".workflow",
+					"is required for a workflow stage: name a workflow defined under workflows/"))
+				valid = false
+			}
+			if len(names) > MaxStageWorkflows {
+				errs = append(errs, fieldError(file, field+".workflows",
+					"must list at most %d workflows, got %d", MaxStageWorkflows, len(names)))
+				valid = false
+			}
+			seenWorkflows := make(map[string]bool, len(names))
+			for index, name := range names {
+				wfField := field + ".workflow"
+				if single == "" {
+					wfField = fmt.Sprintf("%s.workflows[%d]", field, index)
+				}
+				switch {
+				case name == "":
+					errs = append(errs, fieldError(file, wfField, "must not be empty"))
+					valid = false
+				case seenWorkflows[name]:
+					errs = append(errs, fieldError(file, wfField,
+						"repeats workflow %q", name))
+					valid = false
+				case !workflows[name]:
+					errs = append(errs, fieldError(file, wfField,
+						"workflow %q is not defined in this workspace's workflows/", name))
+					valid = false
+				}
+				seenWorkflows[name] = true
+			}
 		case SquadActionHuman:
 			names := make(map[string]int, len(stage.Approvers))
 			for approverIndex, approver := range stage.Approvers {
@@ -421,17 +478,23 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember, ag
 			}
 		case "":
 			errs = append(errs, fieldError(file, field+".action",
-				"is required: one of %s, %s, %s, %s or %s",
-				SquadActionLeader, SquadActionAgent, SquadActionVerify, SquadActionHuman, SquadActionNone))
+				"is required: one of %s, %s, %s, %s, %s or %s",
+				SquadActionLeader, SquadActionAgent, SquadActionVerify, SquadActionWorkflow, SquadActionHuman, SquadActionNone))
 			valid = false
 		default:
 			errs = append(errs, fieldError(file, field+".action",
-				"unknown action %q: one of %s, %s, %s, %s or %s",
-				action, SquadActionLeader, SquadActionAgent, SquadActionVerify, SquadActionHuman, SquadActionNone))
+				"unknown action %q: one of %s, %s, %s, %s, %s or %s",
+				action, SquadActionLeader, SquadActionAgent, SquadActionVerify, SquadActionWorkflow, SquadActionHuman, SquadActionNone))
 			valid = false
 		}
 
-		startsWork := action == SquadActionAgent || action == SquadActionLeader || action == SquadActionVerify
+		if action != SquadActionWorkflow && (strings.TrimSpace(stage.Workflow) != "" || len(stage.Workflows) > 0) {
+			errs = append(errs, fieldError(file, field+".workflow",
+				"is only for a workflow stage; action %q starts no workflow", action))
+			valid = false
+		}
+		startsWork := action == SquadActionAgent || action == SquadActionLeader ||
+			action == SquadActionVerify || action == SquadActionWorkflow
 		if stage.OnFailure != "" {
 			edge := strings.TrimSpace(stage.OnFailure)
 			switch {
@@ -439,12 +502,13 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember, ag
 				errs = append(errs, fieldError(file, field+".on_failure",
 					"column %q is not a configured stage", edge))
 				valid = false
-			case action != SquadActionAgent && action != SquadActionLeader && action != SquadActionVerify:
+			case action != SquadActionAgent && action != SquadActionLeader &&
+				action != SquadActionVerify && action != SquadActionWorkflow:
 				// A gate or a none column has no run to fail, so an edge from
 				// it describes nothing. A gate's rejection is a person moving
 				// the card, which the card classifies on its own.
 				errs = append(errs, fieldError(file, field+".on_failure",
-					"is only for an agent or leader stage; action %q cannot fail", action))
+					"is only for an agent or leader stage, verify stage or workflow stage; action %q cannot fail", action))
 				valid = false
 			case edge == column:
 				// A stage that fails into itself moves nothing: the card is
@@ -453,10 +517,11 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember, ag
 				errs = append(errs, fieldError(file, field+".on_failure",
 					"names this stage's own column %q, which moves nothing", edge))
 				valid = false
-			case actions[edge] != SquadActionAgent && actions[edge] != SquadActionLeader && actions[edge] != SquadActionVerify:
+			case actions[edge] != SquadActionAgent && actions[edge] != SquadActionLeader &&
+				actions[edge] != SquadActionVerify && actions[edge] != SquadActionWorkflow:
 				// A failure lands the card on the target column, and only a
-				// run can pick it up again. Anything else parks the card with
-				// nothing to do and no explanation.
+				// stage that starts work can pick it up again. Anything else
+				// parks the card with nothing to do and no explanation.
 				errs = append(errs, fieldError(file, field+".on_failure",
 					"column %q does not start work (action %q)", edge, actions[edge]))
 				valid = false
@@ -471,7 +536,7 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember, ag
 				valid = false
 			case !startsWork:
 				errs = append(errs, fieldError(file, field+".on_success",
-					"is only for an agent, leader or verify stage; action %q starts no work", action))
+					"is only for an agent, verify, leader or workflow stage; action %q starts no work", action))
 				valid = false
 			case edge == column:
 				errs = append(errs, fieldError(file, field+".on_success",
@@ -480,7 +545,8 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember, ag
 			default:
 				targetAction := actions[edge]
 				if targetAction != SquadActionAgent && targetAction != SquadActionLeader &&
-					targetAction != SquadActionVerify && targetAction != SquadActionHuman {
+					targetAction != SquadActionVerify && targetAction != SquadActionWorkflow &&
+					targetAction != SquadActionHuman {
 					errs = append(errs, fieldError(file, field+".on_success",
 						"column %q neither starts work nor waits for a person (action %q)", edge, targetAction))
 					valid = false
@@ -503,6 +569,8 @@ func validateSquadStages(file string, raw []stageFile, members []SquadMember, ag
 				Column:        column,
 				Action:        action,
 				Role:          strings.TrimSpace(stage.Role),
+				Workflow:      strings.TrimSpace(stage.Workflow),
+				Workflows:     trimAll(stage.Workflows),
 				Approvers:     trimAll(stage.Approvers),
 				Priority:      stage.Priority,
 				OnFailure:     strings.TrimSpace(stage.OnFailure),

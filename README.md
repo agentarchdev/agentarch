@@ -157,7 +157,10 @@ Upgrading an existing install or runtime image from the old name? The
   and output switches; an advisory column trigger starts it when a card enters
   or parks at that column, stores a bounded fail-closed result, optionally
   comments on the card and linked pull request, and adds the result to review
-  gate evidence. It never moves a card or approves a gate. See
+  gate evidence. A squad column can use `action: workflow` to run one or more
+  workflows as a blocking stage that routes the card on their joined result
+  through a fenced completion write; a specialist workflow itself never moves a
+  card or approves a gate. See
   [docs/specialist-workflows.md](docs/specialist-workflows.md).
 - `runtime.yaml` may pin a bundle image by digest and declare `compute.mode`.
   Only `ephemeral` is accepted; `persistent` is refused naming the file, field,

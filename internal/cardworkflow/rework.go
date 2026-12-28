@@ -30,7 +30,8 @@ func failureColumn(in Input, from string) (string, bool) {
 	}
 	if stage.Stage.Action != factory.SquadActionAgent &&
 		stage.Stage.Action != factory.SquadActionLeader &&
-		stage.Stage.Action != factory.SquadActionVerify {
+		stage.Stage.Action != factory.SquadActionVerify &&
+		stage.Stage.Action != factory.SquadActionWorkflow {
 		return "", false
 	}
 	if target := strings.TrimSpace(stage.Stage.OnFailure); target != "" {
@@ -51,7 +52,8 @@ func successColumn(in Input, from string) (string, bool) {
 	}
 	if stage.Stage.Action != factory.SquadActionAgent &&
 		stage.Stage.Action != factory.SquadActionLeader &&
-		stage.Stage.Action != factory.SquadActionVerify {
+		stage.Stage.Action != factory.SquadActionVerify &&
+		stage.Stage.Action != factory.SquadActionWorkflow {
 		return "", false
 	}
 	if target := strings.TrimSpace(stage.Stage.OnSuccess); target != "" {
@@ -71,6 +73,9 @@ func ranThisAttempt(state CardState, column string) bool {
 		return true
 	}
 	if _, ran := attemptCount(state.LeaderTurns, column, attempt); ran {
+		return true
+	}
+	if _, ran := state.SpecialistStages[stageScope(column, attempt)]; ran {
 		return true
 	}
 	return false

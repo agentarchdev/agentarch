@@ -61,10 +61,10 @@ never enter the repository. The platform's own release is not a team artifact.
 | Lessons | Yes; workspace `lessons/*.yaml` plus company-wide root `lessons/*.yaml`, selected by role/stage, expiry and supersession and omitted when conflicting |
 | Skill content | Yes; `skills/<name>/` published as an immutable ConfigMap and mounted at `/skills` |
 | MCP servers | Yes; `mcp.yaml`, rendered into `mcp.json` in the run Secret and mounted at `/run/secrets` |
-| Specialist workflow definitions | Yes; `workflows/<name>.yaml` is validated, pinned in the snapshot, and run by advisory column triggers |
+| Specialist workflow definitions | Yes; `workflows/<name>.yaml` is validated, pinned in the snapshot, and run by advisory column triggers or blocking `action: workflow` stages |
 
 All the optional shapes ship: `board:`, `policy:`, `runtime.yaml`, `mcp.yaml`,
-`skills/`, `squad.yaml`, `members.yaml`, `lessons/` (workspace and shared), and `runtimes/`. A tree
+`skills/`, `workflows/`, `squad.yaml`, `members.yaml`, `lessons/` (workspace and shared), and `runtimes/`. A tree
 that uses none keeps the behaviour it had before they existed, and existing
 catalogue bundles keep working unchanged. Per-team policy is enforced:
 create computes the effective timeout and budget, refuses an over-cap request
@@ -906,7 +906,13 @@ parallel with an equal share of `limits.budget_usd`, stores one fail-closed
 result (`GET /v1/decisions?card=...` shows `specialist_started`,
 `specialist_result` and `specialist_skipped` entries), optionally comments on
 the card and pull request, and adds the result to review-gate evidence. It
-never moves a card or changes a gate. Blocking workflow stages and PR-event or
+never moves a card or changes a gate. A squad stage with `action: workflow`
+and `workflow: <name>` or `workflows: [<name>, ...]` (up to four, mutually
+exclusive; every name must exist under `workflows/`) runs the bound workflows
+as a blocking stage: the card waits for all results, any non-pass routes to
+`on_failure` (or the workspace failure column), all pass routes to `on_success`
+(or the workspace success column), through the card workflow's fenced board
+move and read-back comment. A workflow stage takes no `role`. PR-event and
 scheduled triggers are not built yet; see
 [the specialist workflow plan](plans/specialist-workflows.md).
 

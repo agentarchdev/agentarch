@@ -543,7 +543,7 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		if !specialistResultPatched(ctx, event, patches) {
 			return nil
 		}
-		return handleSpecialistResult(ctx, state, in, event, actx)
+		return handleSpecialistResult(ctx, state, in, event, actx, patches)
 	}
 	if event.Kind == EventReconcile {
 		// The reconciler facts no longer match the card (for example a normal
@@ -639,6 +639,10 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		state.Attempt = 1
 	}
 	attempt := currentAttempt(*state)
+	if state.SpecialistPending != nil &&
+		(state.SpecialistPending.Column != column || state.SpecialistPending.Attempt != attempt) {
+		state.SpecialistPending = nil
+	}
 
 	if specialistTriggersPatched(ctx, event, patches) {
 		if err := startSpecialistTriggers(ctx, state, in, column, attempt, actx); err != nil {
@@ -671,6 +675,11 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		// A plan with no children is an intention nobody carries out. The
 		// tasks become cards and runs here, bounded by the card's budget.
 		return childrenStage(ctx, state, in, patches.childSettlement)
+	case factory.SquadActionWorkflow:
+		if err := startSpecialistStage(ctx, state, in, column, attempt, actx); err != nil {
+			return err
+		}
+		return nil
 	case factory.SquadActionAgent, factory.SquadActionVerify:
 	default:
 		return nil

@@ -1,16 +1,18 @@
 # Specialist workflows
 
 A workspace can declare bounded, team-owned specialist workflows and trigger
-them when a card enters or parks at a squad column. A specialist workflow runs
-one or more read-only verify agents on the card's linked pull request head,
-stores one fail-closed result, optionally comments on the card and pull
-request, and adds the result to review-gate evidence. It never moves a card,
-approves a gate or starts a coding run.
+them from a squad column, either as an advisory column trigger or as a blocking
+`action: workflow` stage. A specialist workflow runs one or more read-only
+verify agents on the card's linked pull request head, stores one fail-closed
+result, optionally comments on the card and pull request, and adds the result
+to review-gate evidence. A specialist workflow itself never moves a card,
+approves a gate or starts a coding run; a blocking stage routes the card
+through the card workflow's own fenced completion write.
 
 See [team configuration](team-config.md#specialist-workflows-workflows) for the
 file format and validation rules, and
-[the implementation plan](plans/specialist-workflows.md) for the remaining
-phases (blocking workflow stages and PR-event/scheduled triggers).
+[the implementation plan](plans/specialist-workflows.md) for remaining phases
+(PR-event/scheduled triggers and reporting).
 
 ## Configuration
 
@@ -39,9 +41,27 @@ triggers:
 bound agents. `outputs` controls the card comment, linked PR comment and gate
 evidence; the result itself is always stored.
 
-`triggers` currently supports advisory column triggers only: when a card enters
-or parks at the named column, the workflow starts once per stage and attempt.
-`mode` is `advisory` (the default).
+`triggers` supports advisory column triggers: when a card enters or parks at
+the named column, the workflow starts once per stage and attempt. `mode` is
+`advisory` (the default).
+
+A squad stage can instead run one or more workflows as a blocking stage:
+
+```yaml
+# factory/<workspace>/squad.yaml
+stages:
+  - column: Security
+    action: workflow
+    workflow: security-review      # or workflows: [security-review, qa-review]
+    priority: 25
+    on_success: Review
+    on_failure: Blocked
+```
+
+`workflow` names one workflow; `workflows` names up to four whose results join
+before the stage routes. Use one form or the other, not both. Each named
+workflow must exist under `workflows/` in the same workspace. A workflow stage
+takes no `role`.
 
 ## Behaviour
 
@@ -71,21 +91,51 @@ or parks at the named column, the workflow starts once per stage and attempt.
   card receipt (`specialist_result:<id>` ledger entry) is missing, healing a
   dropped card signal.
 
+## Blocking workflow stage
+
+- When a card enters a stage with `action: workflow`, the card workflow resolves
+  the implementing run and linked pull request head once, then starts every
+  bound workflow with trigger key `stage:<stage>/<attempt>`.
+- The card waits until every bound workflow has a stored result. One non-pass
+  result fails the stage; all pass advances it. Advisory triggers on the same
+  column can still run independently.
+- When all results are in, the card workflow performs the governed completion
+  write: a claim-fenced board `Move` to the stage's `on_success`/`on_failure`
+  column (falling back to the workspace success/failure columns) with read-back,
+  plus one marker-deduped summary comment. If a person already moved the card
+  out of the workflow column, the card is kept where the person put it.
+- The card then applies the move locally as a completed stage delivery, so the
+  destination stage, human gate or rework starts even if the board webhook for
+  the move is dropped. The later real delivery is a no-op. Failure routing uses
+  the normal rework attempt bump, comments and `limits.max_attempts` cap, and a
+  workflow stage counts as run for classification on return.
+- A stage with no linked implementing run/head records `specialist_skipped` and
+  posts one refusal comment; a stage with no configured destination comment
+  also records `specialist_skipped` and does not move the card.
+
 ## Ledger and API
 
 `GET /v1/decisions?card=...` (and `factoryctl ledger --card ...`) shows:
 
-- `specialist_started`: advisory workflow started for a stage/attempt.
-- `specialist_skipped`: no linked implementing run/head target was available.
+- `specialist_started`: an advisory or blocking workflow started for a
+  stage/attempt.
+- `specialist_skipped`: no linked implementing run/head target was available,
+  a blocking workflow stage completed after the card left its column, or a
+  stage had no destination column.
 - `specialist_result` (`specialist_stored:<id>`): the workflow stored a
   result and its summary.
 - `specialist_result` (`specialist_result:<id>`): the card recorded the result
   and whether it posted a card comment.
+- `specialist_stage_completed`: a blocking workflow stage settled and routed
+  the card (outcome lists column, attempt, aggregate outcome and target).
 
 ## Limits in this slice
 
-- Only advisory column triggers exist; blocking stages (`action: workflow`),
+- Advisory column triggers and blocking `action: workflow` stages exist;
   PR-event triggers, scheduled triggers and per-workflow run counts/spend
   reporting are not built yet.
 - A stored result has no public read route yet; the ledger and gate evidence
   expose its summary and outcome.
+- A blocking stage's completion write uses the workspace board credential
+  through the card workflow and confirms the move and comment by read-back; it
+  never moves a card out of a human stage column.

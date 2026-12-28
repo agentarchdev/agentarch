@@ -322,12 +322,13 @@ func loadWorkspace(dir, name string, catalog Catalog, runtimes RuntimeCatalog, o
 		}
 		agentNames[agent.Name] = kind
 	}
+	workflowNames := workflowNamesIn(dir)
 	loadOptionalFile(filepath.Join(dir, "squad.yaml"), &errs, func(path string) []error {
 		var raw squadFile
 		if err := decodeYAML(path, &raw); err != nil {
 			return []error{err}
 		}
-		squad, squadErrs := validateSquad(path, raw, agentNames)
+		squad, squadErrs := validateSquad(path, raw, agentNames, workflowNames)
 		if len(squadErrs) > 0 {
 			return squadErrs
 		}

@@ -198,10 +198,10 @@ func validateBoardPullAgainstSquad(file string, board *BoardSettings, squad *Squ
 			continue
 		}
 		switch stage.Action {
-		case SquadActionAgent, SquadActionLeader, SquadActionVerify:
+		case SquadActionAgent, SquadActionLeader, SquadActionVerify, SquadActionWorkflow:
 		default:
 			errs = append(errs, fieldError(file, fmt.Sprintf("board.pull.columns[%d]", i),
-				"column %q is a %s stage; the puller only starts agent, leader, or verify stages", name, stage.Action))
+				"column %q is a %s stage; the puller only starts agent, leader, verify, or workflow stages", name, stage.Action))
 		}
 	}
 	return errs

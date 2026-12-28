@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentarchdev/agentarch/internal/board"
 	"github.com/agentarchdev/agentarch/internal/checkstatus"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -187,5 +188,253 @@ func TestGateVerdictFailsOnSpecialistFailureButIgnoresStale(t *testing.T) {
 	}
 	if got := gateEvidenceVerdict(nil, nil, []GateSpecialistEvidence{{Workflow: "sec", Status: "fail", Stale: true}}); got != GateVerdictUnknown {
 		t.Fatalf("stale verdict = %q, want unknown", got)
+	}
+}
+
+type stageBoard struct {
+	*gateBoard
+	column string
+}
+
+func (b *stageBoard) Read(context.Context, board.ItemRef) (board.Item, error) {
+	return board.Item{Column: b.column}, nil
+}
+
+func (b *stageBoard) Move(ctx context.Context, ref board.ItemRef, column string) error {
+	b.column = column
+	return b.gateBoard.Move(ctx, ref, column)
+}
+
+func blockingWorkflowInput() Input {
+	in := gateInput()
+	stages := []factory.SquadStage{
+		{Column: "development", Action: factory.SquadActionAgent, Role: "writer", Priority: 20, OnFailure: "blocked"},
+		{Column: "security", Action: factory.SquadActionWorkflow, Workflow: "security-review", Priority: 22, OnSuccess: "done", OnFailure: "blocked"},
+		{Column: "review", Action: factory.SquadActionHuman, Approvers: []string{"alice"}, Priority: 30},
+		{Column: "blocked", Action: factory.SquadActionNone, Priority: 40},
+		{Column: "done", Action: factory.SquadActionNone, Priority: 50},
+	}
+	in.Squad.Stages = stages
+	in.Columns = map[string]Column{}
+	for _, stage := range stages {
+		in.Columns[stage.Column] = Column{OptionID: "option-" + stage.Column, Stage: stage}
+	}
+	in.PolicyVersion = "v1"
+	in.Workflows = map[string]factory.Workflow{
+		"security-review": {
+			Name: "security-review", Agents: []string{"verifier"},
+			Outputs: factory.WorkflowOutputs{CardComment: false, GateEvidence: true},
+		},
+	}
+	return in
+}
+
+func TestBlockingWorkflowStageRoutesOnPass(t *testing.T) {
+	board := &stageBoard{gateBoard: newGateBoard(), column: "security"}
+	starter := &fakeSpecialistStarter{}
+	store, record := storeSpecialistRecord(t, CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}, "pass", "abcdef0123456789")
+	acts := &Activities{
+		Creator: &fakeCreator{}, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Runs: staticRunProjection{run: runs.Run{
+			Repository: "agentarchdev/agentarch",
+			PullRequest: &runs.PullRequest{
+				URL: "https://github.com/agentarchdev/agentarch/pull/7", Number: 7,
+				HeadCommit: "abcdef0123456789", Branch: "agentarch/run-run-dev",
+			},
+		}},
+		SpecialistStarter: starter, Specialists: store,
+	}
+	in := blockingWorkflowInput()
+	in.State = specialistPatchesState("development", map[string]string{"development": "run-dev"})
+	events := []CardEvent{
+		gateEvent("d1", "development", "security", "alice", "User"),
+		{
+			DeliveryID: "specialist-result:" + record.ID,
+			Kind:       EventSpecialistResult, Event: "specialist_result", Action: record.Status,
+			OccurredAt: time.Now().UTC(),
+			Specialist: &SpecialistEvent{
+				ResultID: record.ID, Workflow: record.Workflow,
+				WorkflowVersion: record.WorkflowVersion, Status: record.Status,
+				Trigger: record.Trigger, TriggerKey: record.TriggerKey,
+			},
+		},
+	}
+	state := runQueryCard(t, in, events, acts)
+	if starter.calls != 1 {
+		t.Fatalf("starter calls = %d, want 1", starter.calls)
+	}
+	req := starter.reqs[0]
+	if req.Definition.Name != "security-review" || req.TriggerKey != "stage:security" ||
+		req.Column != "security" || req.TargetRunID != "run-dev" {
+		t.Fatalf("start request = %+v", req)
+	}
+	if state.Stage != "done" {
+		t.Fatalf("stage = %q, want done after pass", state.Stage)
+	}
+	if state.SpecialistStages["security"] != "pass" || state.SpecialistPending != nil {
+		t.Fatalf("specialist state = %+v / %+v", state.SpecialistStages, state.SpecialistPending)
+	}
+	if moved := board.moved(); len(moved) != 1 || moved[0] != "done" {
+		t.Fatalf("moves = %v, want [done]", moved)
+	}
+	body := strings.Join(board.bodies(), "\n")
+	if !strings.Contains(body, "Specialist stage") || !strings.Contains(body, "Card moved") {
+		t.Fatalf("stage comment = %q", body)
+	}
+}
+
+func TestBlockingWorkflowStageFailsIntoFailureAndBumpsAttempt(t *testing.T) {
+	board := &stageBoard{gateBoard: newGateBoard(), column: "security"}
+	starter := &fakeSpecialistStarter{}
+	store, record := storeSpecialistRecord(t, CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}, "fail", "abcdef0123456789")
+	acts := &Activities{
+		Creator: &fakeCreator{}, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Runs: staticRunProjection{run: runs.Run{
+			Repository: "agentarchdev/agentarch",
+			PullRequest: &runs.PullRequest{
+				URL: "https://github.com/agentarchdev/agentarch/pull/7", Number: 7,
+				HeadCommit: "abcdef0123456789", Branch: "agentarch/run-run-dev",
+			},
+		}},
+		SpecialistStarter: starter, Specialists: store,
+	}
+	in := blockingWorkflowInput()
+	in.State = specialistPatchesState("development", map[string]string{"development": "run-dev"})
+	events := []CardEvent{
+		gateEvent("d1", "development", "security", "alice", "User"),
+		{
+			DeliveryID: "specialist-result:" + record.ID,
+			Kind:       EventSpecialistResult, Event: "specialist_result", Action: record.Status,
+			OccurredAt: time.Now().UTC(),
+			Specialist: &SpecialistEvent{
+				ResultID: record.ID, Workflow: record.Workflow,
+				WorkflowVersion: record.WorkflowVersion, Status: record.Status,
+				Trigger: record.Trigger, TriggerKey: record.TriggerKey,
+			},
+		},
+	}
+	state := runQueryCard(t, in, events, acts)
+	if state.Stage != "blocked" || state.Attempt != 2 {
+		t.Fatalf("stage/attempt = %q/%d, want blocked/2", state.Stage, state.Attempt)
+	}
+	if moved := board.moved(); len(moved) != 1 || moved[0] != "blocked" {
+		t.Fatalf("moves = %v, want [blocked]", moved)
+	}
+	if state.SpecialistStages["security"] != "fail" {
+		t.Fatalf("specialist stages = %+v", state.SpecialistStages)
+	}
+}
+
+func TestBlockingWorkflowStageJoinsMultipleWorkflows(t *testing.T) {
+	board := &stageBoard{gateBoard: newGateBoard(), column: "security"}
+	starter := &fakeSpecialistStarter{}
+	store := specialist.NewMemoryStore()
+	card := CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}
+	first := specialist.Record{
+		Workspace: "ws", Workflow: "security-review", WorkflowVersion: "v1",
+		Trigger: specialist.TriggerColumn, TriggerKey: "stage:security", CardKey: card.Key(),
+		Repository: "agentarchdev/agentarch", PullRequestNumber: 7, HeadSHA: "abcdef0123456789",
+		Result: specialist.Result{Rubric: specialist.RubricVersion, Steps: []specialist.Step{{
+			Agent: "verifier", RunID: "run-1", Result: specialist.ResultPass, CheckedAndFine: []string{"checked"},
+		}}},
+	}
+	second := first
+	second.Workflow, second.TriggerKey = "qa-review", "stage:security/qa"
+	second.Result.Steps[0].RunID = "run-2"
+	putFirst, err := store.Put(context.Background(), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putSecond, err := store.Put(context.Background(), second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acts := &Activities{
+		Creator: &fakeCreator{}, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Runs: staticRunProjection{run: runs.Run{
+			Repository: "agentarchdev/agentarch",
+			PullRequest: &runs.PullRequest{
+				URL: "https://github.com/agentarchdev/agentarch/pull/7", Number: 7,
+				HeadCommit: "abcdef0123456789", Branch: "agentarch/run-run-dev",
+			},
+		}},
+		SpecialistStarter: starter, Specialists: store,
+	}
+	in := blockingWorkflowInput()
+	in.Workflows["qa-review"] = factory.Workflow{
+		Name: "qa-review", Agents: []string{"verifier-2"},
+		Outputs: factory.WorkflowOutputs{GateEvidence: true},
+	}
+	for column, col := range in.Columns {
+		if col.Stage.Column == "security" {
+			col.Stage.Workflow = ""
+			col.Stage.Workflows = []string{"security-review", "qa-review"}
+			in.Columns[column] = col
+		}
+	}
+	in.State = specialistPatchesState("development", map[string]string{"development": "run-dev"})
+	resultEvent := func(rec specialist.Record) CardEvent {
+		return CardEvent{
+			DeliveryID: "specialist-result:" + rec.ID,
+			Kind:       EventSpecialistResult, Event: "specialist_result", Action: rec.Status,
+			OccurredAt: time.Now().UTC(),
+			Specialist: &SpecialistEvent{
+				ResultID: rec.ID, Workflow: rec.Workflow, WorkflowVersion: rec.WorkflowVersion,
+				Status: rec.Status, Trigger: rec.Trigger, TriggerKey: rec.TriggerKey,
+			},
+		}
+	}
+	// Feed only the first result; the card must still be waiting.
+	state := runQueryCard(t, in, []CardEvent{
+		gateEvent("d1", "development", "security", "alice", "User"),
+		resultEvent(putFirst.Record),
+	}, acts)
+	if state.Stage != "security" || state.SpecialistPending == nil {
+		t.Fatalf("mid-join state = stage %q pending %+v, want waiting at security", state.Stage, state.SpecialistPending)
+	}
+	if _, ok := state.SpecialistPending.Results["security-review"]; !ok {
+		t.Fatalf("pending results = %+v, want security-review", state.SpecialistPending.Results)
+	}
+	if _, ok := state.SpecialistPending.Results[putSecond.Record.Workflow]; ok {
+		t.Fatalf("pending results = %+v, should not include qa-review yet", state.SpecialistPending.Results)
+	}
+}
+
+func TestBlockingWorkflowStageKeepsCardWhenPersonMovedIt(t *testing.T) {
+	board := &stageBoard{gateBoard: newGateBoard(), column: "review"}
+	starter := &fakeSpecialistStarter{}
+	store, record := storeSpecialistRecord(t, CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}, "pass", "abcdef0123456789")
+	acts := &Activities{
+		Creator: &fakeCreator{}, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
+		Runs: staticRunProjection{run: runs.Run{
+			Repository: "agentarchdev/agentarch",
+			PullRequest: &runs.PullRequest{
+				URL: "https://github.com/agentarchdev/agentarch/pull/7", Number: 7,
+				HeadCommit: "abcdef0123456789", Branch: "agentarch/run-run-dev",
+			},
+		}},
+		SpecialistStarter: starter, Specialists: store,
+	}
+	in := blockingWorkflowInput()
+	in.State = specialistPatchesState("development", map[string]string{"development": "run-dev"})
+	events := []CardEvent{
+		gateEvent("d1", "development", "security", "alice", "User"),
+		{
+			DeliveryID: "specialist-result:" + record.ID,
+			Kind:       EventSpecialistResult, Event: "specialist_result", Action: record.Status,
+			OccurredAt: time.Now().UTC(),
+			Specialist: &SpecialistEvent{
+				ResultID: record.ID, Workflow: record.Workflow,
+				WorkflowVersion: record.WorkflowVersion, Status: record.Status,
+				Trigger: record.Trigger, TriggerKey: record.TriggerKey,
+			},
+		},
+	}
+	state := runQueryCard(t, in, events, acts)
+	if len(board.moved()) != 0 {
+		t.Fatalf("moves = %v, want none when the person already moved the card", board.moved())
+	}
+	if state.SpecialistStages["security"] != "kept:pass" {
+		t.Fatalf("specialist stages = %+v, want kept:pass", state.SpecialistStages)
 	}
 }
