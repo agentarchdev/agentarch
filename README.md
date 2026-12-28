@@ -150,9 +150,15 @@ Upgrading an existing install or runtime image from the old name? The
 - Each workspace owns a folder under `factory/<workspace>/`: a `factory.yaml`
   with defaults and optional `board:` and `policy:` blocks, one file per agent
   under `agents/`, and optional `runtime.yaml`, `mcp.yaml`, `squad.yaml`,
-  `members.yaml`, `lessons/`, and `skills/` content. `factory/catalog.yaml` is
-  platform-owned and lists the runtime bundles, models, and bundle skills a
-  team may name.
+  `members.yaml`, `lessons/`, `skills/`, and `workflows/` content.
+  `factory/catalog.yaml` is platform-owned and lists the runtime bundles,
+  models, and bundle skills a team may name. A team-owned `workflows/<name>.yaml`
+  definition binds up to four read-only verify agents with a timeout, budget
+  and output switches; an advisory column trigger starts it when a card enters
+  or parks at that column, stores a bounded fail-closed result, optionally
+  comments on the card and linked pull request, and adds the result to review
+  gate evidence. It never moves a card or approves a gate. See
+  [docs/specialist-workflows.md](docs/specialist-workflows.md).
 - `runtime.yaml` may pin a bundle image by digest and declare `compute.mode`.
   Only `ephemeral` is accepted; `persistent` is refused naming the file, field,
   slice limit, and supported value. An absent block resolves to `ephemeral`,
@@ -624,6 +630,7 @@ and `docs/`. It does not run `make dev-up` or the acceptance.
 - [Platform Helm chart: values, Secrets, published artifacts](deploy/README.md)
 - [Run API behavior and limits](docs/run-api.md)
 - [Team-owned agent configuration, starter, and validator](docs/team-config.md)
+- [Specialist workflows: triggers, results, comments and gate evidence](docs/specialist-workflows.md)
 - [Runtime recipes and the platform harness base](docs/runtimes.md)
 - [Local development environment](docs/dev-environment.md)
 - [Secrets and environment variables](docs/secrets.md)

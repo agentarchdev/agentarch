@@ -578,6 +578,19 @@ prints after the entry lines. The bearer token is never printed. `--limit` and
 `--cursor` page through larger views. There is no mutation endpoint, and the
 runtime database role has no `UPDATE` or `DELETE` privilege on `decisions`.
 
+Specialist workflow entries recorded through the same ledger:
+
+- `specialist_started` when an advisory column trigger starts a specialist
+  workflow for a card stage and attempt; `specialist_skipped` when the card has
+  no implementing run with a linked pull request head.
+- `specialist_result` with id `specialist_stored:<result-id>` when the
+  specialist workflow stores its bounded result (outcome carries workflow,
+  version, trigger, trigger key and status), and with id
+  `specialist_result:<result-id>` when the card records the result and whether
+  it posted a card comment. The result reconciler uses the card receipt id to
+  avoid re-signalling. See
+  [Specialist workflows](specialist-workflows.md).
+
 ## Factory outcome report
 
 `GET /v1/reports/factory` is the read-only factory scoreboard. It requires the

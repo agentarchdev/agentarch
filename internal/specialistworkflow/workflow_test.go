@@ -1,0 +1,68 @@
+package specialistworkflow
+
+import (
+	"encoding/json"
+	"testing"
+
+	"go.temporal.io/sdk/testsuite"
+
+	"github.com/agentarchdev/agentarch/internal/cardworkflow"
+	"github.com/agentarchdev/agentarch/internal/runcreate"
+	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/specialist"
+)
+
+func TestSpecialistWorkflowRunsAgentsStoresResultAndNotifiesCard(t *testing.T) {
+	raw := json.RawMessage(`{"rubric":"v1","review":"clean","findings":[],"checked_and_fine":["checked"],"not_sure":[],"truncated":false}`)
+	store := specialist.NewMemoryStore()
+	comments := &fakePRCommenter{}
+	decisions := &fakeDecisions{}
+	notifier := &fakeNotifier{}
+	acts := &Activities{
+		Creator: &fakeCreator{uniqueRuns: true, result: runcreate.Result{Creation: runs.Creation{Run: runs.Run{
+			ID: "run-analysis", Status: runs.StatusSucceeded,
+			Verification: &runs.VerificationResult{Result: "pass", Findings: raw},
+		}}}},
+		Store:        store,
+		PRComments:   comments,
+		Decisions:    decisions,
+		Cards:        notifier,
+		PollInterval: 1,
+	}
+	in := analysisInput()
+	in.Definition.Agents = []string{"verifier", "verifier-2"}
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(SpecialistWorkflow)
+	env.RegisterActivity(acts)
+	env.ExecuteWorkflow(SpecialistWorkflow, in)
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("SpecialistWorkflow() unexpected error: %v", err)
+	}
+	var outcome Outcome
+	if err := env.GetWorkflowResult(&outcome); err != nil {
+		t.Fatalf("GetWorkflowResult() unexpected error: %v", err)
+	}
+	if outcome.Status != specialist.ResultPass || outcome.Steps != 2 || outcome.ResultID == "" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	got, err := store.Get(t.Context(), outcome.ResultID)
+	if err != nil {
+		t.Fatalf("store.Get() unexpected error: %v", err)
+	}
+	if len(got.Result.Steps) != 2 || got.Status != specialist.ResultPass {
+		t.Fatalf("stored record = %+v", got)
+	}
+	if comments.calls != 1 || comments.marker != "specialist-result:"+outcome.ResultID {
+		t.Fatalf("pr comment = %+v", comments)
+	}
+	if len(decisions.entries) != 1 {
+		t.Fatalf("decisions = %d, want 1", len(decisions.entries))
+	}
+	if notifier.calls != 1 || notifier.card != in.Card.Key() ||
+		notifier.event.Kind != cardworkflow.EventSpecialistResult ||
+		notifier.event.Specialist == nil || notifier.event.Specialist.ResultID != outcome.ResultID {
+		t.Fatalf("notification = %+v", notifier)
+	}
+}

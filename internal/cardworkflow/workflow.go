@@ -58,6 +58,12 @@ const (
 	patchGateRouting = "gate-reviewer-routing"
 	// patchGateTimerClaim gates reacquiring the lease for gate timer comments.
 	patchGateTimerClaim = "gate-timer-claim"
+	// patchSpecialist gates advisory specialist workflow triggers and result
+	// events, and patchSpecialistTrigger/Result carry per-delivery answers for
+	// pre-patch histories.
+	patchSpecialist        = "specialist-workflows"
+	patchSpecialistTrigger = "specialist-trigger:"
+	patchSpecialistResult  = "specialist-result:"
 )
 
 // The gate is gated like the others, and the reason is a recorded history: the
@@ -94,6 +100,7 @@ type cardPatches struct {
 	leaderSpend     bool
 	gateRouting     bool
 	timerClaim      bool
+	specialist      bool
 }
 
 // askVersion takes one version answer and records it as a bit in the state.
@@ -118,6 +125,7 @@ func storedPatches(state *CardState) cardPatches {
 		leaderSpend:     state.LeaderSpendPatch == 1,
 		gateRouting:     state.GateRoutingPatch == 1,
 		timerClaim:      state.GateTimerClaimPatch == 1,
+		specialist:      state.SpecialistPatch == 1,
 	}
 }
 
@@ -213,6 +221,7 @@ func CardWorkflow(ctx workflow.Context, in Input) error {
 		state.LeaderSpendPatch = askVersion(ctx, patchLeaderSpend)
 		state.GateRoutingPatch = askVersion(ctx, patchGateRouting)
 		state.GateTimerClaimPatch = askVersion(ctx, patchGateTimerClaim)
+		state.SpecialistPatch = askVersion(ctx, patchSpecialist)
 	}
 	patches := storedPatches(&state)
 	if err := workflow.SetQueryHandler(ctx, QueryCard, func() (CardState, error) {
@@ -529,6 +538,13 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		state.Events++
 		return handlePRMerged(ctx, state, in, event)
 	}
+	if event.Kind == EventSpecialistResult {
+		state.Events++
+		if !specialistResultPatched(ctx, event, patches) {
+			return nil
+		}
+		return handleSpecialistResult(ctx, state, in, event, actx)
+	}
 	if event.Kind == EventReconcile {
 		// The reconciler facts no longer match the card (for example a normal
 		// delivery already advanced it); record the duplicate-free no-op.
@@ -623,6 +639,12 @@ func apply(ctx workflow.Context, state *CardState, in Input, event CardEvent, pa
 		state.Attempt = 1
 	}
 	attempt := currentAttempt(*state)
+
+	if specialistTriggersPatched(ctx, event, patches) {
+		if err := startSpecialistTriggers(ctx, state, in, column, attempt, actx); err != nil {
+			return err
+		}
+	}
 
 	switch policy.Stage.Action {
 	case factory.SquadActionHuman:

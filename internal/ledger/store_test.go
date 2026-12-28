@@ -40,6 +40,14 @@ func TestAppendDigestDuplicateAndConflict(t *testing.T) {
 	if !second.Entry.RecordedAt.Equal(first.Entry.RecordedAt) {
 		t.Fatalf("recorded_at changed on retry: %s vs %s", second.Entry.RecordedAt, first.Entry.RecordedAt)
 	}
+	exists, err := store.Has(ctx, entry.ID)
+	if err != nil || !exists {
+		t.Fatalf("Has(existing) = %v, %v, want true", exists, err)
+	}
+	exists, err = store.Has(ctx, "intake:missing")
+	if err != nil || exists {
+		t.Fatalf("Has(missing) = %v, %v, want false", exists, err)
+	}
 	changed := entry
 	changed.Why = "something else"
 	if _, err := store.Append(ctx, changed); !errors.Is(err, ledger.ErrConflict) {

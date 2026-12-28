@@ -22,6 +22,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/specialist"
 )
 
 // RunCreator is the one run-creation path. The card workflow reaches it
@@ -87,7 +88,12 @@ type Activities struct {
 	// projection no longer holds it (for example after a control-plane restart
 	// or for a seeded acceptance run). Nil falls back to the projection only.
 	RunMeta RunMetaReader
-	Logger  *slog.Logger
+	// SpecialistStarter starts advisory specialist workflows from the pinned
+	// snapshot definitions. Specialists reads stored specialist results for
+	// gate evidence and card result comments. Both are optional in tests.
+	SpecialistStarter SpecialistStarter
+	Specialists       specialist.Store
+	Logger            *slog.Logger
 }
 
 // StartRunRequest is what a stage needs to start one run.

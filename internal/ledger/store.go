@@ -95,6 +95,21 @@ func (s *Store) AppendTx(ctx context.Context, q postgres.Querier, entry Entry) (
 	return AppendResult{Entry: entry, Duplicate: true}, nil
 }
 
+// Has reports whether an entry with id exists.
+func (s *Store) Has(ctx context.Context, id string) (bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, fmt.Errorf("%w: id is required", ErrInvalid)
+	}
+	var exists bool
+	if err := s.db.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM decisions WHERE id = $1)`, id,
+	).Scan(&exists); err != nil {
+		return false, fmt.Errorf("read decision existence: %w", err)
+	}
+	return exists, nil
+}
+
 // List returns one page of entries in recorded time order, oldest first.
 func (s *Store) List(ctx context.Context, filter Filter) ([]Entry, string, error) {
 	conditions, args, err := filterConditions(filter)

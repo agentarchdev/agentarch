@@ -12,6 +12,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/checkstatus"
 	"github.com/agentarchdev/agentarch/internal/credscan"
 	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/specialist"
 )
 
 const (
@@ -42,6 +43,14 @@ type GateVerificationEvidence struct {
 	Stale        bool   `json:"stale,omitempty"`
 }
 
+// GateSpecialistEvidence is one specialist workflow result shown at a gate.
+type GateSpecialistEvidence struct {
+	Workflow string `json:"workflow"`
+	ResultID string `json:"result_id,omitempty"`
+	Status   string `json:"status"`
+	Stale    bool   `json:"stale,omitempty"`
+}
+
 // GateEvidence is the bounded review evidence summary shown on a human gate.
 // It is assembled from existing linked PR, verify-run and required-check data;
 // it never carries a raw patch beyond its bounded summary or a credential.
@@ -54,6 +63,7 @@ type GateEvidence struct {
 	DiffTruncated  bool                      `json:"diff_truncated,omitempty"`
 	Verification   *GateVerificationEvidence `json:"verification,omitempty"`
 	Checks         *checkstatus.Readiness    `json:"checks,omitempty"`
+	Specialists    []GateSpecialistEvidence  `json:"specialists,omitempty"`
 	Notes          []string                  `json:"notes,omitempty"`
 }
 
@@ -190,6 +200,37 @@ func (a *Activities) CollectGateEvidence(ctx context.Context, req GateEvidenceRe
 		addNote("no linked pull request")
 	}
 
+	if found && repository != "" && int(record.Number) > 0 && a.Specialists != nil {
+		results, err := a.Specialists.ListForCard(ctx, req.Card.Key(), 50)
+		if err != nil {
+			addNote("specialist result lookup unavailable")
+		} else {
+			seen := make(map[string]bool, len(results))
+			for _, result := range results {
+				if !strings.EqualFold(strings.TrimSpace(result.Repository), repository) ||
+					result.PullRequestNumber != int(record.Number) {
+					continue
+				}
+				if seen[result.Workflow] {
+					continue
+				}
+				seen[result.Workflow] = true
+				item := GateSpecialistEvidence{
+					Workflow: result.Workflow,
+					ResultID: result.ID,
+					Status:   result.Status,
+				}
+				if evidence.HeadSHA != "" && !strings.EqualFold(result.HeadSHA, evidence.HeadSHA) {
+					item.Stale = true
+				}
+				evidence.Specialists = append(evidence.Specialists, item)
+				if len(evidence.Specialists) >= 8 {
+					break
+				}
+			}
+		}
+	}
+
 	if latestVerify != nil {
 		if latestVerify.Verification == nil {
 			evidence.Verification = &GateVerificationEvidence{Result: "missing", RunID: latestVerify.ID}
@@ -219,7 +260,7 @@ func (a *Activities) CollectGateEvidence(ctx context.Context, req GateEvidenceRe
 		readiness := a.gateCheckReadiness(ctx, repository, evidence.HeadSHA, required)
 		evidence.Checks = &readiness
 	}
-	evidence.Verdict = gateEvidenceVerdict(evidence.Verification, evidence.Checks)
+	evidence.Verdict = gateEvidenceVerdict(evidence.Verification, evidence.Checks, evidence.Specialists)
 	return evidence, nil
 }
 
@@ -270,7 +311,7 @@ func (a *Activities) gateCheckReadiness(
 	return evaluated
 }
 
-func gateEvidenceVerdict(verification *GateVerificationEvidence, checks *checkstatus.Readiness) string {
+func gateEvidenceVerdict(verification *GateVerificationEvidence, checks *checkstatus.Readiness, specialists []GateSpecialistEvidence) string {
 	if verification != nil {
 		if !strings.EqualFold(strings.TrimSpace(verification.Result), "pass") || verification.Stale {
 			return GateVerdictFail
@@ -279,8 +320,18 @@ func gateEvidenceVerdict(verification *GateVerificationEvidence, checks *checkst
 	if checks != nil && !checks.Ready {
 		return GateVerdictFail
 	}
+	passingSpecialist := false
+	for _, item := range specialists {
+		if item.Stale {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(item.Status), specialist.ResultPass) {
+			return GateVerdictFail
+		}
+		passingSpecialist = true
+	}
 	if (verification != nil && strings.EqualFold(strings.TrimSpace(verification.Result), "pass") && !verification.Stale) ||
-		(checks != nil && checks.Ready) {
+		(checks != nil && checks.Ready) || passingSpecialist {
 		return GateVerdictPass
 	}
 	return GateVerdictUnknown
@@ -357,6 +408,14 @@ func gateEvidenceText(evidence *GateEvidence, advance, rework []string, attemptC
 		fmt.Fprintf(&b, "- Required checks: %s\n", gateReadinessText(*evidence.Checks))
 	} else {
 		b.WriteString("- Required checks: none configured\n")
+	}
+	for _, item := range evidence.Specialists {
+		status := strings.TrimSpace(item.Status)
+		if item.Stale {
+			status += " (older commit)"
+		}
+		fmt.Fprintf(&b, "- Specialist %s: **%s**\n",
+			escapeGateInline(strings.TrimSpace(item.Workflow)), escapeGateInline(status))
 	}
 	if evidence.PullRequestURL != "" {
 		fmt.Fprintf(&b, "- Pull request: <%s>\n", evidence.PullRequestURL)

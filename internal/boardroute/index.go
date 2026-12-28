@@ -59,6 +59,9 @@ type Entry struct {
 	RequiredChecks []string
 	// PullColumns are the board columns the optional backlog puller may pull.
 	PullColumns []string
+	// Workflows are the workspace's specialist workflow definitions pinned with
+	// the snapshot so a card starts the definition it was published with.
+	Workflows map[string]factory.Workflow
 }
 
 // Index is a read model from a board to its workspace. It is safe for
@@ -154,9 +157,24 @@ func Build(provider string, snapshots []factory.Snapshot) (*Index, error) {
 			Policy:         snapshot.Settings.Policy,
 			RequiredChecks: snapshot.Settings.RequiredChecks(),
 			PullColumns:    pullColumns,
+			Workflows:      copyWorkflows(snapshot.Workflows),
 		}
 	}
 	return index, nil
+}
+
+func copyWorkflows(workflows map[string]factory.Workflow) map[string]factory.Workflow {
+	if len(workflows) == 0 {
+		return nil
+	}
+	copied := make(map[string]factory.Workflow, len(workflows))
+	for name, workflow := range workflows {
+		item := workflow
+		item.Agents = append([]string(nil), workflow.Agents...)
+		item.Triggers = append([]factory.WorkflowTrigger(nil), workflow.Triggers...)
+		copied[name] = item
+	}
+	return copied
 }
 
 // Reload rebuilds the index from the published snapshots and replaces the

@@ -61,7 +61,7 @@ never enter the repository. The platform's own release is not a team artifact.
 | Lessons | Yes; workspace `lessons/*.yaml` plus company-wide root `lessons/*.yaml`, selected by role/stage, expiry and supersession and omitted when conflicting |
 | Skill content | Yes; `skills/<name>/` published as an immutable ConfigMap and mounted at `/skills` |
 | MCP servers | Yes; `mcp.yaml`, rendered into `mcp.json` in the run Secret and mounted at `/run/secrets` |
-| Workflows | No; the run and card workflows are platform code |
+| Specialist workflow definitions | Yes; `workflows/<name>.yaml` is validated, pinned in the snapshot, and run by advisory column triggers |
 
 All the optional shapes ship: `board:`, `policy:`, `runtime.yaml`, `mcp.yaml`,
 `skills/`, `squad.yaml`, `members.yaml`, `lessons/` (workspace and shared), and `runtimes/`. A tree
@@ -98,6 +98,8 @@ The source tree is:
     ├── mcp.yaml                  optional: MCP servers and credential slots
     ├── squad.yaml                optional: leader, members, stages, limits, children
     ├── members.yaml              optional: stable member ids and GitHub logins
+    ├── workflows/                optional: specialist workflow definitions
+    │   └── <name>.yaml           bounded read-only analysis agents and outputs
     ├── agents/
     │   └── <agent>.yaml          one agent: bundle, model, skills, instructions
     ├── lessons/
@@ -851,6 +853,62 @@ diff rather than only the head commit. A workspace adds a verify agent
 trigger the `runtime-image.yml` `verify-image` job to push and cosign a
 multi-arch digest, then update the catalogue digest and run `go run
 ./cmd/factoryctl validate --source factory`.
+
+### Specialist workflows (`workflows/`)
+
+A workspace may declare bounded specialist workflow definitions under
+`workflows/<name>.yaml`. The definition names only read-only verify agents and
+the limits and outputs the platform may use:
+
+```yaml
+# factory/<workspace>/workflows/security-review.yaml
+name: security-review
+description: Security review of the linked pull request head.
+agents:
+  - agent-security
+limits:
+  timeout_seconds: 900
+  budget_usd: 0.50
+outputs:
+  card_comment: true
+  pr_comment: true
+  gate_evidence: true
+triggers:
+  - on: column
+    column: Review
+    mode: advisory
+```
+
+Rules the loader enforces:
+
+- `name` matches the file name and platform name grammar; two files with one
+  workflow name fail, naming both files;
+- `description` is optional and capped at 1,024 bytes;
+- `agents` lists one to four unique agents defined in the same workspace, and
+  every one must be a `kind: verify` agent; coding and shell agents are
+  refused because a specialist workflow is read-only;
+- `limits.timeout_seconds` and `limits.budget_usd` are required positive values
+  within the deployment's platform policy ceilings;
+- `outputs` enables at least one of `card_comment`, `pr_comment` or
+  `gate_evidence`;
+- `triggers` is optional and lists at most four unique column triggers: `on`
+  must be `column`, `column` must be a configured squad stage, and `mode` is
+  `advisory` (the default). An advisory trigger starts the workflow when a card
+  enters or parks at that column; it records and comments on the result and
+  never moves the card.
+
+The definitions travel in the snapshot (`workflows` data key) and change its
+digest only when a workspace declares them. Full behavior and limits are in
+[specialist workflows](specialist-workflows.md). An advisory column trigger starts
+the workflow when a card enters or parks at that column, resolves the linked
+implementing run and pull request head, runs each bound verify agent in
+parallel with an equal share of `limits.budget_usd`, stores one fail-closed
+result (`GET /v1/decisions?card=...` shows `specialist_started`,
+`specialist_result` and `specialist_skipped` entries), optionally comments on
+the card and pull request, and adds the result to review-gate evidence. It
+never moves a card or changes a gate. Blocking workflow stages and PR-event or
+scheduled triggers are not built yet; see
+[the specialist workflow plan](plans/specialist-workflows.md).
 
 ### MCP servers (`mcp.yaml`)
 

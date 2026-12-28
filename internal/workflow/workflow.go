@@ -456,6 +456,7 @@ func RunWorkflow(ctx sdkworkflow.Context, in Input) (view runs.View, err error) 
 				Result:        verificationResult,
 				Findings:      view.Run.Verification.Findings,
 				Reason:        outcomeReason,
+				Advisory:      strings.HasPrefix(strings.TrimSpace(in.Stage), "specialist/"),
 				CardProject:   "",
 				CardItem:      "",
 			}
