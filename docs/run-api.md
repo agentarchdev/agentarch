@@ -578,6 +578,23 @@ prints after the entry lines. The bearer token is never printed. `--limit` and
 `--cursor` page through larger views. There is no mutation endpoint, and the
 runtime database role has no `UPDATE` or `DELETE` privilege on `decisions`.
 
+Specialist workflow entries recorded through the same ledger:
+
+- `specialist_started` when an advisory column trigger or blocking workflow
+  stage starts a specialist workflow for a card stage and attempt;
+  `specialist_skipped` when the card has no implementing run with a linked pull
+  request head, a blocking stage completed after the card left its column, or a
+  blocking stage had no destination column.
+- `specialist_result` with id `specialist_stored:<result-id>` when the
+  specialist workflow stores its bounded result (outcome carries workflow,
+  version, trigger, trigger key and status), and with id
+  `specialist_result:<result-id>` when the card records the result and whether
+  it posted a card comment. The result reconciler uses the card receipt id to
+  avoid re-signalling.
+- `specialist_stage_completed` when a blocking workflow stage's results joined
+  and the card was routed (outcome names the column, attempt, aggregate result
+  and target column). See [Specialist workflows](specialist-workflows.md).
+
 ## Factory outcome report
 
 `GET /v1/reports/factory` is the read-only factory scoreboard. It requires the
@@ -592,6 +609,11 @@ seven days). The response is a `FactoryReport`:
   rework events, and rework stops at the cap.
 - `verification`: verify runs passed, failed, pending, pass rate, and
   first-try (attempt 1) pass rate.
+- `specialists`: stored specialist workflow results in the window, with total,
+  passed, failed, aggregate pass rate, recorded spend (`recorded_usd`),
+  `unknown_spend` and per-workflow counts, pass rates, `spend_usd` and
+  `spend_known` (`by_workflow`). Per-workflow counts/spend stay in the report
+  API/CLI; Prometheus gauges carry only aggregate values.
 - `pull_requests`: linked PRs observed opened via the first `handoff_recorded`
   with a PR link and merged via the `card_failed` entry with the exact reason
   `PR was merged`, plus the median seconds from open handoff to merge. A merged

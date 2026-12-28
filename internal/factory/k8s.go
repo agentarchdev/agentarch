@@ -56,6 +56,9 @@ const (
 	// bundles: recipe digest, base digest, pinned image and egress metadata. A
 	// snapshot using only catalogue bundles has no such key.
 	DataRuntimes = "runtimes"
+	// DataWorkflows carries the workspace's validated specialist workflow
+	// definitions. A workspace without workflows has no such key.
+	DataWorkflows = "workflows"
 
 	// AgentKeyPrefix prefixes one ConfigMap data key per agent. Kubernetes
 	// forbids "/" in a ConfigMap key, so the key is agent.<name> rather than
@@ -317,6 +320,12 @@ func (r Reader) snapshotFromConfigMap(workspace string, object *corev1.ConfigMap
 		if err := json.Unmarshal([]byte(raw), &snapshot.Runtimes); err != nil {
 			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
 				ErrNotConfigured, r.Namespace, current, DataRuntimes, err)
+		}
+	}
+	if raw, ok := object.Data[DataWorkflows]; ok && strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &snapshot.Workflows); err != nil {
+			return Snapshot{}, fmt.Errorf("%w: ConfigMap %s/%s key %q: %v",
+				ErrNotConfigured, r.Namespace, current, DataWorkflows, err)
 		}
 	}
 	return snapshot, nil

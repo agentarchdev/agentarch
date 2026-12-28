@@ -8,6 +8,7 @@ import (
 
 	"github.com/agentarchdev/agentarch/internal/cardworkflow"
 	"github.com/agentarchdev/agentarch/internal/lessonturn"
+	"github.com/agentarchdev/agentarch/internal/specialistworkflow"
 )
 
 // WorkerConfig describes the run worker.
@@ -26,6 +27,9 @@ type WorkerConfig struct {
 	// LessonTurn, when set, registers the tool-free lesson turn activity.
 	// Its receiver carries only the model, key client, clock and logger.
 	LessonTurn *lessonturn.Turn
+	// SpecialistActivities, when set, registers the independent specialist
+	// workflow and its activities on the same task queue.
+	SpecialistActivities *specialistworkflow.Activities
 }
 
 // NewWorker registers RunWorkflow and its activities on the task queue. The
@@ -56,6 +60,10 @@ func NewWorker(cfg WorkerConfig) (worker.Worker, error) {
 	}
 	if turn := cfg.LessonTurn; turn != nil {
 		w.RegisterActivity(turn)
+	}
+	if specialist := cfg.SpecialistActivities; specialist != nil {
+		w.RegisterWorkflow(specialistworkflow.SpecialistWorkflow)
+		w.RegisterActivity(specialist)
 	}
 	return w, nil
 }

@@ -49,7 +49,7 @@ const (
 func WritePermissions() map[string]string {
 	return map[string]string{
 		"issues":        "write",
-		"pull_requests": "read",
+		"pull_requests": "write",
 		"metadata":      "read",
 	}
 }

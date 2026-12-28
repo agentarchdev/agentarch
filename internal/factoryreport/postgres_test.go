@@ -204,3 +204,31 @@ func lessonRefs(ids []string) []map[string]any {
 	}
 	return refs
 }
+
+func TestPostgresSourceReadsSpecialistResults(t *testing.T) {
+	db := pgtest.New(t)
+	db.Migrate(t)
+	ctx := context.Background()
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	if _, err := db.Pool.Exec(ctx, `
+		INSERT INTO workflow_results (
+			id, workspace, workflow, workflow_version, trigger, trigger_key,
+			status, result, digest, created_at
+		) VALUES
+			('spec-1', 'ws-1', 'security-review', 'v1', 'column', 'review/1', 'pass', '{}'::jsonb, 'd1', $1),
+			('spec-2', 'ws-2', 'security-review', 'v1', 'column', 'review/1', 'fail', '{}'::jsonb, 'd2', $1),
+			('spec-old', 'ws-1', 'security-review', 'v1', 'column', 'review/1', 'pass', '{}'::jsonb, 'd3', $2)`,
+		base.Add(time.Hour), base.Add(-time.Hour),
+	); err != nil {
+		t.Fatalf("insert specialist results: %v", err)
+	}
+	source := NewPostgresSource(db.Pool)
+	snapshot, err := source.Snapshot(ctx, Query{Workspace: "ws-1", Since: base, Until: base.Add(24 * time.Hour)})
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(snapshot.Specialists) != 1 || snapshot.Specialists[0].ID != "spec-1" ||
+		snapshot.Specialists[0].Workflow != "security-review" || snapshot.Specialists[0].Status != "pass" {
+		t.Fatalf("specialists = %+v", snapshot.Specialists)
+	}
+}

@@ -322,11 +322,11 @@ func validateIntakeAgainstSquad(file string, intake *IntakeSettings, squad *Squa
 				continue
 			}
 			switch stage.Action {
-			case SquadActionAgent, SquadActionLeader, SquadActionVerify:
+			case SquadActionAgent, SquadActionLeader, SquadActionVerify, SquadActionWorkflow:
 				return
 			default:
 				errs = append(errs, fieldError(file, field,
-					"column %q is a %s stage; intake only starts agent, leader, or verify stages", stage.Column, stage.Action))
+					"column %q is a %s stage; intake only starts agent, leader, verify, or workflow stages", stage.Column, stage.Action))
 				return
 			}
 		}

@@ -205,7 +205,7 @@ in the same `DATABASE_URL` database as the claim and decision stores:
 Existing migrations and data are untouched. Run `cmd/migrate --runtime-role
 <role>` (or the chart migrate hook) before rolling the new control-plane
 image. The chart's pre-install/pre-upgrade hook pins
-`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564`
+`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772`
 (v0.4.0, built from `29711c1`, recorded in `deploy/release-manifest.json`);
 its `/migrate` embeds the unchanged migrations
 `0001`–`0004` (unchanged since `df13140`), including `0004_runs_store.sql`, and

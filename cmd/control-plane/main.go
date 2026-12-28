@@ -64,6 +64,10 @@ import (
 	"github.com/agentarchdev/agentarch/internal/runtimebuild"
 	"github.com/agentarchdev/agentarch/internal/sandbox"
 	"github.com/agentarchdev/agentarch/internal/sandbox/k8s"
+	"github.com/agentarchdev/agentarch/internal/specialist"
+	"github.com/agentarchdev/agentarch/internal/specialistreconcile"
+	"github.com/agentarchdev/agentarch/internal/specialistschedule"
+	"github.com/agentarchdev/agentarch/internal/specialistworkflow"
 	runworkflow "github.com/agentarchdev/agentarch/internal/workflow"
 )
 
@@ -642,6 +646,7 @@ func run(logger *slog.Logger) error {
 	decisions := ledger.New(dbPool)
 	claimStore := cardclaim.New(dbPool, decisions)
 	checkStatuses := checkstatus.NewPostgresStore(dbPool)
+	specialistStore := specialist.NewPostgresStore(dbPool)
 	factoryReports := factoryreport.NewService(factoryreport.NewPostgresSource(dbPool))
 
 	environment, err := config.Environment(config.EnvDevelopment)
@@ -906,6 +911,10 @@ func run(logger *slog.Logger) error {
 		Decisions:     decisions,
 		Rejections:    rejections,
 		LessonStarter: runworkflow.NewLessonStarter(temporalClient, taskQueue),
+		// Advisory specialist workflows start from pinned definitions and
+		// publish stored results back to the card.
+		SpecialistStarter: &specialistworkflow.Starter{Client: temporalClient, TaskQueue: taskQueue},
+		Specialists:       specialistStore,
 		// A child run's status comes from the same projection a person reads,
 		// so the card settles a child on the status the API would show.
 		Runs:    projection,
@@ -1027,6 +1036,14 @@ func run(logger *slog.Logger) error {
 		runner = handoffRunner
 		cards = cardRunner{service: handoffRunner}
 	}
+	specialistActivities := &specialistworkflow.Activities{
+		Creator:    creation,
+		Runs:       projection,
+		Store:      specialistStore,
+		PRComments: prCommentClient,
+		Cards:      &specialistworkflow.CardSignaler{Client: temporalClient},
+		Decisions:  decisions,
+	}
 	activities := &runworkflow.Activities{
 		Logger:        logger,
 		Runtime:       runtime,
@@ -1049,12 +1066,13 @@ func run(logger *slog.Logger) error {
 
 	if runWorker {
 		worker, err := runworkflow.NewWorker(runworkflow.WorkerConfig{
-			Client:           temporalClient,
-			TaskQueue:        taskQueue,
-			Activities:       activities,
-			CardActivities:   cardActivities,
-			LessonActivities: lessonActivities,
-			LessonTurn:       lessonTurn,
+			Client:               temporalClient,
+			TaskQueue:            taskQueue,
+			Activities:           activities,
+			CardActivities:       cardActivities,
+			LessonActivities:     lessonActivities,
+			LessonTurn:           lessonTurn,
+			SpecialistActivities: specialistActivities,
 		})
 		if err != nil {
 			return err
@@ -1164,6 +1182,26 @@ func run(logger *slog.Logger) error {
 		})
 		go conflicts.Run(ctx)
 		logger.Info("pr conflict detector started", "interval", conflicts.Interval().String())
+
+		results := specialistreconcile.New(specialistreconcile.Config{
+			Source:    specialistStore,
+			Signaler:  &specialistworkflow.CardSignaler{Client: temporalClient},
+			Decisions: decisions,
+			Logger:    logger,
+		})
+		go results.Run(ctx)
+		logger.Info("specialist result reconciler started", "interval", results.Interval().String())
+
+		schedules := specialistschedule.New(specialistschedule.Config{
+			Workspaces:   factoryWorkspaces,
+			Factory:      factoryReader,
+			Refs:         lessonPRRead,
+			Starter:      &specialistworkflow.Starter{Client: temporalClient, TaskQueue: taskQueue},
+			Repositories: repositories,
+			Logger:       logger,
+		})
+		go schedules.Run(ctx)
+		logger.Info("specialist scheduler started", "interval", schedules.Interval().String())
 
 		if pullerEnabled && rawCardBoards != nil && boardRoutes.Len() > 0 {
 			puller := boardpuller.New(boardpuller.Config{
@@ -1294,6 +1332,8 @@ func run(logger *slog.Logger) error {
 		Decisions:               decisions,
 		RuntimeBuilds:           runtimeBuilderSvc,
 		FactoryReports:          factoryReports,
+		Specialists:             specialistStore,
+		SpecialistPullStarter:   &specialistworkflow.Starter{Client: temporalClient, TaskQueue: taskQueue},
 		Checks:                  checkStatuses,
 		PRRead:                  lessonPRRead,
 		IntakeCards:             intakeCards,

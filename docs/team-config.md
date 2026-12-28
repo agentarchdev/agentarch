@@ -61,10 +61,10 @@ never enter the repository. The platform's own release is not a team artifact.
 | Lessons | Yes; workspace `lessons/*.yaml` plus company-wide root `lessons/*.yaml`, selected by role/stage, expiry and supersession and omitted when conflicting |
 | Skill content | Yes; `skills/<name>/` published as an immutable ConfigMap and mounted at `/skills` |
 | MCP servers | Yes; `mcp.yaml`, rendered into `mcp.json` in the run Secret and mounted at `/run/secrets` |
-| Workflows | No; the run and card workflows are platform code |
+| Specialist workflow definitions | Yes; `workflows/<name>.yaml` is validated, pinned in the snapshot, and run by advisory column triggers or blocking `action: workflow` stages |
 
 All the optional shapes ship: `board:`, `policy:`, `runtime.yaml`, `mcp.yaml`,
-`skills/`, `squad.yaml`, `members.yaml`, `lessons/` (workspace and shared), and `runtimes/`. A tree
+`skills/`, `workflows/`, `squad.yaml`, `members.yaml`, `lessons/` (workspace and shared), and `runtimes/`. A tree
 that uses none keeps the behaviour it had before they existed, and existing
 catalogue bundles keep working unchanged. Per-team policy is enforced:
 create computes the effective timeout and budget, refuses an over-cap request
@@ -98,6 +98,8 @@ The source tree is:
     ├── mcp.yaml                  optional: MCP servers and credential slots
     ├── squad.yaml                optional: leader, members, stages, limits, children
     ├── members.yaml              optional: stable member ids and GitHub logins
+    ├── workflows/                optional: specialist workflow definitions
+    │   └── <name>.yaml           bounded read-only analysis agents and outputs
     ├── agents/
     │   └── <agent>.yaml          one agent: bundle, model, skills, instructions
     ├── lessons/
@@ -238,7 +240,7 @@ Validate from the configuration repository root:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564 \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772 \
   validate --source /config
 ```
 
@@ -852,6 +854,75 @@ trigger the `runtime-image.yml` `verify-image` job to push and cosign a
 multi-arch digest, then update the catalogue digest and run `go run
 ./cmd/factoryctl validate --source factory`.
 
+### Specialist workflows (`workflows/`)
+
+A workspace may declare bounded specialist workflow definitions under
+`workflows/<name>.yaml`. The definition names only read-only verify agents and
+the limits and outputs the platform may use:
+
+```yaml
+# factory/<workspace>/workflows/security-review.yaml
+name: security-review
+description: Security review of the linked pull request head.
+agents:
+  - agent-security
+limits:
+  timeout_seconds: 900
+  budget_usd: 0.50
+outputs:
+  card_comment: true
+  pr_comment: true
+  gate_evidence: true
+triggers:
+  - on: column
+    column: Review
+    mode: advisory
+```
+
+Rules the loader enforces:
+
+- `name` matches the file name and platform name grammar; two files with one
+  workflow name fail, naming both files;
+- `description` is optional and capped at 1,024 bytes;
+- `agents` lists one to four unique agents defined in the same workspace, and
+  every one must be a `kind: verify` agent; coding and shell agents are
+  refused because a specialist workflow is read-only;
+- `limits.timeout_seconds` and `limits.budget_usd` are required positive values
+  within the deployment's platform policy ceilings;
+- `outputs` enables at least one of `card_comment`, `pr_comment`,
+  `gate_evidence` or `request_rework`; `request_rework` turns a failed carded
+  result into a bounded PR-feedback follow-up through the existing per-card
+  cap, per-head dedupe and branch guards;
+- `triggers` is optional and lists at most four triggers. A column trigger has
+  `on: column`, a `column` that is a configured squad stage, and `mode:
+  advisory` (the default); it starts when a card enters or parks at that column
+  and never moves the card. A pull-request trigger has `on: pull_request` and
+  optional `actions` (bounded subset of `opened`, `synchronize`, `reopened`,
+  `ready_for_review`, default `[opened, synchronize]`); the unified App hook
+  starts it for a same-repository pull request in an allow-listed workspace
+  repository, with no card required. A manual trigger is just `on: manual` and
+  allows `POST /v1/specialist-workflows/runs` to start it on request for an
+  allowed repository and pull request head.
+
+The definitions travel in the snapshot (`workflows` data key) and change its
+digest only when a workspace declares them. Full behavior and limits are in
+[specialist workflows](specialist-workflows.md). An advisory column trigger starts
+the workflow when a card enters or parks at that column, resolves the linked
+implementing run and pull request head, runs each bound verify agent in
+parallel with an equal share of `limits.budget_usd`, stores one fail-closed
+result (`GET /v1/decisions?card=...` shows `specialist_started`,
+`specialist_result` and `specialist_skipped` entries), optionally comments on
+the card and pull request, and adds the result to review-gate evidence. It
+never moves a card or changes a gate. A squad stage with `action: workflow`
+and `workflow: <name>` or `workflows: [<name>, ...]` (up to four, mutually
+exclusive; every name must exist under `workflows/`) runs the bound workflows
+as a blocking stage: the card waits for all results, any non-pass routes to
+`on_failure` (or the workspace failure column), all pass routes to `on_success`
+(or the workspace success column), through the card workflow's fenced board
+move and read-back comment. A workflow stage takes no `role`. PR-event and
+scheduled triggers are not built yet; see
+[the specialist workflow plan](plans/specialist-workflows.md).
+
 ### MCP servers (`mcp.yaml`)
 
 A workspace may declare MCP endpoints. Each entry has an HTTPS endpoint, a
@@ -1031,7 +1102,7 @@ jobs:
     uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772
 ```
 
 **A private platform repository** uses the workflow's source fallback
@@ -1198,7 +1269,7 @@ review validates against exactly the loader that will publish the tree:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564 \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772 \
   validate --source /config
 ```
 

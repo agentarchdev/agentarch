@@ -25,6 +25,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/runtimebuild"
+	"github.com/agentarchdev/agentarch/internal/specialist"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
 
@@ -130,6 +131,12 @@ type Deps struct {
 	// RuntimeBuilds serves the platform-hosted runtime builder API. Nil
 	// leaves the runtime build routes answering 503.
 	RuntimeBuilds *runtimebuild.Service
+	// SpecialistPullStarter starts cardless specialist workflows from verified
+	// pull_request deliveries on the unified hook. Nil leaves PR triggers off.
+	SpecialistPullStarter SpecialistPullStarter
+	// Specialists reads stored specialist workflow results for the
+	// card-result read route and gate evidence. Nil makes the route answer 503.
+	Specialists specialist.Store
 	// FactoryReports serves the read-only factory outcome scoreboard. Nil
 	// leaves the report route answering 503.
 	FactoryReports factoryreport.Reporter
@@ -183,6 +190,12 @@ func New(d Deps) *http.ServeMux {
 	))
 	mux.Handle("GET /v1/reports/factory", instrument(
 		d.Metrics, "factoryReport", requireAuth(d.UserAuth, http.HandlerFunc(h.factoryReport)),
+	))
+	mux.Handle("GET /v1/specialist-results", instrument(
+		d.Metrics, "listSpecialistResults", requireAuth(d.UserAuth, http.HandlerFunc(h.listSpecialistResults)),
+	))
+	mux.Handle("POST /v1/specialist-workflows/runs", instrument(
+		d.Metrics, "startSpecialistRun", requireAuth(d.UserAuth, http.HandlerFunc(h.startSpecialistRun)),
 	))
 	mux.Handle("POST /v1/runs/{run_id}/cancel", instrument(
 		d.Metrics, "cancelRun", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRun)),

@@ -23,6 +23,7 @@ func (e Entry) CardInput(card cardworkflow.CardRef) cardworkflow.Input {
 		Members:        e.Members,
 		Policy:         e.Policy,
 		RequiredChecks: append([]string(nil), e.RequiredChecks...),
+		Workflows:      copyWorkflows(e.Workflows),
 	}
 }
 

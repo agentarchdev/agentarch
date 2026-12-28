@@ -87,6 +87,9 @@ type Snapshot struct {
 	// Compute is the workspace's optional runtime.yaml compute block. Nil is
 	// an old snapshot and reads as ephemeral.
 	Compute *Compute
+	// Workflows are the workspace's validated specialist workflow definitions.
+	// Nil keeps the digest of a workspace that declares none.
+	Workflows map[string]Workflow
 	// Runtimes are the config-repository runtime bundles this workspace
 	// references, pinned from valid recipes and matching pins. Nil keeps the
 	// digest of a workspace that uses only catalogue bundles.
@@ -182,6 +185,9 @@ type snapshotPayload struct {
 	// Runtimes is nil unless the workspace references a config-repository
 	// runtime bundle, preserving old digests.
 	Runtimes map[string]SnapshotRuntime `json:"runtimes,omitempty"`
+	// Workflows is nil when the workspace declares none, preserving old
+	// digests.
+	Workflows map[string]Workflow `json:"workflows,omitempty"`
 }
 
 // BuildSnapshot resolves one workspace into a deterministic, versioned
@@ -222,6 +228,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 	skillDigests := skillDigests(workspace.Skills)
 	lessons := snapshotLessons(workspace.Lessons)
 	runtimes := snapshotRuntimes(workspace.RuntimeBundles)
+	workflows := snapshotWorkflows(workspace.Workflows)
 	encoded, err := json.Marshal(snapshotPayload{
 		Workspace:  workspace.Name,
 		Settings:   workspace.Settings,
@@ -233,6 +240,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Members:    workspace.Members,
 		Compute:    workspace.Compute,
 		Runtimes:   runtimes,
+		Workflows:  workflows,
 	})
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("canonicalise workspace %q: %w", workspace.Name, err)
@@ -249,6 +257,7 @@ func BuildSnapshot(workspace Workspace) (Snapshot, error) {
 		Lessons:    lessons,
 		Members:    workspace.Members,
 		Compute:    workspace.Compute,
+		Workflows:  workflows,
 		Runtimes:   runtimes,
 		Agents:     make(map[string]SnapshotAgent, len(agents)),
 		MCPServers: workspace.MCPServers,
@@ -377,6 +386,13 @@ func (s Snapshot) data() (map[string]string, error) {
 			return nil, fmt.Errorf("encode workspace %q runtimes: %w", s.Workspace, err)
 		}
 		data[DataRuntimes] = string(runtimes)
+	}
+	if len(s.Workflows) > 0 {
+		workflows, err := json.Marshal(s.Workflows)
+		if err != nil {
+			return nil, fmt.Errorf("encode workspace %q workflows: %w", s.Workspace, err)
+		}
+		data[DataWorkflows] = string(workflows)
 	}
 	return data, nil
 }

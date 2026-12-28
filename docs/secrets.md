@@ -85,7 +85,7 @@ link and issue-mapping tables. The runtime role has no `UPDATE` or `DELETE` on
 URL. It is never mounted into the control plane container except as the
 migration hook's own environment: the Helm pre-install/pre-upgrade `migrate-job`
 runs `/migrate --runtime-role agentarch_runtime` from the pinned
-`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564`
+`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772`
 (v0.4.0, whose embedded migrations are `0001`–`0004` including
 `0004_runs_store.sql`), applies the schema migrations idempotently, and grants
 the runtime role its privileges. **Runtime builder migration prerequisite:**

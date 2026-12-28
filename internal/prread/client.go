@@ -49,6 +49,7 @@ func ReadOnlyPermissions() map[string]string {
 	return map[string]string{
 		"pull_requests": "read",
 		"issues":        "read",
+		"contents":      "read",
 		"metadata":      "read",
 	}
 }
@@ -485,6 +486,34 @@ func (c *Client) listJSON(ctx context.Context, token, endpoint string, decode fu
 }
 
 // PullRequest fetches one pull request.
+// CommitHead resolves a repository ref to its current head commit SHA.
+func (c *Client) CommitHead(ctx context.Context, workspace, repository, ref string) (string, error) {
+	owner, name, ok := splitRepository(repository)
+	if !ok {
+		return "", fmt.Errorf("prread: repository %q is not owner/name", repository)
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", errors.New("prread: ref is required")
+	}
+	token, err := c.token(ctx, workspace, repository)
+	if err != nil {
+		return "", err
+	}
+	requestURL := c.baseURL() + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name) + "/commits/" + url.PathEscape(ref)
+	var out struct {
+		SHA string `json:"sha"`
+	}
+	if err := c.getJSON(ctx, token, requestURL, &out); err != nil {
+		return "", err
+	}
+	sha := strings.ToLower(strings.TrimSpace(out.SHA))
+	if sha == "" {
+		return "", errors.New("prread: commit response has no sha")
+	}
+	return sha, nil
+}
+
 func (c *Client) PullRequest(ctx context.Context, workspace, repository string, number int) (PullRequest, error) {
 	token, err := c.token(ctx, workspace, repository)
 	if err != nil {

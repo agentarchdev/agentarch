@@ -894,6 +894,9 @@ type VerificationRecordRequest struct {
 	Result            string
 	Findings          []byte
 	Reason            string
+	// Advisory marks a read-only specialist analysis run: its verification is
+	// recorded but it emits no rejection or lesson signal for the target run.
+	Advisory bool
 }
 
 // RecordVerification appends verification_recorded with both implementer and
@@ -964,7 +967,7 @@ func (a *Activities) RecordVerification(ctx context.Context, req VerificationRec
 // verification ledger remains the authoritative result and a lesson-store
 // outage must not turn a recorded verify failure into an unrecorded one.
 func (a *Activities) recordVerifyLesson(ctx context.Context, req VerificationRecordRequest) {
-	if a.Rejections == nil || a.LessonStarter == nil || !strings.EqualFold(strings.TrimSpace(req.Result), "fail") {
+	if req.Advisory || a.Rejections == nil || a.LessonStarter == nil || !strings.EqualFold(strings.TrimSpace(req.Result), "fail") {
 		return
 	}
 	workspace := strings.TrimSpace(req.Workspace)

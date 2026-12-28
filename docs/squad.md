@@ -60,6 +60,8 @@ Each column names exactly one actor:
 |---|---|
 | `leader` | runs one leader turn, which may produce a plan |
 | `agent` | starts one run for the stage's `role` |
+| `verify` | starts one read-only verification run for the stage's `role` |
+| `workflow` | starts one or more blocking specialist workflows (`workflow:` or `workflows:`) and routes on their joined result |
 | `human` | parks the card until a person moves it |
 | `none` | does nothing with the column |
 
@@ -195,8 +197,12 @@ from the platform's, and neither can the gate.
 What makes that safe is that, within one pinned snapshot, the platform's own
 move never crosses a gate:
 
-- The only board writer in the platform is the run handoff. Nothing else calls
-  the board's move.
+- The board movers in the platform are the run handoff and the card workflow's
+  fenced completion write for a blocking `action: workflow` stage. The
+  completion write reads the item first, moves only while the card is still in
+  the workflow column, confirms the move by read-back, and posts one
+  marker-deduped summary comment; it never moves a card out of a human stage
+  column.
 - The handoff never moves a card out of a human stage column. Every run carries
   the workspace's human columns, pinned at create - a run a card started, a
   public create through the run API, and a child run - and a card sitting at a

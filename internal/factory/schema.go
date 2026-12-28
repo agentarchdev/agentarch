@@ -367,6 +367,9 @@ type Workspace struct {
 	// Compute is the workspace's optional runtime.yaml compute block. Nil
 	// means the effective mode is ephemeral and keeps the old digest.
 	Compute *Compute
+	// Workflows are the workspace's validated specialist workflow definitions
+	// from workflows/<name>.yaml. Nil keeps the old digest.
+	Workflows map[string]Workflow
 }
 
 // Tree is a fully validated source tree.

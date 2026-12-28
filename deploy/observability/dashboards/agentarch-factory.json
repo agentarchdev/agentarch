@@ -136,7 +136,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Median PR open → merge (7d)",
+      "title": "Median PR open \u2192 merge (7d)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1827,6 +1827,74 @@
         "textMode": "auto"
       },
       "description": "Aggregate count of lesson near-expiry, expired, and stale-uncited warnings."
+    },
+    {
+      "id": 32,
+      "type": "stat",
+      "title": "Specialist results (7d)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 36
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(agentarch_factory_report_value{metric=\"specialists_pass_rate\",window=\"7d\"}) or vector(0)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "B",
+          "expr": "max(agentarch_factory_report_value{metric=\"specialists_recorded_usd\",window=\"7d\"}) or vector(0)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto"
+      },
+      "description": "Specialist workflow pass rate and recorded spend from the factory report."
     }
   ]
 }

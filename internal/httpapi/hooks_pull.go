@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +18,14 @@ import (
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
+	"github.com/agentarchdev/agentarch/internal/specialistworkflow"
 	"github.com/agentarchdev/agentarch/internal/webhook"
 )
+
+// SpecialistPullStarter starts cardless specialist workflows from PR events.
+type SpecialistPullStarter interface {
+	StartPullRequest(ctx context.Context, req specialistworkflow.PullRequestInput) (string, error)
+}
 
 // CardResolver resolves one workspace's read-only card reader, matching the
 // board.CardReader seam the lesson activities use. Nil is a conservative
@@ -119,6 +126,14 @@ func (h *handlers) handlePullDelivery(w http.ResponseWriter, r *http.Request, bo
 	if deliveryID == "" {
 		writeProblem(w, r, http.StatusBadRequest, "the delivery id header is required")
 		return
+	}
+
+	if allowFollowUp && event == webhook.EventPullRequest && deps.SpecialistPullStarter != nil {
+		if err := h.dispatchSpecialistPullTriggers(r.Context(), body, deliveryID); err != nil {
+			h.hookError(r, "start specialist pull request workflow failed", err)
+			writeProblem(w, r, http.StatusInternalServerError, "could not start the specialist workflow")
+			return
+		}
 	}
 
 	result, err := webhook.DecodePull(event, deliveryID, body, time.Now())
@@ -718,4 +733,80 @@ func reviewedAt(result webhook.PullResult) time.Time {
 		}
 	}
 	return result.ReceivedAt
+}
+
+// dispatchSpecialistPullTriggers starts every workspace workflow whose
+// pull_request trigger names this action. The delivery has already been
+// verified by the unified hook; the deterministic workflow id makes a
+// redelivery or startup retry idempotent.
+func (h *handlers) dispatchSpecialistPullTriggers(ctx context.Context, body []byte, deliveryID string) error {
+	deps := h.deps
+	if deps.Factory == nil || len(deps.Repositories) == 0 {
+		return nil
+	}
+	trigger, err := webhook.DecodePullTrigger(webhook.EventPullRequest, deliveryID, body, time.Now())
+	if err != nil {
+		if errors.Is(err, webhook.ErrPullTriggerIgnored) || errors.Is(err, webhook.ErrNotPullEvent) {
+			return nil
+		}
+		// A malformed body is answered by the lesson path's decode below.
+		return nil
+	}
+	if !webhook.SameRepositoryHead(trigger.Repository, trigger.PullRequest.Head.Repo.FullName) {
+		return nil
+	}
+	repository := strings.ToLower(strings.TrimSpace(trigger.Repository))
+	var workspaces []string
+	for workspace, repos := range deps.Repositories {
+		for _, raw := range repos {
+			if strings.EqualFold(strings.TrimSpace(raw), repository) {
+				workspaces = append(workspaces, workspace)
+				break
+			}
+		}
+	}
+	sort.Strings(workspaces)
+	url := strings.TrimSpace(trigger.PullRequest.HTMLURL)
+	if url == "" {
+		url = fmt.Sprintf("https://github.com/%s/pull/%d", trigger.Repository, trigger.PullRequest.Number)
+	}
+	for _, workspace := range workspaces {
+		snapshot, err := deps.Factory.Current(ctx, workspace)
+		if err != nil {
+			if errors.Is(err, factory.ErrNotConfigured) {
+				continue
+			}
+			return err
+		}
+		if snapshot.Workspace != "" && snapshot.Workspace != workspace {
+			continue
+		}
+		names := make([]string, 0, len(snapshot.Workflows))
+		for name := range snapshot.Workflows {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			definition := snapshot.Workflows[name]
+			if !definition.TriggersPullRequest(trigger.Action) {
+				continue
+			}
+			if _, err := deps.SpecialistPullStarter.StartPullRequest(ctx, specialistworkflow.PullRequestInput{
+				Workspace:         workspace,
+				Workflow:          name,
+				WorkflowVersion:   snapshot.Version,
+				Definition:        definition,
+				Repository:        repository,
+				PullRequestNumber: trigger.PullRequest.Number,
+				PullRequestURL:    url,
+				HeadSHA:           strings.TrimSpace(trigger.PullRequest.Head.SHA),
+				Branch:            strings.TrimSpace(trigger.PullRequest.Head.Ref),
+				BaseSHA:           strings.TrimSpace(trigger.PullRequest.Base.SHA),
+				Action:            trigger.Action,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

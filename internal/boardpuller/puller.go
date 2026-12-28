@@ -383,7 +383,7 @@ func pullEvent(item board.WorkItem, now time.Time) cardworkflow.CardEvent {
 
 func pullableAction(action string) bool {
 	switch action {
-	case factory.SquadActionAgent, factory.SquadActionLeader, factory.SquadActionVerify:
+	case factory.SquadActionAgent, factory.SquadActionLeader, factory.SquadActionVerify, factory.SquadActionWorkflow:
 		return true
 	default:
 		return false

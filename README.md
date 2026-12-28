@@ -150,9 +150,19 @@ Upgrading an existing install or runtime image from the old name? The
 - Each workspace owns a folder under `factory/<workspace>/`: a `factory.yaml`
   with defaults and optional `board:` and `policy:` blocks, one file per agent
   under `agents/`, and optional `runtime.yaml`, `mcp.yaml`, `squad.yaml`,
-  `members.yaml`, `lessons/`, and `skills/` content. `factory/catalog.yaml` is
-  platform-owned and lists the runtime bundles, models, and bundle skills a
-  team may name.
+  `members.yaml`, `lessons/`, `skills/`, and `workflows/` content.
+  `factory/catalog.yaml` is platform-owned and lists the runtime bundles,
+  models, and bundle skills a team may name. A team-owned `workflows/<name>.yaml`
+  definition binds up to four read-only verify agents with a timeout, budget
+  and output switches; an advisory column trigger starts it when a card enters
+  or parks at that column, stores a bounded fail-closed result, optionally
+  comments on the card and linked pull request, and adds the result to review
+  gate evidence. A squad column can use `action: workflow` to run one or more
+  workflows as a blocking stage that routes the card on their joined result
+  through a fenced completion write; a specialist workflow itself never moves a
+  card or approves a gate. A workflow may also trigger on same-repository
+  `pull_request` actions (opened, synchronize, reopened, ready_for_review) with
+  no card required. See [docs/specialist-workflows.md](docs/specialist-workflows.md).
 - `runtime.yaml` may pin a bundle image by digest and declare `compute.mode`.
   Only `ephemeral` is accepted; `persistent` is refused naming the file, field,
   slice limit, and supported value. An absent block resolves to `ephemeral`,
@@ -195,7 +205,7 @@ Upgrading an existing install or runtime image from the old name? The
   printed; the command reports the project number and the remaining
   `factory.yaml`, Secret, allow-list and factory-sync steps. The pinned
   `v0.4.0` `factoryctl` image
-  (`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:d8b02585544627ae97da4ecc94de275fce574e1e398b0d00eaf87a31128f4564`)
+  (`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772`)
   includes `init` and `board-init`; older digests remain valid for `validate`
   but lack those commands.
 - `factoryctl sync` (and the control plane's watcher) publishes each
@@ -624,6 +634,7 @@ and `docs/`. It does not run `make dev-up` or the acceptance.
 - [Platform Helm chart: values, Secrets, published artifacts](deploy/README.md)
 - [Run API behavior and limits](docs/run-api.md)
 - [Team-owned agent configuration, starter, and validator](docs/team-config.md)
+- [Specialist workflows: triggers, results, comments and gate evidence](docs/specialist-workflows.md)
 - [Runtime recipes and the platform harness base](docs/runtimes.md)
 - [Local development environment](docs/dev-environment.md)
 - [Secrets and environment variables](docs/secrets.md)

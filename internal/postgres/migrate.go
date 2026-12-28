@@ -139,6 +139,10 @@ func GrantRuntime(ctx context.Context, db DB, role string) error {
 			// Check status observations are upserted by the webhook handler and
 			// read by the handoff readiness report.
 			`GRANT SELECT, INSERT, UPDATE ON check_statuses TO ` + quotedRole,
+			// Specialist workflow results are append-only: one immutable row
+			// per trigger identity.
+			`GRANT SELECT, INSERT ON workflow_results TO ` + quotedRole,
+			`REVOKE UPDATE, DELETE, TRUNCATE ON workflow_results FROM ` + quotedRole,
 		}
 		for _, stmt := range stmts {
 			if _, err := tx.Exec(ctx, stmt); err != nil {

@@ -155,3 +155,15 @@ func errorAs(err error, target **Failure) bool {
 	}
 	return ok
 }
+
+func TestSpecialistStageVerifyRunAllowsNoTargetRun(t *testing.T) {
+	svc := newService(runs.NewMemoryStore(), &fakeKeys{}, &fakeStarter{}, verifySnapshot())
+	_, err := svc.resolveAgent(context.Background(), Request{
+		WorkspaceID: "ws", Agent: "coder", Stage: "specialist/security-review",
+		Repository: "owner/repo", TargetCommit: "abc123",
+		TargetPullRequest: &runs.PullRequest{URL: "https://example.test/pr/1", Number: 1},
+	})
+	if err != nil && strings.Contains(err.Error(), "target run id") {
+		t.Fatalf("specialist stage still requires a target run id: %v", err)
+	}
+}

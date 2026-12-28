@@ -42,6 +42,9 @@ const (
 	// EventPRMerged is a linked pull request merged while the task is live. It
 	// fails the card with reason "PR was merged" and starts no new run.
 	EventPRMerged = "pr_merged"
+	// EventSpecialistResult is a specialist workflow publishing a stored
+	// result for this card. It never moves the card or changes its gate.
+	EventSpecialistResult = "specialist_result"
 	// EventPull is the optional backlog puller selecting a card in a
 	// configured non-human column. It carries a system principal, never an
 	// approval.
@@ -111,6 +114,9 @@ type Input struct {
 	// RequiredChecks are the workspace's declared required GitHub check names
 	// pinned with the squad for review-gate evidence.
 	RequiredChecks []string `json:"required_checks,omitempty"`
+	// Workflows are the specialist workflow definitions pinned with the
+	// workspace snapshot. Advisory triggers start these definitions as-is.
+	Workflows map[string]factory.Workflow `json:"workflows,omitempty"`
 	// State carries the bounded ledger across a ContinueAsNew handoff. The
 	// starter leaves it nil; only the workflow fills it in.
 	State *CardState `json:"state,omitempty"`
@@ -165,6 +171,36 @@ type CardEvent struct {
 	// Reconcile carries the terminal stage-run facts the card reconciler
 	// observed. It is set only on EventReconcile.
 	Reconcile *ReconcileFacts `json:"reconcile,omitempty"`
+	// Specialist carries the bounded result identity a specialist workflow
+	// published. It is set only on EventSpecialistResult.
+	Specialist *SpecialistEvent `json:"specialist,omitempty"`
+}
+
+// SpecialistStagePending is one blocking workflow stage waiting for all bound
+// workflows' results before the card moves.
+type SpecialistStagePending struct {
+	Column    string                            `json:"column"`
+	Attempt   int                               `json:"attempt"`
+	Key       string                            `json:"key"`
+	Workflows []string                          `json:"workflows"`
+	Results   map[string]SpecialistStageOutcome `json:"results,omitempty"`
+}
+
+// SpecialistStageOutcome is one bound workflow's recorded result for a
+// blocking stage.
+type SpecialistStageOutcome struct {
+	Status   string `json:"status"`
+	ResultID string `json:"result_id,omitempty"`
+}
+
+// SpecialistEvent names one stored specialist workflow result.
+type SpecialistEvent struct {
+	ResultID        string `json:"result_id"`
+	Workflow        string `json:"workflow"`
+	WorkflowVersion string `json:"workflow_version,omitempty"`
+	Status          string `json:"status,omitempty"`
+	Trigger         string `json:"trigger,omitempty"`
+	TriggerKey      string `json:"trigger_key,omitempty"`
 }
 
 // ReconcileFacts names the terminal stage run a periodic reconciler observed
@@ -273,6 +309,19 @@ type CardState struct {
 	// GateTimerClaimPatch gates reacquiring the card lease for the reminder and
 	// escalation comments after a parked card released it at rest.
 	GateTimerClaimPatch int `json:"gate_timer_claim_patch,omitempty"`
+	// SpecialistPatch gates advisory specialist workflow triggers and result
+	// events. Zero is a card recorded before specialist workflows existed.
+	SpecialistPatch int `json:"specialist_patch,omitempty"`
+	// SpecialistTriggers records the advisory workflows started for a stage
+	// and attempt key so a redelivery does not start them twice.
+	SpecialistTriggers map[string]string `json:"specialist_triggers,omitempty"`
+	// SpecialistStages records each blocking workflow stage this card started,
+	// keyed by stage and attempt, so a rework back into the stage is
+	// recognizable and a redelivery does not start it twice.
+	SpecialistStages map[string]string `json:"specialist_stages,omitempty"`
+	// SpecialistPending is the blocking workflow stage currently waiting for
+	// its workflows' results.
+	SpecialistPending *SpecialistStagePending `json:"specialist_pending,omitempty"`
 	// Attempt is how many times the card has entered its current round of
 	// work: 1 for the first, one more for every accepted rework. An old record
 	// carries zero and reads as one. Runs, leader turns and child markers are
@@ -540,19 +589,27 @@ func newState(in Input) CardState {
 		if state.LeaderTurns == nil {
 			state.LeaderTurns = make(map[string]int)
 		}
+		if state.SpecialistTriggers == nil {
+			state.SpecialistTriggers = make(map[string]string)
+		}
+		if state.SpecialistStages == nil {
+			state.SpecialistStages = make(map[string]string)
+		}
 		if state.ClaimID == "" {
 			state.ClaimID = in.Card.Key()
 		}
 		return state
 	}
 	return CardState{
-		Card:          in.Card,
-		ClaimID:       in.Card.Key(),
-		PolicyVersion: in.PolicyVersion,
-		Generation:    in.Generation,
-		Runs:          make(map[string]string, len(in.Columns)),
-		Options:       make(map[string]string, len(in.Columns)),
-		LeaderTurns:   make(map[string]int),
+		Card:               in.Card,
+		ClaimID:            in.Card.Key(),
+		PolicyVersion:      in.PolicyVersion,
+		Generation:         in.Generation,
+		Runs:               make(map[string]string, len(in.Columns)),
+		Options:            make(map[string]string, len(in.Columns)),
+		LeaderTurns:        make(map[string]int),
+		SpecialistTriggers: make(map[string]string),
+		SpecialistStages:   make(map[string]string),
 	}
 }
 

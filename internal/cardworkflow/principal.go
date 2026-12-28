@@ -79,6 +79,8 @@ func intakeForEvent(in Input, event CardEvent, p principal.Principal, at time.Ti
 			eventName = "pull_request"
 		case EventReconcile:
 			eventName = "reconcile"
+		case EventSpecialistResult:
+			eventName = "specialist_result"
 		default:
 			eventName = "projects_v2_item"
 		}

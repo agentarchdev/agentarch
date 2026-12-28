@@ -322,18 +322,23 @@ func loadWorkspace(dir, name string, catalog Catalog, runtimes RuntimeCatalog, o
 		}
 		agentNames[agent.Name] = kind
 	}
+	workflowNames := workflowNamesIn(dir)
 	loadOptionalFile(filepath.Join(dir, "squad.yaml"), &errs, func(path string) []error {
 		var raw squadFile
 		if err := decodeYAML(path, &raw); err != nil {
 			return []error{err}
 		}
-		squad, squadErrs := validateSquad(path, raw, agentNames)
+		squad, squadErrs := validateSquad(path, raw, agentNames, workflowNames)
 		if len(squadErrs) > 0 {
 			return squadErrs
 		}
 		workspace.Squad = squad
 		return nil
 	})
+	// Workflow triggers name squad columns, so workflows load after the squad.
+	workflows, workflowErrs := loadWorkflows(dir, workspace.Agents, workspace.Squad, opts)
+	workspace.Workflows = workflows
+	errs = append(errs, workflowErrs...)
 	errs = append(errs, validateBoardPullAgainstSquad(settingsPath, workspace.Settings.Board, workspace.Squad)...)
 	errs = append(errs, validateIntakeAgainstSquad(settingsPath, workspace.Settings.Intake, workspace.Squad)...)
 
@@ -372,14 +377,14 @@ func checkWorkspaceEntries(dir string) []error {
 		switch entry.Name() {
 		case "factory.yaml", "runtime.yaml", "mcp.yaml", "squad.yaml", "members.yaml":
 			allowed = !entry.IsDir()
-		case "agents", "skills", "lessons":
+		case "agents", "skills", "lessons", "workflows":
 			allowed = entry.IsDir()
 		}
 		if allowed {
 			continue
 		}
 		errs = append(errs, fieldError(filepath.Join(dir, entry.Name()), "",
-			"is not a workspace file; a workspace holds factory.yaml, runtime.yaml, mcp.yaml, squad.yaml, members.yaml, agents/, skills/ and lessons/"))
+			"is not a workspace file; a workspace holds factory.yaml, runtime.yaml, mcp.yaml, squad.yaml, members.yaml, agents/, skills/, lessons/ and workflows/"))
 	}
 	return errs
 }
