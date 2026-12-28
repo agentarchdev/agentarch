@@ -8,7 +8,7 @@ Work one phase at a time and commit each phase separately. Every phase exits
 only after `go test ./...`, `make verify`, Postgres-backed tests where relevant
 (`TEST_DATABASE_URL`), and the phase's live/acceptance check.
 
-## R1 — Scheduled triggers (`on: schedule`)
+## R1 — Scheduled triggers (`on: schedule`) — done
 
 Goal: let a team run a specialist workflow periodically (for example a weekly
 security/scan pass) without a card or pull request webhook.
@@ -34,6 +34,13 @@ security/scan pass) without a card or pull request webhook.
    Follow existing worker loop precedents (`BOARD_PULLER_ENABLED` style).
 5. Tests: trigger validation, slot computation/dedupe, cardless commit-target
    run analysis, skipped outputs; Postgres result persistence; docs update.
+
+R1 implementation: `on: schedule` with `every` (`1h`–`168h`), `repository`,
+optional `ref` (default `main`); `prread.CommitHead` resolves the ref head;
+`internal/specialistschedule` worker sweep starts one cardless workflow per
+workspace/workflow/repository/ref/truncated time slot through
+`specialistworkflow.Starter.StartSchedule`; commit path allows no target PR for
+specialist verify runs, result records allow repository+head with PR number 0.
 
 ## R2 — Optional specialist rework request
 

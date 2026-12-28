@@ -221,7 +221,7 @@ func (s *Service) resolveAgent(ctx context.Context, req Request) (resolvedAgent,
 			return resolvedAgent{}, &rejection{problem: "a verify run requires a target run id"}
 		case strings.TrimSpace(req.TargetCommit) == "":
 			return resolvedAgent{}, &rejection{problem: "a verify run requires a non-empty target commit"}
-		case req.TargetPullRequest == nil || strings.TrimSpace(req.TargetPullRequest.URL) == "":
+		case (req.TargetPullRequest == nil || strings.TrimSpace(req.TargetPullRequest.URL) == "") && !advisorySpecialist:
 			return resolvedAgent{}, &rejection{problem: "a verify run requires a target pull request reference"}
 		}
 	}

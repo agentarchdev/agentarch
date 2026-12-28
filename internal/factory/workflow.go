@@ -4,8 +4,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Specialist workflow bounds. A workflow is a small bounded set of read-only
@@ -27,6 +29,11 @@ const (
 	WorkflowTriggerPullRequest = "pull_request"
 	// WorkflowTriggerManual allows an authenticated on-request start.
 	WorkflowTriggerManual = "manual"
+	// WorkflowTriggerSchedule fires on a deterministic time slot.
+	WorkflowTriggerSchedule = "schedule"
+
+	MinWorkflowScheduleInterval = time.Hour
+	MaxWorkflowScheduleInterval = 7 * 24 * time.Hour
 )
 
 var (
@@ -50,10 +57,13 @@ type workflowFile struct {
 }
 
 type workflowTriggerFile struct {
-	On      string   `yaml:"on"`
-	Column  string   `yaml:"column"`
-	Mode    string   `yaml:"mode"`
-	Actions []string `yaml:"actions"`
+	On         string   `yaml:"on"`
+	Column     string   `yaml:"column"`
+	Mode       string   `yaml:"mode"`
+	Actions    []string `yaml:"actions"`
+	Every      string   `yaml:"every"`
+	Repository string   `yaml:"repository"`
+	Ref        string   `yaml:"ref"`
 }
 
 type workflowLimitsFile struct {
@@ -81,10 +91,24 @@ type Workflow struct {
 // WorkflowTrigger names one event that starts a specialist workflow without
 // changing the card's stage policy.
 type WorkflowTrigger struct {
-	On      string   `json:"on"`
-	Column  string   `json:"column,omitempty"`
-	Mode    string   `json:"mode"`
-	Actions []string `json:"actions,omitempty"`
+	On         string   `json:"on"`
+	Column     string   `json:"column,omitempty"`
+	Mode       string   `json:"mode"`
+	Actions    []string `json:"actions,omitempty"`
+	Every      string   `json:"every,omitempty"`
+	Repository string   `json:"repository,omitempty"`
+	Ref        string   `json:"ref,omitempty"`
+}
+
+// ScheduleTriggers returns the workflow's schedule triggers.
+func (w Workflow) ScheduleTriggers() []WorkflowTrigger {
+	var out []WorkflowTrigger
+	for _, trigger := range w.Triggers {
+		if trigger.On == WorkflowTriggerSchedule {
+			out = append(out, trigger)
+		}
+	}
+	return out
 }
 
 // TriggersManually reports whether this workflow allows an on-request start.
@@ -309,6 +333,9 @@ func validateWorkflow(file, base string, raw workflowFile, agentKinds map[string
 		}
 		column := strings.TrimSpace(trigger.Column)
 		var actions []string
+		every := strings.TrimSpace(trigger.Every)
+		repository := strings.TrimSpace(trigger.Repository)
+		ref := strings.TrimSpace(trigger.Ref)
 		switch on {
 		case WorkflowTriggerColumn:
 			if len(trigger.Actions) > 0 {
@@ -381,12 +408,56 @@ func validateWorkflow(file, base string, raw workflowFile, agentKinds map[string
 					"is only for a pull_request trigger"))
 				valid = false
 			}
+			if every != "" || repository != "" || ref != "" {
+				errs = append(errs, fieldError(file, field,
+					"every, repository and ref are only for a schedule trigger"))
+				valid = false
+			}
+		case WorkflowTriggerSchedule:
+			if column != "" {
+				errs = append(errs, fieldError(file, field+".column",
+					"is only for a column trigger"))
+				valid = false
+			}
+			if len(trigger.Actions) > 0 {
+				errs = append(errs, fieldError(file, field+".actions",
+					"is only for a pull_request trigger"))
+				valid = false
+			}
+			parsed, err := time.ParseDuration(every)
+			switch {
+			case every == "":
+				errs = append(errs, fieldError(file, field+".every", "is required for a schedule trigger"))
+				valid = false
+			case err != nil || parsed < MinWorkflowScheduleInterval || parsed > MaxWorkflowScheduleInterval:
+				errs = append(errs, fieldError(file, field+".every",
+					"must be a duration between %s and %s, got %q", MinWorkflowScheduleInterval, MaxWorkflowScheduleInterval, every))
+				valid = false
+			}
+			switch {
+			case repository == "":
+				errs = append(errs, fieldError(file, field+".repository", "is required for a schedule trigger"))
+				valid = false
+			case !workflowRepositoryPattern.MatchString(repository):
+				errs = append(errs, fieldError(file, field+".repository", "must be owner/name"))
+				valid = false
+			}
+			if ref == "" {
+				ref = "main"
+			}
+			if len(ref) > 256 || strings.ContainsAny(ref, " \t\r\n") {
+				errs = append(errs, fieldError(file, field+".ref", "must be a ref of at most 256 characters with no whitespace"))
+				valid = false
+			}
 		default:
 			errs = append(errs, fieldError(file, field+".on",
-				"must be %q, %q or %q", WorkflowTriggerColumn, WorkflowTriggerPullRequest, WorkflowTriggerManual))
+				"must be %q, %q, %q or %q", WorkflowTriggerColumn, WorkflowTriggerPullRequest, WorkflowTriggerManual, WorkflowTriggerSchedule))
 			valid = false
 		}
-		triggers = append(triggers, WorkflowTrigger{On: on, Column: column, Mode: mode, Actions: actions})
+		triggers = append(triggers, WorkflowTrigger{
+			On: on, Column: column, Mode: mode, Actions: actions,
+			Every: every, Repository: repository, Ref: ref,
+		})
 	}
 	if !valid {
 		return Workflow{}, errs
@@ -448,3 +519,5 @@ func workflowNamesIn(dir string) map[string]bool {
 	}
 	return names
 }
+
+var workflowRepositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)

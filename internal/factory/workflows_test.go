@@ -308,7 +308,7 @@ func TestWorkflowColumnTriggerRequiresSquadColumn(t *testing.T) {
 		},
 		{
 			name:  "wrong event",
-			yaml:  validWorkflow + "triggers:\n  - on: schedule\n    column: review\n",
+			yaml:  validWorkflow + "triggers:\n  - on: webhook\n    column: review\n",
 			field: "triggers[0].on",
 			want:  "must be",
 		},
@@ -515,5 +515,29 @@ func TestWorkflowManualTriggerValidates(t *testing.T) {
 	finding := findFieldError(t, err, "ws/workflows/security-review.yaml", "triggers[0].column")
 	if finding == nil || !strings.Contains(finding.Problem, "only for a column trigger") {
 		t.Fatalf("error = %v, want column rejection", err)
+	}
+}
+
+func TestWorkflowScheduleTriggerValidates(t *testing.T) {
+	yaml := validWorkflow + "triggers:\n  - on: schedule\n    every: 24h\n    repository: Owner/Repo\n"
+	files := workflowFiles("security-review.yaml", yaml)
+	tree, err := Load(writeTree(t, files), LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	wf := tree.Workspaces[0].Workflows["security-review"]
+	triggers := wf.ScheduleTriggers()
+	if len(triggers) != 1 || triggers[0].Every != "24h" || triggers[0].Repository != "Owner/Repo" || triggers[0].Ref != "main" {
+		t.Fatalf("schedule triggers = %+v", triggers)
+	}
+	for _, bad := range []string{
+		validWorkflow + "triggers:\n  - on: schedule\n    repository: Owner/Repo\n",
+		validWorkflow + "triggers:\n  - on: schedule\n    every: 30m\n    repository: Owner/Repo\n",
+		validWorkflow + "triggers:\n  - on: schedule\n    every: 24h\n    repository: nope\n",
+	} {
+		files := workflowFiles("security-review.yaml", bad)
+		if _, err := Load(writeTree(t, files), LoadOptions{}); err == nil {
+			t.Fatalf("Load() accepted invalid schedule trigger: %s", bad)
+		}
 	}
 }

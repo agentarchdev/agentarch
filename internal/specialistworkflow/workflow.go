@@ -32,6 +32,7 @@ type Input struct {
 	WorkflowVersion   string               `json:"workflow_version"`
 	Trigger           string               `json:"trigger"`
 	TriggerKey        string               `json:"trigger_key"`
+	Repository        string               `json:"repository,omitempty"`
 	Column            string               `json:"column,omitempty"`
 	Attempt           int                  `json:"attempt,omitempty"`
 	TargetRunID       string               `json:"target_run_id"`
@@ -170,8 +171,8 @@ func validateInput(in Input) error {
 		return errors.New("specialistworkflow: card-started specialist workflow requires a target run id")
 	case strings.TrimSpace(in.TargetCommit) == "":
 		return errors.New("specialistworkflow: target commit is required")
-	case in.TargetPullRequest == nil || strings.TrimSpace(in.TargetPullRequest.URL) == "":
-		return errors.New("specialistworkflow: target pull request is required")
+	case in.TargetPullRequest == nil && strings.TrimSpace(in.Repository) == "":
+		return errors.New("specialistworkflow: target pull request or repository is required")
 	}
 	return nil
 }

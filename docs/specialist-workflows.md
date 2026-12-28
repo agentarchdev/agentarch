@@ -139,6 +139,26 @@ takes no `role`.
   posts one refusal comment; a stage with no configured destination comment
   also records `specialist_skipped` and does not move the card.
 
+## Scheduled runs
+
+A workflow can run on a deterministic schedule for a repository ref:
+
+```yaml
+triggers:
+  - on: schedule
+    every: 24h
+    repository: owner/repo
+    ref: main
+```
+
+`every` must be a duration between `1h` and `168h`; `ref` defaults to `main`.
+The worker scheduler checks due slots every minute, requires the repository to
+be in the workspace allow-list, resolves the ref head commit with the
+workspace's read-only App token, and starts one cardless workflow per
+workspace/workflow/repository/ref/time slot. The stored result carries the
+repository, head commit and slot trigger key; with no pull request the PR
+comment output is skipped.
+
 ## Reading results
 
 `GET /v1/specialist-results?card=<card-key>&limit=<1..200>` (user bearer)
@@ -168,8 +188,8 @@ counts and pass rates; Prometheus exposes only aggregate specialist metrics.
 ## Limits in this slice
 
 - Advisory column triggers, blocking `action: workflow` stages, `pull_request`
-  triggers and `on: manual` on-request starts exist; scheduled triggers,
-  optional specialist-triggered rework requests and per-workflow spend
+  triggers, `on: manual` on-request starts and `on: schedule` interval triggers
+  exist; optional specialist-triggered rework requests and per-workflow spend
   reporting are not built yet.
 - A blocking stage's completion write uses the workspace board credential
   through the card workflow and confirms the move and comment by read-back; it

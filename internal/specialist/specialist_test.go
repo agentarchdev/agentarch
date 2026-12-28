@@ -177,8 +177,8 @@ func TestNormalizeAndValidateRecord(t *testing.T) {
 	}
 	headWithoutPR := validRecord()
 	headWithoutPR.PullRequestNumber = 0
-	if _, err := NormalizeAndValidate(&headWithoutPR); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("head without PR error = %v, want ErrInvalid", err)
+	if _, err := NormalizeAndValidate(&headWithoutPR); err != nil {
+		t.Fatalf("head without PR error = %v, want allowed commit-target result", err)
 	}
 	cardOnly := validRecord()
 	cardOnly.Repository, cardOnly.HeadSHA, cardOnly.PullRequestNumber = "", "", 0

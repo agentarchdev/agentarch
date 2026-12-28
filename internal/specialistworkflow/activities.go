@@ -93,7 +93,7 @@ func (a *Activities) RunAnalysis(ctx context.Context, req AnalysisRequest) (Anal
 	if agent == "" {
 		return AnalysisOutcome{}, fmt.Errorf("%w: agent is required", specialist.ErrInvalid)
 	}
-	repository := repositoryFromPullRequest(req.Input.TargetPullRequest)
+	repository := inputRepository(req.Input)
 	// The workflow budget bounds the whole workflow, so parallel agents each
 	// get an equal share of it.
 	budget := req.Input.Definition.Limits.BudgetUSD / float64(max(1, len(req.Input.Definition.Agents)))
@@ -195,7 +195,7 @@ func (a *Activities) PublishResult(ctx context.Context, req PublishRequest) (Pub
 		Trigger:           strings.TrimSpace(req.Input.Trigger),
 		TriggerKey:        strings.TrimSpace(req.Input.TriggerKey),
 		CardKey:           cardKey,
-		Repository:        repositoryFromPullRequest(req.Input.TargetPullRequest),
+		Repository:        inputRepository(req.Input),
 		PullRequestNumber: pullRequestNumber(req.Input.TargetPullRequest),
 		HeadSHA:           strings.TrimSpace(req.Input.TargetCommit),
 		Result:            req.Result,
@@ -332,6 +332,13 @@ func specialistRequestHash(req runcreate.Request) string {
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])
+}
+
+func inputRepository(in Input) string {
+	if repository := strings.ToLower(strings.TrimSpace(in.Repository)); repository != "" {
+		return repository
+	}
+	return repositoryFromPullRequest(in.TargetPullRequest)
 }
 
 func repositoryFromPullRequest(pr *runs.PullRequest) string {

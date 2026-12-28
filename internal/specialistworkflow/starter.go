@@ -101,6 +101,7 @@ func (s *Starter) StartPullRequest(ctx context.Context, req PullRequestInput) (s
 		WorkflowVersion: strings.TrimSpace(req.WorkflowVersion),
 		Trigger:         trigger,
 		TriggerKey:      triggerKey,
+		Repository:      strings.ToLower(strings.TrimSpace(req.Repository)),
 		TargetCommit:    strings.TrimSpace(req.HeadSHA),
 		TargetPullRequest: &runs.PullRequest{
 			URL:        strings.TrimSpace(req.PullRequestURL),
@@ -110,6 +111,38 @@ func (s *Starter) StartPullRequest(ctx context.Context, req PullRequestInput) (s
 			HeadCommit: strings.TrimSpace(req.HeadSHA),
 		},
 		Definition: req.Definition,
+	})
+}
+
+// ScheduleRequest is one scheduled cardless specialist start for a repository
+// ref and deterministic time slot.
+type ScheduleRequest struct {
+	Workspace       string
+	Workflow        string
+	WorkflowVersion string
+	Definition      factory.Workflow
+	Repository      string
+	Ref             string
+	HeadSHA         string
+	Slot            string
+}
+
+// StartSchedule starts one scheduled specialist workflow. The trigger key
+// contains the slot, not the head commit, so a restart inside a slot dedupes
+// while the checked head is stored with the result.
+func (s *Starter) StartSchedule(ctx context.Context, req ScheduleRequest) (string, error) {
+	repository := strings.ToLower(strings.TrimSpace(req.Repository))
+	ref := strings.TrimSpace(req.Ref)
+	triggerKey := repository + "@" + ref + "@" + strings.TrimSpace(req.Slot)
+	return s.StartInput(ctx, Input{
+		Workspace:       strings.TrimSpace(req.Workspace),
+		Workflow:        strings.TrimSpace(req.Workflow),
+		WorkflowVersion: strings.TrimSpace(req.WorkflowVersion),
+		Trigger:         specialist.TriggerSchedule,
+		TriggerKey:      triggerKey,
+		Repository:      repository,
+		TargetCommit:    strings.TrimSpace(req.HeadSHA),
+		Definition:      req.Definition,
 	})
 }
 

@@ -117,8 +117,8 @@ func NormalizeAndValidate(record *Record) (string, error) {
 		if record.Repository == "" || record.HeadSHA == "" {
 			return "", fmt.Errorf("%w: repository and head_sha are required with a pull request", ErrInvalid)
 		}
-	} else if record.HeadSHA != "" {
-		return "", fmt.Errorf("%w: pull_request_number is required with head_sha", ErrInvalid)
+	} else if record.HeadSHA != "" && record.Repository == "" {
+		return "", fmt.Errorf("%w: repository is required with head_sha", ErrInvalid)
 	}
 	status, err := record.Result.Validate()
 	if err != nil {

@@ -113,3 +113,50 @@ func TestSpecialistWorkflowCardlessPullRequestRun(t *testing.T) {
 		t.Fatalf("pr comments = %d, want one", comments.calls)
 	}
 }
+
+func TestSpecialistWorkflowScheduledCommitTarget(t *testing.T) {
+	raw := json.RawMessage(`{"rubric":"v1","review":"clean","findings":[],"checked_and_fine":["checked"],"not_sure":[],"truncated":false}`)
+	store := specialist.NewMemoryStore()
+	comments := &fakePRCommenter{}
+	creator := &fakeCreator{result: runcreate.Result{Creation: runs.Creation{Run: runs.Run{
+		ID: "run-analysis", Status: runs.StatusSucceeded,
+		Verification: &runs.VerificationResult{Result: "pass", Findings: raw},
+	}}}}
+	acts := &Activities{
+		Creator: creator, Store: store, PRComments: comments, Decisions: &fakeDecisions{},
+	}
+	in := analysisInput()
+	in.Card = cardworkflow.CardRef{}
+	in.TargetRunID = ""
+	in.TargetPullRequest = nil
+	in.Repository = "owner/repo"
+	in.Trigger = specialist.TriggerSchedule
+	in.TriggerKey = "owner/repo@main@1766920000"
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(SpecialistWorkflow)
+	env.RegisterActivity(acts)
+	env.ExecuteWorkflow(SpecialistWorkflow, in)
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("SpecialistWorkflow() unexpected error: %v", err)
+	}
+	var outcome Outcome
+	if err := env.GetWorkflowResult(&outcome); err != nil {
+		t.Fatalf("GetWorkflowResult(): %v", err)
+	}
+	rec, err := store.Get(t.Context(), outcome.ResultID)
+	if err != nil {
+		t.Fatalf("store.Get(): %v", err)
+	}
+	if rec.Repository != "owner/repo" || rec.HeadSHA != "abcdef" || rec.PullRequestNumber != 0 ||
+		rec.Trigger != specialist.TriggerSchedule {
+		t.Fatalf("record = %+v", rec)
+	}
+	if len(creator.requests) != 1 || creator.requests[0].TargetPullRequest != nil ||
+		creator.requests[0].Repository != "owner/repo" {
+		t.Fatalf("create request = %+v", creator.requests)
+	}
+	if comments.calls != 0 {
+		t.Fatalf("pr comments = %d, want none for scheduled commit target", comments.calls)
+	}
+}

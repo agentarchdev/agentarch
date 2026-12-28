@@ -66,6 +66,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/sandbox/k8s"
 	"github.com/agentarchdev/agentarch/internal/specialist"
 	"github.com/agentarchdev/agentarch/internal/specialistreconcile"
+	"github.com/agentarchdev/agentarch/internal/specialistschedule"
 	"github.com/agentarchdev/agentarch/internal/specialistworkflow"
 	runworkflow "github.com/agentarchdev/agentarch/internal/workflow"
 )
@@ -1190,6 +1191,17 @@ func run(logger *slog.Logger) error {
 		})
 		go results.Run(ctx)
 		logger.Info("specialist result reconciler started", "interval", results.Interval().String())
+
+		schedules := specialistschedule.New(specialistschedule.Config{
+			Workspaces:   factoryWorkspaces,
+			Factory:      factoryReader,
+			Refs:         lessonPRRead,
+			Starter:      &specialistworkflow.Starter{Client: temporalClient, TaskQueue: taskQueue},
+			Repositories: repositories,
+			Logger:       logger,
+		})
+		go schedules.Run(ctx)
+		logger.Info("specialist scheduler started", "interval", schedules.Interval().String())
 
 		if pullerEnabled && rawCardBoards != nil && boardRoutes.Len() > 0 {
 			puller := boardpuller.New(boardpuller.Config{

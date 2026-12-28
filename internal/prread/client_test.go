@@ -330,7 +330,7 @@ func TestReadOnlyPermissionsAreExact(t *testing.T) {
 	if len(scope.Repositories) != 1 || scope.Repositories[0] != "agentarch" {
 		t.Fatalf("scope repositories = %v, want one repo name", scope.Repositories)
 	}
-	want := map[string]string{"pull_requests": "read", "issues": "read", "metadata": "read"}
+	want := map[string]string{"pull_requests": "read", "issues": "read", "contents": "read", "metadata": "read"}
 	if len(scope.Permissions) != len(want) {
 		t.Fatalf("permissions = %v, want exactly %v", scope.Permissions, want)
 	}
@@ -340,7 +340,7 @@ func TestReadOnlyPermissionsAreExact(t *testing.T) {
 		}
 	}
 	scope.Permissions["contents"] = "write"
-	if _, exists := ReadOnlyPermissions()["contents"]; exists {
+	if ReadOnlyPermissions()["contents"] != "read" {
 		t.Fatal("mutating a scope changed ReadOnlyPermissions()")
 	}
 }
@@ -399,7 +399,7 @@ func TestAppTokenSourceMintsReadOnlyTokenForOneRepository(t *testing.T) {
 	if len(scope.Repositories) != 1 || scope.Repositories[0] != "agentarch" {
 		t.Fatalf("scope repositories = %v, want only agentarch", scope.Repositories)
 	}
-	want := map[string]string{"pull_requests": "read", "issues": "read", "metadata": "read"}
+	want := map[string]string{"pull_requests": "read", "issues": "read", "contents": "read", "metadata": "read"}
 	if len(scope.Permissions) != len(want) {
 		t.Fatalf("scope permissions = %v, want exactly %v", scope.Permissions, want)
 	}
