@@ -1035,8 +1035,14 @@ func (s *Service) recordRunStarted(ctx context.Context, req Request, run runs.Ru
 		project, item = run.ExternalRef.Board, run.ExternalRef.Item
 	}
 	if run.Stage != "" {
+		stageID := fmt.Sprintf("stage:%s:%s:%d:started", cardKey, run.Stage, run.Attempt)
+		if strings.TrimSpace(cardKey) == "" {
+			// Cardless specialist runs share the stage name, so their identity
+			// is the run id rather than an empty card key.
+			stageID = fmt.Sprintf("stage:run:%s:started", run.ID)
+		}
 		if _, err := s.deps.Decisions.Append(ctx, ledger.Entry{
-			ID:              fmt.Sprintf("stage:%s:%s:%d:started", cardKey, run.Stage, run.Attempt),
+			ID:              stageID,
 			Kind:            "stage_started",
 			OccurredAt:      now,
 			CardKey:         cardKey,
