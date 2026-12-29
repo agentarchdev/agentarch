@@ -248,7 +248,7 @@ func validateFollowUpRequest(req Request) string {
 		return "a pull-request follow-up requires bounded pull-request feedback"
 	}
 	switch feedback.Source {
-	case runs.FeedbackSourceCheckRun, runs.FeedbackSourceReviewChangesReq, runs.FeedbackSourceRework:
+	case runs.FeedbackSourceCheckRun, runs.FeedbackSourceReviewChangesReq, runs.FeedbackSourceRework, runs.FeedbackSourceSpecialist:
 	default:
 		return "a pull-request follow-up has an unsupported feedback source"
 	}
