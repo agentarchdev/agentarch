@@ -14,9 +14,11 @@ import (
 	"github.com/agentarchdev/agentarch/internal/cardclaim"
 	"github.com/agentarchdev/agentarch/internal/checkstatus"
 	"github.com/agentarchdev/agentarch/internal/factory"
+	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lesson"
+	"github.com/agentarchdev/agentarch/internal/prread"
 	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/specialist"
@@ -373,10 +375,18 @@ func TestMCPCheckReadinessAndRuntimeBuildTools(t *testing.T) {
 type fakeRejectionReader struct {
 	records    []rejection.Record
 	lifecycles []rejection.LessonLifecycle
+	signal     *rejection.Signal
 	outcome    *rejection.Outcome
 	publish    *rejection.PublishOutcome
 	retire     *rejection.RetireRecord
 	filter     rejection.ListFilter
+}
+
+func (f *fakeRejectionReader) GetSignal(context.Context, string) (rejection.Signal, error) {
+	if f.signal == nil {
+		return rejection.Signal{}, rejection.ErrNotFound
+	}
+	return *f.signal, nil
 }
 
 func (f *fakeRejectionReader) GetRejection(_ context.Context, id string) (rejection.Record, error) {
@@ -596,5 +606,244 @@ func TestMCPSystemStatusTool(t *testing.T) {
 	text = toolText(t, failed)
 	if !strings.Contains(text, `"status":"not_ready"`) || !strings.Contains(text, `"temporal: unavailable"`) {
 		t.Fatalf("failing system_status = %s", text)
+	}
+}
+
+type fakeRunLogs struct {
+	head, tail       handoff.LogChunk
+	headLimit        int64
+	tailLimit        int64
+	headPod, tailPod string
+}
+
+func (f *fakeRunLogs) Head(_ context.Context, pod string, limit int64) (handoff.LogChunk, error) {
+	f.headPod = pod
+	f.headLimit = limit
+	return f.head, nil
+}
+
+func (f *fakeRunLogs) Tail(_ context.Context, pod string, limit int64) (handoff.LogChunk, error) {
+	f.tailPod = pod
+	f.tailLimit = limit
+	return f.tail, nil
+}
+
+type fakePRReader struct {
+	pr      prread.PullRequest
+	reviews []prread.Review
+	err     error
+}
+
+func (f *fakePRReader) PullRequest(_ context.Context, _, _ string, _ int) (prread.PullRequest, error) {
+	if f.err != nil {
+		return prread.PullRequest{}, f.err
+	}
+	return f.pr, nil
+}
+
+func (f *fakePRReader) Reviews(_ context.Context, _, _ string, _ int) ([]prread.Review, error) {
+	return f.reviews, nil
+}
+
+type fakeVersionProvider struct {
+	*fakeFactory
+	versions []factory.SnapshotVersion
+}
+
+func (f *fakeVersionProvider) ListVersions(context.Context, string) ([]factory.SnapshotVersion, error) {
+	return f.versions, nil
+}
+
+func TestMCPRunLogsAndCostTools(t *testing.T) {
+	logs := &fakeRunLogs{
+		tail: handoff.LogChunk{Text: "line one token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nline two", Truncated: true},
+		head: handoff.LogChunk{Text: "agentarch-run: trace-id abcdef"},
+	}
+	decisions := &stubDecisions{entries: []ledger.Entry{{
+		ID: "spend-1", Kind: "run_spend_recorded", OccurredAt: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC),
+		RunID: "run-1", Outcome: map[string]any{"spend_usd": 0.42, "spend_known": true, "spend_source": "key"},
+	}}}
+	h := newAgentToolsHarness(t, func(d *httpapi.Deps) {
+		d.RunLogs = logs
+		d.Decisions = decisions
+	})
+	seedListedRun(t, h, runs.Run{
+		ID: "run-1", WorkspaceID: "ws-1", ProjectID: "7", SpecID: "PVTI_1",
+		Agent: "coder", Repository: "owner/repo", Status: runs.StatusFailed,
+		PodName: "run-pod-1", BudgetUSD: 2.5, Definition: runs.AgentConfig{Name: "coder", Kind: "coding"},
+		CreatedAt: time.Now().UTC(),
+	})
+	server := httptest.NewServer(h.handler)
+	defer server.Close()
+	session := mcpSession(t, server.URL+"/mcp", userToken)
+
+	tail, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_run_logs", Arguments: map[string]any{"run_id": "run-1", "limit_bytes": 1024},
+	})
+	if err != nil {
+		t.Fatalf("get_run_logs error: %v", err)
+	}
+	text := toolText(t, tail)
+	if !strings.Contains(text, `"pod_name":"run-pod-1"`) || strings.Contains(text, "ghp_") ||
+		!strings.Contains(text, `"truncated":true`) || !strings.Contains(text, "line two") {
+		t.Fatalf("get_run_logs = %s", text)
+	}
+	if logs.tailLimit != 1024 || logs.tailPod != "run-pod-1" {
+		t.Fatalf("tail call = pod %q limit %d", logs.tailPod, logs.tailLimit)
+	}
+	head, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_run_logs", Arguments: map[string]any{"run_id": "run-1", "mode": "head"},
+	})
+	if err != nil || !strings.Contains(toolText(t, head), "trace-id abcdef") {
+		t.Fatalf("get_run_logs head = %+v err=%v", head, err)
+	}
+	if logs.headLimit != 65536 {
+		t.Fatalf("head limit = %d, want default", logs.headLimit)
+	}
+
+	cost, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_run_cost", Arguments: map[string]any{"run_id": "run-1"},
+	})
+	if err != nil {
+		t.Fatalf("get_run_cost error: %v", err)
+	}
+	text = toolText(t, cost)
+	for _, want := range []string{`"spend_usd":0.42`, `"spend_known":true`, `"budget_usd":2.5`, `"status":"failed"`, `"ledger_entry_id":"spend-1"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("get_run_cost missing %q:\n%s", want, text)
+		}
+	}
+	missing, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_run_cost", Arguments: map[string]any{"run_id": "missing"},
+	})
+	if err != nil || missing == nil || !missing.IsError {
+		t.Fatalf("get_run_cost missing = %+v err=%v, want tool error", missing, err)
+	}
+}
+
+func TestMCPPullRequestAndWorkspaceVersionsTools(t *testing.T) {
+	pr := prread.PullRequest{
+		Number: 7, Title: "Fix loader", State: "open", HTMLURL: "https://github.com/owner/repo/pull/7",
+		Merged: false, MergeableState: "clean", User: prread.User{Login: "alice"},
+	}
+	pr.Head.Ref = "feature"
+	pr.Head.SHA = "abcdef"
+	pr.Base.Ref = "main"
+	pr.Base.SHA = "123456"
+	reader := &fakePRReader{
+		pr: pr,
+		reviews: []prread.Review{{
+			ID: 55, State: "CHANGES_REQUESTED", User: prread.User{Login: "bob"},
+			Body: "needs a test; token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", CommitID: "abcdef",
+			SubmittedAt: "2026-12-01T12:00:00Z", HTMLURL: "https://github.com/owner/repo/pull/7#r55",
+		}},
+	}
+	decisions := &stubDecisions{entries: []ledger.Entry{{
+		ID: "stage-1", Kind: "stage_started", CardKey: "card-ws-1-7-PVTI_1",
+		PullRequestRepo: "owner/repo", PullRequestNumber: 7,
+	}}}
+	versionProvider := &fakeVersionProvider{
+		fakeFactory: newFakeFactory(),
+		versions: []factory.SnapshotVersion{{
+			Version: "v2", ConfigMap: "snap-v2", Current: true,
+			CreatedAt:  time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC),
+			Provenance: factory.Provenance{Repository: "https://github.com/owner/repo", Commit: "abcdef"},
+		}, {
+			Version: "v1", ConfigMap: "snap-v1",
+			CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		}},
+	}
+	h := newAgentToolsHarness(t, func(d *httpapi.Deps) {
+		d.PRRead = reader
+		d.Decisions = decisions
+		d.Factory = versionProvider
+	})
+	versionProvider.fakeFactory.snapshot.Workspace = "ws-1"
+	server := httptest.NewServer(h.handler)
+	defer server.Close()
+	session := mcpSession(t, server.URL+"/mcp", userToken)
+
+	prResult, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_pull_request",
+		Arguments: map[string]any{
+			"workspace": "ws-1", "repository": "Owner/Repo", "pull_request_number": 7,
+		},
+	})
+	if err != nil {
+		t.Fatalf("get_pull_request error: %v", err)
+	}
+	text := toolText(t, prResult)
+	for _, want := range []string{`"title":"Fix loader"`, `"state":"open"`, `"head_sha":"abcdef"`, `"state":"CHANGES_REQUESTED"`, `"card_keys":["card-ws-1-7-PVTI_1"]`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("get_pull_request missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "ghp_") {
+		t.Fatalf("get_pull_request leaked credential: %s", text)
+	}
+	denied, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_pull_request",
+		Arguments: map[string]any{
+			"workspace": "ws-1", "repository": "other/repo", "pull_request_number": 7,
+		},
+	})
+	if err != nil || denied == nil || !denied.IsError {
+		t.Fatalf("get_pull_request not allowlisted = %+v err=%v, want tool error", denied, err)
+	}
+
+	versions, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "list_workspace_versions", Arguments: map[string]any{"workspace": "ws-1"},
+	})
+	if err != nil {
+		t.Fatalf("list_workspace_versions error: %v", err)
+	}
+	text = toolText(t, versions)
+	for _, want := range []string{`"version":"v2"`, `"current":true`, `"version":"v1"`, `"commit":"abcdef"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("list_workspace_versions missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestMCPRejectionSignalAndLiveWorkflowState(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	record := rejection.Record{
+		ID: "R-ABC123", Workspace: "ws-1", Source: rejection.SourcePullRequestReview,
+		Trigger: rejection.TriggerPRChangesRequested, Status: rejection.StatusRecorded,
+		RunID: "run-1", CreatedAt: now,
+	}
+	signal := &rejection.Signal{
+		RejectionID: record.ID, Source: rejection.SourcePullRequestReview,
+		ProviderEventKey: "owner/repo#7", DeliveryID: "d1", Workspace: "ws-1", RunID: "run-1",
+		Repository: "owner/repo", PullRequest: 7, Reviewer: "alice", ReceivedAt: now,
+		Disposition: rejection.DispositionReviewChangesRequested,
+	}
+	reader := &fakeRejectionReader{records: []rejection.Record{record}, signal: signal}
+	h := newAgentToolsHarness(t, func(d *httpapi.Deps) {
+		d.RejectionReads = reader
+		d.LessonWorkflowRunning = func(context.Context, string) (bool, error) { return true, nil }
+	})
+	server := httptest.NewServer(h.handler)
+	defer server.Close()
+	session := mcpSession(t, server.URL+"/mcp", userToken)
+
+	sig, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_rejection_signal", Arguments: map[string]any{"rejection_id": "R-ABC123"},
+	})
+	if err != nil {
+		t.Fatalf("get_rejection_signal error: %v", err)
+	}
+	if text := toolText(t, sig); !strings.Contains(text, `"provider_event_key":"owner/repo#7"`) || !strings.Contains(text, `"reviewer":"alice"`) {
+		t.Fatalf("get_rejection_signal = %s", text)
+	}
+	detail, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_lesson_lifecycle", Arguments: map[string]any{"rejection_id": "R-ABC123"},
+	})
+	if err != nil {
+		t.Fatalf("get_lesson_lifecycle error: %v", err)
+	}
+	text := toolText(t, detail)
+	if !strings.Contains(text, `"lesson_workflow_running":true`) || !strings.Contains(text, `"reviewer":"alice"`) {
+		t.Fatalf("get_lesson_lifecycle = %s", text)
 	}
 }

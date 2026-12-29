@@ -14,10 +14,13 @@ type rejectionListResponse struct {
 }
 
 type rejectionDetail struct {
-	Record  rejection.Record          `json:"record"`
-	Outcome *rejection.Outcome        `json:"outcome,omitempty"`
-	Publish *rejection.PublishOutcome `json:"publish,omitempty"`
-	Retire  *rejection.RetireRecord   `json:"retire,omitempty"`
+	Record                rejection.Record          `json:"record"`
+	Signal                *rejection.Signal         `json:"signal,omitempty"`
+	Outcome               *rejection.Outcome        `json:"outcome,omitempty"`
+	Publish               *rejection.PublishOutcome `json:"publish,omitempty"`
+	Retire                *rejection.RetireRecord   `json:"retire,omitempty"`
+	LessonWorkflowRunning *bool                     `json:"lesson_workflow_running,omitempty"`
+	LessonWorkflowError   string                    `json:"lesson_workflow_error,omitempty"`
 }
 
 type lessonLifecycleListResponse struct {
@@ -86,6 +89,18 @@ func (h *handlers) getRejectionFor(ctx context.Context, rejectionID string) (rej
 		return rejectionDetail{}, err
 	}
 	detail := rejectionDetail{Record: record}
+	if signal, err := h.deps.RejectionReads.GetSignal(ctx, rejectionID); err == nil {
+		detail.Signal = &signal
+	} else if !errors.Is(err, rejection.ErrNotFound) {
+		return rejectionDetail{}, err
+	}
+	if h.deps.LessonWorkflowRunning != nil {
+		if running, err := h.deps.LessonWorkflowRunning(ctx, rejectionID); err == nil {
+			detail.LessonWorkflowRunning = &running
+		} else {
+			detail.LessonWorkflowError = err.Error()
+		}
+	}
 	if outcome, err := h.deps.RejectionReads.GetOutcome(ctx, rejectionID); err == nil {
 		detail.Outcome = &outcome
 	} else if !errors.Is(err, rejection.ErrNotFound) {
@@ -102,6 +117,20 @@ func (h *handlers) getRejectionFor(ctx context.Context, rejectionID string) (rej
 		return rejectionDetail{}, err
 	}
 	return detail, nil
+}
+
+func (h *handlers) getRejectionSignalFor(ctx context.Context, rejectionID string) (rejection.Signal, error) {
+	rejectionID = strings.TrimSpace(rejectionID)
+	if rejectionID == "" {
+		return rejection.Signal{}, errors.New("rejection_id is required")
+	}
+	if len(rejectionID) > 128 {
+		return rejection.Signal{}, errors.New("rejection_id must be at most 128 characters")
+	}
+	if h.deps.RejectionReads == nil {
+		return rejection.Signal{}, errors.New("rejection reads are not configured")
+	}
+	return h.deps.RejectionReads.GetSignal(ctx, rejectionID)
 }
 
 func (h *handlers) listLessonLifecycleFor(ctx context.Context, filter rejection.ListFilter) (lessonLifecycleListResponse, error) {

@@ -19,6 +19,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/delivery"
 	"github.com/agentarchdev/agentarch/internal/factory"
 	"github.com/agentarchdev/agentarch/internal/factoryreport"
+	"github.com/agentarchdev/agentarch/internal/handoff"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
 	"github.com/agentarchdev/agentarch/internal/rejection"
@@ -112,6 +113,12 @@ type Deps struct {
 	// RejectionReads reads rejection and lesson-lifecycle records. Nil leaves
 	// the rejection MCP tools reporting that reads are not configured.
 	RejectionReads rejection.Reader
+	// LessonWorkflowRunning reports whether a rejection's lesson workflow is
+	// still running. Nil omits live workflow state from lifecycle reads.
+	LessonWorkflowRunning func(ctx context.Context, rejectionID string) (bool, error)
+	// RunLogs reads bounded run pod logs for get_run_logs. Nil makes that tool
+	// report logs are not configured.
+	RunLogs handoff.Logs
 	// LessonStarter starts the lesson or retirement workflow by its
 	// deterministic rejection-id-derived workflow id.
 	LessonStarter LessonStarter

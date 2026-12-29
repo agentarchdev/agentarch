@@ -3,6 +3,7 @@ package factory
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // ErrNotConfigured marks a workspace whose snapshot is missing or malformed.
@@ -17,4 +18,18 @@ var ErrNotConfigured = errors.New("factory config: workspace is not configured")
 // names the object, never startup.
 type Provider interface {
 	Current(ctx context.Context, workspace string) (Snapshot, error)
+}
+
+// SnapshotVersion is one retained immutable snapshot for a workspace.
+type SnapshotVersion struct {
+	Version    string     `json:"version"`
+	ConfigMap  string     `json:"configmap"`
+	Current    bool       `json:"current"`
+	CreatedAt  time.Time  `json:"created_at,omitzero"`
+	Provenance Provenance `json:"provenance,omitzero"`
+}
+
+// VersionLister lists the retained snapshot versions visible for a workspace.
+type VersionLister interface {
+	ListVersions(ctx context.Context, workspace string) ([]SnapshotVersion, error)
 }
