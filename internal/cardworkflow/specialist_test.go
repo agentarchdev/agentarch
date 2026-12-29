@@ -50,10 +50,15 @@ func specialistPatchesState(stage string, runs map[string]string) *CardState {
 
 func storeSpecialistRecord(t *testing.T, card CardRef, status string, head string) (specialist.Store, specialist.Record) {
 	t.Helper()
+	return storeSpecialistRecordKey(t, card, status, head, "done")
+}
+
+func storeSpecialistRecordKey(t *testing.T, card CardRef, status, head, triggerKey string) (specialist.Store, specialist.Record) {
+	t.Helper()
 	store := specialist.NewMemoryStore()
 	record := specialist.Record{
 		Workspace: "ws", Workflow: "security-review", WorkflowVersion: "v1",
-		Trigger: specialist.TriggerColumn, TriggerKey: "done", CardKey: card.Key(),
+		Trigger: specialist.TriggerColumn, TriggerKey: triggerKey, CardKey: card.Key(),
 		Repository: "agentarchdev/agentarch", PullRequestNumber: 7, HeadSHA: head,
 		Result: specialist.Result{Rubric: specialist.RubricVersion, Steps: []specialist.Step{{
 			Agent: "verifier", RunID: "run-analysis", Result: status,
@@ -243,7 +248,7 @@ func blockingWorkflowInput() Input {
 func TestBlockingWorkflowStageRoutesOnPass(t *testing.T) {
 	board := &stageBoard{gateBoard: newGateBoard(), column: "security"}
 	starter := &fakeSpecialistStarter{}
-	store, record := storeSpecialistRecord(t, CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}, "pass", "abcdef0123456789")
+	store, record := storeSpecialistRecordKey(t, CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}, "pass", "abcdef0123456789", "stage:security")
 	acts := &Activities{
 		Creator: &fakeCreator{}, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
 		Runs: staticRunProjection{run: runs.Run{
@@ -297,7 +302,7 @@ func TestBlockingWorkflowStageRoutesOnPass(t *testing.T) {
 func TestBlockingWorkflowStageFailsIntoFailureAndBumpsAttempt(t *testing.T) {
 	board := &stageBoard{gateBoard: newGateBoard(), column: "security"}
 	starter := &fakeSpecialistStarter{}
-	store, record := storeSpecialistRecord(t, CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}, "fail", "abcdef0123456789")
+	store, record := storeSpecialistRecordKey(t, CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}, "fail", "abcdef0123456789", "stage:security")
 	acts := &Activities{
 		Creator: &fakeCreator{}, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
 		Runs: staticRunProjection{run: runs.Run{
@@ -350,7 +355,7 @@ func TestBlockingWorkflowStageJoinsMultipleWorkflows(t *testing.T) {
 		}}},
 	}
 	second := first
-	second.Workflow, second.TriggerKey = "qa-review", "stage:security/qa"
+	second.Workflow, second.TriggerKey = "qa-review", "stage:security"
 	second.Result.Steps[0].RunID = "run-2"
 	putFirst, err := store.Put(context.Background(), first)
 	if err != nil {
@@ -414,7 +419,7 @@ func TestBlockingWorkflowStageJoinsMultipleWorkflows(t *testing.T) {
 func TestBlockingWorkflowStageKeepsCardWhenPersonMovedIt(t *testing.T) {
 	board := &stageBoard{gateBoard: newGateBoard(), column: "review"}
 	starter := &fakeSpecialistStarter{}
-	store, record := storeSpecialistRecord(t, CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}, "pass", "abcdef0123456789")
+	store, record := storeSpecialistRecordKey(t, CardRef{Workspace: "ws", Project: "7", Item: "PVTI_1"}, "pass", "abcdef0123456789", "stage:security")
 	acts := &Activities{
 		Creator: &fakeCreator{}, Deliveries: &fakeRecorder{}, Boards: boardFor(board),
 		Runs: staticRunProjection{run: runs.Run{

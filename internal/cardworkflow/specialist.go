@@ -631,6 +631,9 @@ func handleSpecialistStageResult(
 	if pending == nil || pending.Column != state.Stage || pending.Attempt != currentAttempt(*state) {
 		return nil
 	}
+	if strings.TrimSpace(ev.TriggerKey) != "stage:"+pending.Key {
+		return nil
+	}
 	found := false
 	for _, name := range pending.Workflows {
 		if name == ev.Workflow {
