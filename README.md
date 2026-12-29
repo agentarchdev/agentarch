@@ -294,13 +294,13 @@ Upgrading an existing install or runtime image from the old name? The
   `ghcr.io/agentarchdev/agentarch/control-plane@sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9`,
   pinned in `deploy/values-production.example.yaml`.
   The chart is published as
-  `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52`
+  `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:266bdadf466d8c7be697fde5b188d0010cd29081bcd0650b885f09714a9d0e44`
   (version `0.3.0`, including the optional cloudflared tunnel Deployment and
   install checklist). Install the chart by digest:
 
   ```sh
   helm upgrade --install agentarch \
-    oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52 \
+    oci://ghcr.io/agentarchdev/charts/agentarch@sha256:266bdadf466d8c7be697fde5b188d0010cd29081bcd0650b885f09714a9d0e44 \
     --namespace agentarch --create-namespace \
     -f values-production.yaml
   ```

@@ -100,7 +100,7 @@ External Secrets instead, sync the same names and keys and skip the helper.
 
 ```sh
 helm upgrade --install agentarch \
-  oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52 \
+  oci://ghcr.io/agentarchdev/charts/agentarch@sha256:266bdadf466d8c7be697fde5b188d0010cd29081bcd0650b885f09714a9d0e44 \
   --namespace agentarch --create-namespace \
   -f values-production.yaml
 ```
@@ -137,14 +137,14 @@ pods (and the optional end-to-end validation writes scratch resources).
 
 | Artifact | Published reference | Source |
 | --- | --- | --- |
-| Chart OCI `agentarch` 0.3.0 | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52` (tag `0.3.0`) | `publish-chart.yml` run [49954111206](https://github.com/agentarchdev/agentarch/actions/runs/49954111206) on `4f62e67`; includes the optional cloudflared tunnel Deployment and install checklist |
+| Chart OCI `agentarch` 0.3.0 | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:266bdadf466d8c7be697fde5b188d0010cd29081bcd0650b885f09714a9d0e44` (tag `0.3.0`) | `publish-chart.yml` run [52435455056](https://github.com/agentarchdev/agentarch/actions/runs/52435455056) on `363ef20`; includes the 0.9.0 image defaults and optional cloudflared tunnel Deployment and install checklist |
 | Control-plane image 0.9.0 | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9` (tag `0.9.0`) | `control-plane-image.yml` run [52426716164](https://github.com/agentarchdev/agentarch/actions/runs/52426716164) on `29c8a34`; verified `linux/amd64` + `linux/arm64`, user `nonroot:nonroot`, entrypoint `/control-plane` |
 
 The published control-plane image is public and pulls anonymously from GHCR;
 `helm pull oci://ghcr.io/agentarchdev/charts/agentarch --version 0.3.0` also
 succeeds anonymously. The chart is installed by digest above; the image digest
 is pinned in `values-production.example.yaml`. The chart `0.3.0` package was
-published from the merged `main` commit `4f62e67`; the control-plane image was
+published from the merged `main` commit `363ef20`; the control-plane image was
 built from the merged `main` commit `29c8a34`. The chart package's bundled
 example snapshot is from publication time; use the pinned example from the
 repository at the release commit (or set `control-plane.image.digest`
@@ -806,7 +806,7 @@ Platform-owned images are digest-pinned in `values.yaml` /
 | Image | Reference / source |
 | --- | --- |
 | control-plane | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9` (v0.9.0, built by `control-plane-image.yml` from `29c8a34`, run `52426716164`) |
-| chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52` (0.3.0, built by `publish-chart.yml` from `4f62e67`, run `49954111206`) |
+| chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:266bdadf466d8c7be697fde5b188d0010cd29081bcd0650b885f09714a9d0e44` (0.3.0, built by `publish-chart.yml` from `363ef20`, run `52435455056`) |
 | factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f` (v0.9.0, built by `publish-factoryctl.yml` from `29c8a34`, run `52426538319`; `/migrate` embeds migrations 0001–0012; `/factoryctl` includes `init`, `board-init` and `specialist-results`) |
 | egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:240b69fe1e864f9f80f3412f89faf02616e49c1c669ad12b55232387471ff46d` (v0.9.0, built by `egress-proxy-image.yml` from `29c8a34`, run `52426633237`) |
 | git-sync | `registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0` |
