@@ -48,6 +48,9 @@ in the release is rendered (000-validate.yaml calls this template).
 
 {{- $auth := .Values.auth | default dict -}}
 {{- $authMode := $auth.mode | default "oidc" -}}
+{{- if and (ne $authMode "oidc") (or $auth.writeScopes $auth.writeRoles) -}}
+{{- fail "auth.writeScopes and auth.writeRoles require auth.mode=oidc" -}}
+{{- end -}}
 {{- if not (has $authMode (list "oidc" "dev")) -}}
 {{- fail (printf "auth.mode must be oidc or dev (got %q)" $authMode) -}}
 {{- end -}}

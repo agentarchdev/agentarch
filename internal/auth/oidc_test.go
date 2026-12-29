@@ -884,3 +884,65 @@ func TestNewOIDCRejectsInvalidConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestOIDCVerifierExtractsScopesAndRolesForCommonProviders(t *testing.T) {
+	provider := newTestOIDCProvider(t)
+	clock := fixedClock()
+	key := newRSAKey(t, "rsa-1")
+	provider.setKeys(key)
+
+	verifier, err := NewOIDC(provider.config(clock))
+	if err != nil {
+		t.Fatalf("NewOIDC() unexpected error: %v", err)
+	}
+	claims := baseClaims(provider.server.URL, clock.Now())
+	claims["scope"] = "openid profile agentarch:mcp:read"
+	claims["scp"] = []any{"agentarch:mcp:write"}
+	claims["roles"] = []any{"plain-role"}
+	claims["groups"] = []any{"okta-group", "shared"}
+	claims["realm_access"] = map[string]any{"roles": []any{"realm-writer", "shared"}}
+	claims["resource_access"] = map[string]any{
+		"agentarch-api": map[string]any{"roles": []any{"client-writer"}},
+	}
+	token := key.sign(t, key.kid, key.alg, claims)
+	p, grants, err := verifier.VerifyIdentityWithGrants(bearerRequest(token))
+	if err != nil {
+		t.Fatalf("VerifyIdentityWithGrants() unexpected error: %v", err)
+	}
+	if p.ID != "subject-123" {
+		t.Fatalf("principal = %+v", p)
+	}
+	if !grants.HasScope("openid") || !grants.HasScope("agentarch:mcp:read") || !grants.HasScope("agentarch:mcp:write") {
+		t.Fatalf("Scopes = %v, want scope and scp values", grants.Scopes)
+	}
+	for _, role := range []string{"plain-role", "okta-group", "realm-writer", "shared"} {
+		if !grants.HasRole(role) {
+			t.Fatalf("Roles = %v, want %q", grants.Roles, role)
+		}
+	}
+	if grants.HasRole("client-writer") {
+		t.Fatalf("Roles = %v, client role was not configured", grants.Roles)
+	}
+	if got := len(grants.Roles); got != 4 {
+		t.Fatalf("Roles = %v, want deduplicated four values", grants.Roles)
+	}
+
+	custom, err := NewOIDC(func() OIDCConfig {
+		cfg := provider.config(clock)
+		cfg.RolesClaims = []string{"resource_access.agentarch-api.roles"}
+		return cfg
+	}())
+	if err != nil {
+		t.Fatalf("NewOIDC(custom roles) unexpected error: %v", err)
+	}
+	_, grants, err = custom.VerifyIdentityWithGrants(bearerRequest(token))
+	if err != nil {
+		t.Fatalf("VerifyIdentityWithGrants(custom roles) unexpected error: %v", err)
+	}
+	if !grants.HasRole("client-writer") || grants.HasRole("realm-writer") {
+		t.Fatalf("custom Roles = %v, want only the configured client role", grants.Roles)
+	}
+	if !grants.AllowsWrite(nil, []string{"client-writer"}) || grants.AllowsWrite([]string{"missing"}, []string{"missing"}) {
+		t.Fatalf("AllowsWrite mismatch for custom roles: scopes=%v roles=%v", grants.Scopes, grants.Roles)
+	}
+}

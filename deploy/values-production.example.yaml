@@ -70,6 +70,9 @@ auth:
   issuer: https://idp.example.com/realms/acme
   audience: agentarch
   jwksURL: ""
+  rolesClaims: []
+  writeScopes: []
+  writeRoles: []
 
 database:
   runtimeRole: agentarch_runtime

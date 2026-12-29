@@ -16,6 +16,35 @@ type principalApprover interface {
 	ApproveAs(ctx context.Context, runID string, decision runs.ApprovalDecision, reason string, approver principal.Principal) error
 }
 
+// WriteAuth names the OIDC scopes or roles that may call user-facing
+// mutation routes. Both empty keeps the legacy behavior where any authenticated
+// caller may mutate; when either is set, one matching grant is required.
+type WriteAuth struct {
+	Scopes []string
+	Roles  []string
+}
+
+// Enforced reports whether a write scope or role requirement is configured.
+func (a WriteAuth) Enforced() bool {
+	return len(a.Scopes) > 0 || len(a.Roles) > 0
+}
+
+// requireWrite enforces WriteAuth after requireAuth has attached the verified
+// OIDC principal. A missing grant answers 403 without echoing token material.
+func requireWrite(cfg WriteAuth, next http.Handler) http.Handler {
+	if !cfg.Enforced() {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		grants := principal.GrantsFromContext(r.Context())
+		if !grants.AllowsWrite(cfg.Scopes, cfg.Roles) {
+			writeProblem(w, r, http.StatusForbidden, "caller lacks a configured write scope or role")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // requireAuth verifies the user-facing bearer token and, when the verifier
 // knows an identity, attaches the authenticated principal to the request
 // context. A nil verifier and every verification failure answer 401 without
@@ -26,7 +55,18 @@ func requireAuth(verifier auth.Verifier, next http.Handler) http.Handler {
 			writeProblem(w, r, http.StatusUnauthorized, "authentication is not configured")
 			return
 		}
-		if identityVerifier, ok := verifier.(auth.IdentityVerifier); ok {
+		if grantVerifier, ok := verifier.(auth.GrantIdentityVerifier); ok {
+			p, grants, err := grantVerifier.VerifyIdentityWithGrants(r)
+			if err != nil {
+				writeProblem(w, r, http.StatusUnauthorized, "missing or invalid bearer token")
+				return
+			}
+			if !p.IsZero() {
+				ctx := principal.WithPrincipal(r.Context(), p)
+				ctx = principal.WithGrants(ctx, grants)
+				r = r.WithContext(ctx)
+			}
+		} else if identityVerifier, ok := verifier.(auth.IdentityVerifier); ok {
 			p, err := identityVerifier.VerifyIdentity(r)
 			if err != nil {
 				writeProblem(w, r, http.StatusUnauthorized, "missing or invalid bearer token")

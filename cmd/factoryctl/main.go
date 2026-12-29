@@ -57,6 +57,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSpecialistResults(args[1:], stdout, stderr)
 	case "runs":
 		return runRuns(args[1:], stdout, stderr)
+	case "token":
+		return runToken(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -479,4 +481,5 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  ledger     read a card, run, or pull request decision ledger view")
 	fmt.Fprintln(w, "  stats      read the factory outcome scoreboard")
 	fmt.Fprintln(w, "  runs       list or read stored runs")
+	fmt.Fprintln(w, "  token      acquire an OIDC access token with client credentials or a refresh token")
 }

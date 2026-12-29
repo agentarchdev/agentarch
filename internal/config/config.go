@@ -77,15 +77,21 @@ const (
 
 // OIDCSettings is the OIDC/JWT verifier configuration.
 type OIDCSettings struct {
-	Issuer   string
-	Audience string
-	JWKSURL  string
+	Issuer      string
+	Audience    string
+	JWKSURL     string
+	RolesClaims []string
 }
 
 // AuthConfig is the resolved authentication configuration.
 type AuthConfig struct {
 	Mode string
 	OIDC OIDCSettings
+	// WriteScopes and WriteRoles grant user-facing mutation routes. Both
+	// empty keeps the legacy any-authenticated-user behavior; when either is
+	// set, a caller must carry one matching scope or role.
+	WriteScopes []string
+	WriteRoles  []string
 }
 
 // LoadAuthConfig resolves and validates the authentication configuration. In
@@ -102,11 +108,22 @@ func LoadAuthConfig(environment string) (AuthConfig, error) {
 	if err != nil {
 		return AuthConfig{}, err
 	}
+	writeScopes, err := AuthWriteScopes()
+	if err != nil {
+		return AuthConfig{}, err
+	}
+	writeRoles, err := AuthWriteRoles()
+	if err != nil {
+		return AuthConfig{}, err
+	}
 	env := strings.ToLower(strings.TrimSpace(environment))
 	if env == EnvProduction && devToken != "" {
 		return AuthConfig{}, fmt.Errorf("CONTROL_PLANE_DEV_AUTH_TOKEN must not be set when AGENTARCH_ENV=%s", EnvProduction)
 	}
 	if mode != AuthModeOIDC {
+		if len(writeScopes) > 0 || len(writeRoles) > 0 {
+			return AuthConfig{}, fmt.Errorf("AUTH_WRITE_SCOPES and AUTH_WRITE_ROLES require AUTH_MODE=%s", AuthModeOIDC)
+		}
 		return AuthConfig{Mode: AuthModeDev}, nil
 	}
 	if devToken != "" {
@@ -138,9 +155,15 @@ func LoadAuthConfig(environment string) (AuthConfig, error) {
 			return AuthConfig{}, err
 		}
 	}
+	rolesClaims, err := OIDCRolesClaims()
+	if err != nil {
+		return AuthConfig{}, err
+	}
 	return AuthConfig{
-		Mode: AuthModeOIDC,
-		OIDC: OIDCSettings{Issuer: issuer, Audience: audience, JWKSURL: jwksURL},
+		Mode:        AuthModeOIDC,
+		OIDC:        OIDCSettings{Issuer: issuer, Audience: audience, JWKSURL: jwksURL, RolesClaims: rolesClaims},
+		WriteScopes: writeScopes,
+		WriteRoles:  writeRoles,
 	}, nil
 }
 
@@ -229,6 +252,73 @@ func OIDCJWKSURL() (string, error) {
 		return "", fmt.Errorf("invalid OIDC_JWKS_URL: must not contain credentials")
 	}
 	return raw, nil
+}
+
+// OIDCRolesClaims returns OIDC_ROLES_CLAIMS as dotted claim paths. Empty
+// leaves the verifier defaults in place. Validation errors never echo values.
+func OIDCRolesClaims() ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv("OIDC_ROLES_CLAIMS"))
+	if raw == "" {
+		return nil, nil
+	}
+	items, err := splitConfigList("OIDC_ROLES_CLAIMS", raw)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		for _, segment := range strings.Split(item, ".") {
+			if segment == "" || len(segment) > 64 {
+				return nil, fmt.Errorf("invalid OIDC_ROLES_CLAIMS: claim path %q is malformed", item)
+			}
+			for _, r := range segment {
+				if !(r == '_' || r == '-' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+					return nil, fmt.Errorf("invalid OIDC_ROLES_CLAIMS: claim path %q is malformed", item)
+				}
+			}
+		}
+	}
+	return items, nil
+}
+
+// AuthWriteScopes returns AUTH_WRITE_SCOPES as a comma-separated list of
+// scopes that may call user-facing mutation routes.
+func AuthWriteScopes() ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv("AUTH_WRITE_SCOPES"))
+	if raw == "" {
+		return nil, nil
+	}
+	return splitConfigList("AUTH_WRITE_SCOPES", raw)
+}
+
+// AuthWriteRoles returns AUTH_WRITE_ROLES as a comma-separated list of OIDC
+// roles that may call user-facing mutation routes.
+func AuthWriteRoles() ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv("AUTH_WRITE_ROLES"))
+	if raw == "" {
+		return nil, nil
+	}
+	return splitConfigList("AUTH_WRITE_ROLES", raw)
+}
+
+func splitConfigList(name, raw string) ([]string, error) {
+	parts := strings.Split(raw, ",")
+	var out []string
+	seen := make(map[string]bool)
+	for _, part := range parts {
+		value := strings.TrimSpace(part)
+		if value == "" || len(value) > 128 || strings.ContainsAny(value, " \t\r\n") {
+			return nil, fmt.Errorf("invalid %s: list entries must be non-empty tokens of at most 128 characters", name)
+		}
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+		if len(out) > 32 {
+			return nil, fmt.Errorf("invalid %s: too many entries", name)
+		}
+	}
+	return out, nil
 }
 
 // Port returns the HTTP port from PORT, or def when PORT is unset or empty.

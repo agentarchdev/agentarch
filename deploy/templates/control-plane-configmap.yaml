@@ -49,6 +49,9 @@ data:
   OIDC_ISSUER: {{ .Values.auth.issuer | default "" | quote }}
   OIDC_AUDIENCE: {{ .Values.auth.audience | default "" | quote }}
   OIDC_JWKS_URL: {{ .Values.auth.jwksURL | default "" | quote }}
+  OIDC_ROLES_CLAIMS: {{ join "," (.Values.auth.rolesClaims | default list) | quote }}
+  AUTH_WRITE_SCOPES: {{ join "," (.Values.auth.writeScopes | default list) | quote }}
+  AUTH_WRITE_ROLES: {{ join "," (.Values.auth.writeRoles | default list) | quote }}
 
   LITELLM_URL: {{ $litellm.url | default "" | quote }}
 
