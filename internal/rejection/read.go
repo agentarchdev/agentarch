@@ -36,6 +36,7 @@ type Reader interface {
 	GetOutcome(ctx context.Context, rejectionID string) (Outcome, error)
 	GetPublishOutcome(ctx context.Context, rejectionID string) (PublishOutcome, error)
 	GetRetire(ctx context.Context, rejectionID string) (RetireRecord, error)
+	GetSignal(ctx context.Context, identifier string) (Signal, error)
 	List(ctx context.Context, filter ListFilter) ([]Record, error)
 	ListLifecycle(ctx context.Context, filter ListFilter) ([]LessonLifecycle, error)
 }

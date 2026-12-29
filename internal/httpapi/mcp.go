@@ -186,6 +186,30 @@ type getLessonLifecycleArgs struct {
 	RejectionID string `json:"rejection_id" jsonschema:"rejection id whose lesson lifecycle to read"`
 }
 
+type getRejectionSignalArgs struct {
+	RejectionID string `json:"rejection_id" jsonschema:"rejection id whose original signal to read"`
+}
+
+type getRunLogsArgs struct {
+	RunID      string `json:"run_id" jsonschema:"run id whose pod log to read"`
+	Mode       string `json:"mode,omitempty" jsonschema:"tail (default) or head"`
+	LimitBytes int64  `json:"limit_bytes,omitempty" jsonschema:"maximum log bytes to return (1-1048576), default 65536"`
+}
+
+type getRunCostArgs struct {
+	RunID string `json:"run_id" jsonschema:"run id whose recorded cost to read"`
+}
+
+type getPullRequestArgs struct {
+	Workspace         string `json:"workspace" jsonschema:"workspace id for repository credential and allow-list"`
+	Repository        string `json:"repository" jsonschema:"repository owner/name"`
+	PullRequestNumber int    `json:"pull_request_number" jsonschema:"pull request number"`
+}
+
+type listWorkspaceVersionsArgs struct {
+	Workspace string `json:"workspace" jsonschema:"workspace id"`
+}
+
 type listQuestionsArgs struct {
 	Workspace string `json:"workspace,omitempty" jsonschema:"workspace id filter"`
 	CardKey   string `json:"card_key,omitempty" jsonschema:"card key filter"`
@@ -552,6 +576,61 @@ func (h *handlers) newMCPServer() *mcp.Server {
 		"Read control-plane version, dependency readiness, and active workspace config versions with provenance."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ systemStatusArgs) (*mcp.CallToolResult, any, error) {
 			return jsonToolResult(h.systemStatusFor(ctx))
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_rejection_signal",
+		"Get rejection signal",
+		"Read the original review, dismissal, or failure signal for one rejection id."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getRejectionSignalArgs) (*mcp.CallToolResult, any, error) {
+			signal, err := h.getRejectionSignalFor(ctx, args.RejectionID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(signal)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_run_logs",
+		"Get run logs",
+		"Read a bounded head or tail of a run pod's log, with credentials redacted. Tail defaults to 64 KiB and reads the last 200 lines."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getRunLogsArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.runLogsFor(ctx, args.RunID, args.Mode, args.LimitBytes)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_run_cost",
+		"Get run cost",
+		"Read one run's budget, status, and recorded spend from the run record and its run_spend_recorded ledger entry."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getRunCostArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.runCostFor(ctx, args.RunID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_pull_request",
+		"Get pull request",
+		"Read live pull-request metadata and recent reviews for a workspace repository and PR number, plus card keys linked through the decision ledger."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getPullRequestArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.pullRequestFor(ctx, args.Workspace, args.Repository, args.PullRequestNumber)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("list_workspace_versions",
+		"List workspace versions",
+		"List the retained configuration snapshot versions for a workspace newest first, marking the current version and each snapshot's provenance."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args listWorkspaceVersionsArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.listWorkspaceVersionsFor(ctx, args.Workspace)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
 		})
 
 	return server

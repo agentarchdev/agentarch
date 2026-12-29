@@ -1340,6 +1340,8 @@ func run(logger *slog.Logger) error {
 		RunMeta:               runMeta,
 		Rejections:            rejections,
 		RejectionReads:        rejections,
+		LessonWorkflowRunning: runworkflow.NewLessonStateReader(temporalClient).Running,
+		RunLogs:               logs,
 		LessonStarter:         runworkflow.NewLessonStarter(temporalClient, taskQueue),
 		BoardLogins:           boardLogins,
 		Cards:                 httpapi.CardResolver(lessonCards),

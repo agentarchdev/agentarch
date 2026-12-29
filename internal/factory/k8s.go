@@ -173,6 +173,65 @@ func (r Reader) Current(ctx context.Context, workspace string) (Snapshot, error)
 	return snapshot, nil
 }
 
+var _ VersionLister = Reader{}
+
+// ListVersions returns the retained snapshot versions for one workspace
+// newest first, marking the version the pointer currently names.
+func (r Reader) ListVersions(ctx context.Context, workspace string) ([]SnapshotVersion, error) {
+	workspace = strings.TrimSpace(workspace)
+	if workspace == "" {
+		return nil, fmt.Errorf("%w: workspace id is empty", ErrNotConfigured)
+	}
+	if r.Client == nil {
+		return nil, errors.New("factory config: no Kubernetes client configured")
+	}
+	configMaps := r.Client.CoreV1().ConfigMaps(r.Namespace)
+	pointer, err := configMaps.Get(ctx, PointerName(workspace), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf(
+			"%w: ConfigMap %s/%s is missing; run factoryctl sync to publish the workspace",
+			ErrNotConfigured, r.Namespace, PointerName(workspace),
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("factory config: read pointer ConfigMap %s/%s: %w",
+			r.Namespace, PointerName(workspace), err)
+	}
+	currentName := strings.TrimSpace(pointer.Data["current"])
+	currentVersion := strings.TrimSpace(pointer.Data[DataVersion])
+	list, err := configMaps.List(ctx, metav1.ListOptions{
+		LabelSelector: LabelKind + "=" + KindSnapshot + "," + LabelWorkspace + "=" + workspace,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("factory config: list snapshot ConfigMaps for %s: %w", workspace, err)
+	}
+	versions := make([]SnapshotVersion, 0, len(list.Items))
+	for i := range list.Items {
+		object := &list.Items[i]
+		version := strings.TrimSpace(object.Data[DataVersion])
+		if version == "" {
+			continue
+		}
+		versions = append(versions, SnapshotVersion{
+			Version:   version,
+			ConfigMap: object.Name,
+			Current:   version == currentVersion || object.Name == currentName,
+			CreatedAt: object.CreationTimestamp.Time.UTC(),
+			Provenance: Provenance{
+				Repository: object.Annotations[AnnotationRepository],
+				Commit:     object.Annotations[AnnotationCommit],
+			},
+		})
+	}
+	sort.SliceStable(versions, func(i, j int) bool {
+		if !versions[i].CreatedAt.Equal(versions[j].CreatedAt) {
+			return versions[i].CreatedAt.After(versions[j].CreatedAt)
+		}
+		return versions[i].Version > versions[j].Version
+	})
+	return versions, nil
+}
+
 // ByVersion returns one immutable snapshot by its full version digest, without
 // consulting the workspace pointer. Evidence can therefore read the
 // configuration a review pinned even after a rollback to an earlier version.

@@ -148,6 +148,33 @@ func (h *handlers) listWorkspacesFor(ctx context.Context) (workspaceListResponse
 	return response, nil
 }
 
+type workspaceVersionListResponse struct {
+	Workspace string                    `json:"workspace"`
+	Versions  []factory.SnapshotVersion `json:"versions"`
+}
+
+func (h *handlers) listWorkspaceVersionsFor(ctx context.Context, workspace string) (workspaceVersionListResponse, error) {
+	workspace = strings.TrimSpace(workspace)
+	if workspace == "" {
+		return workspaceVersionListResponse{}, errors.New("workspace is required")
+	}
+	if len(workspace) > 128 {
+		return workspaceVersionListResponse{}, errors.New("workspace must be at most 128 characters")
+	}
+	lister, ok := h.deps.Factory.(factory.VersionLister)
+	if !ok || h.deps.Factory == nil {
+		return workspaceVersionListResponse{}, errors.New("workspace version listing is not configured")
+	}
+	versions, err := lister.ListVersions(ctx, workspace)
+	if err != nil {
+		return workspaceVersionListResponse{}, err
+	}
+	if versions == nil {
+		versions = []factory.SnapshotVersion{}
+	}
+	return workspaceVersionListResponse{Workspace: workspace, Versions: versions}, nil
+}
+
 type lessonListResponse struct {
 	Workspace string          `json:"workspace"`
 	Version   string          `json:"version"`
