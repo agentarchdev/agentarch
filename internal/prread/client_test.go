@@ -522,3 +522,34 @@ func TestPullRequestByHeadValidatesInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestCommitHeadResolvesRefThroughBoundedGET(t *testing.T) {
+	var gotPath, gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %s, want GET", r.Method)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"sha":"ABCDEF0123456789"}`)
+	}))
+	defer server.Close()
+	tokens := &recordingTokenSource{token: "read-token"}
+	client := NewWithEndpoint(server.URL, tokens, server.Client())
+	sha, err := client.CommitHead(context.Background(), "ws-a", "owner/repo", "main")
+	if err != nil {
+		t.Fatalf("CommitHead() unexpected error: %v", err)
+	}
+	if sha != "abcdef0123456789" {
+		t.Fatalf("sha = %q, want lower-case head", sha)
+	}
+	if gotPath != "/repos/owner/repo/commits/main" || gotAuth != "Bearer read-token" {
+		t.Fatalf("request = path %q auth %q", gotPath, gotAuth)
+	}
+	if len(tokens.repos) != 1 || tokens.repos[0] != "owner/repo" {
+		t.Fatalf("token repositories = %v", tokens.repos)
+	}
+	if _, err := client.CommitHead(context.Background(), "ws-a", "not-a-repo", "main"); err == nil {
+		t.Fatal("CommitHead() accepted malformed repository")
+	}
+}
