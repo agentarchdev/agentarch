@@ -32,7 +32,7 @@ func TestPostgresStorePutGetListsAndIdempotency(t *testing.T) {
 		t.Fatalf("duplicate = %+v, want duplicate keeping the original timestamp", duplicate)
 	}
 	conflict := first
-	conflict.CardKey = "ws/project/other"
+	conflict.Result.Steps[0].Review = "different review"
 	if _, err := store.Put(ctx, conflict); !errors.Is(err, ErrConflict) {
 		t.Fatalf("Put(conflict) error = %v, want ErrConflict", err)
 	}
@@ -82,6 +82,13 @@ func TestPostgresStorePutGetListsAndIdempotency(t *testing.T) {
 	if _, err := store.ListForCard(ctx, "", 10); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("ListForCard(empty) error = %v, want ErrInvalid", err)
 	}
+	otherCard := validRecord()
+	otherCard.CardKey = "ws/project/other"
+	otherCard.CreatedAt = first.CreatedAt
+	otherPut, err := store.Put(ctx, otherCard)
+	if err != nil || otherPut.Record.ID == put.Record.ID {
+		t.Fatalf("Put(otherCard) = %+v err=%v, want a distinct result per card", otherPut, err)
+	}
 }
 
 func TestRuntimeRoleCanPutAndReadButNotUpdateResults(t *testing.T) {
@@ -95,7 +102,7 @@ func TestRuntimeRoleCanPutAndReadButNotUpdateResults(t *testing.T) {
 	if _, err := store.Put(ctx, record); err != nil {
 		t.Fatalf("runtime Put: %v", err)
 	}
-	got, err := store.Get(ctx, ResultID(record.Workspace, record.Workflow, record.WorkflowVersion, record.Trigger, record.TriggerKey))
+	got, err := store.Get(ctx, ResultID(record.Workspace, record.Workflow, record.WorkflowVersion, record.Trigger, record.TriggerKey, record.CardKey))
 	if err != nil || got.Status != ResultPass {
 		t.Fatalf("runtime Get = %+v err=%v", got, err)
 	}

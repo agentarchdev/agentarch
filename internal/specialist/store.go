@@ -49,15 +49,20 @@ type Store interface {
 }
 
 // ResultID is the deterministic id for one workflow trigger on one pinned
-// workflow version.
-func ResultID(workspace, workflow, workflowVersion, trigger, triggerKey string) string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{
+// workflow version. Carded triggers also include the card key so two cards at
+// the same stage and attempt do not share one immutable result slot.
+func ResultID(workspace, workflow, workflowVersion, trigger, triggerKey, cardKey string) string {
+	parts := []string{
 		strings.TrimSpace(workspace),
 		strings.TrimSpace(workflow),
 		strings.TrimSpace(workflowVersion),
 		strings.TrimSpace(trigger),
 		strings.TrimSpace(triggerKey),
-	}, "\x00")))
+	}
+	if cardKey = strings.TrimSpace(cardKey); cardKey != "" {
+		parts = append(parts, cardKey)
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return "spec-" + hex.EncodeToString(sum[:])
 }
 
@@ -134,7 +139,7 @@ func NormalizeAndValidate(record *Record) (string, error) {
 		return "", fmt.Errorf("%w: status %q does not match the result (%q)", ErrInvalid, record.Status, status)
 	}
 	record.Status = status
-	wantID := ResultID(record.Workspace, record.Workflow, record.WorkflowVersion, record.Trigger, record.TriggerKey)
+	wantID := ResultID(record.Workspace, record.Workflow, record.WorkflowVersion, record.Trigger, record.TriggerKey, record.CardKey)
 	if record.ID == "" {
 		record.ID = wantID
 	} else if record.ID != wantID {
