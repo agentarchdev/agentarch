@@ -13,6 +13,7 @@ go test ./internal/cardworkflow -run 'Specialist|Blocking|GateEvidence|GateVerdi
 
 echo "== reconciler, scheduler, report and API =="
 go test ./internal/specialistreconcile ./internal/specialistschedule ./internal/factoryreport ./internal/httpapi -run 'Reconcile|Schedule|Specialist|FactoryReport|Manual' -count=1
+go test ./cmd/factoryctl -run 'SpecialistResults|Stats' -count=1
 
 if [ -n "${TEST_DATABASE_URL:-}" ]; then
   echo "== Postgres-backed stores =="
