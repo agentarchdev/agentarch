@@ -119,6 +119,12 @@ type Deps struct {
 	// it best-effort to resolve the card URL on a role-unresolved rejection
 	// record; nil is a conservative fallback that never fabricates a URL.
 	Cards CardResolver
+	// Boards resolves a workspace's board adapter for read-only listing and
+	// card reads. Nil leaves card tools reporting that reads are not configured.
+	Boards BoardResolver
+	// Workspaces lists the workspace ids the platform publishes. Nil falls back
+	// to the keys of Repositories.
+	Workspaces []string
 	// Claims is the durable card claim store. Nil leaves run creates without
 	// a claim and the card workflow on its synthetic lease.
 	Claims cardclaim.Store

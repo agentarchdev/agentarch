@@ -19,6 +19,21 @@ tools: agents can observe AgentArch, not start, approve, or cancel runs.
 | `list_decisions` | One page of the decision ledger for a card, run, or pull request (`owner/repo#number`). |
 | `list_specialist_results` | Specialist results by card, by repository/pull request/head, or recent across cards and pull requests. |
 | `list_runtime_builds` | Runtime image builds, optionally filtered by runtime or status. |
+| `get_runtime_build` | One runtime build's full record. |
+| `list_workspaces` | Published workspaces with active config version, git provenance, settings/policy, agents, workflows, squad, runtimes, MCP server slots, and counts. |
+| `get_workspace` | One workspace's active config snapshot summary; agent instructions and literal env values are omitted. |
+| `list_lessons` | Workspace lessons from the active snapshot; expired lessons are hidden unless `include_expired` is true. |
+| `get_lesson` | One lesson by id from the active snapshot. |
+| `get_card_status` | Composite card view: claim, runs, specialist results, and decision-ledger history. |
+| `list_cards` | Current board cards for a workspace with column, title, URL, priority, repository, and optional column filter. |
+| `get_card` | One card's column, comment state, title, body, URL, and repository. |
+| `list_pending_gates` | Cards parked in human-gate columns with the stage's approvers, role, reviewers, and escalation contacts. |
+| `get_check_readiness` | Required GitHub check readiness evaluated from stored check_run observations for one repository/head. |
+
+Board and check tools depend on deployment configuration: board reads need
+`BOARD_PROVIDER=github` and the workspace board/App credentials; check
+readiness needs stored check_run observations and workspace `required_checks`.
+Missing configuration is reported as a tool error, not an empty success.
 
 Each tool has a read-only annotation. Tool results are JSON text; errors are
 returned as tool errors so the calling agent can see and correct its arguments.
@@ -77,6 +92,8 @@ The SDK-level reads remain available directly:
 `factoryctl runs list|get`, `factoryctl specialist-results --recent`,
 `factoryctl ledger`, and `factoryctl stats`. All read commands accept `--url`,
 `--token-env` (default `CONTROL_PLANE_DEV_AUTH_TOKEN`) and most accept `--json`.
+Workspace, lesson, board, and card-status reads are currently exposed through
+the MCP endpoint only.
 
 See [run API](run-api.md) and [specialist workflows](specialist-workflows.md)
 for the underlying semantics and bounds.

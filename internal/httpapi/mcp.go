@@ -113,6 +113,66 @@ type listRuntimeBuildsArgs struct {
 	Cursor  string `json:"cursor,omitempty" jsonschema:"opaque cursor from a previous page"`
 }
 
+type listWorkspacesArgs struct{}
+
+type getWorkspaceArgs struct {
+	Workspace string `json:"workspace" jsonschema:"workspace id to read"`
+}
+
+type listLessonsArgs struct {
+	Workspace      string `json:"workspace" jsonschema:"workspace id"`
+	IncludeExpired bool   `json:"include_expired,omitempty" jsonschema:"include lessons past their expires_at timestamp"`
+}
+
+type getLessonArgs struct {
+	Workspace string `json:"workspace" jsonschema:"workspace id"`
+	LessonID  string `json:"lesson_id" jsonschema:"lesson id to read"`
+}
+
+type getCardStatusArgs struct {
+	CardKey string `json:"card_key" jsonschema:"card key to summarize"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"maximum runs, results, and decisions per section (1-200), default 50"`
+}
+
+type listCardsArgs struct {
+	Workspace  string   `json:"workspace" jsonschema:"workspace id"`
+	Columns    []string `json:"columns,omitempty" jsonschema:"board column names to include; omit for all columns"`
+	Repository string   `json:"repository,omitempty" jsonschema:"anchor repository owner/name for the board read; defaults to the workspace allow-list"`
+	Limit      int      `json:"limit,omitempty" jsonschema:"maximum cards to return (1-500), default 100"`
+}
+
+type getCardArgs struct {
+	Workspace string `json:"workspace" jsonschema:"workspace id"`
+	Project   string `json:"project,omitempty" jsonschema:"board project number; defaults to the workspace board"`
+	Item      string `json:"item,omitempty" jsonschema:"board item node id to read"`
+	CardKey   string `json:"card_key,omitempty" jsonschema:"card key, used to resolve project and item when item is omitted"`
+}
+
+type listPendingGatesArgs struct {
+	Workspace string `json:"workspace" jsonschema:"workspace id"`
+}
+
+type getCheckReadinessArgs struct {
+	Workspace  string `json:"workspace" jsonschema:"workspace id whose required checks to evaluate"`
+	Repository string `json:"repository" jsonschema:"repository owner/name"`
+	HeadSHA    string `json:"head_sha" jsonschema:"pull request head commit SHA"`
+}
+
+type getRuntimeBuildArgs struct {
+	BuildID string `json:"build_id" jsonschema:"runtime build id to read"`
+}
+
+func (h *handlers) authorizedRuntimeBuilds(ctx context.Context) (*runtimebuild.Service, error) {
+	if h.deps.RuntimeBuilds == nil || !h.deps.RuntimeBuilds.Enabled() {
+		return nil, errors.New("runtime builder is not enabled in this deployment")
+	}
+	caller, _ := principal.FromContext(ctx)
+	if !runtimebuild.PrincipalAllowed(h.deps.RuntimeBuilds.Config.Normalize().AllowedPrincipals, caller.IsZero(), caller.ID, caller.Login) {
+		return nil, errors.New("caller is not allowed to read runtime builds")
+	}
+	return h.deps.RuntimeBuilds, nil
+}
+
 func (h *handlers) newMCPServer() *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "agentarch",
@@ -238,12 +298,9 @@ func (h *handlers) newMCPServer() *mcp.Server {
 		"List runtime builds",
 		"Read runtime image builds, optionally filtered by runtime or status."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, args listRuntimeBuildsArgs) (*mcp.CallToolResult, any, error) {
-			if h.deps.RuntimeBuilds == nil || !h.deps.RuntimeBuilds.Enabled() {
-				return nil, nil, errors.New("runtime builder is not enabled in this deployment")
-			}
-			caller, _ := principal.FromContext(ctx)
-			if !runtimebuild.PrincipalAllowed(h.deps.RuntimeBuilds.Config.Normalize().AllowedPrincipals, caller.IsZero(), caller.ID, caller.Login) {
-				return nil, nil, errors.New("caller is not allowed to read runtime builds")
+			svc, err := h.authorizedRuntimeBuilds(ctx)
+			if err != nil {
+				return nil, nil, err
 			}
 			filter := runtimebuild.ListFilter{
 				Runtime: strings.TrimSpace(args.Runtime),
@@ -256,7 +313,7 @@ func (h *handlers) newMCPServer() *mcp.Server {
 				}
 				filter.Limit = args.Limit
 			}
-			list, failure := h.deps.RuntimeBuilds.List(ctx, filter)
+			list, failure := svc.List(ctx, filter)
 			if failure != nil {
 				detail := strings.TrimSpace(failure.Message)
 				if detail == "" {
@@ -268,6 +325,124 @@ func (h *handlers) newMCPServer() *mcp.Server {
 				return nil, nil, errors.New(detail)
 			}
 			return jsonToolResult(list)
+		})
+
+	mcp.AddTool(server, readOnlyTool("list_workspaces",
+		"List workspaces",
+		"List the published workspaces with their active config version, agents, workflows, squad, policy, runtimes, MCP servers, and lesson count."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ listWorkspacesArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.listWorkspacesFor(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_workspace",
+		"Get workspace",
+		"Read one workspace's active config snapshot summary: version, git provenance, settings/policy, agents, specialist workflows, squad stages, runtimes, MCP server slots, and counts. Agent instructions and literal env values are omitted."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getWorkspaceArgs) (*mcp.CallToolResult, any, error) {
+			view, err := h.getWorkspaceFor(ctx, args.Workspace)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(view)
+		})
+
+	mcp.AddTool(server, readOnlyTool("list_lessons",
+		"List lessons",
+		"Read workspace lessons from the active config snapshot, including text, applicability, source reviews, and expiry. Expired lessons are hidden unless include_expired is true."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args listLessonsArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.listLessonsFor(ctx, args.Workspace, args.IncludeExpired, time.Now())
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_lesson",
+		"Get lesson",
+		"Read one lesson by id from a workspace's active config snapshot."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getLessonArgs) (*mcp.CallToolResult, any, error) {
+			item, err := h.getLessonFor(ctx, args.Workspace, args.LessonID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(item)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_card_status",
+		"Get card status",
+		"Read a composite status for one card: durable claim, runs for the card, specialist workflow results, and decision-ledger history."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getCardStatusArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.cardStatusFor(ctx, args.CardKey, args.Limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("list_cards",
+		"List cards",
+		"Read current board cards for a workspace with column, title, URL, priority, and repository, optionally filtered to selected columns."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args listCardsArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.listCardsFor(ctx, args.Workspace, args.Columns, args.Repository, args.Limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_card",
+		"Get card",
+		"Read one board card's current column, comment state, title, body, URL, and repository."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getCardArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.getCardFor(ctx, args.Workspace, args.Project, args.Item, args.CardKey)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("list_pending_gates",
+		"List pending human gates",
+		"List cards currently in a workspace's human-gate columns with the stage's approvers, role, reviewers, and escalation contacts."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args listPendingGatesArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.pendingGatesFor(ctx, args.Workspace)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_check_readiness",
+		"Get check readiness",
+		"Evaluate a workspace's required GitHub checks against stored check_run observations for one repository and head commit."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getCheckReadinessArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.checkReadinessFor(ctx, args.Workspace, args.Repository, args.HeadSHA)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_runtime_build",
+		"Get runtime build",
+		"Read one runtime image build by id."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getRuntimeBuildArgs) (*mcp.CallToolResult, any, error) {
+			svc, err := h.authorizedRuntimeBuilds(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			id := strings.TrimSpace(args.BuildID)
+			if id == "" {
+				return nil, nil, errors.New("build_id is required")
+			}
+			build, err := svc.Get(ctx, id)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(build)
 		})
 
 	return server
