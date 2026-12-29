@@ -1,6 +1,7 @@
 package config
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,9 @@ func clearAuthEnv(t *testing.T) {
 	t.Setenv("OIDC_ISSUER", "")
 	t.Setenv("OIDC_AUDIENCE", "")
 	t.Setenv("OIDC_JWKS_URL", "")
+	t.Setenv("OIDC_ROLES_CLAIMS", "")
+	t.Setenv("AUTH_WRITE_SCOPES", "")
+	t.Setenv("AUTH_WRITE_ROLES", "")
 	t.Setenv("CONTROL_PLANE_DEV_AUTH_TOKEN", "")
 }
 
@@ -60,7 +64,7 @@ func TestLoadAuthConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadAuthConfig() unexpected error: %v", err)
 		}
-		if cfg.Mode != AuthModeDev || cfg.OIDC != (OIDCSettings{}) {
+		if cfg.Mode != AuthModeDev || !reflect.DeepEqual(cfg.OIDC, OIDCSettings{}) {
 			t.Fatalf("LoadAuthConfig() = %+v, want dev with no OIDC settings", cfg)
 		}
 	})
@@ -127,7 +131,7 @@ func TestLoadAuthConfig(t *testing.T) {
 			Audience: "agentarch-api",
 			JWKSURL:  "https://idp.example.test/custom/jwks",
 		}
-		if cfg.Mode != AuthModeOIDC || cfg.OIDC != want {
+		if cfg.Mode != AuthModeOIDC || !reflect.DeepEqual(cfg.OIDC, want) {
 			t.Fatalf("LoadAuthConfig() = %+v, want %+v", cfg, want)
 		}
 	})
@@ -274,6 +278,62 @@ func TestLoadAuthConfig(t *testing.T) {
 				}
 				if strings.Contains(err.Error(), tt.secret) {
 					t.Fatalf("error echoed the raw OIDC value: %v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestLoadAuthConfigWriteGrantsAndRolesClaims(t *testing.T) {
+	t.Run("dev refuses write grants", func(t *testing.T) {
+		clearAuthEnv(t)
+		t.Setenv("AUTH_WRITE_SCOPES", "agentarch:write")
+		if _, err := LoadAuthConfig(EnvDevelopment); err == nil || !strings.Contains(err.Error(), "AUTH_MODE=oidc") {
+			t.Fatalf("LoadAuthConfig() error = %v, want OIDC requirement", err)
+		}
+	})
+	t.Run("oidc parses grants and claims", func(t *testing.T) {
+		clearAuthEnv(t)
+		t.Setenv("AUTH_MODE", "oidc")
+		t.Setenv("OIDC_ISSUER", "https://keycloak.example.test/realms/acme")
+		t.Setenv("OIDC_AUDIENCE", "agentarch-api")
+		t.Setenv("OIDC_ROLES_CLAIMS", "realm_access.roles, resource_access.agentarch-api.roles")
+		t.Setenv("AUTH_WRITE_SCOPES", "agentarch:mcp:read, agentarch:write, agentarch:write")
+		t.Setenv("AUTH_WRITE_ROLES", "agentarch-writer, platform-operator")
+		cfg, err := LoadAuthConfig(EnvProduction)
+		if err != nil {
+			t.Fatalf("LoadAuthConfig() unexpected error: %v", err)
+		}
+		if strings.Join(cfg.OIDC.RolesClaims, ",") != "realm_access.roles,resource_access.agentarch-api.roles" {
+			t.Fatalf("RolesClaims = %v", cfg.OIDC.RolesClaims)
+		}
+		if strings.Join(cfg.WriteScopes, ",") != "agentarch:mcp:read,agentarch:write" {
+			t.Fatalf("WriteScopes = %v", cfg.WriteScopes)
+		}
+		if strings.Join(cfg.WriteRoles, ",") != "agentarch-writer,platform-operator" {
+			t.Fatalf("WriteRoles = %v", cfg.WriteRoles)
+		}
+	})
+	t.Run("invalid lists and claim paths are refused", func(t *testing.T) {
+		cases := []struct {
+			name string
+			key  string
+			val  string
+		}{
+			{"empty scope entry", "AUTH_WRITE_SCOPES", "a,,b"},
+			{"scope with space", "AUTH_WRITE_ROLES", "a b"},
+			{"bad roles claim path", "OIDC_ROLES_CLAIMS", "realm_access..roles"},
+			{"roles claim with slash", "OIDC_ROLES_CLAIMS", "realm/access.roles"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearAuthEnv(t)
+				t.Setenv("AUTH_MODE", "oidc")
+				t.Setenv("OIDC_ISSUER", "https://idp.example.test")
+				t.Setenv("OIDC_AUDIENCE", "agentarch-api")
+				t.Setenv(tc.key, tc.val)
+				if _, err := LoadAuthConfig(EnvDevelopment); err == nil || !strings.Contains(err.Error(), tc.key) {
+					t.Fatalf("LoadAuthConfig() error = %v, want %s error", err, tc.key)
 				}
 			})
 		}

@@ -38,6 +38,11 @@ const (
 	DefaultOIDCRefreshInterval = 10 * time.Second
 	// DefaultOIDCClockSkew is the leeway applied to exp and nbf checks.
 	DefaultOIDCClockSkew = 30 * time.Second
+	// DefaultOIDCRolesClaims are the claim paths read into principal roles
+	// when OIDC_ROLES_CLAIMS is unset. They cover common Okta group claims,
+	// plain role claims, and Keycloak realm roles; Keycloak client roles can
+	// be named explicitly, e.g. resource_access.<client>.roles.
+	DefaultOIDCRolesClaims = "roles,groups,realm_access.roles"
 
 	maxTokenBytes      = 64 * 1024
 	maxJWKSBytes       = 1 << 20
@@ -61,6 +66,9 @@ type OIDCConfig struct {
 	// JWKSURL is an optional explicit JWKS endpoint. When empty the verifier
 	// discovers jwks_uri from <Issuer>/.well-known/openid-configuration.
 	JWKSURL string
+	// RolesClaims are dotted paths whose string or string-array values become
+	// the caller's roles. Empty uses DefaultOIDCRolesClaims.
+	RolesClaims []string
 	// RequireHTTPS requires https for the issuer, explicit JWKS URL, and
 	// discovered jwks_uri. Production configuration sets it.
 	RequireHTTPS bool
@@ -93,6 +101,7 @@ type OIDCVerifier struct {
 	issuer          string
 	audience        string
 	explicitJWKSURL string
+	roleClaims      []string
 	client          *http.Client
 	now             func() time.Time
 	cacheTTL        time.Duration
@@ -112,8 +121,9 @@ type OIDCVerifier struct {
 }
 
 var (
-	_ Verifier         = (*OIDCVerifier)(nil)
-	_ IdentityVerifier = (*OIDCVerifier)(nil)
+	_ Verifier              = (*OIDCVerifier)(nil)
+	_ IdentityVerifier      = (*OIDCVerifier)(nil)
+	_ GrantIdentityVerifier = (*OIDCVerifier)(nil)
 )
 
 // IdentityVerifier is a Verifier that also returns the authenticated principal.
@@ -121,6 +131,13 @@ var (
 type IdentityVerifier interface {
 	Verifier
 	VerifyIdentity(r *http.Request) (principal.Principal, error)
+}
+
+// GrantIdentityVerifier verifies a request and returns both identity and the
+// OIDC scopes/roles used for route authorization.
+type GrantIdentityVerifier interface {
+	Verifier
+	VerifyIdentityWithGrants(r *http.Request) (principal.Principal, principal.Grants, error)
 }
 
 // NewOIDC builds a verifier from validated configuration. Construction does
@@ -180,10 +197,12 @@ func NewOIDC(cfg OIDCConfig) (*OIDCVerifier, error) {
 	if skew < 0 {
 		skew = 0
 	}
+	roleClaims := normalizeRoleClaims(cfg.RolesClaims)
 	return &OIDCVerifier{
 		issuer:          issuer,
 		audience:        audience,
 		explicitJWKSURL: jwksURL,
+		roleClaims:      roleClaims,
 		client:          client,
 		now:             now,
 		cacheTTL:        cacheTTL,
@@ -203,27 +222,39 @@ func (v *OIDCVerifier) Verify(r *http.Request) error {
 // expired, wrong-issuer, wrong-audience, wrong-signature, or unknown-key
 // token is reported as ErrUnauthorized without echoing token material.
 func (v *OIDCVerifier) VerifyIdentity(r *http.Request) (principal.Principal, error) {
+	p, _, err := v.VerifyIdentityWithGrants(r)
+	return p, err
+}
+
+// VerifyIdentityWithGrants verifies the bearer token and returns the mapped
+// principal plus verified scopes and roles.
+func (v *OIDCVerifier) VerifyIdentityWithGrants(r *http.Request) (principal.Principal, principal.Grants, error) {
 	if v == nil || r == nil {
-		return principal.Principal{}, ErrUnauthorized
+		return principal.Principal{}, principal.Grants{}, ErrUnauthorized
 	}
 	token, ok := bearerToken(r.Header.Get("Authorization"))
 	if !ok {
-		return principal.Principal{}, ErrUnauthorized
+		return principal.Principal{}, principal.Grants{}, ErrUnauthorized
 	}
 	if len(token) > maxTokenBytes {
-		return principal.Principal{}, unauthorized("token too large")
+		return principal.Principal{}, principal.Grants{}, unauthorized("token too large")
 	}
 	return v.verifyToken(r.Context(), token)
 }
 
-func (v *OIDCVerifier) verifyToken(ctx context.Context, token string) (principal.Principal, error) {
+func (v *OIDCVerifier) verifyToken(ctx context.Context, token string) (principal.Principal, principal.Grants, error) {
+	p, grants, err := v.verifyTokenIdentity(ctx, token)
+	return p, grants, err
+}
+
+func (v *OIDCVerifier) verifyTokenIdentity(ctx context.Context, token string) (principal.Principal, principal.Grants, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return principal.Principal{}, unauthorized("malformed token")
+		return principal.Principal{}, principal.Grants{}, unauthorized("malformed token")
 	}
 	headerBytes, err := decodeBase64URL(parts[0])
 	if err != nil {
-		return principal.Principal{}, unauthorized("malformed token header")
+		return principal.Principal{}, principal.Grants{}, unauthorized("malformed token header")
 	}
 	var header struct {
 		Alg  string          `json:"alg"`
@@ -231,28 +262,28 @@ func (v *OIDCVerifier) verifyToken(ctx context.Context, token string) (principal
 		Crit json.RawMessage `json:"crit"`
 	}
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
-		return principal.Principal{}, unauthorized("malformed token header")
+		return principal.Principal{}, principal.Grants{}, unauthorized("malformed token header")
 	}
 	if len(bytes.TrimSpace(header.Crit)) > 0 && string(bytes.TrimSpace(header.Crit)) != "null" {
-		return principal.Principal{}, unauthorized("unsupported critical header")
+		return principal.Principal{}, principal.Grants{}, unauthorized("unsupported critical header")
 	}
 	alg, ok := lookupAlg(header.Alg)
 	if !ok {
-		return principal.Principal{}, unauthorized("unsupported signing algorithm")
+		return principal.Principal{}, principal.Grants{}, unauthorized("unsupported signing algorithm")
 	}
 	payload, err := decodeBase64URL(parts[1])
 	if err != nil {
-		return principal.Principal{}, unauthorized("malformed token payload")
+		return principal.Principal{}, principal.Grants{}, unauthorized("malformed token payload")
 	}
 	signature, err := decodeBase64URL(parts[2])
 	if err != nil || len(signature) == 0 {
-		return principal.Principal{}, unauthorized("malformed token signature")
+		return principal.Principal{}, principal.Grants{}, unauthorized("malformed token signature")
 	}
 	signingInput := []byte(parts[0] + "." + parts[1])
 
 	keys, err := v.keysFor(ctx, false)
 	if err != nil {
-		return principal.Principal{}, unauthorized("signing keys unavailable")
+		return principal.Principal{}, principal.Grants{}, unauthorized("signing keys unavailable")
 	}
 	if !hasKey(keys, header.Kid) {
 		// A key rotation can introduce a kid this cache has never seen. Force a
@@ -262,7 +293,7 @@ func (v *OIDCVerifier) verifyToken(ctx context.Context, token string) (principal
 		}
 	}
 	if !verifyWithAnyKey(keys, header.Kid, alg, signingInput, signature) {
-		return principal.Principal{}, unauthorized("invalid signature or unknown key")
+		return principal.Principal{}, principal.Grants{}, unauthorized("invalid signature or unknown key")
 	}
 
 	return v.principalFromClaims(payload)
@@ -295,49 +326,49 @@ func verifyWithAnyKey(keys []jwkKey, kid string, alg algSpec, input, signature [
 	return false
 }
 
-func (v *OIDCVerifier) principalFromClaims(payload []byte) (principal.Principal, error) {
+func (v *OIDCVerifier) principalFromClaims(payload []byte) (principal.Principal, principal.Grants, error) {
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.UseNumber()
 	var claims map[string]any
 	if err := decoder.Decode(&claims); err != nil || claims == nil {
-		return principal.Principal{}, unauthorized("malformed token claims")
+		return principal.Principal{}, principal.Grants{}, unauthorized("malformed token claims")
 	}
 	if decoder.More() {
-		return principal.Principal{}, unauthorized("malformed token claims")
+		return principal.Principal{}, principal.Grants{}, unauthorized("malformed token claims")
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return principal.Principal{}, unauthorized("malformed token claims")
+		return principal.Principal{}, principal.Grants{}, unauthorized("malformed token claims")
 	}
 
 	iss, ok := claims["iss"].(string)
 	if !ok || iss != v.issuer {
-		return principal.Principal{}, unauthorized("issuer mismatch")
+		return principal.Principal{}, principal.Grants{}, unauthorized("issuer mismatch")
 	}
 	if !audienceMatches(claims["aud"], v.audience) {
-		return principal.Principal{}, unauthorized("audience mismatch")
+		return principal.Principal{}, principal.Grants{}, unauthorized("audience mismatch")
 	}
 	now := v.now()
 	exp, ok := numericClaim(claims["exp"])
 	if !ok {
-		return principal.Principal{}, unauthorized("missing or invalid exp")
+		return principal.Principal{}, principal.Grants{}, unauthorized("missing or invalid exp")
 	}
 	if now.After(time.Unix(exp, 0).Add(v.clockSkew)) {
-		return principal.Principal{}, unauthorized("token expired")
+		return principal.Principal{}, principal.Grants{}, unauthorized("token expired")
 	}
 	if raw, present := claims["nbf"]; present {
 		nbf, ok := numericClaim(raw)
 		if !ok {
-			return principal.Principal{}, unauthorized("invalid nbf")
+			return principal.Principal{}, principal.Grants{}, unauthorized("invalid nbf")
 		}
 		if now.Add(v.clockSkew).Before(time.Unix(nbf, 0)) {
-			return principal.Principal{}, unauthorized("token not yet valid")
+			return principal.Principal{}, principal.Grants{}, unauthorized("token not yet valid")
 		}
 	}
 	sub, ok := claims["sub"].(string)
 	sub = strings.TrimSpace(sub)
 	if !ok || sub == "" || utf8.RuneCountInString(sub) > maxPrincipalIDRune || containsControl(sub) {
-		return principal.Principal{}, unauthorized("missing or invalid subject")
+		return principal.Principal{}, principal.Grants{}, unauthorized("missing or invalid subject")
 	}
 
 	// Attribution trust boundary: sub is the stable identity and is always
@@ -369,7 +400,143 @@ func (v *OIDCVerifier) principalFromClaims(payload []byte) (principal.Principal,
 	if display == "" {
 		display = login
 	}
-	return principal.Authenticated(sub, login, email, display), nil
+	granted := principal.Authenticated(sub, login, email, display)
+	grants := principal.Grants{
+		Scopes: extractScopes(claims),
+		Roles:  extractRoles(claims, v.roleClaims),
+	}
+	return granted, grants, nil
+}
+
+const (
+	maxGrantValues = 128
+	maxGrantRunes  = 128
+)
+
+func normalizeRoleClaims(raw []string) []string {
+	if len(raw) == 0 {
+		raw = strings.Split(DefaultOIDCRolesClaims, ",")
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, item := range raw {
+		path := strings.TrimSpace(item)
+		if path == "" || seen[path] {
+			continue
+		}
+		if !validClaimPath(path) {
+			continue
+		}
+		seen[path] = true
+		out = append(out, path)
+	}
+	if len(out) == 0 {
+		for _, path := range strings.Split(DefaultOIDCRolesClaims, ",") {
+			out = append(out, strings.TrimSpace(path))
+		}
+	}
+	return out
+}
+
+func validClaimPath(path string) bool {
+	for _, segment := range strings.Split(path, ".") {
+		if segment == "" || len(segment) > 64 {
+			return false
+		}
+		for _, r := range segment {
+			if !(r == '_' || r == '-' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func addGrantValue(out []string, seen map[string]bool, value string) []string {
+	value = strings.TrimSpace(value)
+	if value == "" || len(out) >= maxGrantValues || utf8.RuneCountInString(value) > maxGrantRunes {
+		return out
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return out
+		}
+	}
+	if seen[value] {
+		return out
+	}
+	seen[value] = true
+	return append(out, value)
+}
+
+func extractGrantValues(raw any) []string {
+	switch value := raw.(type) {
+	case string:
+		return strings.Fields(value)
+	case []any:
+		var out []string
+		for _, item := range value {
+			if text, ok := item.(string); ok {
+				out = append(out, strings.TrimSpace(text))
+			}
+		}
+		return out
+	case []string:
+		return value
+	default:
+		return nil
+	}
+}
+
+func extractScopes(claims map[string]any) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, key := range []string{"scope", "scp"} {
+		raw, present := claims[key]
+		if !present {
+			continue
+		}
+		for _, value := range extractGrantValues(raw) {
+			out = addGrantValue(out, seen, value)
+		}
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out
+}
+
+func claimAtPath(claims map[string]any, path string) (any, bool) {
+	var current any = claims
+	for _, segment := range strings.Split(path, ".") {
+		object, ok := current.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		current, ok = object[segment]
+		if !ok {
+			return nil, false
+		}
+	}
+	return current, true
+}
+
+func extractRoles(claims map[string]any, paths []string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, path := range paths {
+		raw, ok := claimAtPath(claims, path)
+		if !ok {
+			continue
+		}
+		for _, value := range extractGrantValues(raw) {
+			out = addGrantValue(out, seen, value)
+		}
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out
 }
 
 func (v *OIDCVerifier) keysFor(ctx context.Context, forceRefresh bool) ([]jwkKey, error) {

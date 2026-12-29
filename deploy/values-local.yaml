@@ -33,6 +33,9 @@ auth:
   issuer: ""
   audience: ""
   jwksURL: ""
+  rolesClaims: []
+  writeScopes: []
+  writeRoles: []
 
 images:
   registry: ""

@@ -134,6 +134,9 @@ type Deps struct {
 	// StatusChecks are the dependency probes reported by system_status and
 	// shared with the readiness route.
 	StatusChecks []ReadinessCheck
+	// WriteAuth gates user-facing mutation routes on OIDC scopes or roles.
+	// Zero keeps the legacy any-authenticated-user behavior.
+	WriteAuth WriteAuth
 	// Claims is the durable card claim store. Nil leaves run creates without
 	// a claim and the card workflow on its synthetic lease.
 	Claims cardclaim.Store
@@ -194,8 +197,11 @@ func New(d Deps) *http.ServeMux {
 		})
 	}
 	mux := http.NewServeMux()
+	userWrite := func(next http.Handler) http.Handler {
+		return requireAuth(d.UserAuth, requireWrite(d.WriteAuth, next))
+	}
 	mux.Handle("POST /v1/runs", instrument(
-		d.Metrics, "createRun", requireAuth(d.UserAuth, http.HandlerFunc(h.createRun)),
+		d.Metrics, "createRun", userWrite(http.HandlerFunc(h.createRun)),
 	))
 	mux.Handle("GET /v1/runs", instrument(
 		d.Metrics, "listRuns", requireAuth(d.UserAuth, http.HandlerFunc(h.listRuns)),
@@ -216,23 +222,23 @@ func New(d Deps) *http.ServeMux {
 		d.Metrics, "listSpecialistResults", requireAuth(d.UserAuth, http.HandlerFunc(h.listSpecialistResults)),
 	))
 	mux.Handle("POST /v1/specialist-workflows/runs", instrument(
-		d.Metrics, "startSpecialistRun", requireAuth(d.UserAuth, http.HandlerFunc(h.startSpecialistRun)),
+		d.Metrics, "startSpecialistRun", userWrite(http.HandlerFunc(h.startSpecialistRun)),
 	))
 	mux.Handle("POST /v1/runs/{run_id}/cancel", instrument(
-		d.Metrics, "cancelRun", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRun)),
+		d.Metrics, "cancelRun", userWrite(http.HandlerFunc(h.cancelRun)),
 	))
 	mux.Handle("POST /v1/runs/{run_id}/approval", instrument(
-		d.Metrics, "approveRun", requireAuth(d.UserAuth, http.HandlerFunc(h.approveRun)),
+		d.Metrics, "approveRun", userWrite(http.HandlerFunc(h.approveRun)),
 	))
 	mux.Handle("POST /v1/runs/{run_id}/production-failure", instrument(
-		d.Metrics, "reportProductionFailure", requireAuth(d.UserAuth, http.HandlerFunc(h.reportProductionFailure)),
+		d.Metrics, "reportProductionFailure", userWrite(http.HandlerFunc(h.reportProductionFailure)),
 	))
 	mux.Handle("POST /v1/internal/runs/{run_id}/revoke", instrument(
 		d.Metrics, "revokeRun", requireAuth(d.InternalAuth, http.HandlerFunc(h.revokeRun)),
 	))
 	// Platform-hosted runtime builder routes.
 	mux.Handle("POST /v1/runtime-builds", instrument(
-		d.Metrics, "createRuntimeBuild", requireAuth(d.UserAuth, http.HandlerFunc(h.createRuntimeBuild)),
+		d.Metrics, "createRuntimeBuild", userWrite(http.HandlerFunc(h.createRuntimeBuild)),
 	))
 	mux.Handle("GET /v1/runtime-builds", instrument(
 		d.Metrics, "listRuntimeBuilds", requireAuth(d.UserAuth, http.HandlerFunc(h.listRuntimeBuilds)),
@@ -241,10 +247,10 @@ func New(d Deps) *http.ServeMux {
 		d.Metrics, "getRuntimeBuild", requireAuth(d.UserAuth, http.HandlerFunc(h.getRuntimeBuild)),
 	))
 	mux.Handle("POST /v1/runtime-builds/{build_id}/cancel", instrument(
-		d.Metrics, "cancelRuntimeBuild", requireAuth(d.UserAuth, http.HandlerFunc(h.cancelRuntimeBuild)),
+		d.Metrics, "cancelRuntimeBuild", userWrite(http.HandlerFunc(h.cancelRuntimeBuild)),
 	))
 	mux.Handle("POST /v1/runtime-builds/{build_id}/pin", instrument(
-		d.Metrics, "retryRuntimeBuildPin", requireAuth(d.UserAuth, http.HandlerFunc(h.retryRuntimeBuildPin)),
+		d.Metrics, "retryRuntimeBuildPin", userWrite(http.HandlerFunc(h.retryRuntimeBuildPin)),
 	))
 	mux.Handle("POST /v1/internal/runtime-builds/base-updates", instrument(
 		d.Metrics, "runtimeBuildBaseUpdates", requireAuth(d.InternalAuth, http.HandlerFunc(h.runtimeBuildBaseUpdates)),

@@ -1491,6 +1491,19 @@ signature, or names an unknown key answers `401`. Tokens are never logged. A
 client-supplied identity field on a create or approval body is an unknown field
 and is rejected (`422`), so it cannot override the verified subject.
 
+OIDC tokens may carry scopes in the standard `scope` string or Okta-style `scp`
+array/string claim, and roles from dotted claim paths configured with
+`OIDC_ROLES_CLAIMS` (default `roles,groups,realm_access.roles`). This covers
+Keycloak realm roles (`realm_access.roles`), Keycloak client roles
+(`resource_access.<client>.roles`), and Okta groups (`groups`). When
+`AUTH_WRITE_SCOPES` or `AUTH_WRITE_ROLES` is non-empty, user-facing mutation
+routes require at least one matching configured scope or role and otherwise
+answer `403`; read routes and the read-only MCP endpoint still accept any valid
+OIDC token. Both variables require `AUTH_MODE=oidc`. Keycloak and Okta can
+issue tokens for clients with standard client-credentials or authorization-code
+flows; `factoryctl token` acquires a client-credentials or refresh-token access
+token from a configured issuer for local agents.
+
 The control plane reads:
 
 | Variable | Default | Purpose |
@@ -1557,6 +1570,9 @@ The control plane reads:
 | `OIDC_ISSUER` | empty | OIDC issuer URL, required when `AUTH_MODE=oidc`. The token's `iss` must match it exactly and discovery must report the same exact issuer. Must use `https` in production. Validation errors never echo the value. |
 | `OIDC_AUDIENCE` | empty | OIDC audience, required when `AUTH_MODE=oidc`. The token's `aud` must include it. Validation errors never echo the value. |
 | `OIDC_JWKS_URL` | empty | Optional explicit JWKS URL. Empty discovers `jwks_uri` from `<OIDC_ISSUER>/.well-known/openid-configuration`. Must use `https` in production; validation errors never echo the value. |
+| `OIDC_ROLES_CLAIMS` | empty | Optional comma-separated dotted claim paths for roles; empty uses `roles,groups,realm_access.roles`. Values may be a string or array of strings. |
+| `AUTH_WRITE_SCOPES` | empty | Optional comma-separated scopes accepted for user-facing mutation routes. Empty with `AUTH_WRITE_ROLES` empty imposes no extra restriction. Requires `AUTH_MODE=oidc`. |
+| `AUTH_WRITE_ROLES` | empty | Optional comma-separated roles accepted for user-facing mutation routes; any configured scope or role grants write access. Requires `AUTH_MODE=oidc`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | empty | Dev-only bearer for user-facing routes, read from Secret key `devAuthToken`. Empty rejects every user-facing request. Refused in production and when `AUTH_MODE=oidc`. |
 | `INTERNAL_SERVICE_TOKEN` | empty | Bearer for the internal revoke route, read from Secret key `internalToken`. |
 

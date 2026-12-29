@@ -65,6 +65,9 @@ auth:
   issuer: ""            # required for oidc, e.g. https://idp.example.com/realms/acme
   audience: ""          # required for oidc, e.g. agentarch
   jwksURL: ""           # optional; discovery at <issuer>/.well-known/openid-configuration when empty
+  rolesClaims: []       # optional claim paths for roles; empty uses roles,groups,realm_access.roles
+  writeScopes: []       # optional scopes granting mutation routes; any one grants write access
+  writeRoles: []        # optional roles granting mutation routes; any one grants write access
 
 # Postgres contract. databaseUrl and migrationDatabaseUrl live in existingSecret.
 database:

@@ -636,7 +636,7 @@ and `docs/`. It does not run `make dev-up` or the acceptance.
 - [Install checklist: one-pass production install](docs/install-checklist.md)
 - [Platform Helm chart: values, Secrets, published artifacts](deploy/README.md)
 - [Run API behavior and limits](docs/run-api.md)
-- [Read-only MCP endpoint for local agents](docs/mcp.md)
+- [Read-only MCP endpoint for local agents and OIDC token helper](docs/mcp.md)
 - [Team-owned agent configuration, starter, and validator](docs/team-config.md)
 - [Specialist workflows: triggers, results, comments and gate evidence](docs/specialist-workflows.md)
 - [Runtime recipes and the platform harness base](docs/runtimes.md)

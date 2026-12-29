@@ -83,8 +83,29 @@ Clients that use the `mcpServers` shape can point at the same URL with
 
 In a deployed cluster the URL is the control-plane ingress or tunnel URL ending
 in `/mcp`, with the same bearer auth. Production uses `AUTH_MODE=oidc`; a
-short-lived OIDC access token works as the bearer, and a service-token or token
-refresh flow is not part of this endpoint yet.
+Keycloak or Okta access token works as the bearer. The provider's `scope`/`scp`
+claims and configured role claims (`OIDC_ROLES_CLAIMS`, default
+`roles,groups,realm_access.roles`) are verified for authorization. User-facing
+mutation routes require one configured `AUTH_WRITE_SCOPES` or `AUTH_WRITE_ROLES`
+grant when either is set; the read-only `/mcp` tools only require a valid
+token.
+
+For local agents, `factoryctl token` fetches an access token from the provider
+using client credentials or a refresh token:
+
+```sh
+export OIDC_CLIENT_SECRET=...
+TOKEN=$(factoryctl token --issuer https://keycloak.example.com/realms/acme \
+  --client-id agentarch-agent --scope "agentarch:mcp:write")
+# Or: factoryctl token --issuer ... --client-id ... \
+#       --refresh-token-env OIDC_REFRESH_TOKEN --json
+```
+
+The helper discovers `token_endpoint` from the issuer (or accepts `--token-url`),
+requires HTTPS except on localhost, and prints only the access token unless
+`--json` is passed. It never reads or prints the client secret. Short-lived
+access tokens still need re-fetching by the calling agent or shell session;
+the control plane does not run an OIDC login/refresh flow itself.
 
 ## REST and CLI equivalents
 

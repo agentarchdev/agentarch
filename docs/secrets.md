@@ -292,6 +292,9 @@ bounds creation to `agentarch-factory-*` objects.
 | `OIDC_ISSUER` | ConfigMap/values | OIDC issuer URL, required for `AUTH_MODE=oidc`. Token `iss` and discovery `issuer` must match it exactly. Discovery is read from `<issuer>/.well-known/openid-configuration` unless `OIDC_JWKS_URL` is set. Must be `https` in production; validation errors never echo the value. |
 | `OIDC_AUDIENCE` | ConfigMap/values | Expected token audience, required for `AUTH_MODE=oidc`. Validation errors never echo the value. |
 | `OIDC_JWKS_URL` | ConfigMap/values, optional | Explicit JWKS endpoint; empty uses OIDC discovery from the issuer. Must be `https` in production, as must a discovered `jwks_uri`; validation errors never echo the value. |
+| `OIDC_ROLES_CLAIMS` | ConfigMap/values, optional | Comma-separated dotted claim paths whose string or string-array values become caller roles, for example `realm_access.roles` or `resource_access.<client>.roles`. Empty uses `roles,groups,realm_access.roles`; this covers Keycloak realm roles, Okta groups, and plain role claims. Scopes are read from the standard `scope` and `scp` claims. |
+| `AUTH_WRITE_SCOPES` | ConfigMap/values, optional | Comma-separated scopes that may call user-facing mutation routes (`POST /v1/runs`, specialist starts, cancel, approval, production-failure, and runtime-build create/cancel/pin). Empty keeps the legacy behavior: any authenticated caller may write. Requires `AUTH_MODE=oidc`; any one configured scope or role grants write access. |
+| `AUTH_WRITE_ROLES` | ConfigMap/values, optional | Comma-separated roles that may call the same mutation routes. Configured with or instead of `AUTH_WRITE_SCOPES`; both empty means no extra write restriction. Requires `AUTH_MODE=oidc`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | Secret key `devAuthToken` | Dev-only bearer for user-facing routes. Refused when `AGENTARCH_ENV=production` or `AUTH_MODE=oidc`; production profiles omit this key and use OIDC. |
 | `INTERNAL_SERVICE_TOKEN` | Secret key `internalToken` | Bearer for the internal revoke route. |
 | `GITHUB_WEBHOOK_SECRET` | Secret key `githubWebhookSecret`, optional | HMAC-SHA256 secret for the unified App route `POST /v1/hooks/github`. The route verifies it once, then dispatches `projects_v2_item` and `issue_comment` to board intake, `pull_request` and `pull_request_review` to pull intake (a human changes-requested review also signals bounded PR feedback auto-fix), and `check_run` to bounded PR feedback ingress. Absent, the route answers 503 and accepts no delivery. |
@@ -314,11 +317,14 @@ The local/dev chart does not set `AGENTARCH_ENV`, `AUTH_MODE`,
 `development`, `dev`, `agentarch-control-plane`, and `agentarch-agent`
 (`internal/config/config.go`). A production profile sets
 `AGENTARCH_ENV=production` and `AUTH_MODE=oidc` with `OIDC_ISSUER`,
-`OIDC_AUDIENCE`, and optionally `OIDC_JWKS_URL`, and omits
+`OIDC_AUDIENCE`, optionally `OIDC_JWKS_URL`, `OIDC_ROLES_CLAIMS`,
+`AUTH_WRITE_SCOPES`, and `AUTH_WRITE_ROLES`, and omits
 `CONTROL_PLANE_DEV_AUTH_TOKEN`; startup fails closed if OIDC settings are
 missing, use plain `http`, or a dev token is present. The verifier compares the
 issuer exactly, follows only same-origin redirects, and never uses an
-unverified `email` claim for `login` or approval attribution. Secret keys are
+unverified `email` claim for `login` or approval attribution. Read-only routes
+and the MCP endpoint still accept any valid token; mutation routes require one
+configured write scope or role when either list is set. Secret keys are
 referenced with
 `optional: true` in the dev profile, so a deployment without them starts and
 answers 401 instead of crash-looping. The chart never inlines these values as

@@ -54,6 +54,54 @@ type Principal struct {
 	DisplayName string `json:"display_name,omitempty"`
 }
 
+// Grants are verified OIDC scopes and roles attached to one request for route
+// authorization. They are deliberately separate from Principal so identity
+// values stay comparable and are never written into run or ledger JSON.
+type Grants struct {
+	Scopes []string
+	Roles  []string
+}
+
+// HasScope reports whether the grants contain the exact scope.
+func (g Grants) HasScope(scope string) bool {
+	for _, value := range g.Scopes {
+		if value == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// HasRole reports whether the grants contain the exact role.
+func (g Grants) HasRole(role string) bool {
+	for _, value := range g.Roles {
+		if value == role {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsWrite reports whether the grants satisfy the configured write grants.
+// No configured requirement means no extra restriction. Otherwise any one
+// configured scope or role grants access.
+func (g Grants) AllowsWrite(scopes, roles []string) bool {
+	if len(scopes) == 0 && len(roles) == 0 {
+		return true
+	}
+	for _, scope := range scopes {
+		if g.HasScope(scope) {
+			return true
+		}
+	}
+	for _, role := range roles {
+		if g.HasRole(role) {
+			return true
+		}
+	}
+	return false
+}
+
 // Workspace returns a resolved workspace member.
 func Workspace(id, login string) Principal {
 	return Principal{
@@ -109,6 +157,25 @@ func Authenticated(subject, login, email, displayName string) Principal {
 }
 
 type principalContextKey struct{}
+type grantsContextKey struct{}
+
+// WithGrants attaches verified OIDC grants to a request context.
+func WithGrants(ctx context.Context, grants Grants) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, grantsContextKey{}, grants)
+}
+
+// GrantsFromContext returns the verified OIDC grants attached by the auth
+// middleware, if any.
+func GrantsFromContext(ctx context.Context) Grants {
+	if ctx == nil {
+		return Grants{}
+	}
+	grants, _ := ctx.Value(grantsContextKey{}).(Grants)
+	return grants
+}
 
 // WithPrincipal attaches an authenticated principal to a request context.
 func WithPrincipal(ctx context.Context, p Principal) context.Context {

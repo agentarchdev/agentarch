@@ -259,7 +259,8 @@ referenced with `secretKeyRef` or mounted files. The fixed names are:
   `LESSON_GATEWAY_URL`, `LESSON_MODEL`,
   `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT`, `AGENTARCH_CLAIMS_PRIVATE_KEY_FILE`,
   `LITELLM_URL`, `LITELLM_MASTER_KEY`, `WORKFLOW_WORKER`.
-- Auth: `AUTH_MODE`, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`.
+- Auth: `AUTH_MODE`, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`,
+  `OIDC_ROLES_CLAIMS`, `AUTH_WRITE_SCOPES`, `AUTH_WRITE_ROLES`.
   Production requires `AUTH_MODE=oidc` and rejects `CONTROL_PLANE_DEV_AUTH_TOKEN`.
 - Temporal: `TEMPORAL_HOSTPORT`, `TEMPORAL_NAMESPACE`,
   `TEMPORAL_TASK_QUEUE`, `TEMPORAL_TLS`, `TEMPORAL_TLS_SERVER_NAME`,
@@ -335,6 +336,9 @@ images are digest-pinned in the default/examples. See
 | `auth.issuer` | `""` | OIDC issuer URL; required for OIDC/production. |
 | `auth.audience` | `""` | OIDC audience; required for OIDC/production. |
 | `auth.jwksURL` | `""` | Optional explicit JWKS URL; empty uses `<issuer>/.well-known/openid-configuration`. |
+| `auth.rolesClaims` | `[]` | Optional dotted claim paths whose string or array values become roles; empty uses `roles,groups,realm_access.roles`. Use `realm_access.roles` for Keycloak realm roles, `resource_access.<client>.roles` for Keycloak client roles, or `groups` for Okta groups. |
+| `auth.writeScopes` | `[]` | Scopes that may call user-facing mutation routes; any one grants access. Empty with `writeRoles` empty keeps any authenticated caller allowed. Requires `auth.mode=oidc`. |
+| `auth.writeRoles` | `[]` | Roles that may call user-facing mutation routes; any one grants access. Requires `auth.mode=oidc`. |
 
 ### Database and migrations
 
