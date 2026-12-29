@@ -96,13 +96,17 @@ OpenAPI, `factoryctl stats`, aggregate Prometheus metrics
    repocompanion `security-review` workflow (after confirming spend tolerance)
    and add a squad/workflow example to the agentarchdev workspace if wanted.
 
-## R5 — Acceptance and live all-pass verification — in progress
+## R5 — Acceptance and live all-pass verification — done
 
 Done: `scripts/acceptance/specialist-workflows.sh` and `make specialist-acceptance`
 cover the hermetic flow (definitions/stores, card triggers/blocking/gate
 evidence, manual/PR/schedule starts, reconciler, result route, report, OpenAPI)
-and optional Postgres stores. Live all-pass/advisory/blocking/schedule/rework
-checks remain.
+and optional Postgres stores. Live k3s checks passed for all-pass, advisory
+column, real PR webhook, schedule trigger, blocking workflow stage and carded
+rework request; evidence is in
+`ledger/evidence/specialist-workflows-live-20261229.md`. Live testing also
+drove two fixes: per-card specialist result ids and accepting the specialist
+source in bounded PR follow-up validation.
 
 
 1. Add `make acceptance` check 27 (or a dedicated script under
