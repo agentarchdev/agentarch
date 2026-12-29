@@ -150,7 +150,7 @@ func TestNormalizeAndValidateRecord(t *testing.T) {
 	if record.Repository != "owner/repo" || record.HeadSHA != "abcdef" {
 		t.Fatalf("record repository/head = %q/%q, want lower-case", record.Repository, record.HeadSHA)
 	}
-	wantID := ResultID("ws", "security-review", "version-1", TriggerColumn, "Review/1")
+	wantID := ResultID("ws", "security-review", "version-1", TriggerColumn, "Review/1", "ws/project/item")
 	if record.ID != wantID {
 		t.Fatalf("id = %q, want %q", record.ID, wantID)
 	}
@@ -216,11 +216,10 @@ func TestMemoryStorePutGetListsAndIdempotency(t *testing.T) {
 	}
 
 	conflict := validRecord()
-	conflict.CardKey = "ws/project/other"
+	conflict.Result.Steps[0].Review = "different review"
 	if _, err := store.Put(ctx, conflict); !errors.Is(err, ErrConflict) {
 		t.Fatalf("Put(conflict) error = %v, want ErrConflict", err)
 	}
-
 	got, err := store.Get(ctx, put.Record.ID)
 	if err != nil {
 		t.Fatalf("Get() unexpected error: %v", err)
@@ -265,5 +264,12 @@ func TestMemoryStorePutGetListsAndIdempotency(t *testing.T) {
 	}
 	if _, err := store.ListForHead(ctx, "owner/repo", 0, "abcdef"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("ListForHead(bad) error = %v, want ErrInvalid", err)
+	}
+	otherCard := validRecord()
+	otherCard.CardKey = "ws/project/other"
+	otherCard.CreatedAt = first.CreatedAt
+	otherPut, err := store.Put(ctx, otherCard)
+	if err != nil || otherPut.Record.ID == put.Record.ID {
+		t.Fatalf("Put(otherCard) = %+v err=%v, want a distinct result per card", otherPut, err)
 	}
 }
