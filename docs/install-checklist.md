@@ -517,7 +517,7 @@ immutable OCI chart digest (chart version 0.3.0):
 
 ```sh
 helm upgrade --install agentarch \
-  oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52 \
+  oci://ghcr.io/agentarchdev/charts/agentarch@sha256:266bdadf466d8c7be697fde5b188d0010cd29081bcd0650b885f09714a9d0e44 \
   --namespace agentarch \
   -f values-production.yaml \
   --wait

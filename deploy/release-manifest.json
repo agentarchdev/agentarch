@@ -5,12 +5,12 @@
     "version": "0.3.0",
     "repository": "oci://ghcr.io/agentarchdev/charts/agentarch",
     "tag": "0.3.0",
-    "digest": "sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52",
-    "reference": "oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52",
+    "digest": "sha256:266bdadf466d8c7be697fde5b188d0010cd29081bcd0650b885f09714a9d0e44",
+    "reference": "oci://ghcr.io/agentarchdev/charts/agentarch@sha256:266bdadf466d8c7be697fde5b188d0010cd29081bcd0650b885f09714a9d0e44",
     "source": {
       "workflow": "publish-chart.yml",
-      "runId": 49954111206,
-      "commit": "4f62e67"
+      "runId": 52435455056,
+      "commit": "363ef20148119ffa506e408a18cafb62671f2a70"
     }
   },
   "components": {
