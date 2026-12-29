@@ -173,7 +173,12 @@ comment output is skipped.
 returns the card's stored results newest first, including the bounded rubric
 per step. Cardless results are read with
 `?repository=owner/repo&pull_request=<n>&head=<sha>` (filters are mutually
-exclusive with `card`). They are also visible through the decision ledger
+exclusive with `card`). Recent results across cards and pull requests use
+`?recent=true&workspace=<id>&since=<RFC 3339>&limit=<1..200>`; omitting `since`
+uses the last seven days and `since` or `workspace` alone implies the recent
+view. Results are stored when the workflow finishes, so in-flight specialist
+work is visible through its run records, not as a partial result. They are also
+visible through the decision ledger
 (`/v1/decisions?pull_request=owner/repo#n`), gate evidence and the factory
 report. The factory report (`GET /v1/reports/factory`) also carries a `specialists`
 section with total/passed/failed/pass_rate, recorded spend, unknown-spend count
@@ -182,8 +187,10 @@ runs reported known spend (`spend_known`). Spend joins the result's step run
 ids with `run_spend_recorded` ledger rows; unknown spend is never estimated.
 `factoryctl stats` prints the same summary and Prometheus exposes only
 aggregate specialist metrics and spend. `factoryctl specialist-results` reads
-the result route for `--card` or `--repository/--pull-request/--head` with
-`--url` and `--token-env`.
+the result route for `--card`, `--repository/--pull-request/--head`, or
+`--recent` with optional `--workspace` and `--since`, with `--url` and
+`--token-env`. The read-only MCP endpoint (see [MCP endpoint](mcp.md)) exposes
+the same reads as `list_specialist_results`.
 
 ## Ledger and API
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -26,16 +27,12 @@ type decisionList struct {
 // listDecisions serves one page of the append-only decision ledger. Exactly
 // one of card, run, or pull_request selects the view; the route is read-only
 // and authenticated by the user bearer.
-func (h *handlers) listDecisions(w http.ResponseWriter, r *http.Request) {
-	if h.deps.Decisions == nil {
-		writeProblem(w, r, http.StatusServiceUnavailable, "the decision ledger is not configured")
-		return
-	}
-	query := r.URL.Query()
-	card := strings.TrimSpace(query.Get("card"))
-	runID := strings.TrimSpace(query.Get("run"))
-	pull := strings.TrimSpace(query.Get("pull_request"))
-
+// parseDecisionFilter reads the shared decision-ledger filters for the HTTP
+// route and the MCP tool.
+func parseDecisionFilter(values url.Values) (ledger.Filter, error) {
+	card := strings.TrimSpace(values.Get("card"))
+	runID := strings.TrimSpace(values.Get("run"))
+	pull := strings.TrimSpace(values.Get("pull_request"))
 	filters := 0
 	for _, value := range []string{card, runID, pull} {
 		if value != "" {
@@ -43,36 +40,57 @@ func (h *handlers) listDecisions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if filters != 1 {
-		writeProblem(w, r, http.StatusBadRequest, "exactly one of card, run, or pull_request is required")
-		return
+		return ledger.Filter{}, errors.New("exactly one of card, run, or pull_request is required")
 	}
-
-	filter := ledger.Filter{CardKey: card, RunID: runID, Cursor: strings.TrimSpace(query.Get("cursor"))}
+	filter := ledger.Filter{CardKey: card, RunID: runID, Cursor: strings.TrimSpace(values.Get("cursor"))}
 	if pull != "" {
 		repo, number, err := parsePullRequestFilter(pull)
 		if err != nil {
-			writeProblem(w, r, http.StatusBadRequest, err.Error())
-			return
+			return ledger.Filter{}, err
 		}
 		filter.PullRequestRepo = repo
 		filter.PullRequestNumber = number
 	}
-	if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
+	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
 		limit, err := strconv.Atoi(rawLimit)
 		if err != nil || limit <= 0 || limit > 200 {
-			writeProblem(w, r, http.StatusBadRequest, "limit must be an integer between 1 and 200")
-			return
+			return ledger.Filter{}, errors.New("limit must be an integer between 1 and 200")
 		}
 		filter.Limit = limit
 	}
 	if filter.Cursor != "" {
 		if _, err := ledger.DecodeCursor(filter.Cursor); err != nil {
-			writeProblem(w, r, http.StatusBadRequest, "cursor is invalid")
-			return
+			return ledger.Filter{}, errors.New("cursor is invalid")
 		}
 	}
+	return filter, nil
+}
 
-	entries, next, err := h.deps.Decisions.List(r.Context(), filter)
+func (h *handlers) listDecisionsFor(ctx context.Context, filter ledger.Filter) (decisionList, error) {
+	if h.deps.Decisions == nil {
+		return decisionList{}, errors.New("the decision ledger is not configured")
+	}
+	entries, next, err := h.deps.Decisions.List(ctx, filter)
+	if err != nil {
+		return decisionList{}, err
+	}
+	if entries == nil {
+		entries = []ledger.Entry{}
+	}
+	return decisionList{Entries: entries, NextCursor: next}, nil
+}
+
+func (h *handlers) listDecisions(w http.ResponseWriter, r *http.Request) {
+	if h.deps.Decisions == nil {
+		writeProblem(w, r, http.StatusServiceUnavailable, "the decision ledger is not configured")
+		return
+	}
+	filter, err := parseDecisionFilter(r.URL.Query())
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	list, err := h.listDecisionsFor(r.Context(), filter)
 	if err != nil {
 		if errors.Is(err, ledger.ErrInvalid) {
 			writeProblem(w, r, http.StatusBadRequest, err.Error())
@@ -84,10 +102,7 @@ func (h *handlers) listDecisions(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusInternalServerError, "could not list decisions")
 		return
 	}
-	if entries == nil {
-		entries = []ledger.Entry{}
-	}
-	writeJSON(w, http.StatusOK, decisionList{Entries: entries, NextCursor: next})
+	writeJSON(w, http.StatusOK, list)
 }
 
 // parsePullRequestFilter parses owner/repo#number.

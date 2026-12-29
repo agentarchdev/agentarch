@@ -182,8 +182,14 @@ func New(d Deps) *http.ServeMux {
 	mux.Handle("POST /v1/runs", instrument(
 		d.Metrics, "createRun", requireAuth(d.UserAuth, http.HandlerFunc(h.createRun)),
 	))
+	mux.Handle("GET /v1/runs", instrument(
+		d.Metrics, "listRuns", requireAuth(d.UserAuth, http.HandlerFunc(h.listRuns)),
+	))
 	mux.Handle("GET /v1/runs/{run_id}", instrument(
 		d.Metrics, "getRun", requireAuth(d.UserAuth, http.HandlerFunc(h.getRun)),
+	))
+	mux.Handle("/mcp", instrument(
+		d.Metrics, "mcp", requireAuth(d.UserAuth, h.mcpHandler()),
 	))
 	mux.Handle("GET /v1/decisions", instrument(
 		d.Metrics, "listDecisions", requireAuth(d.UserAuth, http.HandlerFunc(h.listDecisions)),

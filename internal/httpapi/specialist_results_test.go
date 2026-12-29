@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/specialist"
@@ -108,5 +109,62 @@ func TestSpecialistResultsRouteAuthValidationAndResponse(t *testing.T) {
 	unconfigured := newHarness(t)
 	if rec := unconfigured.do(t, "GET", "/v1/specialist-results?card=card", userToken, "", ""); rec.Code != 503 {
 		t.Fatalf("unconfigured status = %d, want 503", rec.Code)
+	}
+}
+func TestSpecialistResultsRecentWindowWorkspaceAndLimit(t *testing.T) {
+	store := specialist.NewMemoryStore()
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	put := func(workspace, workflow string, at time.Time) {
+		t.Helper()
+		record := specialist.Record{
+			Workspace: workspace, Workflow: workflow, WorkflowVersion: "v1",
+			Trigger: specialist.TriggerPullRequest, TriggerKey: workspace + "/" + workflow,
+			Repository: "owner/repo", PullRequestNumber: 1, HeadSHA: "abcdef",
+			Result: specialist.Result{Rubric: specialist.RubricVersion, Steps: []specialist.Step{{
+				Agent: "verifier", RunID: "run-" + workflow, Result: specialist.ResultPass,
+				CheckedAndFine: []string{"checked"},
+			}}},
+			CreatedAt: at,
+		}
+		if _, err := store.Put(context.Background(), record); err != nil {
+			t.Fatalf("store.Put(%s): %v", workflow, err)
+		}
+	}
+	put("ws-1", "old", base)
+	put("ws-2", "other", base.Add(time.Hour))
+	put("ws-1", "new", base.Add(2*time.Hour))
+	h := newHarnessWithDeps(t, func(d *httpapi.Deps) { d.Specialists = store })
+
+	for _, path := range []string{
+		"/v1/specialist-results?recent=maybe",
+		"/v1/specialist-results?recent=true&since=bogus",
+		"/v1/specialist-results?recent=true&workspace=" + strings.Repeat("a", 129),
+		"/v1/specialist-results?recent=true&card=card-a",
+		"/v1/specialist-results?recent=true&limit=0",
+	} {
+		if rec := h.do(t, "GET", path, userToken, "", ""); rec.Code != 400 {
+			t.Fatalf("%s status = %d, want 400: %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	rec := h.do(t, "GET", "/v1/specialist-results?recent=true&workspace=ws-1&since=2026-12-01T12:30:00Z&limit=10", userToken, "", "")
+	if rec.Code != 200 {
+		t.Fatalf("recent status = %d: %s", rec.Code, rec.Body.String())
+	}
+	results, _ := decode(t, rec)["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("recent ws-1 results = %v, want one", results)
+	}
+	if got := results[0].(map[string]any)["workflow"]; got != "new" {
+		t.Fatalf("recent workspace result = %v, want new", got)
+	}
+
+	// since alone implies the recent view and limit applies after filtering.
+	rec = h.do(t, "GET", "/v1/specialist-results?since=2026-12-01T12:00:00Z&limit=1", userToken, "", "")
+	if rec.Code != 200 {
+		t.Fatalf("since-only status = %d: %s", rec.Code, rec.Body.String())
+	}
+	results, _ = decode(t, rec)["results"].([]any)
+	if len(results) != 1 || results[0].(map[string]any)["workflow"] != "new" {
+		t.Fatalf("since-only results = %v, want newest new", results)
 	}
 }

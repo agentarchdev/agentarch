@@ -32,6 +32,82 @@ tags:
     description: Human production-failure intake for the lesson loop.
 paths:
   /v1/runs:
+    get:
+      operationId: listRuns
+      summary: List runs
+      description: |
+        Read-only newest-first list of stored runs. Returns the public Run
+        fields plus the workspace, repository, agent and kind metadata needed
+        to tell runs apart, and never the run-scoped virtual key or hidden
+        execution payloads. Results are bounded by limit; there is no cursor.
+      tags:
+        - runs
+      parameters:
+        - name: workspace
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - queued
+              - pending
+              - running
+              - waiting_for_approval
+              - succeeded
+              - failed
+              - canceled
+              - budget_exhausted
+        - name: kind
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 64
+        - name: repository
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 300
+        - name: card
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 512
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: Runs newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunList'
+        '400':
+          description: Invalid filter value or limit.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
     post:
       operationId: createRun
       summary: Create a run
@@ -390,13 +466,14 @@ paths:
   /v1/specialist-results:
     get:
       operationId: listSpecialistResults
-      summary: List specialist workflow results for a card
+      summary: List specialist workflow results
       description: |
-        Read-only specialist workflow results, newest first. Select either one
-        card, or a repository with pull_request and head for cardless
-        pull-request/manual/scheduled results. Each result is a bounded
-        fail-closed rubric from a team-defined specialist workflow; results are
-        append-only and immutable.
+        Read-only specialist workflow results, newest first. Select one card,
+        a repository with pull_request and head for cardless
+        pull-request/manual/scheduled results, or the recent window (recent,
+        workspace, since) across cards and pull requests. Each result is a
+        bounded fail-closed rubric from a team-defined specialist workflow;
+        results are append-only and immutable.
       tags:
         - specialists
       parameters:
@@ -427,6 +504,26 @@ paths:
           schema:
             type: string
             maxLength: 128
+        - name: recent
+          in: query
+          required: false
+          description: List recent results across cards and pull requests instead of a card or head lookup.
+          schema:
+            type: boolean
+        - name: workspace
+          in: query
+          required: false
+          description: Workspace filter for the recent view.
+          schema:
+            type: string
+            maxLength: 128
+        - name: since
+          in: query
+          required: false
+          description: Recent window start as RFC 3339; implies the recent view and defaults to seven days before now.
+          schema:
+            type: string
+            format: date-time
         - name: limit
           in: query
           required: false
@@ -437,7 +534,7 @@ paths:
             default: 50
       responses:
         '200':
-          description: Stored specialist results for the card.
+          description: Stored specialist results, newest first.
           content:
             application/json:
               schema:
@@ -1348,6 +1445,37 @@ components:
           type: string
         workflow:
           type: string
+    RunList:
+      type: object
+      additionalProperties: false
+      required:
+        - runs
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: '#/components/schemas/RunSummary'
+    RunSummary:
+      allOf:
+        - $ref: '#/components/schemas/Run'
+        - type: object
+          properties:
+            workspace_id:
+              type: string
+            project_id:
+              type: string
+            spec_id:
+              type: string
+            agent:
+              type: string
+            model:
+              type: string
+            kind:
+              type: string
+            repository:
+              type: string
+            card_key:
+              type: string
     SpecialistResultList:
       type: object
       additionalProperties: false

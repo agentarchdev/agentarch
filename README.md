@@ -110,10 +110,13 @@ Upgrading an existing install or runtime image from the old name? The
 - Card and workflow ledger reads are served by
   `GET /v1/decisions?card=...|run=...|pull_request=...` and
   `factoryctl ledger --card|--run|--pr`, oldest-first with cursor paging.
-  `GET /v1/reports/factory` and `factoryctl stats` read the factory outcome
-  scoreboard (first-try verify pass, rework, PR open-to-merge, gate wait, and
-  lesson citations); its rolling gauges feed the `agentarch-factory` Grafana
-  dashboard.
+  `GET /v1/runs` and `factoryctl runs list|get` list and read stored runs with
+  workspace/repository/agent metadata. `GET /v1/reports/factory` and
+  `factoryctl stats` read the factory outcome scoreboard (first-try verify
+  pass, rework, PR open-to-merge, gate wait, and lesson citations); its rolling
+  gauges feed the `agentarch-factory` Grafana dashboard. Local agents can read
+  these surfaces through the read-only MCP Streamable HTTP endpoint at `/mcp`
+  ([docs/mcp.md](docs/mcp.md)).
   Entries carry attributed principals from `members.yaml` (or a workspace/
   service resolution), claim events, question and answer outcomes,
   verification results, runs, handoffs, and rejection signals. Reads require
