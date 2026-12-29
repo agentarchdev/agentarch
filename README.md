@@ -204,9 +204,9 @@ Upgrading an existing install or runtime image from the old name? The
   GitHub. The token comes from `GITHUB_TOKEN` or `--token-env` and is never
   printed; the command reports the project number and the remaining
   `factory.yaml`, Secret, allow-list and factory-sync steps. The pinned
-  `v0.4.0` `factoryctl` image
-  (`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772`)
-  includes `init` and `board-init`; older digests remain valid for `validate`
+  `0.9.0` `factoryctl` image
+  (`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f`)
+  includes `init`, `board-init` and `specialist-results`; older digests remain valid for `validate`
   but lack those commands.
 - `factoryctl sync` (and the control plane's watcher) publishes each
   allow-listed workspace as an immutable, digest-versioned ConfigMap, its skill
@@ -289,9 +289,9 @@ Upgrading an existing install or runtime image from the old name? The
 - The control-plane API and worker are parent-chart workloads. The
   `control-plane-image.yml` workflow builds and publishes the multi-arch
   control-plane image on `control-plane-v*` tags or manual dispatch. Release
-  `0.2.0` of the control-plane image is published from main `dda4e17`: the
+  `0.9.0` of the control-plane image is published from main `29c8a34`: the
   image digest is
-  `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`,
+  `ghcr.io/agentarchdev/agentarch/control-plane@sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9`,
   pinned in `deploy/values-production.example.yaml`.
   The chart is published as
   `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52`

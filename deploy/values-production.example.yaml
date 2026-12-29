@@ -81,7 +81,7 @@ database:
     image:
       repository: ghcr.io/agentarchdev/agentarch/factoryctl
       tag: ""
-      digest: sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772
+      digest: sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f
       pullPolicy: IfNotPresent
 
 temporal:
@@ -240,10 +240,10 @@ control-plane:
     replicaCount: 1
   image:
     repository: ghcr.io/agentarchdev/agentarch/control-plane
-    tag: "0.2.0"
-    # Published multi-arch (linux/amd64, linux/arm64) from main dda4e17 by
-    # control-plane-image workflow run 49830086757.
-    digest: sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c
+    tag: "0.9.0"
+    # Published multi-arch (linux/amd64, linux/arm64) from main 29c8a34 by
+    # control-plane-image workflow run 52426716164.
+    digest: sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9
     pullPolicy: IfNotPresent
   resources:
     requests:

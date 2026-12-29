@@ -94,7 +94,7 @@ spec:
 func TestAssertDisabledRuntimeBuildAPI(t *testing.T) {
 	const (
 		registryHost = "localhost:5000"
-		baseRef      = "ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25"
+		baseRef      = "ghcr.io/agentarchdev/agentarch/harness-base@sha256:2cfa70d0f8f0fc4ce767355fbd33d8e4bda251a9d2c1bc2c08b370a93035046b"
 		digest       = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	)
 	if err := assertDisabledRuntimeBuildAPI(context.Background(), registryHost, baseRef, digest); err != nil {

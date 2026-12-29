@@ -85,17 +85,13 @@ link and issue-mapping tables. The runtime role has no `UPDATE` or `DELETE` on
 URL. It is never mounted into the control plane container except as the
 migration hook's own environment: the Helm pre-install/pre-upgrade `migrate-job`
 runs `/migrate --runtime-role agentarch_runtime` from the pinned
-`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772`
-(v0.4.0, whose embedded migrations are `0001`–`0004` including
-`0004_runs_store.sql`), applies the schema migrations idempotently, and grants
-the runtime role its privileges. **Runtime builder migration prerequisite:**
-migration `0005_runtime_builds.sql` adds `runtime_builds` and
-`runtime_base_state`. The published `v0.4.0` migration image embeds only
-`0001`–`0004`, so before enabling `control-plane.runtimeBuilder.enabled=true`
-you must upgrade `database.migrate.image` (and the factoryctl image used for
-out-of-band migrations) to a build that includes `0005`, or apply `0005` with
-`cmd/migrate` from this tree; otherwise runtime build routes fail against a
-missing table. On a host process such as the acceptance, run
+`ghcr.io/agentarchdev/agentarch/factoryctl@sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f`
+(v0.9.0, whose embedded migrations are `0001`–`0012` including
+`0004_runs_store.sql`, `0005_runtime_builds.sql` and specialist workflow result
+tables), applies the schema migrations idempotently, and grants
+the runtime role its privileges. Enabling `control-plane.runtimeBuilder.enabled=true`
+requires a migration image that includes `0005_runtime_builds.sql`; the pinned
+`0.9.0` image includes it. On a host process such as the acceptance, run
 the same command before starting the control plane:
 
 ```sh

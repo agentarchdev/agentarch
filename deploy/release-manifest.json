@@ -15,47 +15,47 @@
   },
   "components": {
     "control-plane": {
-      "version": "0.2.0",
+      "version": "0.9.0",
       "repository": "ghcr.io/agentarchdev/agentarch/control-plane",
-      "digest": "sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c",
-      "reference": "ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c",
+      "digest": "sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9",
+      "reference": "ghcr.io/agentarchdev/agentarch/control-plane@sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9",
       "source": {
         "workflow": "control-plane-image.yml",
-        "runId": 49830086757,
-        "commit": "dda4e17"
+        "runId": 52426716164,
+        "commit": "29c8a3456bbf708d55888c8b3ea7aa2523a6dd6e"
       }
     },
     "factoryctl": {
-      "version": "0.5.2",
+      "version": "0.9.0",
       "repository": "ghcr.io/agentarchdev/agentarch/factoryctl",
-      "digest": "sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772",
-      "reference": "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772",
+      "digest": "sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f",
+      "reference": "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f",
       "source": {
         "workflow": "publish-factoryctl.yml",
-        "runId": 52407962521,
-        "commit": "d7c1b0fbf7ee5c5ec96adfb7afdaefecdfbb792f"
+        "runId": 52426538319,
+        "commit": "29c8a3456bbf708d55888c8b3ea7aa2523a6dd6e"
       }
     },
     "egress-proxy": {
-      "version": "0.1.0",
+      "version": "0.9.0",
       "repository": "ghcr.io/agentarchdev/agentarch/egress-proxy",
-      "digest": "sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d",
-      "reference": "ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d",
+      "digest": "sha256:240b69fe1e864f9f80f3412f89faf02616e49c1c669ad12b55232387471ff46d",
+      "reference": "ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:240b69fe1e864f9f80f3412f89faf02616e49c1c669ad12b55232387471ff46d",
       "source": {
         "workflow": "egress-proxy-image.yml",
-        "runId": 49018256646,
-        "commit": "526d47e7"
+        "runId": 52426633237,
+        "commit": "29c8a3456bbf708d55888c8b3ea7aa2523a6dd6e"
       }
     },
     "harness-base": {
-      "version": "0.1.0",
+      "version": "0.9.0",
       "repository": "ghcr.io/agentarchdev/agentarch/harness-base",
-      "digest": "sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25",
-      "reference": "ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25",
+      "digest": "sha256:2cfa70d0f8f0fc4ce767355fbd33d8e4bda251a9d2c1bc2c08b370a93035046b",
+      "reference": "ghcr.io/agentarchdev/agentarch/harness-base@sha256:2cfa70d0f8f0fc4ce767355fbd33d8e4bda251a9d2c1bc2c08b370a93035046b",
       "source": {
         "workflow": "harness-base-image.yml",
-        "runId": 50145497681,
-        "commit": "378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6"
+        "runId": 52426650194,
+        "commit": "29c8a3456bbf708d55888c8b3ea7aa2523a6dd6e"
       }
     }
   },

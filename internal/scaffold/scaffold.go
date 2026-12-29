@@ -31,7 +31,7 @@ const (
 	DefaultValidatorRef = "main"
 	// DefaultValidatorImage is the published factoryctl image the generated
 	// workflow pins by digest.
-	DefaultValidatorImage = "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772"
+	DefaultValidatorImage = "ghcr.io/agentarchdev/agentarch/factoryctl@sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f"
 	// DefaultOwnerTeam and DefaultPlatformTeam are CODEOWNERS placeholders.
 	DefaultOwnerTeam    = "@replace-with-team"
 	DefaultPlatformTeam = "@platform-team"
