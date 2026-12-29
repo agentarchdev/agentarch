@@ -538,6 +538,28 @@ To observe GitHub's own semantics by hand, run `cmd/board-smoke`; see
   [External board integration](board-integration.md) for the live smoke check
   and the remaining board limits.
 
+## Runs list
+
+`GET /v1/runs` is a read-only newest-first list of stored runs for agents and
+operators. It requires the user bearer and accepts optional `workspace`,
+`status`, `kind`, `repository`, `card`, and `limit` (`1-200`, default `50`)
+query parameters. There is no cursor; the newest matching rows are returned.
+
+Each item is the public `Run` read plus `workspace_id`, `project_id`, `spec_id`,
+`agent`, `model`, `kind`, `repository`, and the derived `card_key`. It never
+includes the run-scoped virtual key, agent instructions, feedback, or other
+hidden execution payloads. Card filtering accepts the card key
+(`card-<workspace>-<project>-<item>`). Filters and bounds are shared with the
+MCP `list_runs` tool.
+
+`factoryctl runs list` calls the same route; `factoryctl runs get <run-id>`
+reads `GET /v1/runs/{run_id}` and prints the public run fields. Both accept
+`--url`, `--token-env`, and `--json`.
+
+The read-only MCP endpoint at `/mcp` exposes these reads and the decision
+ledger, factory report, specialist results, and runtime builds to local agents;
+see [MCP endpoint](mcp.md).
+
 ## Decision ledger
 
 Decision entries are immutable and append-only. The control plane appends an

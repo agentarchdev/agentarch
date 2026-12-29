@@ -38,6 +38,12 @@ func (rec *statusRecorder) WriteHeader(code int) {
 	rec.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap lets http.ResponseController reach the underlying writer for
+// streaming routes such as the MCP Streamable HTTP handler.
+func (rec *statusRecorder) Unwrap() http.ResponseWriter {
+	return rec.ResponseWriter
+}
+
 func (rec *statusRecorder) Write(body []byte) (int, error) {
 	if rec.status == 0 {
 		rec.status = http.StatusOK

@@ -55,6 +55,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runStats(args[1:], stdout, stderr)
 	case "specialist-results":
 		return runSpecialistResults(args[1:], stdout, stderr)
+	case "runs":
+		return runRuns(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -476,4 +478,5 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  board-view create or update a GitHub project view")
 	fmt.Fprintln(w, "  ledger     read a card, run, or pull request decision ledger view")
 	fmt.Fprintln(w, "  stats      read the factory outcome scoreboard")
+	fmt.Fprintln(w, "  runs       list or read stored runs")
 }

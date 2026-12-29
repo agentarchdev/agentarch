@@ -24,6 +24,9 @@ func runSpecialistResults(args []string, stdout, stderr io.Writer) int {
 	repository := flags.String("repository", "", "repository owner/name for a cardless head lookup")
 	pullRequest := flags.Int("pull-request", 0, "pull request number for a cardless head lookup")
 	head := flags.String("head", "", "head commit SHA for a cardless head lookup")
+	recent := flags.Bool("recent", false, "list recent results across cards and pull requests")
+	workspace := flags.String("workspace", "", "workspace filter for the recent view")
+	since := flags.String("since", "", "recent window start as RFC 3339 (default: seven days ago)")
 	limit := flags.Int("limit", 50, "maximum results (1-200)")
 	baseURL := flags.String("url", "http://127.0.0.1:8080", "control-plane base URL")
 	tokenEnv := flags.String("token-env", "CONTROL_PLANE_DEV_AUTH_TOKEN", "environment variable holding the developer bearer")
@@ -34,13 +37,23 @@ func runSpecialistResults(args []string, stdout, stderr io.Writer) int {
 	cardValue := strings.TrimSpace(*card)
 	repoValue := strings.ToLower(strings.TrimSpace(*repository))
 	headValue := strings.ToLower(strings.TrimSpace(*head))
-	if cardValue == "" && (repoValue == "" || *pullRequest <= 0 || headValue == "") {
-		fmt.Fprintln(stderr, "factoryctl specialist-results: --card, or --repository with --pull-request and --head, is required")
-		return 2
-	}
-	if cardValue != "" && (repoValue != "" || *pullRequest > 0 || headValue != "") {
-		fmt.Fprintln(stderr, "factoryctl specialist-results: use either --card or repository/pull-request/head, not both")
-		return 2
+	workspaceValue := strings.TrimSpace(*workspace)
+	sinceValue := strings.TrimSpace(*since)
+	recentMode := *recent || workspaceValue != "" || sinceValue != ""
+	if recentMode {
+		if cardValue != "" || repoValue != "" || *pullRequest > 0 || headValue != "" {
+			fmt.Fprintln(stderr, "factoryctl specialist-results: use either recent/workspace/since or --card and head filters, not both")
+			return 2
+		}
+	} else {
+		if cardValue == "" && (repoValue == "" || *pullRequest <= 0 || headValue == "") {
+			fmt.Fprintln(stderr, "factoryctl specialist-results: --card, --recent, or --repository with --pull-request and --head, is required")
+			return 2
+		}
+		if cardValue != "" && (repoValue != "" || *pullRequest > 0 || headValue != "") {
+			fmt.Fprintln(stderr, "factoryctl specialist-results: use either --card or repository/pull-request/head, not both")
+			return 2
+		}
 	}
 	if *limit < 1 || *limit > 200 {
 		fmt.Fprintln(stderr, "factoryctl specialist-results: --limit must be between 1 and 200")
@@ -61,9 +74,18 @@ func runSpecialistResults(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	query := endpoint.Query()
-	if cardValue != "" {
+	switch {
+	case recentMode:
+		query.Set("recent", "true")
+		if workspaceValue != "" {
+			query.Set("workspace", workspaceValue)
+		}
+		if sinceValue != "" {
+			query.Set("since", sinceValue)
+		}
+	case cardValue != "":
 		query.Set("card", cardValue)
-	} else {
+	default:
 		query.Set("repository", repoValue)
 		query.Set("pull_request", strconv.Itoa(*pullRequest))
 		query.Set("head", headValue)

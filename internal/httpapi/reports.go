@@ -3,47 +3,54 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/agentarchdev/agentarch/internal/factoryreport"
 )
 
-// factoryReport serves the read-only factory outcome scoreboard. The window
-// defaults to the last seven days when since/until are omitted.
-func (h *handlers) factoryReport(w http.ResponseWriter, r *http.Request) {
+// parseFactoryReportQuery reads the shared report window query for the HTTP
+// route and the MCP tool.
+func parseFactoryReportQuery(values url.Values, now time.Time) (factoryreport.Query, error) {
 	query := factoryreport.Query{
-		Workspace: strings.TrimSpace(r.URL.Query().Get("workspace")),
+		Workspace: strings.TrimSpace(values.Get("workspace")),
 	}
 	if len(query.Workspace) > 128 {
-		writeProblem(w, r, http.StatusBadRequest, "workspace must be at most 128 characters")
-		return
+		return factoryreport.Query{}, errors.New("workspace must be at most 128 characters")
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	query.Until = now
-	if raw := strings.TrimSpace(r.URL.Query().Get("until")); raw != "" {
+	if raw := strings.TrimSpace(values.Get("until")); raw != "" {
 		parsed, err := time.Parse(time.RFC3339, raw)
 		if err != nil {
-			writeProblem(w, r, http.StatusBadRequest, "until must be an RFC 3339 timestamp")
-			return
+			return factoryreport.Query{}, errors.New("until must be an RFC 3339 timestamp")
 		}
 		query.Until = parsed
 	}
-	if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
+	if raw := strings.TrimSpace(values.Get("since")); raw != "" {
 		parsed, err := time.Parse(time.RFC3339, raw)
 		if err != nil {
-			writeProblem(w, r, http.StatusBadRequest, "since must be an RFC 3339 timestamp")
-			return
+			return factoryreport.Query{}, errors.New("since must be an RFC 3339 timestamp")
 		}
 		query.Since = parsed
 	}
 	normalized, err := query.Normalize(now)
 	if err != nil {
 		if errors.Is(err, factoryreport.ErrInvalidWindow) {
-			writeProblem(w, r, http.StatusBadRequest, err.Error())
-			return
+			return factoryreport.Query{}, err
 		}
-		writeProblem(w, r, http.StatusBadRequest, "invalid report window")
+		return factoryreport.Query{}, errors.New("invalid report window")
+	}
+	return normalized, nil
+}
+
+// factoryReport serves the read-only factory outcome scoreboard. The window
+// defaults to the last seven days when since/until are omitted.
+func (h *handlers) factoryReport(w http.ResponseWriter, r *http.Request) {
+	normalized, err := parseFactoryReportQuery(r.URL.Query(), time.Now())
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 	if h.deps.FactoryReports == nil {

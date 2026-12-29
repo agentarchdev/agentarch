@@ -101,6 +101,7 @@ var (
 	_                  Projection      = (*PostgresStore)(nil)
 	_                  Locker          = (*PostgresStore)(nil)
 	_                  CodingRunLister = (*PostgresStore)(nil)
+	_                  Lister          = (*PostgresStore)(nil)
 	errReservationLost                 = errors.New("runs: idempotency reservation lost")
 )
 
@@ -695,6 +696,43 @@ func (s *PostgresStore) Get(ctx context.Context, id string) (Run, error) {
 // All implements Store. It never selects virtual keys.
 func (s *PostgresStore) All(ctx context.Context) ([]Run, error) {
 	return s.listRuns(ctx, `SELECT payload FROM runs ORDER BY created_at, run_id`)
+}
+
+// List implements Lister over the indexed run columns with bounded newest-first
+// results. Repository and card filters read the JSON payload because those
+// fields are not separate columns.
+func (s *PostgresStore) List(ctx context.Context, filter ListFilter) ([]Run, error) {
+	query := `SELECT payload FROM runs WHERE 1 = 1`
+	var args []any
+	add := func(condition string, value any) {
+		args = append(args, value)
+		query += fmt.Sprintf(" AND %s $%d", condition, len(args))
+	}
+	if value := strings.TrimSpace(filter.WorkspaceID); value != "" {
+		add("workspace_id =", value)
+	}
+	if filter.Status != "" {
+		add("status =", string(filter.Status))
+	}
+	if value := strings.TrimSpace(filter.Kind); value != "" {
+		add("kind =", value)
+	}
+	if value := strings.ToLower(strings.TrimSpace(filter.Repository)); value != "" {
+		add("lower(payload->>'repository') =", value)
+	}
+	if value := strings.TrimSpace(filter.CardKey); value != "" {
+		add("('card-' || workspace_id || '-' || COALESCE(payload->>'project_id', '') || '-' || COALESCE(payload->>'spec_id', '')) =", value)
+	}
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(" ORDER BY created_at DESC, run_id ASC LIMIT $%d", len(args))
+	return s.listRuns(ctx, query, args...)
 }
 
 // CodingRuns implements CodingRunLister. It returns only the stored coding runs
