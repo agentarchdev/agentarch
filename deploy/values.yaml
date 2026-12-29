@@ -81,12 +81,12 @@ database:
     backoffLimit: 4
     activeDeadlineSeconds: 600
     ttlSecondsAfterFinished: 3600
-    # The published factoryctl v0.4.0 image contains /migrate alongside
-    # /factoryctl and embeds migrations 0001-0004 (including 0004_runs_store).
+    # The published factoryctl 0.9.0 image contains /migrate alongside
+    # /factoryctl and embeds migrations 0001-0012 (including 0004_runs_store).
     image:
       repository: ghcr.io/agentarchdev/agentarch/factoryctl
       tag: ""
-      digest: sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772
+      digest: sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f
       pullPolicy: IfNotPresent
     command:
       - /migrate
@@ -230,7 +230,7 @@ egressProxy:
   image:
     repository: ghcr.io/agentarchdev/agentarch/egress-proxy
     # Multi-arch index published by .github/workflows/egress-proxy-image.yml.
-    digest: sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d
+    digest: sha256:240b69fe1e864f9f80f3412f89faf02616e49c1c669ad12b55232387471ff46d
     pullPolicy: IfNotPresent
   replicas: 2
   service:
@@ -497,10 +497,9 @@ control-plane:
     # ghcr.io/agentarchdev/agentarch/harness-base@sha256:<digest> (see
     # runtimes/harness-base.yaml). Recipes must
     # build from exactly this base; empty refuses any recipe tree. Never set
-    # this to an all-zero/all-f placeholder. The base image 0.1.0 is published
+    # this to an all-zero/all-f placeholder. The base image 0.9.0 is published
     # and pinned in runtimes/harness-base.yaml; setting it here also makes
-    # syncJob pass --harness-base, so its factoryctl image must support that
-    # flag (the default v0.4.0 image predates it).
+    # syncJob pass --harness-base, which the pinned factoryctl image supports.
     runtimeHarnessBase: ""
     mcpAllowedHosts: []
     policyMaxTimeoutSeconds: 86400
@@ -537,7 +536,7 @@ control-plane:
       image:
         repository: ghcr.io/agentarchdev/agentarch/factoryctl
         tag: ""
-        digest: sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772
+        digest: sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f
         pullPolicy: IfNotPresent
   # Platform-hosted runtime builder (git image builds via a workflow in the
   # platform repository). Disabled by default. Enabling requires a live

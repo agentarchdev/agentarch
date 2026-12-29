@@ -114,7 +114,7 @@ A new company installation follows one sequence. Steps that need credentials or
 cluster access refer to the [Install checklist](install-checklist.md); this
 section covers the repository and board parts.
 
-The pinned `v0.4.0` `factoryctl` image digest (`sha256:d8b02585…`) includes
+The pinned `0.9.0` `factoryctl` image digest (`sha256:c2e6f374…`) includes
 `init` and `board-init`, so steps 1 and 3 can run directly from the published
 image or binary. Older digests such as `v0.3.1` remain valid for `validate` and
 for the generated validation workflow, but lack those two commands.
@@ -240,7 +240,7 @@ Validate from the configuration repository root:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772 \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f \
   validate --source /config
 ```
 
@@ -288,8 +288,8 @@ all-zero/all-`f` placeholder is accepted only for pre-publication manifest
 validation, never as a live `--harness-base` / `RUNTIME_HARNESS_BASE` or chart
 `runtimeHarnessBase`. A runtime scaffold renders `runtime-harness-base` (and,
 when a pin is rendered, `allowed-registries`) into the generated workflow and
-defaults `validator-image` to `source` with `validator-ref: main` until a
-factoryctl release after `0.4.0` supports runtime recipes.
+defaults `validator-image` to `source` with `validator-ref: main`; pass the
+published `0.9.0` factoryctl digest and a pinned commit to use it.
 
 The generated tree is:
 
@@ -330,9 +330,8 @@ cover every placeholder:
   For a catalogue-only tree keep `--validator-image` on the digest that release
   publishes. For a runtime recipe tree the generated workflow defaults to
   `validator-image: source` with `validator-ref: main` and wires the same
-  `runtime-harness-base` input, because the published `v0.4.0` image predates
-  runtime recipe support; pass a newer release digest and pinned commit once
-  available;
+  `runtime-harness-base` input; pass the published `0.9.0` digest and a pinned
+  commit to use the released image;
 - config runtime (when `--runtime` is used): edit `runtimes/<name>.yaml`
   setup commands, defaults and egress metadata. Without `--runtime-image` the
   runtime is not selected until a matching pin exists; with it, confirm the pin
@@ -677,7 +676,7 @@ Rules enforced by the loader (full schema and lifecycle in
 
 The first built-in recipe is `runtimes/recipes/go-helm.yaml` (scaffolded with
 `factoryctl init --runtime go-helm --harness-base <published ref>`). Its base
-is the published harness-base `0.1.0` digest pinned in
+is the published harness-base `0.9.0` digest pinned in
 `runtimes/harness-base.yaml`. Use that published reference for a live
 `RUNTIME_HARNESS_BASE`; all-zero/all-`f` placeholder digests are rejected for
 live configuration. The loader, recipe, and pin checks require exact equality
@@ -828,8 +827,8 @@ with `resolution: non_user_actor`. A missing sender is `missing_actor`, and a
 direct API create is `api_request`.
 
 The shipped catalogue includes a platform-owned `bundles.verify` entry pinned
-by digest to the published `0.8.2` verify runner:
-`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:debae2f55f3a6b57ccb20b90a221472227981d0b1b4027e5d7edcd7405bc1fde`.
+by digest to the published `0.9.0` verify runner:
+`ghcr.io/agentarchdev/agentarch/verify-runner@sha256:305395afacdf931c757dbd473b026689e666c5edc62fb9b459b5e235f8044c6e`.
 The runner computes the full PR-base review diff with bounded merge-base
 deepening and parent fallback, emits framed verification markers with an exact
 head-commit check and required non-empty model review, and returns the bounded
@@ -1102,7 +1101,7 @@ jobs:
     uses: agentarchdev/agentarch/.github/workflows/factory-validate.yml@0123456789abcdef0123456789abcdef01234567
     with:
       source-path: .                         # the tree root in the caller
-      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772
+      validator-image: ghcr.io/agentarchdev/agentarch/factoryctl@sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f
 ```
 
 **A private platform repository** uses the workflow's source fallback
@@ -1188,16 +1187,16 @@ ghcr.io/agentarchdev/agentarch/factoryctl
 ```
 
 - `:0.1.0`, `:0.1.1`, `:0.2.0`, `:0.3.0`, `:0.3.1`, `:0.4.0`, ...: one tag per `v*` release tag.
-- `0.4.0` includes `/factoryctl` with `init` and `board-init`, and `/migrate` with migrations `0001` through `0004` (`0004_runs_store.sql` adds the durable run/key store tables; migrations are unchanged since `df13140`).
+- `0.9.0` includes `/factoryctl` with `init`, `board-init` and `specialist-results`, `/migrate` with migrations `0001` through `0012`, runtime recipe support (`runtimes/`, `validate-recipe`, `--harness-base`, `init --runtime`) and specialist results.
 - `0.3.1` remains valid for `validate` and `/migrate` but predates `init` and `board-init`.
-- Runtime recipe support (`runtimes/`, `validate-recipe`, `--harness-base`, `init --runtime`) is in the source tree and ships in the next `factoryctl` release after `0.4.0`; the pinned `0.4.0` image predates it. Validate a tree containing recipes with a release that supports them or the workflow's `validator-image: source` fallback; scaffolds created with `--runtime` already wire `runtime-harness-base` and default to `source`. The chart's syncJob must also use a newer factoryctl image when `runtimeHarnessBase` is set, because it passes `--harness-base`.
+- The chart's syncJob and migrate images default to the pinned `0.9.0` digest, which supports `--harness-base` and embeds all migrations through `0012`.
 - `:latest`: the newest release; `linux/amd64` and `linux/arm64`.
 
 Each release records the manifest digest in its GitHub release notes. Resolve
 it yourself with:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
+docker buildx imagetools inspect ghcr.io/agentarchdev/agentarch/factoryctl:0.9.0
 ```
 
 Validate a configuration tree from its root (the directory holding
@@ -1206,7 +1205,7 @@ Validate a configuration tree from its root (the directory holding
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0 \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.9.0 \
   validate --source /config
 ```
 
@@ -1240,7 +1239,7 @@ overrides the environment.
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0 \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.9.0 \
   validate --source /config \
     --policy-max-timeout-seconds 7200 \
     --policy-max-budget-usd 10 \
@@ -1254,7 +1253,7 @@ Kubernetes client:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0 \
+  ghcr.io/agentarchdev/agentarch/factoryctl:0.9.0 \
   sync --dry-run --source /config --workspaces agentarch
 ```
 
@@ -1269,7 +1268,7 @@ review validates against exactly the loader that will publish the tree:
 ```sh
 docker run --rm --network none \
   -v "$PWD:/config:ro" \
-  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772 \
+  ghcr.io/agentarchdev/agentarch/factoryctl@sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f \
   validate --source /config
 ```
 
@@ -1291,7 +1290,7 @@ and is intended to be pulled anonymously. Package visibility is a package
 setting, not a property of the source repository. Check it with:
 
 ```sh
-docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
+docker pull ghcr.io/agentarchdev/agentarch/factoryctl:0.9.0
 ```
 
 On a machine without a prior `docker login`, that succeeds only when the
@@ -1312,8 +1311,8 @@ package is public. If it fails with `unauthorized` or `denied`:
 
    ```sh
    docker buildx imagetools create \
-     --tag registry.example.com/agentarch/factoryctl:0.4.0 \
-     ghcr.io/agentarchdev/agentarch/factoryctl:0.4.0
+     --tag registry.example.com/agentarch/factoryctl:0.9.0 \
+     ghcr.io/agentarchdev/agentarch/factoryctl:0.9.0
    ```
 
 4. **Build it from the platform checkout.** The image is two stages and needs

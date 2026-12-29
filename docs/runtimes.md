@@ -56,12 +56,12 @@ platform repository root:
 
 ```yaml
 repository: ghcr.io/agentarchdev/agentarch/harness-base
-digest: sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25
-version: 0.1.0
+digest: sha256:2cfa70d0f8f0fc4ce767355fbd33d8e4bda251a9d2c1bc2c08b370a93035046b
+version: 0.9.0
 platforms:
   - linux/amd64
   - linux/arm64
-published_commit: 378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6
+published_commit: 29c8a3456bbf708d55888c8b3ea7aa2523a6dd6e
 # Optional equivalent repositories serving the same digest, for example an
 # internal mirror in an air-gapped or private-registry cluster:
 # mirrors:
@@ -70,8 +70,8 @@ published_commit: 378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6
 
 The validator compares a recipe's `base` field against the configured
 `RUNTIME_HARNESS_BASE` reference exactly (repository and digest). Version
-`0.1.0` was published from main `378f119` by `harness-base-image.yml` run
-`50145497681` (multi-arch index with provenance and an SBOM);
+`0.9.0` was published from main `29c8a34` by `harness-base-image.yml` run
+`52426650194` (multi-arch index with provenance and an SBOM);
 `runtimes/recipes/go-helm.yaml` carries the same digest. Set
 `RUNTIME_HARNESS_BASE` (chart key `control-plane.factory.runtimeHarnessBase`,
 or its alias `control-plane.runtimeBuilder.harnessBase`) to the same reference
@@ -101,10 +101,9 @@ manifest (`factoryctl validate-recipe --harness-base-manifest ...`). Exact
 equality to the published digest above is enforced for live configuration.
 
 Chart syncJob caveat: setting `control-plane.factory.runtimeHarnessBase` makes
-the Job pass `--harness-base` to its `factoryctl` image. The chart default
-`v0.4.0` image predates that flag, so override `control-plane.factory.syncJob.image`
-to a released `factoryctl` that supports runtime recipes (after `0.4.0`), or
-leave the value empty until that release is installed.
+the Job pass `--harness-base` to its `factoryctl` image. The pinned `0.9.0`
+image supports that flag; override `control-plane.factory.syncJob.image` only
+when running an older image that predates runtime recipes.
 
 Build the base locally from the repository root:
 
@@ -346,7 +345,7 @@ recipe built from the generic base:
 - `egress_hosts` names the Debian, Go, Helm and GitHub hosts the build and
   modules need.
 
-The recipe's `base` is the published harness-base `0.1.0` digest pinned in
+The recipe's `base` is the published harness-base `0.9.0` digest pinned in
 `runtimes/harness-base.yaml`. Building and pinning a runtime image from this
 recipe is the runtime builder's job; the bundled Go/Helm behavior also remains
 in the shipped catalogue, whose pinned images are unchanged.
@@ -388,11 +387,10 @@ all-zero/all-`f` placeholder digest is rejected for a live scaffold.
   `.github/workflows/factory.yml` passes the same `runtime-harness-base` input
   to `factory-validate.yml` (and `allowed-registries` when a pin is rendered)
   and pins `validator-ref`. Its default `validator-image` is `source` and
-  `validator-ref` is `main` because the published `v0.4.0` `factoryctl` image
-  predates runtime recipe support. Pass `--validator-ref <commit>` and either
-  keep `source` or pass `--validator-image <digest>` for a newer factoryctl
-  release, and keep the generated `runtime-harness-base` aligned with the base
-  the platform uses.
+  `validator-ref` is `main`; pass `--validator-ref <commit>` and
+  `--validator-image <digest>` (for example the published `0.9.0` factoryctl
+  image) to run the pinned validator, and keep the generated
+  `runtime-harness-base` aligned with the base the platform uses.
 
 Validate locally before opening a pull request. In a configuration repository
 a recipe lives at `runtimes/<name>.yaml`; the platform repository's shipped

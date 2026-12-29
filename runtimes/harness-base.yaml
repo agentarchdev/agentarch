@@ -7,8 +7,8 @@
 # digest; the loader, recipe and pin checks require exact equality with the
 # configured base and do not read mirrors.
 #
-# Published 2026-12-17 from main 378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6 by
-# harness-base-image.yml run 50145497681 (linux/amd64 and linux/arm64 index,
+# Published 2026-12-29 from main 29c8a3456bbf708d55888c8b3ea7aa2523a6dd6e by
+# harness-base-image.yml run 52426650194 (linux/amd64 and linux/arm64 index,
 # provenance mode=max, SBOM, keyless cosign signature). Runtime recipe
 # validation enforces exact digest equality against this pin. Pins reference
 # the digest only; a tag is mutable. Never configure an all-zero/all-f
@@ -23,11 +23,11 @@
 # repository (or lists the mirror under mirrors for the platform builder), and
 # merges reviewed recipe and pin base updates at the same digest.
 repository: ghcr.io/agentarchdev/agentarch/harness-base
-digest: sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25
-version: 0.1.0
+digest: sha256:2cfa70d0f8f0fc4ce767355fbd33d8e4bda251a9d2c1bc2c08b370a93035046b
+version: 0.9.0
 platforms:
   - linux/amd64
   - linux/arm64
-published_commit: 378f119f23dabc27f53fa5eb82ecf57a6ae7f7b6
+published_commit: 29c8a3456bbf708d55888c8b3ea7aa2523a6dd6e
 # mirrors:
 #   - registry.internal.example.com:5000/team/harness-base

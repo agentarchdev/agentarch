@@ -205,14 +205,13 @@ visibility, pull the pinned digest from a machine with no prior login to prove
 the run pod's path:
 
 ```sh
-docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:61ab79452c33d7f2c257f00bb7d20aff1baf25ff5ce660388abdea37141c2262
+docker pull ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e72e1228d1e2932ff2118fdd57bfccb724f85e74935d6a772b3b92e6c1d17705
 ```
 
 If that answers `unauthorized`, the run pod cannot pull it either.
 
-The repository catalogue pins the `0.8.2` coding-harness digest above, built
-from commit `d9a08a8` by the `runtime-image.yml` `workflow_dispatch` run
-`51669386410`. That published image contains `AGENTARCH_BRANCH`,
+The repository catalogue pins the `0.9.0` coding-harness digest above, built
+from commit `29c8a34` by the `runtime-image.yml` run `52426669659`. That published image contains `AGENTARCH_BRANCH`,
 `AGENTARCH_FEEDBACK`, `AGENTARCH_GATE_COMMANDS`, the `no_change` stop marker,
 the wrapper's framed outcome and report markers, the configurable bounded
 in-pod gate-fix loop with feedback (`AGENTARCH_GATE_FIX_ATTEMPTS`), mounted
@@ -240,8 +239,8 @@ under `runtimes/` installs a workspace's toolchain on that base, and the agent's
 recipe, `runtimes/recipes/go-helm.yaml`, converts the previous Go/Helm
 toolchain into setup, env and default gate/verify commands.
 
-The base image is published as `0.1.0`
-(`ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25`)
+The base image is published as `0.9.0`
+(`ghcr.io/agentarchdev/agentarch/harness-base@sha256:2cfa70d0f8f0fc4ce767355fbd33d8e4bda251a9d2c1bc2c08b370a93035046b`)
 and pinned in `runtimes/harness-base.yaml` and the first recipe. A deployment
 can use a mirror as its base by configuring `RUNTIME_HARNESS_BASE`, manifest
 `repository` (or listing the mirror under `mirrors` for the platform builder),
@@ -257,7 +256,7 @@ optional (`provider=github`); the default `provider=none` supports external or
 prebuilt images rendered with `factoryctl runtime-context` and pinned with
 `factoryctl runtime-pin`. No runtime image has been built and pinned from the
 Go/Helm recipe in a live deployment yet, so the catalogue bundles and their
-pinned `0.8.2` images above remain what current runs use. Never configure an
+pinned `0.9.0` images above remain what current runs use. Never configure an
 all-zero/all-`f` placeholder as a live `RUNTIME_HARNESS_BASE`,
 `--harness-base` or chart `runtimeHarnessBase`; the loader rejects it. The
 recipe schema, exact base-reference matching and platform-builder mirror
@@ -516,7 +515,7 @@ What that does **not** prove:
 - **Follow-up mode is tested, not live.** The wrapper's branch validation,
   bounded feedback, same-branch fast-forward push, PR reuse, `no_change` stop,
   and marker nonce frame are covered by Go tests and included in the pinned
-  `0.8.2` image; acceptance check 26 drives the platform
+  `0.9.0` image; acceptance check 26 drives the platform
   path against `cmd/board-stub`. No live run has exercised follow-up mode.
 - The run token has `contents: write`, so it can technically target `main`.
   The controls are the repository ruleset, the wrapper's
@@ -530,7 +529,7 @@ What that does **not** prove:
   workflow-permission refusal; recovery requires a fresh run on the current
   base branch.
 - **No runtime image is pinned from the first recipe in a live deployment
-  yet.** The harness-base image `0.1.0` is published and pinned, the platform
+  yet.** The harness-base image `0.9.0` is published and pinned, the platform
   runtime builder is implemented (`POST /v1/runtime-builds`,
   `.github/workflows/runtime-build.yml`, `runtimes/builder/build.sh`), and the
   external/prebuilt path (local registry, `factoryctl runtime-context`/
@@ -538,7 +537,7 @@ What that does **not** prove:
   without credentials. The Go/Helm recipe has not been built and pinned by a
   live builder deployment or a real external CI registry workflow, and no
   Kubernetes cluster run has selected a config-runtime snapshot. The
-  catalogue's Go/Helm bundles continue to run the pinned `0.8.2` coding and
+  catalogue's Go/Helm bundles continue to run the pinned `0.9.0` coding and
   verify images until a runtime pin merges and a snapshot publishes.
 - Cosign signing is optional in the image workflow. Digest pinning is the
   supply-chain control; a signature, when present, is an extra.

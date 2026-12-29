@@ -54,8 +54,8 @@ then run one `helm install`. The steps below are the chart-side summary.
    tunnel, ingress and scheduling all render from this file at install; they
    are not post-install edits. The example already pins the published
    multi-arch control-plane image
-   (`ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c`,
-   tag `0.2.0`, built from `dda4e17`); keep that digest unless you build or
+   (`ghcr.io/agentarchdev/agentarch/control-plane@sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9`,
+   tag `0.9.0`, built from `29c8a34`); keep that digest unless you build or
    mirror your own image. No secret values belong in chart values.
 3. Prepare the namespace and pre-install Secrets with the helper. Put each
    secret value in a file mode `0600` under a directory outside the repository
@@ -138,14 +138,14 @@ pods (and the optional end-to-end validation writes scratch resources).
 | Artifact | Published reference | Source |
 | --- | --- | --- |
 | Chart OCI `agentarch` 0.2.3 | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52` (tag `0.2.3`) | `publish-chart.yml` run [49954111206](https://github.com/agentarchdev/agentarch/actions/runs/49954111206) on `4f62e67`; includes the optional cloudflared tunnel Deployment and install checklist |
-| Control-plane image 0.2.0 | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c` (tag `0.2.0`) | `control-plane-image.yml` run [49830086757](https://github.com/agentarchdev/agentarch/actions/runs/49830086757) on `dda4e17`; verified `linux/amd64` + `linux/arm64`, user `nonroot:nonroot`, entrypoint `/control-plane` |
+| Control-plane image 0.9.0 | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9` (tag `0.9.0`) | `control-plane-image.yml` run [52426716164](https://github.com/agentarchdev/agentarch/actions/runs/52426716164) on `29c8a34`; verified `linux/amd64` + `linux/arm64`, user `nonroot:nonroot`, entrypoint `/control-plane` |
 
 The published control-plane image is public and pulls anonymously from GHCR;
 `helm pull oci://ghcr.io/agentarchdev/charts/agentarch --version 0.2.3` also
 succeeds anonymously. The chart is installed by digest above; the image digest
 is pinned in `values-production.example.yaml`. The chart `0.2.3` package was
 published from the merged `main` commit `4f62e67`; the control-plane image was
-built from the merged `main` commit `dda4e17`. The chart package's bundled
+built from the merged `main` commit `29c8a34`. The chart package's bundled
 example snapshot is from publication time; use the pinned example from the
 repository at the release commit (or set `control-plane.image.digest`
 explicitly in your own values file).
@@ -594,7 +594,7 @@ traffic; see [Ingress and webhook edge contract](#ingress-and-webhook-edge-contr
 | `control-plane.factory.syncInterval` | `30s` | `FACTORY_SYNC_INTERVAL`. |
 | `control-plane.factory.workspaces` | `[]` | Allowed factory workspace list (`FACTORY_WORKSPACES`); fail-closed publish allow-list. |
 | `control-plane.factory.allowedImageRegistries` | `[]` | `ALLOWED_IMAGE_REGISTRIES` allow-list; fail-closed. |
-| `control-plane.factory.runtimeHarnessBase` | `""` | `RUNTIME_HARNESS_BASE`: current platform harness base reference `<repository>@sha256:<64 hex>`. Recipes in `runtimes/` must build from exactly this digest; empty refuses a tree with recipes. Never set the all-zero/all-`f` placeholder; set the digest pinned in `runtimes/harness-base.yaml` (or leave empty when the tree has no recipes). When set, the syncJob passes `--harness-base`, so its factoryctl image must support that flag; override `control-plane.factory.syncJob.image` to a post-0.4.0 release (the chart default `v0.4.0` predates it). |
+| `control-plane.factory.runtimeHarnessBase` | `""` | `RUNTIME_HARNESS_BASE`: current platform harness base reference `<repository>@sha256:<64 hex>`. Recipes in `runtimes/` must build from exactly this digest; empty refuses a tree with recipes. Never set the all-zero/all-`f` placeholder; set the digest pinned in `runtimes/harness-base.yaml` (or leave empty when the tree has no recipes). When set, the syncJob passes `--harness-base`; the pinned factoryctl image supports that flag. |
 | `control-plane.factory.mcpAllowedHosts` | `[]` | `MCP_ALLOWED_HOSTS` allow-list; fail-closed. |
 | `control-plane.factory.policyMaxTimeoutSeconds` | `86400` | `POLICY_MAX_TIMEOUT_SECONDS`. |
 | `control-plane.factory.policyMaxBudgetUSD` | `50` | `POLICY_MAX_BUDGET_USD`. |
@@ -805,15 +805,17 @@ Platform-owned images are digest-pinned in `values.yaml` /
 
 | Image | Reference / source |
 | --- | --- |
-| control-plane | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:e49a38a9a6803c0b9907ab39c9e14da089f83beae5404ce3ff7c8bb6c4094b9c` (v0.2.0, built by `control-plane-image.yml` from `dda4e17`, run `49830086757`) |
+| control-plane | `ghcr.io/agentarchdev/agentarch/control-plane@sha256:42fa6c11fb668dfed304d0e3db0d8a962d632c91be4724b3b6dea99dcd7f2bb9` (v0.9.0, built by `control-plane-image.yml` from `29c8a34`, run `52426716164`) |
 | chart (OCI) | `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52` (0.2.3, built by `publish-chart.yml` from `4f62e67`, run `49954111206`) |
-| factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:63d8bca755e56a56969401ee77dadc8648c26fbee377eee746ba48866cf0f772` (v0.4.0, built by `publish-factoryctl.yml` from `29711c1`, run `49961986207`; `/migrate` embeds the unchanged migrations 0001–0004; `/factoryctl` includes `init` and `board-init`) |
-| egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:5401aafc951ddb64e5497d1f6aa633fe57b3ea1ff259b8754fbdf0625e59eb4d` — built by `egress-proxy-image.yml` |
+| factoryctl/migrate | `ghcr.io/agentarchdev/agentarch/factoryctl@sha256:c2e6f374f06d2440757aa2d6e429cbf4c2d196024cdcb05e640374157fd1738f` (v0.9.0, built by `publish-factoryctl.yml` from `29c8a34`, run `52426538319`; `/migrate` embeds migrations 0001–0012; `/factoryctl` includes `init`, `board-init` and `specialist-results`) |
+| egress proxy | `ghcr.io/agentarchdev/agentarch/egress-proxy@sha256:240b69fe1e864f9f80f3412f89faf02616e49c1c669ad12b55232387471ff46d` (v0.9.0, built by `egress-proxy-image.yml` from `29c8a34`, run `52426633237`) |
 | git-sync | `registry.k8s.io/git-sync/git-sync@sha256:0330739a707a2969d617e859f096659ab6d149212658ac0ad7e550b59482ebf0` |
 | agent-sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller@sha256:31d7b52e203f7ee833e7d0050e2ba3a97be88c980387f7128c831798eb0a38d3` |
 | cloudflared (tunnel, optional) | `cloudflare/cloudflared@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344` (2026.11.0 multi-arch; mirror it if you enable the tunnel in an air-gapped install) |
 | sandbox runner/init and helm tests | `busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662` |
-| harness base (runtime recipes) | `ghcr.io/agentarchdev/agentarch/harness-base@sha256:904522942f1fdb7205110f5e6bcdb8318a3014f8aaa33e0dacd16beabc9bce25` (v0.1.0, built by `harness-base-image.yml`; `runtimes/harness-base.yaml` is the runtime pin) |
+| harness base (runtime recipes) | `ghcr.io/agentarchdev/agentarch/harness-base@sha256:2cfa70d0f8f0fc4ce767355fbd33d8e4bda251a9d2c1bc2c08b370a93035046b` (v0.9.0, built by `harness-base-image.yml` from `29c8a34`, run `52426650194`; `runtimes/harness-base.yaml` is the runtime pin) |
+| coding-harness | `ghcr.io/agentarchdev/agentarch/coding-harness@sha256:e72e1228d1e2932ff2118fdd57bfccb724f85e74935d6a772b3b92e6c1d17705` (v0.9.0, built by `runtime-image.yml` from `29c8a34`, run `52426669659`) |
+| verify-runner | `ghcr.io/agentarchdev/agentarch/verify-runner@sha256:305395afacdf931c757dbd473b026689e666c5edc62fb9b459b5e235f8044c6e` (v0.9.0, built by `runtime-image.yml` from `29c8a34`, run `52426669659`) |
 
 `images.registry` and `images.prefix` rewrite the leading registry path of every
 platform image, including the vendored agent-sandbox controller, migration Job,
@@ -962,16 +964,14 @@ prefer digests for production.
 
 - **Runtime builder rollout prerequisite:** migration
   `0005_runtime_builds.sql` creates `runtime_builds` and
-  `runtime_base_state`. The published `factoryctl` v0.4.0 migration image
-  embeds only `0001`–`0004`; before enabling
-  `control-plane.runtimeBuilder.enabled=true`, override
-  `database.migrate.image` with a `factoryctl`/migrate image built from this
-  commit or newer (or run `cmd/migrate` from this tree), and ensure the build
-  workflow exists in the platform repository at the configured ref. Live
+  `runtime_base_state`. The published `factoryctl` v0.9.0 migration image
+  embeds migrations `0001`–`0012`; ensure the build workflow exists in the
+  platform repository at the configured ref before enabling
+  `control-plane.runtimeBuilder.enabled=true`. Live
   GitHub App credentials, a live workflow dispatch, a live registry push and a
   real Docker multi-arch build are operator-provided and not exercised by the
   cluster-free test suite.
-- The control-plane image (`0.2.0`, multi-arch `linux/amd64`/`linux/arm64`,
+- The control-plane image (`0.9.0`, multi-arch `linux/amd64`/`linux/arm64`,
   `nonroot`, entrypoint `/control-plane`) is published by
   `.github/workflows/control-plane-image.yml` and pinned by digest in
   `values-production.example.yaml`; the `agentarch` chart `0.2.3` is published
