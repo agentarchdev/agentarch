@@ -29,11 +29,21 @@ tools: agents can observe AgentArch, not start, approve, or cancel runs.
 | `get_card` | One card's column, comment state, title, body, URL, and repository. |
 | `list_pending_gates` | Cards parked in human-gate columns with the stage's approvers, role, reviewers, and escalation contacts. |
 | `get_check_readiness` | Required GitHub check readiness evaluated from stored check_run observations for one repository/head. |
+| `list_rejections` | Bounded rejection records newest first, filtered by workspace, source, status, and created-at lower bound. |
+| `get_rejection` | One rejection record with its lesson turn outcome, publish outcome, and retirement record when present. |
+| `list_lesson_candidates` | Rejection records joined with their lesson-lifecycle outcomes newest first. |
+| `get_lesson_lifecycle` | One rejection's lesson lifecycle: record, turn outcome, publish outcome, and retirement record. |
+| `list_questions` | Leader questions from the decision ledger newest first; defaults to open questions, with answer details when answered. Supports workspace, card, run, status, and since filters. |
+| `system_status` | Control-plane version, dependency readiness, and active workspace config versions with provenance. |
 
 Board and check tools depend on deployment configuration: board reads need
 `BOARD_PROVIDER=github` and the workspace board/App credentials; check
 readiness needs stored check_run observations and workspace `required_checks`.
-Missing configuration is reported as a tool error, not an empty success.
+Rejection and lesson-lifecycle reads use the existing `agentarch/rejection`
+ConfigMaps in the control-plane namespace and stay bounded to the 90-day
+retention window. Question reads query the decision ledger with the
+`decisions_questions` index. Missing configuration is reported as a tool
+error, not an empty success.
 
 Each tool has a read-only annotation. Tool results are JSON text; errors are
 returned as tool errors so the calling agent can see and correct its arguments.

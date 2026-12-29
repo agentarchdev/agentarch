@@ -162,6 +162,41 @@ type getRuntimeBuildArgs struct {
 	BuildID string `json:"build_id" jsonschema:"runtime build id to read"`
 }
 
+type listRejectionsArgs struct {
+	Workspace string `json:"workspace,omitempty" jsonschema:"workspace id filter"`
+	Source    string `json:"source,omitempty" jsonschema:"rejection source filter, for example pull_request_review"`
+	Status    string `json:"status,omitempty" jsonschema:"rejection record status filter, for example recorded or dismissed"`
+	Since     string `json:"since,omitempty" jsonschema:"created-at lower bound as RFC 3339"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"maximum rejections to return (1-200), default 50"`
+}
+
+type getRejectionArgs struct {
+	RejectionID string `json:"rejection_id" jsonschema:"rejection id to read"`
+}
+
+type listLessonCandidatesArgs struct {
+	Workspace string `json:"workspace,omitempty" jsonschema:"workspace id filter"`
+	Source    string `json:"source,omitempty" jsonschema:"rejection source filter"`
+	Status    string `json:"status,omitempty" jsonschema:"rejection record status filter"`
+	Since     string `json:"since,omitempty" jsonschema:"created-at lower bound as RFC 3339"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"maximum lifecycle items to return (1-200), default 50"`
+}
+
+type getLessonLifecycleArgs struct {
+	RejectionID string `json:"rejection_id" jsonschema:"rejection id whose lesson lifecycle to read"`
+}
+
+type listQuestionsArgs struct {
+	Workspace string `json:"workspace,omitempty" jsonschema:"workspace id filter"`
+	CardKey   string `json:"card_key,omitempty" jsonschema:"card key filter"`
+	RunID     string `json:"run_id,omitempty" jsonschema:"run id filter"`
+	Status    string `json:"status,omitempty" jsonschema:"question status: open (default), answered, or all"`
+	Since     string `json:"since,omitempty" jsonschema:"asked-at lower bound as RFC 3339"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"maximum questions to return (1-200), default 50"`
+}
+
+type systemStatusArgs struct{}
+
 func (h *handlers) authorizedRuntimeBuilds(ctx context.Context) (*runtimebuild.Service, error) {
 	if h.deps.RuntimeBuilds == nil || !h.deps.RuntimeBuilds.Enabled() {
 		return nil, errors.New("runtime builder is not enabled in this deployment")
@@ -443,6 +478,80 @@ func (h *handlers) newMCPServer() *mcp.Server {
 				return nil, nil, err
 			}
 			return jsonToolResult(build)
+		})
+
+	mcp.AddTool(server, readOnlyTool("list_rejections",
+		"List rejections",
+		"List bounded rejection records newest first, optionally filtered by workspace, source, status, and created-at lower bound."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args listRejectionsArgs) (*mcp.CallToolResult, any, error) {
+			filter, err := parseRejectionListFilter(args.Workspace, args.Source, args.Status, args.Since, args.Limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			response, err := h.listRejectionsFor(ctx, filter)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_rejection",
+		"Get rejection",
+		"Read one rejection record with its lesson turn outcome, publish outcome, and retirement record when they exist."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getRejectionArgs) (*mcp.CallToolResult, any, error) {
+			detail, err := h.getRejectionFor(ctx, args.RejectionID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(detail)
+		})
+
+	mcp.AddTool(server, readOnlyTool("list_lesson_candidates",
+		"List lesson candidates",
+		"List rejection records joined with lesson turn outcome, publish outcome, and retirement records newest first, showing where each rejection sits in the lesson lifecycle."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args listLessonCandidatesArgs) (*mcp.CallToolResult, any, error) {
+			filter, err := parseRejectionListFilter(args.Workspace, args.Source, args.Status, args.Since, args.Limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			response, err := h.listLessonLifecycleFor(ctx, filter)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_lesson_lifecycle",
+		"Get lesson lifecycle",
+		"Read one rejection's lesson lifecycle: rejection record, turn outcome, publish outcome, and retirement record."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getLessonLifecycleArgs) (*mcp.CallToolResult, any, error) {
+			detail, err := h.getRejectionFor(ctx, args.RejectionID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(detail)
+		})
+
+	mcp.AddTool(server, readOnlyTool("list_questions",
+		"List questions",
+		"List leader questions from the decision ledger newest first, defaulting to open questions, with answer details when answered."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args listQuestionsArgs) (*mcp.CallToolResult, any, error) {
+			filter, err := parseQuestionFilter(args.Workspace, args.CardKey, args.RunID, args.Status, args.Since, args.Limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			response, err := h.listQuestionsFor(ctx, filter)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("system_status",
+		"System status",
+		"Read control-plane version, dependency readiness, and active workspace config versions with provenance."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ systemStatusArgs) (*mcp.CallToolResult, any, error) {
+			return jsonToolResult(h.systemStatusFor(ctx))
 		})
 
 	return server
