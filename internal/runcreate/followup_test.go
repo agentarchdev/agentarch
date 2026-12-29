@@ -24,6 +24,12 @@ func TestValidateFollowUpRequestAcceptsBoundedLinkedFeedback(t *testing.T) {
 	if problem := validateFollowUpRequest(validFollowUpRequest()); problem != "" {
 		t.Fatalf("valid follow-up refused: %s", problem)
 	}
+	specialist := validFollowUpRequest()
+	specialist.PRFeedback.Source = runs.FeedbackSourceSpecialist
+	specialist.PRFeedback.OriginalRunID = "run-1"
+	if problem := validateFollowUpRequest(specialist); problem != "" {
+		t.Fatalf("specialist follow-up refused: %s", problem)
+	}
 	if problem := validateFollowUpRequest(Request{}); problem != "" {
 		t.Fatalf("ordinary request refused: %s", problem)
 	}
