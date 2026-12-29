@@ -295,7 +295,7 @@ Upgrading an existing install or runtime image from the old name? The
   pinned in `deploy/values-production.example.yaml`.
   The chart is published as
   `oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52`
-  (version `0.2.3`, including the optional cloudflared tunnel Deployment and
+  (version `0.3.0`, including the optional cloudflared tunnel Deployment and
   install checklist). Install the chart by digest:
 
   ```sh

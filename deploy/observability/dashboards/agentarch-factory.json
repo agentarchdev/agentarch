@@ -1862,6 +1862,16 @@
           },
           "instant": true,
           "range": false
+        },
+        {
+          "refId": "C",
+          "expr": "max(agentarch_factory_report_value{metric=\"specialists_total\",window=\"7d\"}) or vector(0)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -1894,7 +1904,7 @@
         "graphMode": "none",
         "textMode": "auto"
       },
-      "description": "Specialist workflow pass rate and recorded spend from the factory report."
+      "description": "Specialist workflow results (carded and cardless) over 7d: pass rate, recorded spend and total count from the factory report."
     }
   ]
 }

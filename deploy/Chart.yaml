@@ -5,8 +5,8 @@ description: >
   Temporal, LiteLLM management API, OpenAI-compatible gateway, OTLP endpoint);
   bundled services and add-ons are enabled only by explicit dev/add-on profiles.
 type: application
-version: 0.2.3
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "0.9.0"
 home: https://github.com/agentarchdev/agentarch
 sources:
   - https://github.com/agentarchdev/agentarch
