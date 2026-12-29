@@ -901,7 +901,10 @@ Rules the loader enforces:
   starts it for a same-repository pull request in an allow-listed workspace
   repository, with no card required. A manual trigger is just `on: manual` and
   allows `POST /v1/specialist-workflows/runs` to start it on request for an
-  allowed repository and pull request head.
+  allowed repository and pull request head. A schedule trigger has
+  `on: schedule`, `every` between `1h` and `168h`, an allow-listed
+  `repository` and optional `ref` (default `main`), and starts one cardless
+  run per time slot.
 
 The definitions travel in the snapshot (`workflows` data key) and change its
 digest only when a workspace declares them. Full behavior and limits are in
@@ -918,9 +921,10 @@ exclusive; every name must exist under `workflows/`) runs the bound workflows
 as a blocking stage: the card waits for all results, any non-pass routes to
 `on_failure` (or the workspace failure column), all pass routes to `on_success`
 (or the workspace success column), through the card workflow's fenced board
-move and read-back comment. A workflow stage takes no `role`. PR-event and
-scheduled triggers are not built yet; see
-[the specialist workflow plan](plans/specialist-workflows.md).
+move and read-back comment. A workflow stage takes no `role`. Pull-request,
+manual and scheduled specialist triggers are supported; see
+[specialist workflows](specialist-workflows.md) for trigger behavior and
+result handling.
 
 ### MCP servers (`mcp.yaml`)
 
