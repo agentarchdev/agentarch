@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "chart": {
     "name": "agentarch",
-    "version": "0.2.3",
+    "version": "0.3.0",
     "repository": "oci://ghcr.io/agentarchdev/charts/agentarch",
-    "tag": "0.2.3",
+    "tag": "0.3.0",
     "digest": "sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52",
     "reference": "oci://ghcr.io/agentarchdev/charts/agentarch@sha256:0997c90f8b238395b88809aa566bbe03d61246a37f29617b699d52aca7eedc52",
     "source": {

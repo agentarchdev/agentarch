@@ -513,7 +513,7 @@ hot-reload Secret keys or run a rotation job. To rotate a pre-created Secret:
 ## 6. Single Helm install
 
 Install once with the complete values file and pre-created Secrets. Prefer the
-immutable OCI chart digest (chart version 0.2.3):
+immutable OCI chart digest (chart version 0.3.0):
 
 ```sh
 helm upgrade --install agentarch \
