@@ -38,6 +38,12 @@ stages:
     approvers:
       - octocat
     priority: 40
+  - column: Security
+    action: workflow
+    workflow: security-review     # or workflows: [security-review, qa-review]
+    priority: 35
+    on_success: Review
+    on_failure: Blocked
 limits:
   max_concurrency: 2
   max_children: 4
@@ -48,8 +54,12 @@ children:
   enabled: true
 ```
 
-`leader` and every `members[].agent` must name an agent defined in the same
-workspace's `agents/` folder. The loader refuses a squad that names an agent it
+A `workflow` stage names one definition with `workflow:` (or up to four with
+`workflows:`) from the workspace's `workflows/` folder and takes no `role`; the
+card waits for every bound workflow result, then routes once to `on_success`
+when all pass or `on_failure` on any failure. `leader` and every
+`members[].agent` must name an agent defined in the same workspace's `agents/`
+folder. The loader refuses a squad that names an agent it
 cannot find, a stage whose role no member plays, or a duplicate role or column.
 
 ## Stages
