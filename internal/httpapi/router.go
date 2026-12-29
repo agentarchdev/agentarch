@@ -21,6 +21,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/factoryreport"
 	"github.com/agentarchdev/agentarch/internal/litellm"
 	"github.com/agentarchdev/agentarch/internal/metrics"
+	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runcreate"
 	"github.com/agentarchdev/agentarch/internal/runmeta"
 	"github.com/agentarchdev/agentarch/internal/runs"
@@ -108,6 +109,9 @@ type Deps struct {
 	// Rejections stores the create-only rejection signal (and, when the
 	// implementation supports it, the role-unresolved rejection record).
 	Rejections RejectionSignalRecorder
+	// RejectionReads reads rejection and lesson-lifecycle records. Nil leaves
+	// the rejection MCP tools reporting that reads are not configured.
+	RejectionReads rejection.Reader
 	// LessonStarter starts the lesson or retirement workflow by its
 	// deterministic rejection-id-derived workflow id.
 	LessonStarter LessonStarter
@@ -125,6 +129,11 @@ type Deps struct {
 	// Workspaces lists the workspace ids the platform publishes. Nil falls back
 	// to the keys of Repositories.
 	Workspaces []string
+	// Version is the control-plane build version reported by system_status.
+	Version string
+	// StatusChecks are the dependency probes reported by system_status and
+	// shared with the readiness route.
+	StatusChecks []ReadinessCheck
 	// Claims is the durable card claim store. Nil leaves run creates without
 	// a claim and the card workflow on its synthetic lease.
 	Claims cardclaim.Store

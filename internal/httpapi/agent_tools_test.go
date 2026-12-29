@@ -17,6 +17,7 @@ import (
 	"github.com/agentarchdev/agentarch/internal/httpapi"
 	"github.com/agentarchdev/agentarch/internal/ledger"
 	"github.com/agentarchdev/agentarch/internal/lesson"
+	"github.com/agentarchdev/agentarch/internal/rejection"
 	"github.com/agentarchdev/agentarch/internal/runs"
 	"github.com/agentarchdev/agentarch/internal/specialist"
 )
@@ -366,5 +367,234 @@ func TestMCPCheckReadinessAndRuntimeBuildTools(t *testing.T) {
 	})
 	if err != nil || builds == nil || !builds.IsError {
 		t.Fatalf("get_runtime_build disabled = %+v err=%v, want tool error", builds, err)
+	}
+}
+
+type fakeRejectionReader struct {
+	records    []rejection.Record
+	lifecycles []rejection.LessonLifecycle
+	outcome    *rejection.Outcome
+	publish    *rejection.PublishOutcome
+	retire     *rejection.RetireRecord
+	filter     rejection.ListFilter
+}
+
+func (f *fakeRejectionReader) GetRejection(_ context.Context, id string) (rejection.Record, error) {
+	for _, record := range f.records {
+		if record.ID == id {
+			return record, nil
+		}
+	}
+	return rejection.Record{}, rejection.ErrNotFound
+}
+
+func (f *fakeRejectionReader) GetOutcome(context.Context, string) (rejection.Outcome, error) {
+	if f.outcome == nil {
+		return rejection.Outcome{}, rejection.ErrNotFound
+	}
+	return *f.outcome, nil
+}
+
+func (f *fakeRejectionReader) GetPublishOutcome(context.Context, string) (rejection.PublishOutcome, error) {
+	if f.publish == nil {
+		return rejection.PublishOutcome{}, rejection.ErrNotFound
+	}
+	return *f.publish, nil
+}
+
+func (f *fakeRejectionReader) GetRetire(context.Context, string) (rejection.RetireRecord, error) {
+	if f.retire == nil {
+		return rejection.RetireRecord{}, rejection.ErrNotFound
+	}
+	return *f.retire, nil
+}
+
+func (f *fakeRejectionReader) List(_ context.Context, filter rejection.ListFilter) ([]rejection.Record, error) {
+	f.filter = filter
+	return f.records, nil
+}
+
+func (f *fakeRejectionReader) ListLifecycle(_ context.Context, filter rejection.ListFilter) ([]rejection.LessonLifecycle, error) {
+	f.filter = filter
+	return f.lifecycles, nil
+}
+
+func TestMCPRejectionAndLessonLifecycleTools(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	record := rejection.Record{
+		ID: "R-ABC123", Workspace: "ws-1", Source: rejection.SourcePullRequestReview,
+		Trigger: rejection.TriggerPRChangesRequested, Status: rejection.StatusRecorded,
+		RunID: "run-1", ReviewedBy: "alice", CreatedAt: now,
+	}
+	outcome := rejection.Outcome{
+		RejectionID: record.ID, Status: rejection.OutcomeCandidate,
+		Candidate: map[string]any{"text": "Add a regression test."}, At: now.Add(time.Minute),
+	}
+	publish := rejection.PublishOutcome{
+		RejectionID: record.ID, Status: rejection.PublishStatusPublished,
+		Mode: rejection.PublishModeCreated, LessonID: "L-0123456789ABCDEF",
+		PRURL: "https://github.com/agentarchdev/agentarch-config/pull/1", At: now.Add(2 * time.Minute),
+	}
+	reader := &fakeRejectionReader{
+		records:    []rejection.Record{record},
+		lifecycles: []rejection.LessonLifecycle{{Record: record, Outcome: &outcome, Publish: &publish}},
+		outcome:    &outcome,
+		publish:    &publish,
+	}
+	h := newAgentToolsHarness(t, func(d *httpapi.Deps) { d.RejectionReads = reader })
+	server := httptest.NewServer(h.handler)
+	defer server.Close()
+	session := mcpSession(t, server.URL+"/mcp", userToken)
+
+	list, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "list_rejections",
+		Arguments: map[string]any{
+			"workspace": "ws-1", "source": rejection.SourcePullRequestReview,
+			"status": rejection.StatusRecorded, "since": "2026-12-01T00:00:00Z", "limit": 10,
+		},
+	})
+	if err != nil {
+		t.Fatalf("list_rejections error: %v", err)
+	}
+	if text := toolText(t, list); !strings.Contains(text, `"R-ABC123"`) || !strings.Contains(text, `"workspace":"ws-1"`) {
+		t.Fatalf("list_rejections = %s", text)
+	}
+	if reader.filter.Workspace != "ws-1" || reader.filter.Limit != 10 ||
+		!reader.filter.Since.Equal(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("rejection filter = %+v", reader.filter)
+	}
+
+	detail, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_rejection", Arguments: map[string]any{"rejection_id": "R-ABC123"},
+	})
+	if err != nil {
+		t.Fatalf("get_rejection error: %v", err)
+	}
+	text := toolText(t, detail)
+	for _, want := range []string{`"R-ABC123"`, `"candidate"`, `"L-0123456789ABCDEF"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("get_rejection missing %q:\n%s", want, text)
+		}
+	}
+	lifecycle, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_lesson_lifecycle", Arguments: map[string]any{"rejection_id": "R-ABC123"},
+	})
+	if err != nil || !strings.Contains(toolText(t, lifecycle), `"published"`) {
+		t.Fatalf("get_lesson_lifecycle = %+v err=%v", lifecycle, err)
+	}
+	candidates, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "list_lesson_candidates", Arguments: map[string]any{"workspace": "ws-1"},
+	})
+	if err != nil || !strings.Contains(toolText(t, candidates), `"L-0123456789ABCDEF"`) {
+		t.Fatalf("list_lesson_candidates = %+v err=%v", candidates, err)
+	}
+	missing, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_rejection", Arguments: map[string]any{"rejection_id": "R-MISSING"},
+	})
+	if err != nil || missing == nil || !missing.IsError {
+		t.Fatalf("get_rejection missing = %+v err=%v, want tool error", missing, err)
+	}
+	invalid, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "list_rejections", Arguments: map[string]any{"since": "not-a-time"},
+	})
+	if err != nil || invalid == nil || !invalid.IsError {
+		t.Fatalf("list_rejections invalid since = %+v err=%v, want tool error", invalid, err)
+	}
+}
+
+func TestMCPQuestionsTool(t *testing.T) {
+	decisions := &stubDecisions{
+		entries: []ledger.Entry{{ID: "e1", Kind: "stage_started"}},
+		questions: []ledger.Question{{
+			EntryID: "question:claim-a/q-1", CardKey: "card-ws-1-7-PVTI_1",
+			QuestionID: "q-1", Prompt: "Which target?", AskedBy: "leader",
+		}},
+	}
+	h := newAgentToolsHarness(t, func(d *httpapi.Deps) { d.Decisions = decisions })
+	server := httptest.NewServer(h.handler)
+	defer server.Close()
+	session := mcpSession(t, server.URL+"/mcp", userToken)
+
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "list_questions",
+		Arguments: map[string]any{
+			"workspace": "ws-1", "run_id": "run-1", "since": "2026-12-01T00:00:00Z", "limit": 5,
+		},
+	})
+	if err != nil {
+		t.Fatalf("list_questions error: %v", err)
+	}
+	text := toolText(t, res)
+	if !strings.Contains(text, `"Which target?"`) || !strings.Contains(text, `"question_id":"q-1"`) {
+		t.Fatalf("list_questions = %s", text)
+	}
+	if decisions.questionFilter.CardKeyPrefix != "card-ws-1-" ||
+		decisions.questionFilter.RunID != "run-1" ||
+		decisions.questionFilter.Status != ledger.QuestionStatusOpen ||
+		decisions.questionFilter.Limit != 5 ||
+		!decisions.questionFilter.Since.Equal(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("question filter = %+v", decisions.questionFilter)
+	}
+	answered, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "list_questions", Arguments: map[string]any{"status": "answered"},
+	})
+	if err != nil {
+		t.Fatalf("list_questions answered error: %v", err)
+	}
+	if text := toolText(t, answered); !strings.Contains(text, `"questions"`) {
+		t.Fatalf("list_questions answered = %s", text)
+	}
+	if decisions.questionFilter.Status != ledger.QuestionStatusAnswered {
+		t.Fatalf("status filter = %q", decisions.questionFilter.Status)
+	}
+	invalid, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "list_questions", Arguments: map[string]any{"status": "bogus"},
+	})
+	if err != nil || invalid == nil || !invalid.IsError {
+		t.Fatalf("list_questions invalid status = %+v err=%v, want tool error", invalid, err)
+	}
+}
+
+func TestMCPSystemStatusTool(t *testing.T) {
+	h := newAgentToolsHarness(t, func(d *httpapi.Deps) {
+		d.Version = "0.10.0"
+		d.StatusChecks = []httpapi.ReadinessCheck{
+			{Name: "postgres", Check: func(context.Context) error { return nil }},
+		}
+	})
+	server := httptest.NewServer(h.handler)
+	defer server.Close()
+	session := mcpSession(t, server.URL+"/mcp", userToken)
+
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "system_status"})
+	if err != nil {
+		t.Fatalf("system_status error: %v", err)
+	}
+	text := toolText(t, res)
+	for _, want := range []string{
+		`"service":"control-plane"`, `"version":"0.10.0"`, `"status":"ready"`,
+		`"workspace":"ws-1"`, `"version":"version-1"`, `"commit":"abcdef"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("system_status missing %q:\n%s", want, text)
+		}
+	}
+
+	failing := newAgentToolsHarness(t, func(d *httpapi.Deps) {
+		d.Version = "0.10.0"
+		d.StatusChecks = []httpapi.ReadinessCheck{
+			{Name: "temporal", Check: func(context.Context) error { return errors.New("unavailable") }},
+		}
+	})
+	failServer := httptest.NewServer(failing.handler)
+	defer failServer.Close()
+	failSession := mcpSession(t, failServer.URL+"/mcp", userToken)
+	failed, err := failSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "system_status"})
+	if err != nil {
+		t.Fatalf("system_status failing error: %v", err)
+	}
+	text = toolText(t, failed)
+	if !strings.Contains(text, `"status":"not_ready"`) || !strings.Contains(text, `"temporal: unavailable"`) {
+		t.Fatalf("failing system_status = %s", text)
 	}
 }

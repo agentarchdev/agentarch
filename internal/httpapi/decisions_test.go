@@ -13,10 +13,13 @@ import (
 )
 
 type stubDecisions struct {
-	filter  ledger.Filter
-	entries []ledger.Entry
-	next    string
-	calls   int
+	filter         ledger.Filter
+	entries        []ledger.Entry
+	next           string
+	calls          int
+	questions      []ledger.Question
+	questionFilter ledger.QuestionFilter
+	questionErr    error
 }
 
 func (s *stubDecisions) Append(context.Context, ledger.Entry) (ledger.AppendResult, error) {
@@ -27,6 +30,14 @@ func (s *stubDecisions) List(_ context.Context, filter ledger.Filter) ([]ledger.
 	s.calls++
 	s.filter = filter
 	return s.entries, s.next, nil
+}
+
+func (s *stubDecisions) ListQuestions(_ context.Context, filter ledger.QuestionFilter) ([]ledger.Question, error) {
+	s.questionFilter = filter
+	if s.questionErr != nil {
+		return nil, s.questionErr
+	}
+	return s.questions, nil
 }
 
 func TestDecisionsRouteMapsFiltersAndRejectsInvalidRequests(t *testing.T) {

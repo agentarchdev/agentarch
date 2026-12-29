@@ -71,7 +71,7 @@ import (
 	runworkflow "github.com/agentarchdev/agentarch/internal/workflow"
 )
 
-const version = "0.1.0"
+var version = "dev"
 
 // buildKeyClient returns the real LiteLLM client when LITELLM_URL is set and
 // the hermetic stub otherwise.
@@ -1300,6 +1300,13 @@ func run(logger *slog.Logger) error {
 		logger.Info("runtime builder worker disabled: WORKFLOW_WORKER is false; API validates and records builds only")
 	}
 
+	readinessChecks := []httpapi.ReadinessCheck{
+		{Name: "postgres", Check: dbPool.Ping},
+		{Name: "temporal", Check: func(ctx context.Context) error {
+			_, err := temporalClient.CheckHealth(ctx, &client.CheckHealthRequest{})
+			return err
+		}},
+	}
 	mux := httpapi.New(httpapi.Deps{
 		Store:                   store,
 		Projection:              projection,
@@ -1314,6 +1321,8 @@ func run(logger *slog.Logger) error {
 		Factory:                 factoryReader,
 		Repositories:            repositories,
 		Workspaces:              factoryWorkspaces,
+		Version:                 version,
+		StatusChecks:            readinessChecks,
 		UserAuth:                userAuth,
 		InternalAuth:            auth.NewInternal(internalToken),
 		Logger:                  logger,
@@ -1325,6 +1334,7 @@ func run(logger *slog.Logger) error {
 		PullHookSecret:          []byte(pullHookSecret),
 		RunMeta:                 runMeta,
 		Rejections:              rejections,
+		RejectionReads:          rejections,
 		LessonStarter:           runworkflow.NewLessonStarter(temporalClient, taskQueue),
 		BoardLogins:             boardLogins,
 		Cards:                   httpapi.CardResolver(lessonCards),
@@ -1359,13 +1369,7 @@ func run(logger *slog.Logger) error {
 	// check returns 503 and never exits the process; /healthz above stays a
 	// local liveness check so dependency outages do not restart the pod.
 	mux.HandleFunc("GET /readyz", httpapi.ReadinessHandler(httpapi.ReadinessConfig{
-		Checks: []httpapi.ReadinessCheck{
-			{Name: "postgres", Check: dbPool.Ping},
-			{Name: "temporal", Check: func(ctx context.Context) error {
-				_, err := temporalClient.CheckHealth(ctx, &client.CheckHealthRequest{})
-				return err
-			}},
-		},
+		Checks: readinessChecks,
 	}))
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
