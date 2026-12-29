@@ -73,14 +73,27 @@ func TestSpecialistResultsRouteAuthValidationAndResponse(t *testing.T) {
 	if _, err := store.Put(context.Background(), cardless); err != nil {
 		t.Fatalf("store.Put(cardless): %v", err)
 	}
+	secondCardless := cardless
+	secondCardless.Workflow = "lint-review"
+	secondCardless.TriggerKey = "owner/repo#8@abcdef:manual"
+	if _, err := store.Put(context.Background(), secondCardless); err != nil {
+		t.Fatalf("store.Put(secondCardless): %v", err)
+	}
 	headRec := h.do(t, "GET", "/v1/specialist-results?repository=owner/repo&pull_request=8&head=abcdef", userToken, "", "")
 	if headRec.Code != 200 {
 		t.Fatalf("head lookup status = %d: %s", headRec.Code, headRec.Body.String())
 	}
 	headBody := decode(t, headRec)
 	headResults, _ := headBody["results"].([]any)
-	if len(headResults) != 1 {
-		t.Fatalf("head results = %v, want one", headBody["results"])
+	if len(headResults) != 2 {
+		t.Fatalf("head results = %v, want two", headBody["results"])
+	}
+	limitedHead := h.do(t, "GET", "/v1/specialist-results?repository=owner/repo&pull_request=8&head=abcdef&limit=1", userToken, "", "")
+	if limitedHead.Code != 200 {
+		t.Fatalf("limited head lookup status = %d: %s", limitedHead.Code, limitedHead.Body.String())
+	}
+	if arr, _ := decode(t, limitedHead)["results"].([]any); len(arr) != 1 {
+		t.Fatalf("limited head results = %v, want one", arr)
 	}
 	for _, path := range []string{
 		"/v1/specialist-results?repository=owner/repo&pull_request=8",

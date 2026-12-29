@@ -62,6 +62,9 @@ func (h *handlers) listSpecialistResults(w http.ResponseWriter, r *http.Request)
 		results, err = h.deps.Specialists.ListForCard(r.Context(), card, limit)
 	} else {
 		results, err = h.deps.Specialists.ListForHead(r.Context(), repository, pullRequest, head)
+		if len(results) > limit {
+			results = results[:limit]
+		}
 	}
 	if err != nil {
 		if h.deps.Logger != nil {

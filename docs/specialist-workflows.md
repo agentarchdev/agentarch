@@ -11,8 +11,8 @@ through the card workflow's own fenced completion write.
 
 See [team configuration](team-config.md#specialist-workflows-workflows) for the
 file format and validation rules, and
-[the implementation plan](plans/specialist-workflows.md) for remaining phases
-(PR-event/scheduled triggers and reporting).
+[the implementation plan](plans/specialist-workflows.md) for the design
+history.
 
 ## Configuration
 
@@ -128,7 +128,8 @@ takes no `role`.
 
 - When a card enters a stage with `action: workflow`, the card workflow resolves
   the implementing run and linked pull request head once, then starts every
-  bound workflow with trigger key `stage:<stage>/<attempt>`.
+  bound workflow with trigger key `stage:<stage>` (and `stage:<stage>/<attempt>`
+  on rework attempts).
 - The card waits until every bound workflow has a stored result. One non-pass
   result fails the stage; all pass advances it. Advisory triggers on the same
   column can still run independently.

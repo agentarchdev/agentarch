@@ -131,9 +131,12 @@ source in bounded PR follow-up validation.
   in addition to `?card=`.
 - Done: `factoryctl specialist-results` text/JSON read command for carded and
   cardless results.
-- Update `docs/squad.md` / `docs/start` examples with a blocking workflow stage
-  and manual/PR trigger example.
-- Audit `MAX`/body bounds and dashboard card for cardless result counts.
+- Done: `docs/squad.md` and `docs/specialist-workflows.md` show blocking
+  workflow, manual/PR trigger and scheduled examples.
+- Done: audited result route query bounds (`card`, repository/pull_request/head,
+  `limit` 1–200; head lookups now honor `limit`), report query includes
+  cardless results, and the dashboard specialist card exposes the 7d total
+  (carded and cardless) alongside pass rate and recorded spend.
 
 ## Order and dependencies
 
