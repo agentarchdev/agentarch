@@ -437,6 +437,8 @@ files are never printed by the chart or `NOTES.txt`.
 | `telemetry.collector.externalExporter.headers` | `{}` | Optional headers (for example authorization) for the external exporter. |
 | `telemetry.tempo.enabled` | `false` | Dev-only Tempo trace exporter; rejected in production. |
 | `telemetry.tempo.otlpEndpoint` | `""` | Optional Tempo OTLP endpoint override; defaults to the derived Tempo Service URL. |
+| `telemetry.tempo.queryURL` | `""` | Optional Tempo HTTP query base for the MCP `get_run_trace` tool (`TEMPO_URL`); empty derives `http://<tempo-service>.<namespace>.svc:3200` when the bundled Tempo is enabled. |
+| `control-plane.prometheusURL` | `""` | Optional Prometheus HTTP API base for the MCP `query_metrics` tool (`PROMETHEUS_URL`). |
 
 The bundled Collector keeps the scrubbing pipeline (`transform/scrub` and
 `redaction/keys`) and exports externally with `otlphttp/external` or

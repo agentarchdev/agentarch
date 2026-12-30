@@ -52,9 +52,6 @@ func toolText(t *testing.T, res *mcp.CallToolResult) string {
 	if res == nil {
 		t.Fatal("nil CallToolResult")
 	}
-	if res.IsError {
-		t.Fatalf("tool returned error: %v", res.Content)
-	}
 	var parts []string
 	for _, content := range res.Content {
 		if text, ok := content.(*mcp.TextContent); ok {

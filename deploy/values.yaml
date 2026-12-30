@@ -585,6 +585,7 @@ control-plane:
     pullerInterval: 30s
   githubBoardLogins: ""
   grafanaURL: ""
+  prometheusURL: ""
 
 # Vendored upstream agent-sandbox controller/CRDs (upstream v1.0.14). Disable
 # when the cluster already provides the controller and CRDs; alternatively

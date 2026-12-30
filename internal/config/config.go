@@ -707,6 +707,12 @@ func TempoURL() (string, error) {
 	return httpURL("TEMPO_URL", "")
 }
 
+// PrometheusURL returns PROMETHEUS_URL, the Prometheus HTTP API base used by
+// the read-only metrics MCP tool. Empty leaves metric queries disabled.
+func PrometheusURL() (string, error) {
+	return httpURL("PROMETHEUS_URL", "")
+}
+
 // AgentOTLPEndpoint returns AGENT_OTEL_EXPORTER_OTLP_ENDPOINT, the Collector
 // endpoint injected into the agent pod's environment.
 func AgentOTLPEndpoint() (string, error) {

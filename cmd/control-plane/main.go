@@ -893,6 +893,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	prometheusURL, err := config.PrometheusURL()
+	if err != nil {
+		return err
+	}
 	leaderModel, err := leaderturn.NewModel(leaderturn.ModelConfig{BaseURL: leaderGateway})
 	if err != nil {
 		return err
@@ -1348,6 +1352,7 @@ func run(logger *slog.Logger) error {
 		LessonWorkflowRunning: runworkflow.NewLessonStateReader(temporalClient).Running,
 		RunLogs:               logs,
 		TempoURL:              tempoURL,
+		PrometheusURL:         prometheusURL,
 		LessonStarter:         runworkflow.NewLessonStarter(temporalClient, taskQueue),
 		BoardLogins:           boardLogins,
 		Cards:                 httpapi.CardResolver(lessonCards),

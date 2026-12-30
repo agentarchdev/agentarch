@@ -84,6 +84,9 @@ control-plane:
     replicaCount: 1
   # The local umbrella chart sets the board account excluded from human review.
   githubBoardLogins: agentarch-board
+  # Optional observability release: point the metrics MCP tool at Prometheus
+  # when `make observability` is installed (cluster-local URL shown).
+  # prometheusURL: http://agentarch-observability-ku-prometheus.observability.svc:9090
   # Team-owned factory definitions. The local host process publishes the
   # workspace named here through the acceptance sync loop.
   factory:

@@ -102,6 +102,7 @@ data:
   BOARD_PULLER_INTERVAL: {{ $board.pullerInterval | default "30s" | quote }}
   GITHUB_BOARD_LOGINS: {{ $cp.githubBoardLogins | default "" | quote }}
   GRAFANA_URL: {{ $cp.grafanaURL | default "" | quote }}
+  PROMETHEUS_URL: {{ $cp.prometheusURL | default "" | quote }}
 
   FACTORY_SOURCE_DIR: {{ include "agentarch.factorySourceDir" . | quote }}
   FACTORY_SYNC_INTERVAL: {{ $factory.syncInterval | default "30s" | quote }}
