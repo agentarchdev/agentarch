@@ -174,6 +174,7 @@ func (r Reader) Current(ctx context.Context, workspace string) (Snapshot, error)
 }
 
 var _ VersionLister = Reader{}
+var _ VersionReader = Reader{}
 
 // ListVersions returns the retained snapshot versions for one workspace
 // newest first, marking the version the pointer currently names.

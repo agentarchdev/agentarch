@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -568,6 +569,7 @@ func TestMCPQuestionsTool(t *testing.T) {
 func TestMCPSystemStatusTool(t *testing.T) {
 	h := newAgentToolsHarness(t, func(d *httpapi.Deps) {
 		d.Version = "0.10.0"
+		d.StartedAt = time.Now().UTC().Add(-time.Hour)
 		d.StatusChecks = []httpapi.ReadinessCheck{
 			{Name: "postgres", Check: func(context.Context) error { return nil }},
 		}
@@ -584,6 +586,7 @@ func TestMCPSystemStatusTool(t *testing.T) {
 	for _, want := range []string{
 		`"service":"control-plane"`, `"version":"0.10.0"`, `"status":"ready"`,
 		`"workspace":"ws-1"`, `"version":"version-1"`, `"commit":"abcdef"`,
+		`"dependencies":[{"name":"postgres","ready":true}]`, `"uptime_seconds"`,
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("system_status missing %q:\n%s", want, text)
@@ -647,11 +650,20 @@ func (f *fakePRReader) Reviews(_ context.Context, _, _ string, _ int) ([]prread.
 
 type fakeVersionProvider struct {
 	*fakeFactory
-	versions []factory.SnapshotVersion
+	versions  []factory.SnapshotVersion
+	snapshots map[string]factory.Snapshot
 }
 
 func (f *fakeVersionProvider) ListVersions(context.Context, string) ([]factory.SnapshotVersion, error) {
 	return f.versions, nil
+}
+
+func (f *fakeVersionProvider) ByVersion(_ context.Context, _ string, version string) (factory.Snapshot, error) {
+	snapshot, ok := f.snapshots[version]
+	if !ok {
+		return factory.Snapshot{}, factory.ErrNotConfigured
+	}
+	return snapshot, nil
 }
 
 func TestMCPRunLogsAndCostTools(t *testing.T) {
@@ -845,5 +857,224 @@ func TestMCPRejectionSignalAndLiveWorkflowState(t *testing.T) {
 	text := toolText(t, detail)
 	if !strings.Contains(text, `"lesson_workflow_running":true`) || !strings.Contains(text, `"reviewer":"alice"`) {
 		t.Fatalf("get_lesson_lifecycle = %s", text)
+	}
+}
+
+func TestMCPWhoAmIAndWorkspaceVersionAndSearchCardsTools(t *testing.T) {
+	issuer := newOIDCTestIssuer(t)
+	snapshot := factory.Snapshot{
+		Workspace: "ws-1", Version: "v1-old",
+		Provenance: factory.Provenance{Repository: "https://github.com/owner/repo", Commit: "oldcommit"},
+		Settings:   factory.Settings{Runtime: "stub-shell", Model: "deepseek-chat"},
+		Agents: map[string]factory.SnapshotAgent{
+			"coder": {Name: "coder", Runtime: "stub-shell", Model: "deepseek-chat", Instructions: "old private"},
+		},
+	}
+	versionProvider := &fakeVersionProvider{
+		fakeFactory: newFakeFactory(),
+		snapshots:   map[string]factory.Snapshot{"v1-old": snapshot},
+		versions: []factory.SnapshotVersion{{
+			Version: "v1-old", ConfigMap: "snap-old", Current: true,
+			CreatedAt:  time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC),
+			Provenance: snapshot.Provenance,
+		}},
+	}
+	items := map[string]board.WorkItem{
+		"PVTI_1": {Ref: board.ItemRef{Board: "7", Item: "PVTI_1"}, Column: "Review", Title: "Fix loader", URL: "https://github.com/owner/repo/issues/1", Repository: "owner/repo", Priority: "high"},
+		"PVTI_2": {Ref: board.ItemRef{Board: "7", Item: "PVTI_2"}, Column: "development", Title: "Build feature", URL: "https://github.com/owner/repo/issues/2", Repository: "owner/repo"},
+	}
+	adapter := &fakeBoard{items: items, columns: map[string]string{"PVTI_1": "Review", "PVTI_2": "development"}}
+	h := newAgentToolsHarness(t, func(d *httpapi.Deps) {
+		d.UserAuth = issuer.verifier(t)
+		d.WriteAuth = httpapi.WriteAuth{Scopes: []string{"agentarch:write"}, Roles: []string{"agentarch-writer"}}
+		d.Factory = versionProvider
+		d.Boards = func(context.Context, string) (board.Board, error) { return adapter, nil }
+	})
+	versionProvider.fakeFactory.snapshot.Workspace = "ws-1"
+	server := httptest.NewServer(h.handler)
+	defer server.Close()
+
+	claims := issuer.claims()
+	claims["scope"] = "openid agentarch:read"
+	claims["groups"] = []any{"agentarch-writer"}
+	token := issuer.sign(t, issuer.kid, issuer.key, claims)
+	session := mcpSession(t, server.URL+"/mcp", token)
+
+	who, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "whoami"})
+	if err != nil {
+		t.Fatalf("whoami error: %v", err)
+	}
+	text := toolText(t, who)
+	for _, want := range []string{
+		`"login":"alice"`, `"scopes":["openid","agentarch:read"]`,
+		`"roles":["agentarch-writer"]`, `"write_allowed":true`,
+		`"required_write_scopes":["agentarch:write"]`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("whoami missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, token) {
+		t.Fatal("whoami leaked the bearer token")
+	}
+
+	noGrants := issuer.claims()
+	noSession := mcpSession(t, server.URL+"/mcp", issuer.sign(t, issuer.kid, issuer.key, noGrants))
+	denied, err := noSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "whoami"})
+	if err != nil {
+		t.Fatalf("whoami no grants error: %v", err)
+	}
+	if text := toolText(t, denied); !strings.Contains(text, `"write_allowed":false`) {
+		t.Fatalf("whoami no grants = %s", text)
+	}
+
+	old, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "get_workspace_version",
+		Arguments: map[string]any{"workspace": "ws-1", "version": "v1-old"},
+	})
+	if err != nil {
+		t.Fatalf("get_workspace_version error: %v", err)
+	}
+	text = toolText(t, old)
+	for _, want := range []string{`"version":"v1-old"`, `"commit":"oldcommit"`, `"coder"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("get_workspace_version missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "old private") {
+		t.Fatalf("get_workspace_version leaked instructions: %s", text)
+	}
+	missing, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "get_workspace_version",
+		Arguments: map[string]any{"workspace": "ws-1", "version": "pruned"},
+	})
+	if err != nil || missing == nil || !missing.IsError {
+		t.Fatalf("get_workspace_version missing = %+v err=%v, want tool error", missing, err)
+	}
+
+	search, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "search_cards",
+		Arguments: map[string]any{"workspace": "ws-1", "query": "LOADER", "column": "review"},
+	})
+	if err != nil {
+		t.Fatalf("search_cards error: %v", err)
+	}
+	text = toolText(t, search)
+	if !strings.Contains(text, `"PVTI_1"`) || strings.Contains(text, `"PVTI_2"`) {
+		t.Fatalf("search_cards = %s", text)
+	}
+	byRepo, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "search_cards",
+		Arguments: map[string]any{"workspace": "ws-1", "repository": "owner/repo", "limit": 1},
+	})
+	if err != nil {
+		t.Fatalf("search_cards repo error: %v", err)
+	}
+	if text := toolText(t, byRepo); !strings.Contains(text, `"truncated":true`) || !strings.Contains(text, `"cards"`) {
+		t.Fatalf("search_cards repo limit = %s", text)
+	}
+	empty, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "search_cards", Arguments: map[string]any{"workspace": "ws-1"},
+	})
+	if err != nil || empty == nil || !empty.IsError {
+		t.Fatalf("search_cards without filters = %+v err=%v, want tool error", empty, err)
+	}
+}
+
+func TestMCPRunTraceTool(t *testing.T) {
+	tempo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/traces/abcdef123456" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"batches": [{
+				"resource": {"attributes": [{"key":"service.name","value":{"stringValue":"agentarch-runner"}}]},
+				"scopeSpans": [{"spans": [
+					{
+						"traceId":"abcdef123456","spanId":"span-1","name":"agentarch.run",
+						"startTimeUnixNano":"1000000000","endTimeUnixNano":"2500000000",
+						"status":{"code":"STATUS_CODE_OK"},
+						"attributes":[
+							{"key":"gen_ai.request.model","value":{"stringValue":"deepseek-chat"}},
+							{"key":"gen_ai.prompt","value":{"stringValue":"secret prompt"}},
+							{"key":"error.message","value":{"stringValue":"failed token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+						]
+					},
+					{
+						"traceId":"abcdef123456","spanId":"span-2","parentSpanId":"span-1","name":"chat",
+						"startTimeUnixNano":"2600000000","endTimeUnixNano":"3600000000",
+						"status":{"code":"STATUS_CODE_ERROR","message":"model failed"},
+						"attributes":[]
+					}
+				]}]
+			}]
+		}`))
+	}))
+	defer tempo.Close()
+	h := newAgentToolsHarness(t, func(d *httpapi.Deps) { d.TempoURL = tempo.URL })
+	seedListedRun(t, h, runs.Run{
+		ID: "run-trace", WorkspaceID: "ws-1", ProjectID: "7", SpecID: "PVTI_1",
+		Agent: "coder", Repository: "owner/repo", Status: runs.StatusFailed,
+		TraceID: "abcdef123456", Definition: runs.AgentConfig{Name: "coder", Kind: "coding"},
+		CreatedAt: time.Now().UTC(),
+	})
+	server := httptest.NewServer(h.handler)
+	defer server.Close()
+	session := mcpSession(t, server.URL+"/mcp", userToken)
+
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_run_trace", Arguments: map[string]any{"run_id": "run-trace"},
+	})
+	if err != nil {
+		t.Fatalf("get_run_trace error: %v", err)
+	}
+	text := toolText(t, res)
+	for _, want := range []string{
+		`"found":true`, `"span_count":2`, `"name":"agentarch.run"`,
+		`"service":"agentarch-runner"`, `"status":"error"`, `"status_message":"model failed"`,
+		`"gen_ai.request.model":"deepseek-chat"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("get_run_trace missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "secret prompt") || strings.Contains(text, "ghp_") {
+		t.Fatalf("get_run_trace leaked sensitive data: %s", text)
+	}
+
+	notIndexed := newAgentToolsHarness(t, func(d *httpapi.Deps) { d.TempoURL = tempo.URL })
+	seedListedRun(t, notIndexed, runs.Run{
+		ID: "run-missing-trace", WorkspaceID: "ws-1", ProjectID: "7", SpecID: "PVTI_1",
+		Agent: "coder", Repository: "owner/repo", Status: runs.StatusRunning,
+		TraceID: "notfound", Definition: runs.AgentConfig{Name: "coder", Kind: "coding"},
+		CreatedAt: time.Now().UTC(),
+	})
+	ns := httptest.NewServer(notIndexed.handler)
+	defer ns.Close()
+	nsSession := mcpSession(t, ns.URL+"/mcp", userToken)
+	missing, err := nsSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_run_trace", Arguments: map[string]any{"run_id": "run-missing-trace"},
+	})
+	if err != nil || !strings.Contains(toolText(t, missing), `"found":false`) {
+		t.Fatalf("get_run_trace not found = %+v err=%v", missing, err)
+	}
+
+	noTempo := newAgentToolsHarness(t, nil)
+	seedListedRun(t, noTempo, runs.Run{
+		ID: "run-no-tempo", WorkspaceID: "ws-1", ProjectID: "7", SpecID: "PVTI_1",
+		Agent: "coder", Repository: "owner/repo", Status: runs.StatusRunning,
+		TraceID: "abcdef123456", Definition: runs.AgentConfig{Name: "coder", Kind: "coding"},
+		CreatedAt: time.Now().UTC(),
+	})
+	nt := httptest.NewServer(noTempo.handler)
+	defer nt.Close()
+	ntSession := mcpSession(t, nt.URL+"/mcp", userToken)
+	unconfigured, err := ntSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "get_run_trace", Arguments: map[string]any{"run_id": "run-no-tempo"},
+	})
+	if err != nil || unconfigured == nil || !unconfigured.IsError {
+		t.Fatalf("get_run_trace unconfigured = %+v err=%v, want tool error", unconfigured, err)
 	}
 }

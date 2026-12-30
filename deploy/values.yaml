@@ -201,6 +201,9 @@ telemetry:
   tempo:
     enabled: false
     otlpEndpoint: ""
+    # Tempo HTTP query base for get_run_trace; empty derives from the bundled
+    # tempo Service when enabled, and stays empty in production by default.
+    queryURL: ""
 
 # Runtime defaults (existing run API process contract).
 runtime:

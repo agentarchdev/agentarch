@@ -119,6 +119,11 @@ type Deps struct {
 	// RunLogs reads bounded run pod logs for get_run_logs. Nil makes that tool
 	// report logs are not configured.
 	RunLogs handoff.Logs
+	// TempoURL is the Tempo HTTP API base URL for get_run_trace. Empty leaves
+	// trace reads disabled.
+	TempoURL string
+	// TempoTimeout bounds one Tempo query. Zero uses a 10s default.
+	TempoTimeout time.Duration
 	// LessonStarter starts the lesson or retirement workflow by its
 	// deterministic rejection-id-derived workflow id.
 	LessonStarter LessonStarter
@@ -144,6 +149,8 @@ type Deps struct {
 	// WriteAuth gates user-facing mutation routes on OIDC scopes or roles.
 	// Zero keeps the legacy any-authenticated-user behavior.
 	WriteAuth WriteAuth
+	// StartedAt is the control-plane process start time for system_status.
+	StartedAt time.Time
 	// Claims is the durable card claim store. Nil leaves run creates without
 	// a claim and the card workflow on its synthetic lease.
 	Claims cardclaim.Store

@@ -63,6 +63,12 @@ data:
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ include "agentarch.telemetryOtlpEndpoint" . | quote }}
   AGENT_OTEL_EXPORTER_OTLP_ENDPOINT: {{ include "agentarch.agentOtlpEndpoint" . | quote }}
   TELEMETRY_ALLOW_UNSCRUBBED: {{ $telemetry.allowUnscrubbed | default false | quote }}
+{{- $tempo := $telemetry.tempo | default dict }}
+{{- $tempoURL := $tempo.queryURL | default "" }}
+{{- if and (not $tempoURL) $tempo.enabled }}
+{{- $tempoURL = printf "http://%s.%s.svc:3200" (include "agentarch.tempoServiceName" .) .Release.Namespace }}
+{{- end }}
+  TEMPO_URL: {{ $tempoURL | quote }}
 
   EGRESS_PROXY_URL: {{ include "agentarch.egressProxyURL" . | quote }}
   EGRESS_NO_PROXY: {{ $egress.noProxy | default "" | quote }}

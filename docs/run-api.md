@@ -1571,6 +1571,7 @@ The control plane reads:
 | `OIDC_AUDIENCE` | empty | OIDC audience, required when `AUTH_MODE=oidc`. The token's `aud` must include it. Validation errors never echo the value. |
 | `OIDC_JWKS_URL` | empty | Optional explicit JWKS URL. Empty discovers `jwks_uri` from `<OIDC_ISSUER>/.well-known/openid-configuration`. Must use `https` in production; validation errors never echo the value. |
 | `OIDC_ROLES_CLAIMS` | empty | Optional comma-separated dotted claim paths for roles; empty uses `roles,groups,realm_access.roles`. Values may be a string or array of strings. |
+| `TEMPO_URL` | empty | Optional Tempo HTTP query base for the MCP `get_run_trace` tool, for example `http://tempo.control-plane.svc:3200`. Empty makes trace reads report that Tempo is not configured. |
 | `AUTH_WRITE_SCOPES` | empty | Optional comma-separated scopes accepted for user-facing mutation routes. Empty with `AUTH_WRITE_ROLES` empty imposes no extra restriction. Requires `AUTH_MODE=oidc`. |
 | `AUTH_WRITE_ROLES` | empty | Optional comma-separated roles accepted for user-facing mutation routes; any configured scope or role grants write access. Requires `AUTH_MODE=oidc`. |
 | `CONTROL_PLANE_DEV_AUTH_TOKEN` | empty | Dev-only bearer for user-facing routes, read from Secret key `devAuthToken`. Empty rejects every user-facing request. Refused in production and when `AUTH_MODE=oidc`. |

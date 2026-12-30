@@ -40,15 +40,21 @@ tools: agents can observe AgentArch, not start, approve, or cancel runs.
 | `get_run_cost` | One run's budget, status, and recorded spend from its `run_spend_recorded` ledger entry. |
 | `get_pull_request` | Live pull-request metadata and recent reviews for a workspace repository/PR, plus card keys linked through the ledger. |
 | `list_workspace_versions` | Retained configuration snapshot versions for a workspace newest first, marking the current version and provenance. |
+| `get_run_trace` | Summarize a run's Tempo trace (bounded span names/services/timing/status and selected diagnostic attributes; prompt/completion content omitted). |
+| `whoami` | Caller identity, verified OIDC scopes/roles, and whether configured write grants permit mutation routes; never returns the token. |
+| `get_workspace_version` | Read one retained workspace snapshot version by digest with settings, agents, workflows, squad, runtimes, and provenance. |
+| `search_cards` | Search current board cards by text query, repository, or column. |
 
 Board, check, and pull-request tools depend on deployment configuration:
 board reads need `BOARD_PROVIDER=github` and the workspace board/App
 credentials; check readiness needs stored check_run observations and workspace
 `required_checks`; `get_pull_request` uses the workspace PR-read App credential
 and repository allow-list. `get_run_logs` reads pod logs through the control
-plane's `pods/log` permission in its own namespace. `get_lesson_lifecycle` /
-`get_rejection` include live `lesson_workflow_running` state when Temporal is
-reachable.
+plane's `pods/log` permission in its own namespace. `get_run_trace` needs
+`TEMPO_URL` (the chart derives it from the bundled Tempo Service when
+`telemetry.tempo.enabled=true`, or from `telemetry.tempo.queryURL`).
+`get_lesson_lifecycle` / `get_rejection` include live
+`lesson_workflow_running` state when Temporal is reachable.
 Rejection and lesson-lifecycle reads use the existing `agentarch/rejection`
 ConfigMaps in the control-plane namespace and stay bounded to the 90-day
 retention window. Question reads query the decision ledger with the
