@@ -25,7 +25,13 @@ type ReadinessConfig struct {
 	Timeout time.Duration
 }
 
-func evaluateReadiness(parent context.Context, cfg ReadinessConfig) readinessResponse {
+type dependencyStatus struct {
+	Name  string `json:"name"`
+	Ready bool   `json:"ready"`
+	Error string `json:"error,omitempty"`
+}
+
+func evaluateReadiness(parent context.Context, cfg ReadinessConfig) (readinessResponse, []dependencyStatus) {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultReadinessTimeout
@@ -68,15 +74,22 @@ func evaluateReadiness(parent context.Context, cfg ReadinessConfig) readinessRes
 	}
 
 	reasons := make([]string, 0, len(cfg.Checks))
+	dependencies := make([]dependencyStatus, 0, len(cfg.Checks))
 	for i, check := range cfg.Checks {
-		if check.Check != nil && errs[i] != nil {
+		if check.Check == nil {
+			continue
+		}
+		dependency := dependencyStatus{Name: check.Name, Ready: errs[i] == nil}
+		if errs[i] != nil {
+			dependency.Error = errs[i].Error()
 			reasons = append(reasons, fmt.Sprintf("%s: %v", check.Name, errs[i]))
 		}
+		dependencies = append(dependencies, dependency)
 	}
 	if len(reasons) > 0 {
-		return readinessResponse{Status: "not_ready", Reasons: reasons}
+		return readinessResponse{Status: "not_ready", Reasons: reasons}, dependencies
 	}
-	return readinessResponse{Status: "ready"}
+	return readinessResponse{Status: "ready"}, dependencies
 }
 
 // ReadinessHandler returns the dependency-aware readiness handler. It answers
@@ -86,7 +99,7 @@ func evaluateReadiness(parent context.Context, cfg ReadinessConfig) readinessRes
 // so a dependency outage cannot take down liveness.
 func ReadinessHandler(cfg ReadinessConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		response := evaluateReadiness(r.Context(), cfg)
+		response, _ := evaluateReadiness(r.Context(), cfg)
 		status := http.StatusOK
 		if response.Status != "ready" {
 			status = http.StatusServiceUnavailable

@@ -153,6 +153,26 @@ type workspaceVersionListResponse struct {
 	Versions  []factory.SnapshotVersion `json:"versions"`
 }
 
+func (h *handlers) getWorkspaceVersionFor(ctx context.Context, workspace, version string) (workspaceView, error) {
+	workspace = strings.TrimSpace(workspace)
+	version = strings.TrimSpace(version)
+	if workspace == "" || len(workspace) > 128 {
+		return workspaceView{}, errors.New("workspace is required and must be at most 128 characters")
+	}
+	if version == "" || len(version) > 128 {
+		return workspaceView{}, errors.New("version is required and must be at most 128 characters")
+	}
+	reader, ok := h.deps.Factory.(factory.VersionReader)
+	if !ok || h.deps.Factory == nil {
+		return workspaceView{}, errors.New("workspace version reads are not configured")
+	}
+	snapshot, err := reader.ByVersion(ctx, workspace, version)
+	if err != nil {
+		return workspaceView{}, err
+	}
+	return workspaceViewOf(snapshot, h.deps.Repositories[workspace]), nil
+}
+
 func (h *handlers) listWorkspaceVersionsFor(ctx context.Context, workspace string) (workspaceVersionListResponse, error) {
 	workspace = strings.TrimSpace(workspace)
 	if workspace == "" {

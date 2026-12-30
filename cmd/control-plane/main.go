@@ -889,6 +889,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	tempoURL, err := config.TempoURL()
+	if err != nil {
+		return err
+	}
 	leaderModel, err := leaderturn.NewModel(leaderturn.ModelConfig{BaseURL: leaderGateway})
 	if err != nil {
 		return err
@@ -1324,6 +1328,7 @@ func run(logger *slog.Logger) error {
 		Workspaces:              factoryWorkspaces,
 		Version:                 version,
 		StatusChecks:            readinessChecks,
+		StartedAt:               time.Now().UTC(),
 		WriteAuth: httpapi.WriteAuth{
 			Scopes: authConfig.WriteScopes,
 			Roles:  authConfig.WriteRoles,
@@ -1342,6 +1347,7 @@ func run(logger *slog.Logger) error {
 		RejectionReads:        rejections,
 		LessonWorkflowRunning: runworkflow.NewLessonStateReader(temporalClient).Running,
 		RunLogs:               logs,
+		TempoURL:              tempoURL,
 		LessonStarter:         runworkflow.NewLessonStarter(temporalClient, taskQueue),
 		BoardLogins:           boardLogins,
 		Cards:                 httpapi.CardResolver(lessonCards),

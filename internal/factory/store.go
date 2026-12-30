@@ -33,3 +33,8 @@ type SnapshotVersion struct {
 type VersionLister interface {
 	ListVersions(ctx context.Context, workspace string) ([]SnapshotVersion, error)
 }
+
+// VersionReader reads one immutable snapshot by its full version digest.
+type VersionReader interface {
+	ByVersion(ctx context.Context, workspace, version string) (Snapshot, error)
+}

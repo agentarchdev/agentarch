@@ -206,6 +206,25 @@ type getPullRequestArgs struct {
 	PullRequestNumber int    `json:"pull_request_number" jsonschema:"pull request number"`
 }
 
+type getRunTraceArgs struct {
+	RunID string `json:"run_id" jsonschema:"run id whose Tempo trace to summarize"`
+}
+
+type whoamiArgs struct{}
+
+type getWorkspaceVersionArgs struct {
+	Workspace string `json:"workspace" jsonschema:"workspace id"`
+	Version   string `json:"version" jsonschema:"retained snapshot version digest to read"`
+}
+
+type searchCardsArgs struct {
+	Workspace  string `json:"workspace" jsonschema:"workspace id"`
+	Query      string `json:"query,omitempty" jsonschema:"case-insensitive text to match in title, URL, repository, priority, column, or content id"`
+	Repository string `json:"repository,omitempty" jsonschema:"repository owner/name filter"`
+	Column     string `json:"column,omitempty" jsonschema:"board column filter"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"maximum cards to return (1-500), default 50"`
+}
+
 type listWorkspaceVersionsArgs struct {
 	Workspace string `json:"workspace" jsonschema:"workspace id"`
 }
@@ -627,6 +646,46 @@ func (h *handlers) newMCPServer() *mcp.Server {
 		"List the retained configuration snapshot versions for a workspace newest first, marking the current version and each snapshot's provenance."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, args listWorkspaceVersionsArgs) (*mcp.CallToolResult, any, error) {
 			response, err := h.listWorkspaceVersionsFor(ctx, args.Workspace)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_run_trace",
+		"Get run trace",
+		"Summarize a run's Tempo trace: bounded span names, service, timing, status, and selected diagnostic attributes without prompt or completion content."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getRunTraceArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.runTraceFor(ctx, args.RunID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("whoami",
+		"Who am I",
+		"Report the caller's verified principal, OIDC scopes and roles, and whether the configured write scope or role grants permit mutation routes. Never returns the bearer token."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ whoamiArgs) (*mcp.CallToolResult, any, error) {
+			return jsonToolResult(h.whoamiFor(ctx))
+		})
+
+	mcp.AddTool(server, readOnlyTool("get_workspace_version",
+		"Get workspace version",
+		"Read one retained workspace snapshot version by its digest, with settings, agents, workflows, squad, runtimes, and provenance."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args getWorkspaceVersionArgs) (*mcp.CallToolResult, any, error) {
+			view, err := h.getWorkspaceVersionFor(ctx, args.Workspace, args.Version)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(view)
+		})
+
+	mcp.AddTool(server, readOnlyTool("search_cards",
+		"Search cards",
+		"Search current board cards by text query, repository, or column, returning the same card metadata as list_cards."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args searchCardsArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.searchCardsFor(ctx, args.Workspace, args.Query, args.Repository, args.Column, args.Limit)
 			if err != nil {
 				return nil, nil, err
 			}

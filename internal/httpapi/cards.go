@@ -179,6 +179,75 @@ func (h *handlers) listCardsFor(ctx context.Context, workspace string, columns [
 	return response, nil
 }
 
+func (h *handlers) searchCardsFor(ctx context.Context, workspace, query, repository, column string, limit int) (cardListResponse, error) {
+	if limit == 0 {
+		limit = 50
+	}
+	if limit < 1 || limit > 500 {
+		return cardListResponse{}, errors.New("limit must be an integer between 1 and 500")
+	}
+	query = strings.ToLower(strings.TrimSpace(query))
+	repository = strings.ToLower(strings.TrimSpace(repository))
+	column = strings.TrimSpace(column)
+	if query == "" && repository == "" && column == "" {
+		return cardListResponse{}, errors.New("query, repository, or column is required")
+	}
+	snapshot, adapter, err := h.workspaceBoard(ctx, workspace)
+	if err != nil {
+		return cardListResponse{}, err
+	}
+	lister, ok := adapter.(board.ItemLister)
+	if !ok {
+		return cardListResponse{}, errors.New("the workspace board adapter does not support read-only item listing")
+	}
+	anchor, err := h.boardAnchorRepository(snapshot.Workspace, "")
+	if err != nil {
+		return cardListResponse{}, err
+	}
+	project := strings.TrimSpace(snapshot.Settings.Board.ProjectNumber)
+	items, err := lister.ListItems(ctx, anchor, project, nil)
+	if err != nil {
+		return cardListResponse{}, err
+	}
+	response := cardListResponse{Workspace: snapshot.Workspace, Project: project, Cards: []cardListItem{}}
+	for _, item := range items {
+		if column != "" && !strings.EqualFold(item.Column, column) {
+			continue
+		}
+		if repository != "" && !strings.EqualFold(strings.TrimSpace(item.Repository), repository) {
+			continue
+		}
+		if query != "" {
+			haystack := strings.ToLower(strings.Join([]string{
+				item.Title, item.URL, item.Repository, item.Priority, item.Column, item.ContentID,
+			}, " "))
+			if !strings.Contains(haystack, query) {
+				continue
+			}
+		}
+		if len(response.Cards) >= limit {
+			response.Truncated = true
+			break
+		}
+		response.Cards = append(response.Cards, cardListItem{
+			CardKey:    cardKeyFor(snapshot.Workspace, project, item.Ref.Item),
+			Workspace:  snapshot.Workspace,
+			Project:    project,
+			Item:       item.Ref.Item,
+			Column:     item.Column,
+			Title:      item.Title,
+			URL:        item.URL,
+			Repository: item.Repository,
+			Priority:   item.Priority,
+			ContentID:  item.ContentID,
+			Draft:      item.Draft,
+			CreatedAt:  item.CreatedAt,
+			UpdatedAt:  item.UpdatedAt,
+		})
+	}
+	return response, nil
+}
+
 func parseCardKeyForWorkspace(workspace, cardKey string) (project, item string, ok bool) {
 	prefix := "card-" + workspace + "-"
 	if !strings.HasPrefix(cardKey, prefix) {

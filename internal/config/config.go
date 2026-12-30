@@ -701,6 +701,12 @@ func RunGatewayURL() (string, error) {
 	return GatewayURL()
 }
 
+// TempoURL returns TEMPO_URL, the Tempo HTTP query endpoint used by the
+// read-only trace MCP tool. Empty leaves trace queries disabled.
+func TempoURL() (string, error) {
+	return httpURL("TEMPO_URL", "")
+}
+
 // AgentOTLPEndpoint returns AGENT_OTEL_EXPORTER_OTLP_ENDPOINT, the Collector
 // endpoint injected into the agent pod's environment.
 func AgentOTLPEndpoint() (string, error) {
