@@ -310,6 +310,7 @@ control-plane:
     appSecret: agentarch-builder
   githubBoardLogins: ""
   grafanaURL: ""
+  prometheusURL: ""
 
 agent-sandbox:
   enabled: true

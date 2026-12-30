@@ -206,6 +206,15 @@ type getPullRequestArgs struct {
 	PullRequestNumber int    `json:"pull_request_number" jsonschema:"pull request number"`
 }
 
+type queryMetricsArgs struct {
+	Query string `json:"query" jsonschema:"PromQL expression to evaluate"`
+	Time  string `json:"time,omitempty" jsonschema:"instant query evaluation time as RFC 3339 or unix seconds; defaults to now"`
+	Start string `json:"start,omitempty" jsonschema:"range query start as RFC 3339 or unix seconds"`
+	End   string `json:"end,omitempty" jsonschema:"range query end as RFC 3339 or unix seconds"`
+	Step  string `json:"step,omitempty" jsonschema:"range query step duration such as 30s or 5m (minimum 1s)"`
+	Limit int    `json:"limit,omitempty" jsonschema:"maximum series to return (1-500), default 100"`
+}
+
 type getRunTraceArgs struct {
 	RunID string `json:"run_id" jsonschema:"run id whose Tempo trace to summarize"`
 }
@@ -686,6 +695,17 @@ func (h *handlers) newMCPServer() *mcp.Server {
 		"Search current board cards by text query, repository, or column, returning the same card metadata as list_cards."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, args searchCardsArgs) (*mcp.CallToolResult, any, error) {
 			response, err := h.searchCardsFor(ctx, args.Workspace, args.Query, args.Repository, args.Column, args.Limit)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonToolResult(response)
+		})
+
+	mcp.AddTool(server, readOnlyTool("query_metrics",
+		"Query Prometheus metrics",
+		"Run a bounded read-only Prometheus instant or range query for operational diagnosis. Returns metric labels and string sample values, capped by limit and a 7-day/10k-point range guard."),
+		func(ctx context.Context, _ *mcp.CallToolRequest, args queryMetricsArgs) (*mcp.CallToolResult, any, error) {
+			response, err := h.queryMetricsFor(ctx, args.Query, args.Time, args.Start, args.End, args.Step, args.Limit)
 			if err != nil {
 				return nil, nil, err
 			}

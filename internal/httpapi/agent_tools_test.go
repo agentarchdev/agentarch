@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -1076,5 +1077,118 @@ func TestMCPRunTraceTool(t *testing.T) {
 	})
 	if err != nil || unconfigured == nil || !unconfigured.IsError {
 		t.Fatalf("get_run_trace unconfigured = %+v err=%v, want tool error", unconfigured, err)
+	}
+}
+
+func TestMCPQueryMetricsTool(t *testing.T) {
+	var lastPath string
+	var lastForm url.Values
+	prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm(): %v", err)
+		}
+		lastPath = r.URL.Path
+		lastForm = r.PostForm
+		w.Header().Set("Content-Type", "application/json")
+		if r.PostForm.Get("query") == "bad_metric" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"status":"error","errorType":"bad_data","error":"invalid expression"}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/query":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[
+				{"metric":{"__name__":"up","job":"agentarch"},"value":[1700000000,"1"]},
+				{"metric":{"__name__":"up","job":"temporal"},"value":[1700000000,"0"]}
+			]},"warnings":["partial result"]}`))
+		case "/api/v1/query_range":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[
+				{"metric":{"__name__":"up"},"values":[[1700000000,"1"],[1700000060,"1"]]}
+			]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer prom.Close()
+	h := newAgentToolsHarness(t, func(d *httpapi.Deps) { d.PrometheusURL = prom.URL })
+	server := httptest.NewServer(h.handler)
+	defer server.Close()
+	session := mcpSession(t, server.URL+"/mcp", userToken)
+
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "query_metrics",
+		Arguments: map[string]any{
+			"query": "agentarch_factory_report_value", "time": "2026-12-01T12:00:00Z", "limit": 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("query_metrics error: %v", err)
+	}
+	text := toolText(t, res)
+	for _, want := range []string{
+		`"mode":"instant"`, `"result_type":"vector"`, `"series_count":2`, `"returned":1`,
+		`"truncated":true`, `"job":"agentarch"`, `"value":"1"`, `"partial result"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("query_metrics missing %q:\n%s", want, text)
+		}
+	}
+	if lastPath != "/api/v1/query" || lastForm.Get("query") != "agentarch_factory_report_value" ||
+		lastForm.Get("time") != "2026-12-01T12:00:00Z" || lastForm.Get("timeout") == "" {
+		t.Fatalf("instant request = path %q form %v", lastPath, lastForm)
+	}
+
+	rangeRes, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "query_metrics",
+		Arguments: map[string]any{
+			"query": "up", "start": "2026-12-01T12:00:00Z", "end": "2026-12-01T12:10:00Z", "step": "1m",
+		},
+	})
+	if err != nil {
+		t.Fatalf("query_metrics range error: %v", err)
+	}
+	text = toolText(t, rangeRes)
+	if !strings.Contains(text, `"mode":"range"`) || !strings.Contains(text, `"result_type":"matrix"`) ||
+		!strings.Contains(text, `"timestamp":1700000000`) || !strings.Contains(text, `"timestamp":1700000060`) {
+		t.Fatalf("query_metrics range = %s", text)
+	}
+	if lastPath != "/api/v1/query_range" || lastForm.Get("step") != "60" ||
+		lastForm.Get("start") != "2026-12-01T12:00:00Z" || lastForm.Get("end") != "2026-12-01T12:10:00Z" {
+		t.Fatalf("range request = path %q form %v", lastPath, lastForm)
+	}
+
+	refused, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "query_metrics", Arguments: map[string]any{"query": "bad_metric"},
+	})
+	if err != nil || refused == nil || !refused.IsError ||
+		!strings.Contains(toolText(t, refused), "invalid expression") {
+		t.Fatalf("query_metrics refused = %+v err=%v", refused, err)
+	}
+	for _, args := range []map[string]any{
+		{},
+		{"query": "up", "start": "2026-12-01T12:00:00Z"},
+		{"query": "up", "start": "2026-12-01T12:00:00Z", "end": "2026-12-01T11:00:00Z", "step": "1m"},
+		{"query": "up", "start": "2026-12-01T00:00:00Z", "end": "2026-12-10T00:00:00Z", "step": "1m"},
+		{"query": "up", "start": "2026-12-01T12:00:00Z", "end": "2026-12-01T12:10:00Z", "step": "0s"},
+		{"query": "up", "limit": 501},
+	} {
+		bad, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "query_metrics", Arguments: args})
+		if err != nil || bad == nil || !bad.IsError {
+			t.Fatalf("query_metrics invalid args %v = %+v err=%v, want tool error", args, bad, err)
+		}
+	}
+
+	unconfigured := newAgentToolsHarness(t, nil)
+	unServer := httptest.NewServer(unconfigured.handler)
+	defer unServer.Close()
+	unSession := mcpSession(t, unServer.URL+"/mcp", userToken)
+	none, err := unSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "query_metrics", Arguments: map[string]any{"query": "up"},
+	})
+	if err != nil || none == nil || !none.IsError || !strings.Contains(toolText(t, none), "PROMETHEUS_URL") {
+		t.Fatalf("query_metrics unconfigured = %+v err=%v", none, err)
 	}
 }

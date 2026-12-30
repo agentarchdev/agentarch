@@ -124,6 +124,11 @@ type Deps struct {
 	TempoURL string
 	// TempoTimeout bounds one Tempo query. Zero uses a 10s default.
 	TempoTimeout time.Duration
+	// PrometheusURL is the Prometheus HTTP API base URL for query_metrics.
+	// Empty leaves metric queries disabled.
+	PrometheusURL string
+	// PrometheusTimeout bounds one Prometheus query. Zero uses a 10s default.
+	PrometheusTimeout time.Duration
 	// LessonStarter starts the lesson or retirement workflow by its
 	// deterministic rejection-id-derived workflow id.
 	LessonStarter LessonStarter

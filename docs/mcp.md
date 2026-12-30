@@ -5,9 +5,12 @@ Streamable HTTP at `POST /mcp`. It uses the same user bearer auth as the REST
 routes: missing or invalid bearer answers `401`, and the endpoint is stateless
 (every request carries its own bearer, no MCP session id is required).
 
-The endpoint is a thin protocol adapter over the same control-plane reads. It
-does not connect to Postgres, Temporal, or Kubernetes and exposes no mutation
-tools: agents can observe AgentArch, not start, approve, or cancel runs.
+The endpoint is a thin protocol adapter over the same control-plane reads and
+exposes no mutation tools: agents can observe AgentArch, not start, approve, or
+cancel runs. Depending on the tool, reads use the control-plane API services,
+the decision/specialist stores, the workspace factory snapshots, the existing
+board and pull-request GitHub readers, pod logs through the control plane's
+Kubernetes client, Temporal lesson state, Tempo, and Prometheus when configured.
 
 ## Tools
 
@@ -34,7 +37,7 @@ tools: agents can observe AgentArch, not start, approve, or cancel runs.
 | `list_lesson_candidates` | Rejection records joined with their lesson-lifecycle outcomes newest first. |
 | `get_lesson_lifecycle` | One rejection's lesson lifecycle: record, turn outcome, publish outcome, and retirement record. |
 | `list_questions` | Leader questions from the decision ledger newest first; defaults to open questions, with answer details when answered. Supports workspace, card, run, status, and since filters. |
-| `system_status` | Control-plane version, dependency readiness, and active workspace config versions with provenance. |
+| `system_status` | Control-plane version, per-dependency readiness, process uptime, and active workspace config versions with provenance, config timestamp, and retained version count. |
 | `get_rejection_signal` | Original review, dismissal, or failure signal for one rejection id. |
 | `get_run_logs` | Bounded head or tail of a run pod's log with credentials redacted; defaults to the last 64 KiB after the last 200 lines. |
 | `get_run_cost` | One run's budget, status, and recorded spend from its `run_spend_recorded` ledger entry. |
@@ -44,6 +47,7 @@ tools: agents can observe AgentArch, not start, approve, or cancel runs.
 | `whoami` | Caller identity, verified OIDC scopes/roles, and whether configured write grants permit mutation routes; never returns the token. |
 | `get_workspace_version` | Read one retained workspace snapshot version by digest with settings, agents, workflows, squad, runtimes, and provenance. |
 | `search_cards` | Search current board cards by text query, repository, or column. |
+| `query_metrics` | Bounded read-only Prometheus instant or range query for operational diagnosis; capped at 500 series, 7-day window, 10k points, and 4 MiB response. |
 
 Board, check, and pull-request tools depend on deployment configuration:
 board reads need `BOARD_PROVIDER=github` and the workspace board/App
@@ -54,7 +58,25 @@ plane's `pods/log` permission in its own namespace. `get_run_trace` needs
 `TEMPO_URL` (the chart derives it from the bundled Tempo Service when
 `telemetry.tempo.enabled=true`, or from `telemetry.tempo.queryURL`).
 `get_lesson_lifecycle` / `get_rejection` include live
-`lesson_workflow_running` state when Temporal is reachable.
+`lesson_workflow_running` state when Temporal is reachable. `query_metrics`
+requires `PROMETHEUS_URL` pointing at a reachable Prometheus HTTP API; empty
+makes the tool report that Prometheus is not configured.
+
+### Optional observability backends
+
+- **`TEMPO_URL`** — Tempo's HTTP API base, no `/api/traces` path: in the local
+  cluster `http://tempo.control-plane.svc:3200`. The chart derives this from
+  the bundled Tempo Service when `telemetry.tempo.enabled=true`, or from
+  `telemetry.tempo.queryURL`. In production set `telemetry.tempo.queryURL` to
+  an external endpoint reachable from the control-plane pod. The traces must have been exported to
+  that Tempo; local retention is 72h by default. No authentication is assumed
+  for Tempo; use TLS/ingress or a reachable internal Service if needed.
+- **`PROMETHEUS_URL`** — Prometheus HTTP API base (port 9090), e.g.
+  `http://agentarch-observability-ku-prometheus.observability.svc:9090` for
+  the optional observability release. Set chart value
+  `control-plane.prometheusURL`; empty disables `query_metrics`. The tool only
+  calls `/api/v1/query` and `/api/v1/query_range` and does not expose Prometheus
+  admin endpoints.
 Rejection and lesson-lifecycle reads use the existing `agentarch/rejection`
 ConfigMaps in the control-plane namespace and stay bounded to the 90-day
 retention window. Question reads query the decision ledger with the
